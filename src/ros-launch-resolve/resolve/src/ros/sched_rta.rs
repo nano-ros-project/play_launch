@@ -307,6 +307,9 @@ pub struct Responses {
     /// rest on one (`terms.middleware_locks`): a run backs them only where
     /// its `middleware_locks` premise held, judged against this value.
     pub lock_longest: Option<Ns>,
+    /// Some figure counts a callback's runs one by one, so those that are not
+    /// proved rest on [`RUN_ORDER`]: what is released by it is later or sooner.
+    pub in_order: bool,
 }
 
 /// What the real-time work of one CPU leaves of a period for best-effort
@@ -335,6 +338,9 @@ pub enum ShareVerdict {
 
 /// The premises only a run can show, by their names in `premises.json`.
 const RUN_PREMISES: [&str; 4] = ["priorities", "throttling", "suspension", "single_publish"];
+/// One that no proof needs: the figures that count a callback's runs one by one,
+/// in the order their messages were sent (`Analysis::shorter`, #359).
+const RUN_ORDER: &str = "message_order";
 
 /// `premises.json` of a run (play_launch's `health::premises`, format 1).
 #[derive(Debug, serde::Deserialize)]
@@ -462,6 +468,7 @@ struct Builder<'a> {
     /// Each CPU's certificate, with the callback each claim's task is.
     cases: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
+    in_order: std::cell::Cell<bool>,
 }
 
 impl<'a> Builder<'a> {
@@ -519,6 +526,7 @@ impl<'a> Builder<'a> {
             messages: Default::default(),
             cases: Default::default(),
             shares: Default::default(),
+            in_order: Default::default(),
         }
     }
 
@@ -1997,6 +2005,7 @@ impl<'a> Builder<'a> {
                     .get(name)
                     .is_none_or(|(_, why)| why.is_some());
                 if let (true, Some(run)) = (unproved, found.shorter(v)) {
+                    self.in_order.set(true);
                     v.shares = run.shares.clone();
                     match &mut v.outcome {
                         Outcome::Unbounded { known, .. } => *known = Some(run.end),
@@ -2347,6 +2356,7 @@ pub(super) fn responses_of(
     out.chains = chains(index, graph, &out.paths);
     out.cases = builder.cases.take();
     out.shares = builder.shares.take();
+    out.in_order = builder.in_order.get();
     out.parameter_services = host.parameter_services().map(|(_, _, from)| from);
     if builder.placed.values().any(|p| p.cluster.is_some()) {
         out.premises.insert(cluster::GLOBAL_FP_PREMISE.to_string());
@@ -2522,7 +2532,9 @@ impl Responses {
                 let mut not_held: Vec<String> = p
                     .premises
                     .iter()
-                    .filter(|q| q.premise != LOCK_PREMISE && q.status != "held")
+                    .filter(|q| {
+                        q.status != "held" && q.premise != RUN_ORDER && q.premise != LOCK_PREMISE
+                    })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
                 let mut missing: Vec<&str> = RUN_PREMISES
@@ -2563,8 +2575,8 @@ impl Responses {
                         ""
                     };
                     self.backed_by = Some(format!(
-                        "every premise a run can show held on {window}; the proved bounds are \
-                         backed for that run only{steady}"
+                        "every premise of the proofs that a run can show held on {window}; the \
+                         proved bounds are backed for that run only{steady}"
                     ));
                     None
                 } else {
@@ -2574,6 +2586,28 @@ impl Responses {
                 }
             }
         };
+        if let Some(why) = read.ok().filter(|_| self.in_order).and_then(|p| {
+            let order = p.premises.iter().find(|q| q.premise == RUN_ORDER);
+            match order {
+                None => Some("not recorded".to_string()),
+                Some(q) if q.status == "held" => None,
+                Some(q) => Some(format!("{} ({})", q.status, q.detail)),
+            }
+        }) {
+            if let Some(backed) = &mut self.backed_by {
+                backed.push_str(&format!(
+                    ". The times that are not proved are not backed: {RUN_ORDER} {why}"
+                ));
+            }
+            for p in &mut self.paths {
+                if let Kind::Bounded { why: of, .. } = &mut p.kind {
+                    of.push_str(&format!(
+                        "; and times here count runs in the order their messages were sent, which \
+                         that run does not show: {RUN_ORDER} {why}"
+                    ));
+                }
+            }
+        }
         let Some(why) = why else {
             return;
         };
@@ -4853,7 +4887,10 @@ topics:
         r.against_run(run.path());
         assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
         let t = r.render();
-        assert!(t.contains("backed for that run only, in its steady state"), "{t}");
+        assert!(
+            t.contains("backed for that run only, in its steady state"),
+            "{t}"
+        );
         assert!(t.contains("2026-12-"), "{t}");
 
         // Failed, and unknown, each lower it, naming the premise.
@@ -4915,6 +4952,60 @@ topics:
         );
         r.against_run(run.path());
         assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
+    }
+
+    /// #359: where a figure counts runs in the order their messages were sent, a
+    /// run that lost events, or recorded nothing of it, does not back it. A
+    /// proved bound does not rest on it.
+    #[test]
+    fn a_run_that_does_not_show_the_order_of_messages_backs_no_shorter_figure() {
+        let run = tempfile::tempdir().unwrap();
+        let write = |order: &str| {
+            let held = |p: &str| format!(r#"{{"premise":"{p}","status":"held","detail":"d"}}"#);
+            let mut all: Vec<String> = RUN_PREMISES.iter().map(|p| held(p)).collect();
+            // The quiet host states a longest hold of 0 us (#124).
+            all.push(
+                r#"{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}"#
+                    .to_string(),
+            );
+            all.extend((!order.is_empty()).then(|| {
+                format!(r#"{{"premise":"message_order","status":"{order}","detail":"lost"}}"#)
+            }));
+            let text = format!(
+                r#"{{"format":1,"run":{{"start_unix_ms":1,"end_unix_ms":2}},"premises":[{}]}}"#,
+                all.join(",")
+            );
+            std::fs::write(run.path().join("premises.json"), text).unwrap();
+        };
+        let named = |order: &str| {
+            write(order);
+            let mut r = on_quiet(CONTRACT, PLAN);
+            assert!(r.in_order);
+            r.against_run(run.path());
+            let backed = r.backed_by.as_ref().unwrap();
+            assert_eq!(
+                backed.contains("not backed: message_order"),
+                order != "held"
+            );
+            match kind(&r, "/detect") {
+                Kind::Bounded { why, .. } => why.contains("message_order"),
+                k => panic!("{k:?}"),
+            }
+        };
+        assert!(!named("held"));
+        for order in ["unknown", "failed", ""] {
+            assert!(named(order), "{order}");
+        }
+        write("unknown");
+        let mut r = proved_plan();
+        let before: Vec<_> = r.paths.iter().map(|p| p.kind.clone()).collect();
+        assert!(before.iter().any(|k| matches!(k, Kind::Proved { .. })));
+        r.against_run(run.path());
+        for (p, before) in r.paths.iter().zip(before) {
+            if matches!(before, Kind::Proved { .. }) {
+                assert_eq!(p.kind, before);
+            }
+        }
     }
 
     #[test]
