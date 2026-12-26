@@ -1528,9 +1528,18 @@ pub(crate) async fn play(
                         env.insert(crate::interception::locks::ENV.into(), (*mode).into());
                     }
                 };
+                // The processes whose holds are measured, by the name the
+                // interception task knows each by (#124: one that never
+                // reports is not shown to hold anything).
+                let mut measured = Vec::new();
                 for ctx in &mut pure_node_contexts {
                     if real_time(ctx.model_fqn.as_deref()) {
                         mark(&mut ctx.cmdline.env);
+                        measured.push(interception_node_name(
+                            ctx.model_fqn.as_deref(),
+                            ctx.record.name.as_deref(),
+                            ctx.record.exec_name.as_deref(),
+                        ));
                     }
                 }
                 for ctx in &mut container_contexts {
@@ -1542,7 +1551,15 @@ pub(crate) async fn play(
                         });
                     if has_one {
                         mark(&mut ctx.node_context.cmdline.env);
+                        measured.push(interception_node_name(
+                            ctx.node_context.model_fqn.as_deref(),
+                            ctx.node_context.record.name.as_deref(),
+                            ctx.node_context.record.exec_name.as_deref(),
+                        ));
                     }
+                }
+                if locks.is_some() {
+                    crate::interception::locks::expect(measured);
                 }
                 // What a run publishes there releases one of them (#393).
                 let topics = system_model.structure.topics.iter();

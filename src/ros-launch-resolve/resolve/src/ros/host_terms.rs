@@ -1049,30 +1049,53 @@ pub fn stated_lock_longest(
 ) -> Result<Option<(Ns, String)>, String> {
     use sha2::Digest as _;
     let suffix = format!(".system.{target}.yaml");
-    let Some(input) = model.meta.inputs.iter().find(|i| i.path.ends_with(&suffix)) else {
-        return Ok(None);
-    };
-    let written = Path::new(&input.path);
-    let candidates: Vec<std::path::PathBuf> = if written.is_absolute() {
-        vec![written.to_path_buf()]
-    } else {
-        bases.iter().map(|b| b.join(written)).collect()
-    };
-    let Some((path, bytes)) = candidates
+    let inputs: Vec<&ros_launch_manifest_model::InputHash> = model
+        .meta
+        .inputs
         .iter()
-        .find_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), b)))
-    else {
-        return Err(format!(
-            "the platform file the model was resolved with ({}) was not found",
-            input.path
-        ));
-    };
-    if format!("{:x}", sha2::Sha256::digest(&bytes)) != input.sha256 {
-        return Err(format!(
-            "{} has changed since the model was resolved",
-            path.display()
-        ));
+        .filter(|i| i.path.ends_with(&suffix))
+        .collect();
+    if inputs.is_empty() {
+        return Ok(None);
     }
+    // Every candidate of every such input; the one whose content has the
+    // hash the model recorded for it is the file it was resolved with.
+    let mut changed = None;
+    let mut found = None;
+    'inputs: for input in &inputs {
+        let written = Path::new(&input.path);
+        let candidates: Vec<std::path::PathBuf> = if written.is_absolute() {
+            vec![written.to_path_buf()]
+        } else {
+            bases.iter().map(|b| b.join(written)).collect()
+        };
+        for path in candidates {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if format!("{:x}", sha2::Sha256::digest(&bytes)) == input.sha256 {
+                found = Some(path);
+                break 'inputs;
+            }
+            changed.get_or_insert(path);
+        }
+    }
+    let Some(path) = found else {
+        return Err(match changed {
+            Some(path) => format!(
+                "{} has changed since the model was resolved",
+                path.display()
+            ),
+            None => format!(
+                "the platform file the model was resolved with ({}) was not found",
+                inputs
+                    .iter()
+                    .map(|i| i.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        });
+    };
     let file = ros_launch_manifest_sched::parse_platform_file(&path)
         .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
     Ok(Host::for_search(target, &file.measured)
@@ -1118,6 +1141,14 @@ pub(crate) mod tests {
         .unwrap();
         let e = stated_lock_longest(&model, "posix", &[dir.path()]).unwrap_err();
         assert!(e.contains("has changed"), "{e}");
+        // The file with the recorded hash is taken, wherever it is among the
+        // candidates.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("b.system.posix.yaml"), text).unwrap();
+        let (ns, _) = stated_lock_longest(&model, "posix", &[dir.path(), other.path()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(ns, 30_000);
         // No platform file for the target: nothing stated.
         assert_eq!(stated_lock_longest(&model, "nros", &[dir.path()]), Ok(None));
     }

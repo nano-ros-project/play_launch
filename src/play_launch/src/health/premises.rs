@@ -90,6 +90,8 @@ pub struct Premise {
 pub struct LockInputs {
     /// `interception.locks` is on.
     pub measuring: bool,
+    /// The real-time processes whose holds are measured.
+    pub expected: Vec<String>,
     pub now: Option<crate::interception::locks::LocksNow>,
     /// The stated longest hold and where it is stated, `None` when nothing
     /// states one, or why it could not be read.
@@ -128,6 +130,7 @@ impl LockInputs {
     pub fn of_run() -> Self {
         LockInputs {
             measuring: crate::interception::locks::is_measuring(),
+            expected: crate::interception::locks::expected(),
             now: crate::interception::locks::latest(),
             stated: STATED.get().cloned(),
         }
@@ -202,9 +205,25 @@ fn middleware_locks(locks: &LockInputs) -> Premise {
                 .to_string(),
         );
     }
-    let Some(now) = locks.now.as_ref().filter(|n| !n.processes.is_empty()) else {
+    if locks.expected.is_empty() {
+        return unknown("no real-time process has its lock holds measured".to_string());
+    }
+    let Some(now) = locks.now.as_ref() else {
         return unknown("no real-time process has reported a lock hold yet".to_string());
     };
+    // A process that never reported shows nothing: it is not 0.
+    let silent: Vec<&str> = locks
+        .expected
+        .iter()
+        .filter(|m| !now.processes.iter().any(|p| &p.member == *m))
+        .map(String::as_str)
+        .collect();
+    if !silent.is_empty() {
+        return unknown(format!(
+            "no lock hold was reported by {}",
+            silent.join(", ")
+        ));
+    }
     if !now.startup_completed {
         return unknown("the run has not completed startup, so no hold is steady yet".to_string());
     }
@@ -567,8 +586,10 @@ mod tests {
         processes: Vec<crate::interception::locks::ProcessHold>,
         stated: Option<Result<Option<(u64, String)>, String>>,
     ) -> LockInputs {
+        let expected = processes.iter().map(|p| p.member.clone()).collect();
         LockInputs {
             measuring: true,
+            expected,
             now: Some(crate::interception::locks::LocksNow {
                 startup_completed: true,
                 graph_changes: 0,
@@ -631,6 +652,10 @@ mod tests {
             },
             "no real-time process",
         );
+        // An expected process that never reported is not shown to hold.
+        let mut silent = held_locks();
+        silent.expected.push("/brake".into());
+        unknown_without(silent, "no lock hold was reported by /brake");
         let mut early = held_locks();
         early.now.as_mut().unwrap().startup_completed = false;
         unknown_without(early, "not completed startup");
@@ -645,6 +670,12 @@ mod tests {
             assert_eq!(q.status, Status::Unknown);
             assert_eq!(q.largest_ns, Some(20_000));
         }
+        // A hold equal to the stated longest is within it.
+        let q = p(&locks_with(
+            vec![hold("/lidar", Some(30_000))],
+            Some(Ok(Some((30_000, "s".into())))),
+        ));
+        assert_eq!(q.status, Status::Held);
         // A process with no counted hold yet shows nothing: it is not 0.
         unknown_without(
             locks_with(

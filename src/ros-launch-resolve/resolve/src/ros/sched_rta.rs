@@ -2554,9 +2554,17 @@ impl Responses {
                     }
                 }
                 if not_held.is_empty() && missing.is_empty() {
+                    // The run counts no hold of startup or shutdown, nor the
+                    // seconds before it stopped (#124).
+                    let steady = if self.lock_longest.is_some() {
+                        ", in its steady state: no lock hold of startup, shutdown or its last \
+                         seconds was counted"
+                    } else {
+                        ""
+                    };
                     self.backed_by = Some(format!(
                         "every premise a run can show held on {window}; the proved bounds are \
-                         backed for that run only"
+                         backed for that run only{steady}"
                     ));
                     None
                 } else {
@@ -4845,7 +4853,7 @@ topics:
         r.against_run(run.path());
         assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
         let t = r.render();
-        assert!(t.contains("backed for that run only"), "{t}");
+        assert!(t.contains("backed for that run only, in its steady state"), "{t}");
         assert!(t.contains("2026-12-"), "{t}");
 
         // Failed, and unknown, each lower it, naming the premise.

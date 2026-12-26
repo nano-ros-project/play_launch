@@ -54,7 +54,11 @@ struct pl_lock_slot {
 };
 
 static struct pl_lock_slot slots[PL_SLOTS];
-static _Atomic uint64_t lost; // holds with no free slot
+// Holds that were not counted: no free slot, a stack too deep, a wrapper
+// entered from inside another (a signal handler), or an unlock with no lock
+// taken on this thread since measuring began. A reading that is not complete
+// says so, through this, rather than reading short.
+static _Atomic uint64_t lost;
 // Bits: 1 on, 2 every caller (tests), 4 also the holder's CPU time. Reading
 // the thread's CPU clock is a system call (about 350 ns each, measured), so
 // it is asked for, never the default.
@@ -135,12 +139,16 @@ static inline uint64_t ns(clockid_t c) {
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
+// The middleware's libraries, by file name (the list the guarantees ledger
+// names): Fast DDS with its CDR and memory libraries, Cyclone DDS, every
+// rmw (`librmw*`, rmw_zenoh's `librmw_zenoh_cpp` too) and zenoh-c, iceoryx.
 static uint8_t classify(const char *path) {
     if (!path) return LIB_OTHER;
-    if (strstr(path, "libfastrtps") || strstr(path, "libfastdds") || strstr(path, "libfastcdr"))
+    if (strstr(path, "libfastrtps") || strstr(path, "libfastdds") || strstr(path, "libfastcdr") ||
+        strstr(path, "libfoonathan_memory"))
         return LIB_FASTDDS;
     if (strstr(path, "libddsc")) return LIB_CYCLONE;
-    if (strstr(path, "librmw")) return LIB_RMW;
+    if (strstr(path, "librmw") || strstr(path, "libzenohc")) return LIB_RMW;
     if (strstr(path, "libiceoryx")) return LIB_ICEORYX;
     if (strstr(path, "librcl")) return LIB_RCL; // rcl, rclcpp, rcl_* libraries
     return LIB_OTHER;
@@ -194,28 +202,68 @@ static inline void fetch_max(_Atomic uint64_t *v, uint64_t x) {
     }
 }
 
-static void taken(const void *lock, const void *caller, uint8_t kind) {
+// An entry for a lock this thread took that is not the middleware's: kept so
+// that its unlock finds it, never timed or counted.
+#define LIB_UNTIMED 0xff
+
+static void push(const void *lock, uint64_t wall, uint64_t cpu, uint16_t site, uint8_t lib,
+                 uint8_t kind) {
+    stack[depth++] = (struct held){lock, wall, cpu, site, lib, kind};
+}
+
+// `lib`, `site`: the library and site to take it as, else 0xff to find them
+// from the caller.
+static void taken_as(const void *lock, const void *caller, uint8_t kind, uint8_t lib,
+                     uint16_t site) {
     int mode = atomic_load_explicit(&on, memory_order_relaxed);
-    if (!mode || inside || depth >= PL_DEPTH) return;
+    if (!mode) return;
+    if (inside || depth >= PL_DEPTH) {
+        atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
+        return;
+    }
     inside = 1;
-    uint16_t site;
-    uint8_t lib = lib_of(caller, &site);
+    if (lib == 0xff) lib = lib_of(caller, &site);
     if (lib != LIB_OTHER || (mode & 2)) {
         uint64_t cpu = (mode & 4) ? ns(CLOCK_THREAD_CPUTIME_ID) : 0;
-        stack[depth++] = (struct held){lock, ns(CLOCK_MONOTONIC), cpu, site, lib, kind};
+        push(lock, ns(CLOCK_MONOTONIC), cpu, site, lib, kind);
+    } else {
+        push(lock, 0, 0, 0, LIB_UNTIMED, kind);
     }
     inside = 0;
 }
 
-static void given(const void *lock) {
-    if (!depth || inside) return;
+static void taken(const void *lock, const void *caller, uint8_t kind) {
+    taken_as(lock, caller, kind, 0xff, 0);
+}
+
+// Ends this thread's hold of `lock`; `*lib`, `*site`: what it was taken as,
+// 0xff when no hold was found.
+static void given_as(const void *lock, uint8_t *lib_out, uint16_t *site_out) {
+    *lib_out = 0xff;
+    *site_out = 0;
+    if (!atomic_load_explicit(&on, memory_order_relaxed)) return;
+    if (inside) {
+        atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
+        return;
+    }
     int i = depth - 1;
     while (i >= 0 && stack[i].lock != lock) i--;
-    if (i < 0) return;
+    if (i < 0) {
+        // Taken before measuring began, past the stack's depth, or from
+        // inside another wrapper: not counted, and said so.
+        atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
+        return;
+    }
     inside = 1;
     struct held h = stack[i];
     memmove(&stack[i], &stack[i + 1], (size_t)(depth - i - 1) * sizeof stack[0]);
     depth--;
+    *lib_out = h.lib;
+    *site_out = h.site;
+    if (h.lib == LIB_UNTIMED) {
+        inside = 0;
+        return;
+    }
     uint64_t wall = ns(CLOCK_MONOTONIC) - h.wall;
     int with_cpu = atomic_load_explicit(&on, memory_order_relaxed) & 4;
     uint64_t cpu = with_cpu ? ns(CLOCK_THREAD_CPUTIME_ID) - h.cpu : 0;
@@ -232,6 +280,12 @@ static void given(const void *lock) {
         atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
     }
     inside = 0;
+}
+
+static void given(const void *lock) {
+    uint8_t lib;
+    uint16_t site;
+    given_as(lock, &lib, &site);
 }
 
 // ---- wrappers ----
@@ -301,24 +355,36 @@ int pthread_rwlock_unlock(pthread_rwlock_t *l) {
 // A condition wait gives its mutex up while it waits: the hold ends at the
 // wait and a new one begins when it returns, so a wait is never a hold.
 int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
-    given(m);
+    // The hold that resumes is the one the wait ended: a Fast DDS lock waited
+    // on through libstdc++'s out-of-line `condition_variable::wait` is still
+    // Fast DDS's.
+    uint8_t lib;
+    uint16_t site;
+    given_as(m, &lib, &site);
     int r = REAL_COND(r_wait, "pthread_cond_wait")(c, m);
-    taken(m, __builtin_return_address(0), KIND_MUTEX);
+    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site);
     return r;
 }
 
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *t) {
-    given(m);
+    // The hold that resumes is the one the wait ended: a Fast DDS lock waited
+    // on through libstdc++'s out-of-line `condition_variable::wait` is still
+    // Fast DDS's.
+    uint8_t lib;
+    uint16_t site;
+    given_as(m, &lib, &site);
     int r = REAL_COND(r_timedwait, "pthread_cond_timedwait")(c, m, t);
-    taken(m, __builtin_return_address(0), KIND_MUTEX);
+    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site);
     return r;
 }
 
 int pthread_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t k,
                            const struct timespec *t) {
-    given(m);
+    uint8_t lib;
+    uint16_t site;
+    given_as(m, &lib, &site);
     int r = REAL(r_clockwait, "pthread_cond_clockwait")(c, m, k, t);
-    taken(m, __builtin_return_address(0), KIND_MUTEX);
+    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site);
     return r;
 }
 

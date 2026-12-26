@@ -74,6 +74,20 @@ pub fn is_measuring() -> bool {
     MEASURING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The processes whose holds this run measures (`expect`).
+static EXPECTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Name the processes whose holds are measured, as the interception task
+/// names their rings.
+pub fn expect(members: Vec<String>) {
+    let _ = EXPECTED.set(members);
+}
+
+/// The processes whose holds this run measures.
+pub fn expected() -> Vec<String> {
+    EXPECTED.get().cloned().unwrap_or_default()
+}
+
 /// What the run has measured so far; `None` before the first reading.
 pub fn latest() -> Option<LocksNow> {
     LATEST.lock().unwrap().clone()
@@ -178,8 +192,14 @@ pub(super) struct LockBook {
     by_lock: HashMap<(usize, u64), Lock>,
     /// (ring, site number)
     sites: HashMap<(usize, u32), TopicNameAssembly>,
-    /// Holds a process had no slot left for.
+    /// Holds a process did not count (`locks.c`'s `lost`), the latest
+    /// reading: cumulative over the run.
     lost: HashMap<usize, u64>,
+    /// The largest reading of `lost` taken in startup, and in the counted
+    /// phases (steady, graph change), per process: holds lost while the
+    /// premise counts are those between the two.
+    lost_startup: HashMap<usize, u64>,
+    lost_counted: HashMap<usize, u64>,
 }
 
 fn library(lib: u8) -> &'static str {
@@ -278,14 +298,22 @@ impl LockBook {
         debug_assert_eq!(e.kind, EventKind::LockHolds);
         if e._pad[2] == 1 {
             *self.lost.entry(ring).or_default() = e.topic_hash;
-            return;
         }
+        // A reading of `lost` waits for its phase too.
         self.pending.push_back((ring, *e));
     }
 
     /// Count the events old enough that the run's phase around them is known.
     pub(super) fn settle(&mut self, now_ns: u64) {
-        let before = now_ns.saturating_sub(SETTLED_AFTER.as_nanos() as u64);
+        // Until startup is known to have ended, an event may still fall after
+        // the instant it will be dated to (`run_phase::QUIET` back), so only
+        // events older than that are given a phase.
+        let wait = if self.phases.startup_is_done() {
+            SETTLED_AFTER
+        } else {
+            SETTLED_AFTER + super::run_phase::QUIET + super::run_phase::POLL
+        };
+        let before = now_ns.saturating_sub(wait.as_nanos() as u64);
         while let Some((ring, e)) = self.pending.pop_front_if(|(_, e)| e.monotonic_ns <= before) {
             self.count(ring, &e);
         }
@@ -299,6 +327,16 @@ impl LockBook {
     }
 
     fn count(&mut self, ring: usize, e: &InterceptionEvent) {
+        if e._pad[2] == 1 {
+            let into = match self.phases.of(e.monotonic_ns, e.monotonic_ns) {
+                Phase::Startup => &mut self.lost_startup,
+                Phase::Steady | Phase::GraphChange => &mut self.lost_counted,
+                Phase::Shutdown => return,
+            };
+            let v = into.entry(ring).or_default();
+            *v = (*v).max(e.topic_hash);
+            return;
+        }
         // The holds ended since the last reading; the longest may have begun
         // before it.
         let span = u64::from(e.payload_bytes) * 1_000_000 + e.topic_hash;
@@ -486,7 +524,15 @@ impl LockBook {
                             l.site.or(l.site_hidden_by)
                         })
                         .flatten(),
-                    lost: self.lost.get(&ring).copied().filter(|n| *n > 0),
+                    // Lost while counted; a process whose readings of
+                    // `lost` grew after startup.
+                    lost: self
+                        .lost_counted
+                        .get(&ring)
+                        .map(|c| {
+                            c.saturating_sub(self.lost_startup.get(&ring).copied().unwrap_or(0))
+                        })
+                        .filter(|n| *n > 0),
                 }
             })
             .collect();

@@ -37,9 +37,9 @@ use std::{
     time::Duration,
 };
 
-const POLL: Duration = Duration::from_millis(250);
+pub(super) const POLL: Duration = Duration::from_millis(250);
 const MARGIN: Duration = Duration::from_secs(1);
-const QUIET: Duration = Duration::from_secs(5);
+pub(super) const QUIET: Duration = Duration::from_secs(5);
 const NEVER: Duration = Duration::from_secs(10 * 365 * 86_400);
 /// A span is judged this long after it ended, when any graph change near it
 /// has been heard of.
@@ -133,8 +133,11 @@ impl Phases {
     fn end_startup_if_quiet(&self, up_since: u64, now_ns: u64) {
         let margin = MARGIN.as_nanos() as u64;
         let last_change = self.marks().changes.last().map_or(0, |c| c.1 - margin);
-        if now_ns.saturating_sub(up_since.max(last_change)) >= QUIET.as_nanos() as u64 {
-            self.startup_completed(now_ns);
+        // Dated to when the quiet began, not when it was found: what ran in
+        // between was steady.
+        let quiet_since = up_since.max(last_change);
+        if now_ns.saturating_sub(quiet_since) >= QUIET.as_nanos() as u64 {
+            self.startup_completed(quiet_since);
         }
     }
 
@@ -142,9 +145,12 @@ impl Phases {
     pub fn graph_changes(&self) -> usize {
         let m = self.marks();
         let Some(done) = m.startup_done else { return 0 };
+        let margin = MARGIN.as_nanos() as u64;
+        // A change at or before the end of startup is startup's own: that
+        // end is dated to the last one.
         m.changes
             .iter()
-            .filter(|c| c.1 > done && m.shutdown.is_none_or(|s| c.0 < s))
+            .filter(|c| c.1 - margin > done && m.shutdown.is_none_or(|s| c.0 < s))
             .count()
     }
 }
@@ -241,7 +247,14 @@ mod tests {
         assert!(!p.startup_is_done(), "the graph changed 4 s ago");
         p.end_startup_if_quiet(S, 10 * S);
         assert!(p.startup_is_done());
-        assert_eq!(p.of(9 * S, 10 * S), Phase::Startup);
+        // Dated to when the quiet began, the last change at 5 s: what ran
+        // after it is not startup, and near it is the change's.
+        assert_eq!(p.of(4 * S, 5 * S - 1), Phase::Startup);
+        assert_eq!(p.of(5 * S + S / 2, 5 * S + S / 2), Phase::GraphChange);
+        assert_eq!(p.of(9 * S, 10 * S), Phase::Steady);
         assert_eq!(p.of(10 * S, 11 * S), Phase::Steady);
+        assert_eq!(p.graph_changes(), 0, "the change startup ended on");
+        p.graph_changed(20 * S);
+        assert_eq!(p.graph_changes(), 1);
     }
 }
