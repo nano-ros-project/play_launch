@@ -447,6 +447,8 @@ struct Builder<'a> {
     /// The threads free on several CPUs, by their set, as [`Self::cores`]
     /// found them (#98).
     clustered: std::cell::RefCell<Vec<(Vec<u32>, Thread)>>,
+    /// Their timers' alarms (#344), each with its set of CPUs and its priority.
+    cluster_alarms: std::cell::RefCell<Vec<(Vec<u32>, i32, Load)>>,
     /// Each callback's row of the realization map, and why it is not proved
     /// where it is not, as [`Self::solve`] found its CPU.
     rows: std::cell::RefCell<BTreeMap<String, (&'static str, Option<String>)>>,
@@ -489,7 +491,7 @@ impl<'a> Builder<'a> {
         let shared = index
             .executor_of
             .iter()
-            .filter(|(_, c)| !index.process_per_composable && real_time_container(c))
+            .filter(|(n, c)| !index.composable_processes.own_process(n) && real_time_container(c))
             .map(|(node, _)| node.as_str());
         let callbacks = placed
             .keys()
@@ -508,6 +510,7 @@ impl<'a> Builder<'a> {
             topic_of,
             callbacks,
             clustered: Default::default(),
+            cluster_alarms: Default::default(),
             rows: Default::default(),
             messages: Default::default(),
             cases: Default::default(),
@@ -855,6 +858,26 @@ impl<'a> Builder<'a> {
                     },
                 });
             }
+            for (_, priority, l) in self
+                .cluster_alarms
+                .borrow()
+                .iter()
+                .filter(|(s, ..)| s == set)
+            {
+                let (cost, arrival) = match &l.work {
+                    Fact::Known((0, _)) => continue,
+                    Fact::Known((c, a)) => (Fact::Known(*c), Fact::Known(*a)),
+                    // Named with the timer's own cost.
+                    Fact::Missing(_) => continue,
+                };
+                tasks.push(cluster::Task {
+                    name: l.name.clone(),
+                    priority: *priority,
+                    cost,
+                    arrival,
+                    section: None,
+                });
+            }
             let verdicts = cluster::global_fp(m, &tasks);
             for (k, t, mut missing) in own {
                 missing.extend(shared.iter().cloned());
@@ -931,7 +954,7 @@ impl<'a> Builder<'a> {
     /// The process whose executor runs `node`.
     fn executor(&self, node: &str) -> String {
         match self.index.executor_of.get(node) {
-            Some(c) if !self.index.process_per_composable => c.clone(),
+            Some(c) if !self.index.composable_processes.own_process(node) => c.clone(),
             _ => node.to_string(),
         }
     }
@@ -1102,8 +1125,10 @@ impl<'a> Builder<'a> {
                      give the container one, or run them with `--container-mode isolated`"
                 ));
             }
-            if (shared || is_container)
-                && !self.index.process_per_composable
+            // `shared` already means the node runs on its container's
+            // thread; a container runs composables unless every one is a
+            // process of its own.
+            if (shared || (is_container && !self.index.composable_processes.all()))
                 && !self.containers.single_threaded.contains(&executor)
             {
                 missing.insert(format!(
@@ -1212,23 +1237,29 @@ impl<'a> Builder<'a> {
             entry.1.callbacks.extend(mine);
             entry.1.missing.extend(missing);
         }
+        let timers = self.timers();
         for (key, (cpu, mut t)) in threads {
+            let alarms = self.alarms(&t, &timers);
             if let Some(set) = self.cluster_of(&key) {
+                self.alarms_on_a_cluster(&mut t, alarms, &set);
                 self.clustered.borrow_mut().push((set, t));
                 continue;
             }
             if cpu.is_none() {
                 t.missing.push(no_cpu(&t.name));
             }
-            out.entry(cpu).or_default().threads.push(t);
+            let core = out.entry(cpu).or_default();
+            core.threads.push(t);
+            core.loads.extend(alarms.into_iter().map(|(_, l)| l));
         }
         // A thread confined to no CPU may run on every one.
         let roaming = out.get(&None).map(|c| c.threads.clone());
         let monitor = self.monitor(&out.keys().copied().collect::<Vec<_>>());
-        let reservations = self.reservation_loads();
+        let mut reservations = self.reservation_loads();
+        reservations.extend(self.reserved_alarms());
         for (cpu, core) in &mut out {
             core.blocking = self.host.blocking();
-            core.loads = self.host.loads();
+            core.loads.extend(self.host.loads());
             core.loads.extend(monitor.clone());
             core.loads.extend(reservations.iter().cloned());
             if let Some(c) = cpu {
@@ -1280,28 +1311,36 @@ impl<'a> Builder<'a> {
 
     /// The callbacks a timer releases, on threads with a fixed priority.
     /// With each, how long its executor takes from reading the clock to its sleep.
+    /// play_launch's own sleeps until a point in time, so none, unless one is stated.
     fn timers(&self) -> BTreeMap<String, Fact<Ns>> {
         self.callbacks
             .iter()
             .flat_map(|(node, cs)| {
                 cs.iter()
                     .filter(|c| matches!(c.by, By::Timer(_)))
-                    .map(move |c| (format!("{node}/{}", c.name), self.sleep_setup(node)))
+                    .map(move |c| {
+                        let setup = match self.stated_sleep(node) {
+                            None if self.containers.run_by_rank(node, self.index) => Fact::Known(0),
+                            _ => self.sleep_setup(node),
+                        };
+                        (format!("{node}/{}", c.name), setup)
+                    })
             })
             .collect()
     }
 
     /// The `sleep_setup` of the executor that runs `node`, which every node on it
-    /// has (#344).
-    fn sleep_setup(&self, node: &str) -> Fact<Ns> {
-        let executor = (!self.index.process_per_composable)
+    /// has (#344); `None` where none of them states one.
+    fn stated_sleep(&self, node: &str) -> Option<Fact<Ns>> {
+        let own_process = |n: &str| self.index.composable_processes.own_process(n);
+        let executor = (!own_process(node))
             .then(|| self.index.executor_of.get(node))
             .flatten();
         let on_it = self
             .index
             .executor_of
             .iter()
-            .filter(|(_, e)| Some(*e) == executor)
+            .filter(|(n, e)| Some(*e) == executor && !own_process(n))
             .map(|(n, _)| n.as_str())
             .chain(executor.map(String::as_str))
             .chain([node]);
@@ -1309,19 +1348,111 @@ impl<'a> Builder<'a> {
             .filter_map(|n| Some((self.costs.sleep_setup(n)?, n)))
             .collect();
         let mut each = stated.iter();
-        match (each.next(), each.next_back()) {
-            (Some((s, _)), None) => Fact::Known(*s),
-            (Some((least, a)), Some((most, b))) => Fact::Missing(format!(
+        Some(match (each.next()?, each.next_back()) {
+            ((s, _), None) => Fact::Known(*s),
+            ((least, a), Some((most, b))) => Fact::Missing(format!(
                 "one `sleep_setup` for the executor of {}: it is one executor, and {a} states \
                  {least} ns, {b} {most} ns",
                 executor.map_or(node, String::as_str)
             )),
-            (None, _) => Fact::Missing(format!(
+        })
+    }
+
+    fn sleep_setup(&self, node: &str) -> Fact<Ns> {
+        self.stated_sleep(node).unwrap_or_else(|| {
+            Fact::Missing(format!(
                 "how long {node}'s executor takes to go to sleep until its next timer: what runs \
                  in between makes the timer late. State `overrides.{node}.sleep_setup` in the \
                  platform file (`0us`: it sleeps until a point in time)"
-            )),
+            ))
+        })
+    }
+
+    /// What wakes the executor of `thread` for each of its timers (#344), for one
+    /// that runs by rank: a thread of the same priority on the same CPU, and a
+    /// round of the executor that finds nothing. Each comes once a release. With
+    /// each, the timer's callback.
+    fn alarms(&self, thread: &Thread, timers: &BTreeMap<String, Fact<Ns>>) -> Vec<(String, Load)> {
+        if thread.dispatch != Dispatch::Ranked {
+            return vec![];
         }
+        let (cost, name) = self.host.release_overhead();
+        let of = thread
+            .callbacks
+            .iter()
+            .filter(|c| timers.contains_key(&c.name));
+        of.filter_map(|c| {
+            let work = match (&cost, c.releases.first()?) {
+                (Fact::Known(cost), Release::Every(Fact::Known(a))) => Fact::Known((*cost, *a)),
+                (Fact::Missing(what), _) | (_, Release::Every(Fact::Missing(what))) => {
+                    Fact::Missing(what.clone())
+                }
+                (_, Release::After { .. }) => return None,
+            };
+            let load = Load {
+                name: format!("{name}, for {}", c.name),
+                above: Some(thread.priority),
+                also: Vec::new(),
+                work,
+            };
+            Some((c.name.clone(), load))
+        })
+        .collect()
+    }
+
+    /// On several CPUs. The timer's own run comes after its alarm, so it is that
+    /// much longer. And the alarm is a thread of its own, which can run on
+    /// another CPU than the executor and at the same time.
+    fn alarms_on_a_cluster(&self, t: &mut Thread, alarms: Vec<(String, Load)>, set: &[u32]) {
+        for (timer, l) in alarms {
+            add_to(&mut t.callbacks, &timer, &l.work);
+            self.cluster_alarms
+                .borrow_mut()
+                .push((set.to_vec(), t.priority, l));
+        }
+    }
+
+    /// What its alarm costs reserved `node` itself, in one run.
+    fn reserved_round(&self, node: &str, callbacks: &[Released]) -> Fact<Ns> {
+        let timer = callbacks.iter().any(|c| matches!(c.by, By::Timer(_)));
+        if timer && self.containers.run_by_rank(node, self.index) {
+            self.host.release_overhead().0
+        } else {
+            Fact::Known(0)
+        }
+    }
+
+    /// The same for reserved nodes. Their first thread is reserved, and their
+    /// alarm has the fixed priority of their other threads, so it does not wake
+    /// them in time: they keep the delay, and the alarm takes CPU time from the
+    /// threads at its priority and below.
+    fn reserved_alarms(&self) -> Vec<Load> {
+        let (cost, name) = self.host.release_overhead();
+        let mut out = Vec::new();
+        for (node, _) in self.reserved() {
+            let priority = self
+                .placed
+                .get(node)
+                .and_then(|p| p.task.priority.level())
+                .unwrap_or(0) as i32;
+            if priority < 1 || !self.containers.run_by_rank(node, self.index) {
+                continue;
+            }
+            for c in &self.callbacks[node] {
+                if let By::Timer(a) = &c.by {
+                    out.push(Load {
+                        name: format!("{name}, for {node}/{}", c.name),
+                        above: Some(priority),
+                        also: Vec::new(),
+                        work: match &cost {
+                            Fact::Known(c) => Fact::Known((*c, *a)),
+                            Fact::Missing(m) => Fact::Missing(m.clone()),
+                        },
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// The kernel's release latency, where it is known.
@@ -1513,7 +1644,12 @@ impl<'a> Builder<'a> {
                     .costs
                     .callback(node, callbacks.first().map_or(&[], |c| &c.paths))
                 {
-                    Some(us) => Fact::Known(us * 1_000),
+                    // Its alarm wakes the executor for one more round, which
+                    // the reservation pays (#344).
+                    Some(us) => match self.reserved_round(node, callbacks) {
+                        Fact::Known(round) => Fact::Known(us * 1_000 + round),
+                        missing => missing,
+                    },
                     None => Fact::Missing(format!(
                         "the execution time of {node}'s callbacks: `overrides.{node}.budget`"
                     )),
@@ -1631,6 +1767,7 @@ impl<'a> Builder<'a> {
                 }),
         );
         let mut above = self.reservation_loads();
+        above.extend(self.reserved_alarms());
         above.extend(self.monitor(&[None]));
         let (interrupts, middleware) = (self.host.interrupt_loads(), [self.host.middleware_load()]);
         // Before 6.12 the kernel can stop fixed-priority threads that used
@@ -3022,6 +3159,16 @@ fn share(s: &Share) -> String {
     }
 }
 
+/// Make each run of callback `name` as much longer as `work` costs.
+fn add_to(callbacks: &mut [Callback], name: &str, work: &Fact<(Ns, Arrival)>) {
+    for c in callbacks.iter_mut().filter(|c| c.name == name) {
+        c.cost = match (&c.cost, work) {
+            (Fact::Known(c), Fact::Known((l, _))) => Fact::Known(c + l),
+            (Fact::Missing(m), _) | (_, Fact::Missing(m)) => Fact::Missing(m.clone()),
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3075,7 +3222,8 @@ overrides:
          kernel_blocking: { longest: 0us, source: test }\n  \
          interrupts: { cost: 0us, period: 10ms, source: test }\n  \
          middleware_threads: { cost: 0us, period: 10ms, source: test }\n  \
-         middleware_locks: { longest: 0us, source: test, protocol: ceiling }\n";
+         middleware_locks: { longest: 0us, source: test, protocol: ceiling }\n  \
+         release_overhead: { longest: 0us, source: test }\n";
 
     fn run(launch: &str, contract: &str, plan: &str, host: &[&str], isolated: bool) -> Responses {
         run_in(launch, contract, plan, host, isolated, false)
@@ -3087,6 +3235,24 @@ overrides:
         plan: &str,
         host: &[&str],
         isolated: bool,
+        stock: bool,
+    ) -> Responses {
+        run_with(
+            launch,
+            contract,
+            plan,
+            host,
+            crate::ros::composable_processes::ComposableProcesses::from_mode(isolated),
+            stock,
+        )
+    }
+
+    fn run_with(
+        launch: &str,
+        contract: &str,
+        plan: &str,
+        host: &[&str],
+        processes: crate::ros::composable_processes::ComposableProcesses,
         stock: bool,
     ) -> Responses {
         let dir = tempfile::tempdir().unwrap();
@@ -3108,7 +3274,7 @@ overrides:
                 overlays: Vec::new(),
                 provider: true,
                 lock: Default::default(),
-                process_per_composable: isolated,
+                composable_processes: processes,
                 supervision: None,
                 realization: None,
             },
@@ -3633,6 +3799,235 @@ topics:
         );
     }
 
+    /// #344: play_launch's executor sleeps until its next timer's time, so its
+    /// timers are not set late. What wakes it costs CPU time for each release,
+    /// at its priority: on one CPU, and as part of the run on several.
+    #[test]
+    fn an_alarm_is_added_to_the_timer_it_is_for() {
+        let callback = |name: &str| Callback {
+            name: name.into(),
+            cost: Fact::Known(5),
+            best: None,
+            rank: 0,
+            releases: vec![],
+        };
+        let mut of = [callback("sub"), callback("tick")];
+        let work = Fact::Known((
+            3,
+            Arrival {
+                period: 10,
+                jitter: 0,
+            },
+        ));
+        add_to(&mut of, "tick", &work);
+        assert_eq!(
+            [&of[0].cost, &of[1].cost],
+            [&Fact::Known(5), &Fact::Known(8)]
+        );
+    }
+
+    #[test]
+    fn the_alarm_of_a_ranked_executor_is_charged_for_each_timer() {
+        let launch = |b: &str| {
+            format!(
+                r#"<launch>
+  <node pkg="p" exec="low" name="low"/>
+  <node_container pkg="rclcpp_components" exec="component_container" name="box" namespace="/">
+    <composable_node pkg="p" plugin="A" name="a"/>{b}
+  </node_container>
+</launch>"#
+            )
+        };
+        let b = r#"<composable_node pkg="p" plugin="B" name="b"/>"#;
+        let path = |n: &str, rate, max| {
+            format!(
+                "  {n}:\n    pub: {{ o: {{}} }}\n    paths: {{ tick: {{ trigger: {{ timer: \
+                 {{ rate: {rate}Hz }} }}, output: [o], max_latency: {max}ms }} }}\n"
+            )
+        };
+        let contract = |b: bool| {
+            let b = |s: String| if b { s } else { String::new() };
+            format!(
+                "nodes:\n{}{}{}topics:\n  a: {{ type: std_msgs/msg/Header, pub: [a/o] }}\n{}  \
+                 low: {{ type: std_msgs/msg/Header, pub: [low/o] }}\n",
+                path("a", 50, 10),
+                b(path("b", 10, 90)),
+                path("low", 5, 190),
+                b("  b: { type: std_msgs/msg/Header, pub: [b/o] }\n".into()),
+            )
+        };
+        let plan = |place: &str, b: &str| {
+            format!(
+                "target: posix\npriority_assignment: manual\n\
+                 resources: {{ rt_priority_band: {{ min: 10, max: 40 }} }}\noverrides:\n  \
+                 a: {{ sched_class: SCHED_FIFO, priority: 20, {place}, budget: 2ms }}\n{b}  \
+                 box: {{ sched_class: SCHED_FIFO, priority: 20, {place} }}\n  \
+                 low: {{ sched_class: SCHED_FIFO, priority: 15, {place}, budget: 4ms, \
+                 sleep_setup: 0us }}\n"
+            )
+        };
+        let at = |launch: &str, contract: &str, plan: &str, alarm: &str| {
+            let host = [
+                hosts::model("6.8.0-rt", true, -1),
+                QUIET.replace(
+                    "release_overhead: { longest: 0us",
+                    &format!("release_overhead: {alarm}"),
+                ),
+            ];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(launch, contract, plan, &host, false)
+        };
+        let two = plan(
+            "core: 2",
+            "  b: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 9ms }\n",
+        );
+        let on_one = |alarm: &str| at(&launch(b), &contract(true), &two, alarm);
+        let r = on_one("{ longest: 0us");
+        // a: itself 2 and a running b, 9. b: itself and a. low: all three.
+        assert_eq!(
+            [ms(&r, "/a"), ms(&r, "/b"), ms(&r, "/low")],
+            [Some(11.0), Some(11.0), Some(15.0)]
+        );
+        // One release of each timer falls into each window.
+        let r = on_one("{ longest: 500us");
+        assert_eq!(
+            [ms(&r, "/a"), ms(&r, "/b"), ms(&r, "/low")],
+            [Some(12.0), Some(12.0), Some(16.0)]
+        );
+        assert!(
+            r.render().contains("the timer's alarm (test)"),
+            "{}",
+            r.render()
+        );
+
+        // Free on two CPUs, each thread runs at once.
+        let free = plan("cpus: [2, 3]", "");
+        let on_two = |alarm: &str| at(&launch(""), &contract(false), &free, alarm);
+        assert_eq!(ms(&on_two("{ longest: 0us"), "/a"), Some(2.0));
+        let r = on_two("{ longest: 500us");
+        // low waits while a and an alarm have both CPUs: 0.5 of its own.
+        assert_eq!([ms(&r, "/a"), ms(&r, "/low")], [Some(2.5), Some(4.5)]);
+
+        // A reserved node in a process of its own keeps the delay, and pays for its
+        // alarm twice: a round in its reservation, a ring beside it.
+        let reserved = |alarm: &str, setup: &str| {
+            let plan = format!(
+                "target: posix\npriority_assignment: deadline_monotonic\nreservations: required\n\
+                 resources: {{ rt_priority_band: {{ min: 10, max: 40 }} }}\noverrides:\n  \
+                 a: {{ budget: 2ms{setup} }}\n  low: {{ budget: 4ms }}\n"
+            );
+            let host = [
+                hosts::model("6.8.0-rt", true, -1),
+                QUIET.replace(
+                    "release_overhead: { longest: 0us",
+                    &format!("release_overhead: {alarm}"),
+                ) + "  reservation_partition: { cpus: 2, source: test }\n",
+            ];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(&launch(""), &contract(false), &plan, &host, true)
+        };
+        let r = reserved("{ longest: 0us", ", sleep_setup: 0us");
+        assert_eq!(ms(&r, "/a"), Some(10.0));
+        let r = reserved("{ longest: 0us", ", sleep_setup: 100us");
+        assert_eq!(ms(&r, "/a"), Some(10.0 + 30.0), "its timer can be late");
+        let m = reserved("{ longest: 500us", ", sleep_setup: 0us");
+        let m = missing(&m, "/a");
+        assert!(m[0].contains("at least one run's 2500000 ns"), "{m:?}");
+
+        // rclcpp's executor sleeps for the time left: in a stock container, and in
+        // one with several threads. Such a timer can be late, and has no alarm.
+        let host = [hosts::model("6.8.0-rt", true, -1), QUIET.into()];
+        let host: Vec<&str> = host.iter().map(String::as_str).collect();
+        let several = launch(b).replace("component_container\"", "component_container_mt\"");
+        for (launch, stock) in [(launch(b), true), (several, false)] {
+            let r = run_in(&launch, &contract(true), &two, &host, false, stock);
+            for node in ["/a", "/b", "/low"] {
+                let m = missing(&r, node);
+                let named = |what: &str| m.iter().any(|m| m.contains(what));
+                assert!(named("sleep_setup"), "{node}, stock {stock}: {m:?}");
+                assert!(!named("overheads.release"), "{node}, stock {stock}: {m:?}");
+            }
+        }
+
+        // `component_container_isolated` gives each composable play_launch's
+        // executor on a thread of its own, which is not analysed. Nothing about
+        // its timers is missing.
+        let with_alarm: Vec<String> = vec![
+            hosts::model("6.8.0-rt", true, -1),
+            QUIET.replace(
+                "release_overhead: { longest: 0us",
+                "release_overhead: { longest: 500us",
+            ),
+        ];
+        let with_alarm: Vec<&str> = with_alarm.iter().map(String::as_str).collect();
+        let apart = launch(b).replace("component_container\"", "component_container_isolated\"");
+        let r = run_in(&apart, &contract(true), &two, &with_alarm, false, false);
+        for node in ["/a", "/b"] {
+            let m = missing(&r, node);
+            assert!(
+                m.iter().all(|m| m.contains("a single thread")),
+                "{node}: {m:?}"
+            );
+        }
+        for launch in [launch(b), apart] {
+            let r = run_in(&launch, &contract(true), &two, &with_alarm, true, false);
+            // Two threads at one priority: the same sum as on one.
+            assert_eq!(
+                [ms(&r, "/a"), ms(&r, "/b"), ms(&r, "/low")],
+                [Some(12.0), Some(12.0), Some(16.0)]
+            );
+        }
+
+        // #49: with b in a process of its own, the box forks, and its executor
+        // does not run by rank: a's timer can be late, and b's cannot. b's
+        // executor is another one, so what it states says nothing about a's.
+        let b_node = b;
+        let only_b = |a: &str, b: &str| {
+            let stating = |plan: String, budget: &str, what: &str| {
+                plan.replace(budget, &format!("{budget}{what}"))
+            };
+            let plan = stating(two.clone(), "budget: 2ms", a);
+            let processes = crate::ros::composable_processes::ComposableProcesses::Only(
+                std::sync::Arc::new(|n: &str| n == "/b"),
+            );
+            run_with(
+                &launch(b_node),
+                &contract(true),
+                &stating(plan, "budget: 9ms", b),
+                &host,
+                processes,
+                false,
+            )
+        };
+        let r = only_b("", "");
+        let m = missing(&r, "/a");
+        assert!(
+            m.iter().any(|m| m.contains("overrides./a.sleep_setup")),
+            "{m:?}"
+        );
+        assert!(
+            !m.iter().any(|m| m.contains("overrides./b.sleep_setup")),
+            "{m:?}"
+        );
+        let r = only_b(", sleep_setup: 0us", ", sleep_setup: 100us");
+        assert!(ms(&r, "/a").is_some(), "{:?}", missing(&r, "/a"));
+
+        // Not stated, it is named, and nothing it delays has a bound.
+        let host = [
+            hosts::model("6.8.0-rt", true, -1),
+            QUIET.replace("  release_overhead: { longest: 0us, source: test }\n", ""),
+        ];
+        let host: Vec<&str> = host.iter().map(String::as_str).collect();
+        let r = run(&launch(b), &contract(true), &two, &host, false);
+        for node in ["/a", "/b", "/low"] {
+            let m = missing(&r, node);
+            assert!(
+                m.iter().any(|m| m.contains("`overheads.release`")),
+                "{node}: {m:?}"
+            );
+        }
+    }
+
     /// The kernel's release latency (timerlat) is release jitter, not blocking:
     /// each job waits for its own thread to be woken, and every thread above it
     /// may come that much closer together. Before, it was charged once as
@@ -4078,6 +4473,13 @@ topics:
 
     /// Two timer composables in one container beside lidar.
     fn ranked_plan(plan: &str) -> Responses {
+        ranked_plan_with(plan, Default::default())
+    }
+
+    fn ranked_plan_with(
+        plan: &str,
+        processes: crate::ros::composable_processes::ComposableProcesses,
+    ) -> Responses {
         const TIMERS: &str = r#"
 nodes:
   lidar:
@@ -4103,7 +4505,7 @@ topics:
 </launch>"#;
         let q = quiet();
         let q: Vec<&str> = q.iter().map(String::as_str).collect();
-        run(BOX, TIMERS, plan, &q, false)
+        run_with(BOX, TIMERS, plan, &q, processes, false)
     }
 
     /// Realization map R8: composables that play_launch's container runs by
@@ -4112,6 +4514,17 @@ topics:
     fn composables_run_by_rank_are_proved() {
         let plan = PLAN.to_string()
             + "  box: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms }\n";
+        // #49: with brake in a process of its own, the box forks and runs
+        // play_launch's isolated manager, whose executor does not run by
+        // rank: detect, a thread there, is not proved by rank.
+        let forked = ranked_plan_with(
+            &plan,
+            crate::ros::composable_processes::ComposableProcesses::Only(std::sync::Arc::new(
+                |n: &str| n == "/brake",
+            )),
+        );
+        assert_ne!(kind(&forked, "/detect"), Kind::Proved { row: "R8" });
+
         let mut r = ranked_plan(&plan);
         for node in ["/detect", "/brake"] {
             assert_eq!(kind(&r, node), Kind::Proved { row: "R8" }, "{node}");
@@ -4644,6 +5057,35 @@ topics:
         assert!(missing(&r, "/brake")[0].contains("a single thread"));
         let r = of("component_container_mt", true, false);
         assert_eq!(ms(&r, "/brake"), Some(5.0), "a process of its own");
+        // #49: brake alone in a process of its own; detect stays on the
+        // container's executor. With a multi-threaded container detect is
+        // not bounded, and neither is brake, which shares CPU 2 with it.
+        let only_brake = || {
+            crate::ros::composable_processes::ComposableProcesses::Only(std::sync::Arc::new(
+                |n: &str| n == "/brake",
+            ))
+        };
+        let r = run_with(
+            &launch("component_container_mt"),
+            CONTRACT,
+            &plan,
+            &q,
+            only_brake(),
+            false,
+        );
+        assert!(missing(&r, "/detect")[0].contains("a single thread"));
+        // With one thread, both are bounded, and no longer as one thread.
+        let r = run_with(
+            &launch("component_container"),
+            CONTRACT,
+            &plan,
+            &q,
+            only_brake(),
+            true,
+        );
+        let (brake, detect) = (ms(&r, "/brake"), ms(&r, "/detect"));
+        assert!(brake.is_some() && detect.is_some(), "{brake:?} {detect:?}");
+        assert_ne!(brake, detect, "brake is not on detect's thread");
         // By rank, brake comes before detect: 3 twice, lidar 2, and detect's 8
         // when it is running.
         let r = of("component_container", false, false);

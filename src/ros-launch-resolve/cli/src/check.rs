@@ -39,8 +39,7 @@ pub fn handle_check(args: &CheckArgs) -> Result<()> {
         expect: args.expect.clone(),
         ascii: args.ascii,
         width: args.width,
-        process_per_composable: false,
-        stock_containers: false,
+        composable_processes: Default::default(),
     })?;
 
     if code != 0 {
