@@ -1,6 +1,7 @@
 # Priority inheritance for the middleware's mutexes (#124, part B)
 
-Status: **proposed, for review.** Nothing here is implemented.
+Status: **design of record, once merged** (reviewed on PR #413). Nothing
+here is implemented.
 
 This is step 2 of the design study in #124. Step 1 measures how long the
 middleware holds its locks (`interception.locks`, `locks.json`). Part A
@@ -65,7 +66,7 @@ second mode, `interception.locks_protocol: inherit`.
   handler, and malloc's own locks (glibc's internal `lll_lock`, not
   `pthread_mutex_lock`) never recurse into it.
 - When the table is full, the shim stops shadowing new mutexes and
-  counts them as unconverted (section 4); it never fails a lock.
+  counts them as unconverted (section 5); it never fails a lock.
 
 **Types.**
 - Dynamically initialized: the type is taken from the attribute at
@@ -80,6 +81,25 @@ second mode, `interception.locks_protocol: inherit`.
   2.39 before relying on it.
 - Error-checking and adaptive types map to their own type with
   inheritance. glibc accepts every type with `PTHREAD_PRIO_INHERIT`.
+- Each kind's semantics must carry over to the shadow: a recursive
+  mutex's count, an error-checking mutex's results (`EDEADLK`, `EPERM`),
+  `timedlock` and `clocklock` deadlines. A mutex whose kind or attributes
+  cannot be carried over (a robust mutex, a priority ceiling already set,
+  any kind the self-test did not pass) is left unshadowed and counted
+  (section 5).
+
+**The load-time self-test.**
+- At load, the shim initializes one mutex of each kind it handles (normal,
+  recursive, error-checking, adaptive), both statically and with
+  `pthread_mutex_init`, reads each `__data.__kind`, and checks it against
+  the value it expects for that kind. It then locks, relocks and unlocks
+  each through a shadow, and checks the results each kind defines.
+- Any mismatch disables the shim for the process: every mutex is used as
+  the original, unshadowed, and the premise reads unknown, naming the
+  check that failed. It never guesses a kind.
+- The glibc version the self-test ran against
+  (`gnu_get_libc_version()`) and its result go in the run record
+  (`locks.json`).
 
 **Process-shared mutexes are never shadowed.**
 - A shadow is private to one process, so shadowing a shared mutex would
@@ -111,14 +131,37 @@ second mode, `interception.locks_protocol: inherit`.
 
 **Read-write locks, semaphores and futex waits.**
 - They have no protocol on Linux, so the shim leaves them alone, and
-  counts each use from a real-time thread (section 4).
+  counts each use from a real-time thread (section 5).
 - Cyclone DDS uses read-write locks, so under Cyclone a bound stays NOT
   BOUNDED.
 - Mapping each read-write lock to an inheriting mutex is possible, but
   it gives up concurrent readers, which is a behaviour change to measure
   first. Not proposed here.
 
-## 3. What the analysis may charge
+## 3. Failing safe
+
+The shim may cost a process its inheritance, never its mutual exclusion or
+its progress:
+
+- **A shadow that cannot be created** (the table is full, `pthread_mutex_init`
+  fails, the kind cannot be carried over) leaves the original mutex in use
+  for every operation on it, from then on and on every thread, and counts
+  it. The choice is made once per original address, under the table's
+  compare-and-swap, so two threads cannot use different mutexes for one
+  original.
+- **A mutex locked before the shim was enabled** (in another library's
+  constructor, say) is unlocked through the original: each thread keeps
+  which of the two it locked, as the measurement's stack does, and an
+  original with a holder is not given a shadow until it is free.
+- **The self-test failing** disables the shim for the whole process at
+  load, before any lock is shadowed.
+- **No lock of the shim's own** is taken on any path, so it adds no
+  deadlock. It allocates nothing after load, so it cannot fail for memory
+  partway through.
+- Every fall-back is a premise failure or unknown (section 5), never a
+  silent loss of the bound's premise.
+
+## 4. What the analysis may charge
 
 Under priority inheritance a job is blocked at most once per lower-priority
 thread that shares a lock with it, and at most once per lock (Sha,
@@ -131,7 +174,10 @@ B(p) = min( sum over threads l below p that share a lock with a thread at p or a
               of the longest hold of k by a thread below p )
 ```
 
-**What it needs that we do not have yet.**
+**What it needs that we do not have yet.** (The facts' form, and whether
+ros-contract's `answer_sound` covers this, are asked in ros-contract#156. A
+new ros-contract tag is that project's to cut: it is a dependency of this
+design, not a step in it.)
 - **Which threads take which locks, and the longest hold of each lock
   per thread.** The measurement wrappers can record this. Today they
   keep a maximum per lock only. The run writes the relation to
@@ -159,7 +205,7 @@ B(p) = min( sum over threads l below p that share a lock with a thread at p or a
   calls per lock and unlock pair, which needs part B's lock rates before
   anyone judges it.
 
-## 4. Premises a run checks
+## 5. Premises a run checks
 
 1. Every RMW mutex a real-time thread locked was shadowed. The shim
    counts per process, per kind: process-shared mutexes, read-write
@@ -169,7 +215,7 @@ B(p) = min( sum over threads l below p that share a lock with a thread at p or a
 2. No hold suspended (above).
 3. No hold past the stated longest: part A, per lock now.
 
-## 5. Cost (estimates, to measure)
+## 6. Cost (estimates, to measure)
 
 - An uncontended lock with inheritance is a user-space compare-and-swap,
   like a plain mutex. The kernel enters only on contention
@@ -181,7 +227,7 @@ B(p) = min( sum over threads l below p that share a lock with a thread at p or a
   mutex need `FUTEX_LOCK_PI2`, which is kernel 5.14 or later. glibc 2.35
   uses it when present. The Orin's 5.15 should have it: to confirm.
 
-## 6. Validation before it can be on by default
+## 7. Validation before it can be on by default
 
 **Correctness.**
 - `just test-all` with the shim in every real-time process of the
@@ -201,22 +247,32 @@ B(p) = min( sum over threads l below p that share a lock with a thread at p or a
 **Both DDSes.** Under Cyclone the result stays NOT BOUNDED, naming its
 read-write locks.
 
-## 7. Order of work, if accepted
+## 8. Order of work
 
-1. Shim and table, behind `interception.locks_protocol: inherit`, off by
-   default, with the premise counters, the stress test and the contention
-   probe.
-2. Measurement of which threads take which locks (`locks.json`).
-3. The ros-contract term (tag approval) and the engine's per-priority
-   blocking. `check` then gives R10b bounds under a stated inheriting
-   protocol.
+1. **Measurement first:** which threads take which locks, at which
+   priorities, with the longest hold per lock and thread (`locks.json`).
+   It is useful without the shim, and it tells, on real Autoware nodes,
+   whether the shim is worth its risk.
+2. **The engine:** the per-priority `Blocking` in `ros-launch-rt-engine`,
+   with tests in the shared attack suite (`tests/attack.rs`: leaving the
+   term out must be noticed). It waits on ros-contract#156's answer for
+   where the term is defined.
+3. **The shim:** off by default, behind an explicit option
+   (`interception.locks_protocol: inherit`), with the self-test, the
+   fail-safe paths, the premise counters and the stress test. Its
+   acceptance test is the contention probe on the PREEMPT_RT laptop
+   (section 7).
 
-## 8. Risks
+Read-write locks are not mapped to mutexes: that serializes readers and
+changes behaviour. A real-time thread's read-write lock, semaphore or
+futex wait is counted as a premise failure.
+
+## 9. Risks
 
 - **glibc internals:** reading `__data.__kind` is the one read of
-  `pthread_mutex_t`'s layout, done before first use. If a target's glibc
-  changes the layout, the shim must refuse to load, checked by a
-  load-time self-test on a statically initialized recursive mutex.
+  `pthread_mutex_t`'s layout, done before first use. A glibc that changes
+  the layout fails the load-time self-test (section 2), and the shim
+  disables itself for the process.
 - **Code that inspects a mutex** (`pthread_mutex_consistent`,
   `pthread_mutex_getprioceiling`, or reading `std::mutex::native_handle()`)
   would see the original, never the shadow. Neither DDS imports these.
