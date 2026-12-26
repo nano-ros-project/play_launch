@@ -29,13 +29,10 @@ pub type Decide = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub enum ComposableProcesses {
-    /// Every composable runs in its container's process, which is
-    /// play_launch's own (`observable`).
+    /// Every composable runs in its container's process (`observable`,
+    /// `stock`).
     #[default]
     None,
-    /// The same with rclcpp's executors, which run nothing by rank and wake no
-    /// timer on time (#344): the launch file's own containers (`stock`).
-    Stock,
     /// Every composable runs in a process of its own (`isolated`).
     All,
     /// The composables the caller's policy decides run in a process of
@@ -43,15 +40,17 @@ pub enum ComposableProcesses {
     /// not a set: a model is built under this answer, so its keys are not
     /// known when it is given.
     Only(Decide),
+    /// The same processes with rclcpp's executors ([`Self::on_rclcpp`]).
+    Rclcpp(Box<Self>),
 }
 
 impl std::fmt::Debug for ComposableProcesses {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::None => f.write_str("None"),
-            Self::Stock => f.write_str("Stock"),
             Self::All => f.write_str("All"),
             Self::Only(_) => f.write_str("Only(..)"),
+            Self::Rclcpp(of) => write!(f, "Rclcpp({of:?})"),
         }
     }
 }
@@ -67,27 +66,55 @@ impl ComposableProcesses {
         }
     }
 
+    /// The same composables run by rclcpp's executors, not play_launch's: the
+    /// launch file's own containers (`--container-mode stock`), or `realtime:
+    /// { executor: stock }` in the configuration. Those run nothing by rank and
+    /// wake no timer on time (#344).
+    pub fn on_rclcpp(self) -> Self {
+        match self {
+            Self::Rclcpp(_) => self,
+            of => Self::Rclcpp(Box::new(of)),
+        }
+    }
+
+    /// Whether rclcpp's executors run the composables.
+    pub fn rclcpp(&self) -> bool {
+        matches!(self, Self::Rclcpp(_))
+    }
+
     /// Whether the composable `node` (a model key) runs in a process of its
     /// own. For a node that is not a composable the question does not arise,
     /// and the answer is irrelevant to every caller.
     pub fn own_process(&self, node: &str) -> bool {
         match self {
-            Self::None | Self::Stock => false,
+            Self::None => false,
             Self::All => true,
             Self::Only(decide) => decide(node),
+            Self::Rclcpp(of) => of.own_process(node),
         }
     }
 
     /// Whether every composable runs in a process of its own.
     pub fn all(&self) -> bool {
-        matches!(self, Self::All)
+        match self {
+            Self::Rclcpp(of) => of.all(),
+            of => matches!(of, Self::All),
+        }
+    }
+
+    /// Whether a policy decides it for each composable.
+    pub fn per_composable(&self) -> bool {
+        match self {
+            Self::Rclcpp(of) => of.per_composable(),
+            of => matches!(of, Self::Only(_)),
+        }
     }
 
     /// Write the answer onto `model`'s composables, under a per-composable
     /// policy only (`BOUNDARY_ARG` in their `extra_args`): the others
     /// write nothing, so such a model is byte for byte what it was.
     pub fn record(&self, model: &mut SystemModel) {
-        if !matches!(self, Self::Only(_)) {
+        if !self.per_composable() {
             return;
         }
         model.meta.diagnostics.push(RECORDED_NOTE.into());
@@ -127,12 +154,10 @@ impl ComposableProcesses {
     /// Whether every composable runs in its container's process. There is
     /// no `PartialEq`: `Only` holds a function, which cannot be compared.
     pub fn none(&self) -> bool {
-        matches!(self, Self::None | Self::Stock)
-    }
-
-    /// Whether rclcpp's executors run the composables, not play_launch's.
-    pub fn stock(&self) -> bool {
-        matches!(self, Self::Stock)
+        match self {
+            Self::Rclcpp(of) => of.none(),
+            of => matches!(of, Self::None),
+        }
     }
 }
 
@@ -145,6 +170,29 @@ mod tests {
             "meta:\n  version: 7\nstructure:\n  nodes:\n    /c:\n      scope: s\n      is_container: true\n    /a:\n      scope: s\n      plugin: p::A\n      container: /c\n    /b:\n      scope: s\n      plugin: p::B\n      container: /c\n",
         )
         .expect("a model")
+    }
+
+    #[test]
+    fn the_executor_changes_no_process() {
+        let only = || ComposableProcesses::Only(Arc::new(|n: &str| n == "/a"));
+        for (of, facts) in [
+            (ComposableProcesses::None, [true, false, false, false]),
+            (ComposableProcesses::All, [false, true, false, true]),
+            (only(), [false, false, true, true]),
+        ] {
+            for p in [
+                of.clone(),
+                of.clone().on_rclcpp(),
+                of.clone().on_rclcpp().on_rclcpp(),
+            ] {
+                let got = [p.none(), p.all(), p.per_composable(), p.own_process("/a")];
+                assert_eq!(got, facts, "{p:?}");
+            }
+            assert!(!of.rclcpp() && of.on_rclcpp().rclcpp());
+        }
+        let mut m = model();
+        only().on_rclcpp().record(&mut m);
+        assert!(ComposableProcesses::recorded(&m).is_some());
     }
 
     #[test]

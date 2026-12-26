@@ -1947,8 +1947,8 @@ Timers are told apart by their period, so two timers of one node with the same
 period share the more urgent rank.
 
 `realtime: { executor: stock }` in the `--config` file gives rclcpp's executor
-back. `check` does not read that file: use `--container-mode stock` to see the
-times that go with it.
+back. Give `check` and `resolve` the same `--config`, so that they calculate for the
+executor that runs.
 
 ## 3. Verifying
 
