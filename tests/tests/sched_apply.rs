@@ -2655,3 +2655,114 @@ fn strict_refuses_priorities_that_shared_memory_inverts() {
         );
     }
 }
+
+/// #124: with `interception.locks` on, the run judges the middleware's lock
+/// holds in its real-time processes against the longest the platform file
+/// states. A stated 1 ns is broken by any steady hold: `premises.json`'s
+/// `middleware_locks` fails with the largest hold, and a Health issue names
+/// the process. A stated 10 s holds.
+#[test]
+fn a_lock_held_past_the_stated_longest_fails_the_premise() {
+    let env = fixtures::install_env();
+    let run = |longest: &str| -> (serde_json::Value, String) {
+        let work = tempfile::TempDir::new().unwrap();
+        let launch = work.path().join("pair.launch.xml");
+        std::fs::write(
+            &launch,
+            "<launch><node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"talker\"/>\
+             <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"listener\"/></launch>",
+        )
+        .unwrap();
+        let sched = work.path().join("pair.system.posix.yaml");
+        std::fs::write(
+            &sched,
+            format!(
+                "target: posix\npriority_assignment: manual\noverrides:\n  \
+                 talker: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu} }}\n  \
+                 listener: {{ sched_class: SCHED_FIFO, priority: 21, core: {cpu} }}\n\
+                 measured:\n  posix:\n    \
+                 middleware_locks: {{ max: {longest}, source: stated, run: test }}\n",
+                cpu = first_cpu()
+            ),
+        )
+        .unwrap();
+        let config = work.path().join("config.yaml");
+        std::fs::write(&config, "interception:\n  locks: wall\n").unwrap();
+        let mut cmd = fixtures::play_launch_cmd(&env);
+        cmd.current_dir(work.path())
+            .args(["launch", "--disable-web-ui", "--sched-apply", "warn"])
+            .args(["--interception", "on", "--config"])
+            .arg(&config)
+            .arg("--sched")
+            .arg(&sched)
+            .env(
+                "PLAY_LAUNCH_INTERCEPTION_SO",
+                fixtures::repo_root().join(
+                    "src/play_launch_interception/target/release/libplay_launch_interception.so",
+                ),
+            )
+            .arg(&launch)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+        let log = work.path().join("play_log/latest");
+        let premise = || -> Option<serde_json::Value> {
+            let p: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(log.join("premises.json")).ok()?)
+                    .ok()?;
+            p["premises"]
+                .as_array()?
+                .iter()
+                .find(|q| q["premise"] == "middleware_locks")
+                .cloned()
+        };
+        let start = std::time::Instant::now();
+        // Startup ends 5 s after the graph's last change; the premise is
+        // unknown until then.
+        loop {
+            let journal = std::fs::read_to_string(log.join("health.jsonl")).unwrap_or_default();
+            // A failed premise opens its Health issue in the same audit.
+            if let Some(q) = premise()
+                && (q["status"] == "held"
+                    || (q["status"] == "failed"
+                        && journal.contains("premise_failed:middleware_locks")))
+            {
+                return (q, journal);
+            }
+            assert!(
+                start.elapsed().as_secs() < 40,
+                "middleware_locks never judged: {:?}\n{}",
+                premise(),
+                std::fs::read_to_string(log.join("play_launch.log"))
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|l| l.contains("lock"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+
+    let (q, journal) = run("1ns");
+    assert_eq!(q["status"], "failed", "{q:#}");
+    assert!(q["largest_ns"].as_u64().unwrap() > 1, "{q:#}");
+    assert_eq!(q["stated_ns"], 1, "{q:#}");
+    let detail = q["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("/talker") || detail.contains("/listener"),
+        "{detail}"
+    );
+    assert!(detail.contains("past the stated"), "{detail}");
+    let issue = journal
+        .lines()
+        .find(|l| l.contains("premise_failed:middleware_locks"))
+        .unwrap_or_default();
+    assert!(
+        issue.contains("/talker") || issue.contains("/listener"),
+        "{issue}"
+    );
+
+    let (q, _) = run("10s");
+    assert_eq!(q["status"], "held", "{q:#}");
+}

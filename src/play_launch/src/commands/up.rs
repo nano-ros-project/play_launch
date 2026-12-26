@@ -59,6 +59,16 @@ pub fn handle_up(args: &cli::options::UpArgs) -> eyre::Result<()> {
         eyre::bail!(record_json_replay_removed_msg(Some(model_path)));
     }
     let system_model = std::sync::Arc::new(load_system_model(model_path)?);
+    // A model's relative inputs are relative to its bringup root, which a
+    // committed model sits in or under (#124's stated longest hold).
+    crate::health::premises::set_input_bases(
+        model_path
+            .ancestors()
+            .skip(1)
+            .take(3)
+            .map(std::path::Path::to_path_buf)
+            .collect(),
+    );
 
     // `--explain` on `replay --model`: renders a TASK-BASED table from the
     // model's `tasks`+`bindings` (the applied schedule) — Phase 45.10 removed
@@ -1477,6 +1487,35 @@ pub(crate) async fn play(
                     None => None,
                     Some(mode) => Some((mode, crate::interception::locks::preload_library()?)),
                 };
+                if locks.is_some() {
+                    crate::interception::locks::measuring();
+                    // The longest hold the run's holds are judged against
+                    // (#124): the platform file the model was resolved with.
+                    let bases =
+                        crate::health::premises::input_bases(common.sched_opts.sched.as_deref());
+                    let bases: Vec<&std::path::Path> = bases.iter().map(|b| b.as_path()).collect();
+                    let stated = ros_launch_resolve::ros::host_terms::stated_lock_longest(
+                        &system_model,
+                        &common.sched_opts.target,
+                        &bases,
+                    );
+                    match &stated {
+                        Ok(Some((ns, source))) => info!(
+                            "lock holds are judged against the stated longest, {:.1} us ({source})",
+                            *ns as f64 / 1e3
+                        ),
+                        Ok(None) => info!(
+                            "no longest lock hold is stated for target {}: lock holds are \
+                             measured, not judged",
+                            common.sched_opts.target
+                        ),
+                        Err(why) => warn!(
+                            "lock holds are measured, not judged: the stated longest was not \
+                             read: {why}"
+                        ),
+                    }
+                    crate::health::premises::set_stated_lock_longest(stated);
+                }
                 let mark = |env: &mut std::collections::HashMap<String, String>| {
                     env.insert(jobs::ENV.into(), "1".into());
                     if let Some((mode, lib)) = &locks {

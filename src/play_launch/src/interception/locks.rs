@@ -58,6 +58,58 @@ pub fn preload_library() -> eyre::Result<std::path::PathBuf> {
 }
 pub const FILE_NAME: &str = "locks.json";
 
+/// Whether this run measures lock holds (`interception.locks` is not off).
+static MEASURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last second's longest counted holds, for the Health task's
+/// `middleware_locks` premise (#124).
+static LATEST: std::sync::Mutex<Option<LocksNow>> = std::sync::Mutex::new(None);
+
+/// Say that this run measures lock holds.
+pub fn measuring() {
+    MEASURING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this run measures lock holds.
+pub fn is_measuring() -> bool {
+    MEASURING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What the run has measured so far; `None` before the first reading.
+pub fn latest() -> Option<LocksNow> {
+    LATEST.lock().unwrap().clone()
+}
+
+/// The longest counted holds so far, per real-time process (#124).
+///
+/// Counted: the middleware's locks (Fast DDS, Cyclone DDS, the rmw layer,
+/// iceoryx; not rcl's or the application's), in the steady state, and while
+/// a node or an endpoint appeared or left once the run had such a change
+/// (`locks.json`'s note: the term is then max(steady, graph change)).
+/// Startup and shutdown are not counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocksNow {
+    pub startup_completed: bool,
+    pub graph_changes: usize,
+    pub processes: Vec<ProcessHold>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessHold {
+    pub member: String,
+    /// The longest counted hold, ns; `None` when none was counted.
+    pub largest_ns: Option<u64>,
+    /// Where its lock was taken.
+    pub site: Option<String>,
+    /// Holds the process had no slot left for.
+    pub lost: Option<u64>,
+}
+
+/// The middleware's libraries (`library`): Fast DDS, Cyclone DDS, rmw,
+/// iceoryx.
+fn middleware(lib: u8) -> bool {
+    matches!(lib, 1..=4)
+}
+
 /// Locks listed per process, longest first; the rest are counted. The
 /// longest of every phase are listed too: a startup's long holds would
 /// otherwise crowd the steady state's out.
@@ -398,6 +450,56 @@ impl LockBook {
                 .collect(),
             holds_not_counted: self.lost.get(&ring).copied(),
         }
+    }
+
+    /// The longest counted holds, per process (`LocksNow`).
+    pub(super) fn now(&self, member: &dyn Fn(usize) -> String) -> LocksNow {
+        let graph_changes = self.phases.graph_changes();
+        let counted =
+            |p: &Phase| *p == Phase::Steady || (graph_changes > 0 && *p == Phase::GraphChange);
+        let mut rings: Vec<usize> = self
+            .by_lock
+            .keys()
+            .map(|k| k.0)
+            .chain(self.lost.keys().copied())
+            .collect();
+        rings.sort_unstable();
+        rings.dedup();
+        let processes = rings
+            .into_iter()
+            .map(|ring| {
+                let mut most = Totals::default();
+                for ((r, _), l) in &self.by_lock {
+                    if *r != ring || !middleware(l.lib) {
+                        continue;
+                    }
+                    for (_, t) in l.phases.iter().filter(|(p, _)| counted(p)) {
+                        most.add(t);
+                    }
+                }
+                ProcessHold {
+                    member: member(ring),
+                    largest_ns: (most.holds > 0).then_some(most.max_wall),
+                    site: (most.holds > 0)
+                        .then(|| {
+                            let l = self.longest(ring, &most, false);
+                            l.site.or(l.site_hidden_by)
+                        })
+                        .flatten(),
+                    lost: self.lost.get(&ring).copied().filter(|n| *n > 0),
+                }
+            })
+            .collect();
+        LocksNow {
+            startup_completed: self.phases.startup_is_done(),
+            graph_changes,
+            processes,
+        }
+    }
+
+    /// Publish `now` for the Health task.
+    pub(super) fn publish(&self, member: &dyn Fn(usize) -> String) {
+        *LATEST.lock().unwrap() = Some(self.now(member));
     }
 
     /// The longest hold for the shutdown log, (us, library): in steady state,

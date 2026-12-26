@@ -607,6 +607,14 @@ impl Host {
         out
     }
 
+    /// The stated longest hold of a middleware lock, in ns, with where it was
+    /// stated (`terms.middleware_locks`): what a run's holds are judged
+    /// against (play_launch #124, the `middleware_locks` premise).
+    pub fn lock_longest(&self) -> Option<(Ns, String)> {
+        let lock = self.terms.middleware_locks.as_ref()?;
+        Some((nanos(&lock.longest), lock.source.clone()))
+    }
+
     /// Terms `--host` and the platform file state with different values, one
     /// line each. Shown whether or not `--explain` is given, so a stale
     /// platform file is seen.
@@ -1026,9 +1034,93 @@ fn load(what: &str, term: &Option<Work>, missing: &str) -> Load {
     }
 }
 
+/// The longest hold of a middleware lock that the platform file a model
+/// was resolved with states for `target` (`measured.<target>.middleware_locks`),
+/// with where it is stated: what a run judges its holds against (play_launch
+/// #124). The file is found among the model's `meta.inputs`, as written or
+/// under one of `bases`, and must still have the hash it had when the model
+/// was resolved. `Ok(None)`: the model was resolved with no platform file for
+/// `target`, or that file states no longest. `Err`: a reason the stated value
+/// cannot be read, for the reader.
+pub fn stated_lock_longest(
+    model: &ros_launch_manifest_model::SystemModel,
+    target: &str,
+    bases: &[&Path],
+) -> Result<Option<(Ns, String)>, String> {
+    use sha2::Digest as _;
+    let suffix = format!(".system.{target}.yaml");
+    let Some(input) = model.meta.inputs.iter().find(|i| i.path.ends_with(&suffix)) else {
+        return Ok(None);
+    };
+    let written = Path::new(&input.path);
+    let candidates: Vec<std::path::PathBuf> = if written.is_absolute() {
+        vec![written.to_path_buf()]
+    } else {
+        bases.iter().map(|b| b.join(written)).collect()
+    };
+    let Some((path, bytes)) = candidates
+        .iter()
+        .find_map(|p| std::fs::read(p).ok().map(|b| (p.clone(), b)))
+    else {
+        return Err(format!(
+            "the platform file the model was resolved with ({}) was not found",
+            input.path
+        ));
+    };
+    if format!("{:x}", sha2::Sha256::digest(&bytes)) != input.sha256 {
+        return Err(format!(
+            "{} has changed since the model was resolved",
+            path.display()
+        ));
+    }
+    let file = ros_launch_manifest_sched::parse_platform_file(&path)
+        .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+    Ok(Host::for_search(target, &file.measured)
+        .lock_longest()
+        .map(|(ns, source)| (ns, format!("{source} in {}", path.display()))))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// play_launch #124: a run reads the stated longest hold from the
+    /// platform file its model was resolved with, unchanged.
+    #[test]
+    fn a_runs_stated_lock_longest_is_the_models_platform_files() {
+        use sha2::Digest as _;
+        let dir = tempfile::tempdir().unwrap();
+        let text = "target: posix\npriority_assignment: manual\nmeasured:\n  posix:\n    \
+                    middleware_locks: { max: 30us, source: measured, n: 1000, run: probe }\n";
+        std::fs::write(dir.path().join("b.system.posix.yaml"), text).unwrap();
+        let mut model = ros_launch_manifest_model::SystemModel::default();
+        model
+            .meta
+            .inputs
+            .push(ros_launch_manifest_model::InputHash {
+                path: "b.system.posix.yaml".into(),
+                sha256: format!("{:x}", sha2::Sha256::digest(text.as_bytes())),
+            });
+        let (ns, source) = stated_lock_longest(&model, "posix", &[dir.path()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(ns, 30_000);
+        assert!(
+            source.contains("measured.posix.middleware_locks"),
+            "{source}"
+        );
+        // Not found, or changed since: a reason, never a value.
+        assert!(stated_lock_longest(&model, "posix", &[]).is_err());
+        std::fs::write(
+            dir.path().join("b.system.posix.yaml"),
+            text.replace("30us", "300us"),
+        )
+        .unwrap();
+        let e = stated_lock_longest(&model, "posix", &[dir.path()]).unwrap_err();
+        assert!(e.contains("has changed"), "{e}");
+        // No platform file for the target: nothing stated.
+        assert_eq!(stated_lock_longest(&model, "nros", &[dir.path()]), Ok(None));
+    }
 
     pub(crate) fn host(text: &[&str]) -> eyre::Result<Host> {
         let dir = tempfile::tempdir().unwrap();

@@ -303,6 +303,10 @@ pub struct Responses {
     pub lean_rejected: Vec<(String, String)>,
     /// What real-time work leaves of each CPU for best-effort work (P13).
     pub shares: Vec<CpuShare>,
+    /// The stated longest hold of a middleware lock, ns, when the bounds
+    /// rest on one (`terms.middleware_locks`): a run backs them only where
+    /// its `middleware_locks` premise held, judged against this value.
+    pub lock_longest: Option<Ns>,
 }
 
 /// What the real-time work of one CPU leaves of a period for best-effort
@@ -351,7 +355,14 @@ struct RunPremise {
     premise: String,
     status: String,
     detail: String,
+    /// `middleware_locks` only: the longest counted hold in a real-time
+    /// process, ns, so a check stating another longest judges it again.
+    #[serde(default)]
+    largest_ns: Option<u64>,
 }
+
+/// The premise a run records for the middleware's locks (play_launch #124).
+const LOCK_PREMISE: &str = "middleware_locks";
 
 fn utc(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
@@ -2224,7 +2235,10 @@ pub(super) fn responses_of(
     }
     let builder = Builder::new(graph, index, plan, costs, host, containers, ranks);
     let verdicts = builder.solve();
-    let mut out = Responses::default();
+    let mut out = Responses {
+        lock_longest: host.lock_longest().map(|(ns, _)| ns),
+        ..Responses::default()
+    };
     for (&node, callbacks) in &builder.callbacks {
         let Some(place) = builder.place(node) else {
             continue;
@@ -2505,16 +2519,40 @@ impl Responses {
                     utc(p.run.start_unix_ms),
                     utc(p.run.end_unix_ms)
                 );
-                let not_held: Vec<String> = p
+                let mut not_held: Vec<String> = p
                     .premises
                     .iter()
-                    .filter(|q| q.status != "held")
+                    .filter(|q| q.premise != LOCK_PREMISE && q.status != "held")
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
-                let missing: Vec<&str> = RUN_PREMISES
+                let mut missing: Vec<&str> = RUN_PREMISES
                     .into_iter()
                     .filter(|n| !p.premises.iter().any(|q| q.premise == *n))
                     .collect();
+                // The bounds rest on a stated longest hold only where one is
+                // stated; then the run's holds must be within it. The run
+                // judged them against what it was given; this check judges
+                // its largest against what this check states.
+                if let Some(stated) = self.lock_longest {
+                    match p.premises.iter().find(|q| q.premise == LOCK_PREMISE) {
+                        None => missing.push(LOCK_PREMISE),
+                        // `largest_ns` is recorded only where the run
+                        // measured every real-time process completely.
+                        Some(q) => match q.largest_ns {
+                            None => {
+                                not_held.push(format!("{LOCK_PREMISE} {} ({})", q.status, q.detail))
+                            }
+                            Some(largest) if largest > stated => not_held.push(format!(
+                                "{LOCK_PREMISE} failed (a lock was held {:.1} us, past the \
+                                 stated {:.1} us: {})",
+                                largest as f64 / 1e3,
+                                stated as f64 / 1e3,
+                                q.detail
+                            )),
+                            Some(_) => {}
+                        },
+                    }
+                }
                 if not_held.is_empty() && missing.is_empty() {
                     self.backed_by = Some(format!(
                         "every premise a run can show held on {window}; the proved bounds are \
@@ -4774,7 +4812,7 @@ topics:
             r
         };
         let run = tempfile::tempdir().unwrap();
-        let write = |suspension: &str, last: &str| {
+        let write_with = |suspension: &str, last: &str, locks: &str| {
             std::fs::write(
                 run.path().join("premises.json"),
                 format!(
@@ -4782,11 +4820,16 @@ topics:
                     "premises":[{{"premise":"priorities","status":"held","detail":"d"}},
                     {{"premise":"throttling","status":"held","detail":"d"}},
                     {{"premise":"suspension","status":"{suspension}","detail":"lidar timer blocked"}},
-                    {{"premise":"{last}","status":"held","detail":"d"}}]}}"#
+                    {{"premise":"{last}","status":"held","detail":"d"}}{locks}]}}"#
                 ),
             )
             .unwrap();
         };
+        // The quiet host states a longest hold of 0 us: a run that held no
+        // lock past it.
+        let held_locks =
+            r#",{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}"#;
+        let write = |suspension: &str, last: &str| write_with(suspension, last, held_locks);
 
         // No premises.json: lowered.
         let mut r = proved();
@@ -4829,6 +4872,41 @@ topics:
             }
             k => panic!("{k:?}"),
         }
+
+        // play_launch #124: the bounds rest on the stated longest hold, so
+        // the run's holds must be within it. A run without the premise, one
+        // that could not show it, and one whose largest hold is past what
+        // this check states (whatever the run judged) do not back them.
+        let lowered = |locks: &str, says: &str| {
+            write_with("held", "single_publish", locks);
+            let mut r = proved();
+            assert_eq!(r.lock_longest, Some(0));
+            r.against_run(run.path());
+            match kind(&r, "/lidar") {
+                Kind::Bounded { why, .. } => assert!(why.contains(says), "{says}: {why}"),
+                k => panic!("{says}: {k:?}"),
+            }
+        };
+        lowered("", "middleware_locks not recorded");
+        lowered(
+            r#",{"premise":"middleware_locks","status":"unknown","detail":"interception.locks is off"}"#,
+            "middleware_locks unknown (interception.locks is off)",
+        );
+        lowered(
+            r#",{"premise":"middleware_locks","status":"held","detail":"/lidar","largest_ns":2500}"#,
+            "held 2.5 us, past the stated 0.0 us",
+        );
+        // Judged against this check's statement, not the run's: a hold the
+        // run called failed is within a longer stated longest.
+        let mut r = proved();
+        r.lock_longest = Some(5_000);
+        write_with(
+            "held",
+            "single_publish",
+            r#",{"premise":"middleware_locks","status":"failed","detail":"/lidar","largest_ns":2500}"#,
+        );
+        r.against_run(run.path());
+        assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
     }
 
     #[test]
