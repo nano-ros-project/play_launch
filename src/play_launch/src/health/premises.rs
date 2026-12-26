@@ -498,11 +498,7 @@ const MESSAGE_ORDER: &str = "message_order";
 /// A subscription takes a sender's messages in the order they were sent (#359).
 /// No proof needs it: the figures that count runs one by one do.
 fn message_order(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
-    let make = |status, detail| Premise {
-        premise: MESSAGE_ORDER,
-        status,
-        detail,
-    };
+    let make = |status, detail| premise(MESSAGE_ORDER, status, detail);
     if expected.is_none() {
         return make(
             Status::Unknown,
