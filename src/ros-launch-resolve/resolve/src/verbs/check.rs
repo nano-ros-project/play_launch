@@ -359,7 +359,7 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             independence_cpus = Some(crate::ros::independence::node_cpus(&derived.plan));
         }
         let containers =
-            crate::ros::sched_loader::Containers::of(&dump, index.composable_processes.stock());
+            crate::ros::sched_loader::Containers::of(&dump, index.composable_processes.rclcpp());
         // play_launch #49, #0062: `up --sched-apply strict` with no
         // `--container-mode` runs such composables under `isolated`, which
         // this check, run for the mode given, does not assume.

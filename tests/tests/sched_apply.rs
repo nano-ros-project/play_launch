@@ -2214,13 +2214,9 @@ rclpy.spin(node)
                      middleware_locks: { longest: 50us, source: assumed, protocol: ceiling }\n"
                         .into(),
                 );
-                let mode = if setting == "stock" {
-                    "stock"
-                } else {
-                    "observable"
-                };
                 let out = fixtures::play_launch_cmd(&env)
-                    .args(["check", "--explain", "--ascii", "--container-mode", mode])
+                    .args(["check", "--explain", "--ascii", "--config"])
+                    .arg(&config)
                     .arg("--host")
                     .arg(&host)
                     .arg(&launch)
