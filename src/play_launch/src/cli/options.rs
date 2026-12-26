@@ -481,9 +481,10 @@ pub struct CheckArgs {
     #[arg(long, value_enum, default_value = "observable")]
     pub container_mode: ContainerMode,
 
-    /// The runtime configuration file `launch` and `up` take. Only
-    /// `container.isolation` is read: which composables run in a process of
-    /// their own (#49), refining `--container-mode`.
+    /// The runtime configuration file `launch` and `up` take. Read are
+    /// `container.isolation`, which composables run in a process of their own
+    /// (#49), refining `--container-mode`, and `realtime.executor`, whose
+    /// executor runs them (#402).
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
@@ -684,9 +685,10 @@ pub struct ResolveArgs {
     #[arg(long, value_enum, default_value = "observable")]
     pub container_mode: ContainerMode,
 
-    /// The runtime configuration file `launch` and `up` take. Only
-    /// `container.isolation` is read: which composables run in a process of
-    /// their own (#49), refining `--container-mode`.
+    /// The runtime configuration file `launch` and `up` take. Read are
+    /// `container.isolation`, which composables run in a process of their own
+    /// (#49), refining `--container-mode`, and `realtime.executor`, whose
+    /// executor runs them (#402).
     #[arg(long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 

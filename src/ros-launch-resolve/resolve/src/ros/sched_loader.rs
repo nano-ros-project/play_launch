@@ -1189,7 +1189,7 @@ pub fn derive_sched_plan(
                         index,
                         target: &file.target,
                         costs: &costs,
-                        containers: &Containers::of(dump, index.composable_processes.stock()),
+                        containers: &Containers::of(dump, index.composable_processes.rclcpp()),
                         ranks: &super::callback_ranks::CallbackRanks::of_model(&model),
                         band: *band,
                         pinned: &pinned,

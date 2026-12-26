@@ -13,6 +13,7 @@
 //! `ros_launch_resolve`'s `ComposableProcesses`, so `check` reasons about
 //! the processes `launch` creates.
 
+use super::callback_order::Executor;
 use crate::cli::options::ContainerMode;
 use eyre::{Result, eyre};
 use glob::Pattern;
@@ -67,6 +68,16 @@ pub struct Isolation {
     default: Boundary,
     isolate: Vec<Pattern>,
     inline: Vec<Pattern>,
+    executor: Executor,
+}
+
+/// What of a configuration file decides how composables run.
+#[derive(Debug, Clone, Default)]
+pub struct FileSettings {
+    /// `container.isolation`.
+    pub isolation: IsolationSettings,
+    /// `realtime.executor`.
+    pub executor: Executor,
 }
 
 fn globs(key: &str, raw: &[String]) -> Result<Vec<Pattern>> {
@@ -89,6 +100,14 @@ impl Isolation {
             default,
             isolate: globs("isolate", &settings.isolate)?,
             inline: globs("inline", &settings.inline)?,
+            executor: Executor::default(),
+        })
+    }
+
+    pub fn of_file(mode: ContainerMode, file: &FileSettings) -> Result<Self> {
+        Ok(Self {
+            executor: file.executor,
+            ..Self::new(mode, &file.isolation)?
         })
     }
 
@@ -122,12 +141,20 @@ impl Isolation {
         self.isolate.is_empty() && self.inline.is_empty()
     }
 
-    /// Which composables run in a process of their own, for the spawn and
-    /// the checks. `isolated` and `observable` with no lists give `All` and
-    /// `None`, exactly what the bool they replace gave.
+    /// Which composables run in a process of their own, and on whose executor,
+    /// for the spawn and the checks. `isolated` and `observable` with no lists
+    /// give `All` and `None`, exactly what the bool they replace gave.
     pub fn composable_processes(&self) -> ComposableProcesses {
+        let processes = self.processes();
+        if !self.applies() || self.executor == Executor::Stock {
+            return processes.on_rclcpp();
+        }
+        processes
+    }
+
+    fn processes(&self) -> ComposableProcesses {
         if !self.applies() {
-            return ComposableProcesses::Stock;
+            return ComposableProcesses::None;
         }
         if self.uniform() {
             return ComposableProcesses::from_mode(self.default == Boundary::Process);
@@ -311,22 +338,24 @@ pub fn reconcile(
 
 /// The policy a configuration file states for `mode`, for the verbs that
 /// read no other part of it (`check`, `resolve`, the model `launch` builds):
-/// `container.isolation` only. No file: the mode alone.
+/// `container.isolation` and `realtime.executor` only. No file: the mode alone.
 pub fn from_config_file(mode: ContainerMode, path: Option<&std::path::Path>) -> Result<Isolation> {
-    Isolation::new(mode, &settings_from_config_file(path)?)
+    Isolation::of_file(mode, &settings_from_config_file(path)?)
 }
 
-/// `container.isolation` as a configuration file writes it; no file, none.
-pub fn settings_from_config_file(path: Option<&std::path::Path>) -> Result<IsolationSettings> {
+/// Those two as a configuration file writes them; no file, none.
+pub fn settings_from_config_file(path: Option<&std::path::Path>) -> Result<FileSettings> {
     Ok(match path {
-        None => IsolationSettings::default(),
+        None => FileSettings::default(),
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| eyre!("reading {}: {e}", path.display()))?;
-            serde_yaml_ng::from_str::<crate::cli::config::RuntimeConfig>(&text)
-                .map_err(|e| eyre!("parsing {}: {e}", path.display()))?
-                .container
-                .isolation
+            let config = serde_yaml_ng::from_str::<crate::cli::config::RuntimeConfig>(&text)
+                .map_err(|e| eyre!("parsing {}: {e}", path.display()))?;
+            FileSettings {
+                isolation: config.container.isolation,
+                executor: config.realtime.executor,
+            }
         }
     })
 }
@@ -336,9 +365,9 @@ pub fn settings_from_config_file(path: Option<&std::path::Path>) -> Result<Isola
 /// read by `play_launch_container`'s isolated manager. Under `All` or
 /// `None` a load names none, and its container's mode decides, as before.
 pub fn boundary_arg(fqn: &str, processes: &ComposableProcesses) -> Option<(String, String)> {
-    let ComposableProcesses::Only(_) = processes else {
+    if !processes.per_composable() {
         return None;
-    };
+    }
     let boundary = if processes.own_process(fqn) {
         "process"
     } else {
@@ -360,32 +389,63 @@ pub fn container_boundaries(
     container: &str,
     processes: &ComposableProcesses,
 ) -> (bool, bool) {
-    match processes {
-        ComposableProcesses::None | ComposableProcesses::Stock => (false, false),
-        ComposableProcesses::All => (true, false),
-        ComposableProcesses::Only(_) => {
-            let containers: Vec<&str> = model
-                .structure
-                .nodes
-                .iter()
-                .filter(|(_, n)| n.is_container)
-                .map(|(k, _)| k.as_str())
-                .collect();
-            let forks = model.structure.nodes.iter().any(|(key, node)| {
-                node.container
-                    .as_deref()
-                    .and_then(|c| resolve_container(&containers, c))
-                    == Some(container)
-                    && processes.own_process(key)
-            });
-            (forks, forks)
-        }
+    if !processes.per_composable() {
+        return (processes.all(), false);
     }
+    let containers: Vec<&str> = model
+        .structure
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.is_container)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    let forks = model.structure.nodes.iter().any(|(key, node)| {
+        node.container
+            .as_deref()
+            .and_then(|c| resolve_container(&containers, c))
+            == Some(container)
+            && processes.own_process(key)
+    });
+    (forks, forks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #402: the checks are told whose executor runs the composables, by the mode
+    /// and by the configuration file.
+    #[test]
+    fn a_configuration_file_gives_rclcpps_executor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.yaml");
+        let of = |mode, text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let p = from_config_file(mode, Some(&path)).unwrap();
+            p.composable_processes()
+        };
+        let stock = "realtime: { executor: stock }\n";
+        let p = of(ContainerMode::Observable, stock);
+        assert!(p.rclcpp() && p.none());
+        let p = of(ContainerMode::Isolated, stock);
+        assert!(p.rclcpp() && p.all());
+        let some = "realtime: { executor: stock }\ncontainer: { isolation: { isolate: [/a] } }\n";
+        let p = of(ContainerMode::Observable, some);
+        assert!(p.rclcpp() && p.own_process("/a") && !p.own_process("/b"));
+        for text in [
+            "realtime: { executor: auto }\n",
+            "monitoring: { enabled: false }\n",
+        ] {
+            assert!(!of(ContainerMode::Observable, text).rclcpp(), "{text}");
+            assert!(of(ContainerMode::Stock, text).rclcpp(), "{text}");
+        }
+        assert!(
+            !from_config_file(ContainerMode::Observable, None)
+                .unwrap()
+                .composable_processes()
+                .rclcpp()
+        );
+    }
 
     fn settings(default: Option<Boundary>, isolate: &[&str], inline: &[&str]) -> IsolationSettings {
         IsolationSettings {
