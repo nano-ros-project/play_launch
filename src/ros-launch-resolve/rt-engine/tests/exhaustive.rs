@@ -814,7 +814,6 @@ fn check_global(
 #[test]
 fn no_run_of_a_chain_on_two_cpus_passes_its_global_bound() {
     for (picks, checked, tight, worst) in check_global(|c| global_bounds(c, 2)) {
-        eprintln!("{picks:?}: {checked} checked, {tight} tight");
         assert!(worst.is_none(), "{picks:?}: {}", worst.unwrap());
         assert!(checked > 60, "{picks:?}: only {checked} bounds checked");
         assert!(tight > 5, "{picks:?}: only {tight} bounds met exactly");
@@ -860,10 +859,17 @@ fn the_chain_enumeration_notices_a_part_of_the_jitter_cut() {
         })
     };
     assert!(!passed(Cut::Nothing), "a targeted shape passes its bound");
-    // Not yet noticed: the spread of the producer's response times cut
-    // (`Cut::NoSpread`). In shapes this small the carry-in job that
-    // `W_i` counts covers a spread short of the period, and a longer one
-    // leaves the consumer without a bound (`R + J > T`).
+    // Not noticed: the spread of the producer's response times cut
+    // (`Cut::NoSpread`). In every shape tried, 2 and 3 stages on 1 and 2
+    // CPUs, targeted or drawn, a run reaches at most the bound without it:
+    // - a thread below the producer meets whatever delays the producer, and
+    //   its `W_i` counts that work, with a carry-in job, beside the
+    //   consumer's;
+    // - a thread above the producer delays it, and that delay is in the
+    //   analysed spread. With `R + J <= T` for the consumer, two of the
+    //   consumer's releases then stay further apart than that thread's
+    //   window can hold.
+    // No proof, so the term stays (#134).
     for cut in [Cut::NoOwnJitter, Cut::NoRounds] {
         let random = check_global(|c| global_bounds_cut(c, 2, cut))
             .iter()

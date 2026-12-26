@@ -669,6 +669,13 @@ pub fn global_fp_released_weakened(
                     Cut::NoOwnJitter => own.map(|_| 0),
                     _ => own,
                 };
+                // The spread of the producer's response times is the
+                // standard term. No test shows it needed here: a thread
+                // below the producer meets what delays the producer, which
+                // its own `W_i` counts; a thread above it is part of the
+                // analysed spread, so with `R + J <= T` for the consumer two
+                // of its releases stay further apart than that thread's
+                // window. That is not a proof, so the term stays (#134).
                 let found = own.and_then(|own| match bounds[p].outcome {
                     Outcome::Bounded(worst) => Ok(own
                         .saturating_add(match cut {
