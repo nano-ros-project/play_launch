@@ -94,12 +94,17 @@ moves. `play_launch_container` from an older release cannot take a boundary
 per composable and forks every one; play_launch says so when it starts one.
 
 play_launch reports the cost when a launch would fork more than four processes
-per core, so the trade is visible rather than implicit:
+per core, so the trade is visible rather than implicit. Under `isolated` with no
+`container.isolation`, it points at the list above rather than at a mode that
+gives up isolation for every composable:
 
-    WARN --container-mode isolated starts 84 extra processes (one per composable
-    node) on a 12-core machine; ... That buys per-node fault isolation, OOM
-    accounting and restart, which observable gives up along with intra-process
-    zero-copy IPC ...
+    WARN --container-mode isolated forks all 84 composables into processes of
+    their own on a 12-core machine; ... list those composables under
+    container.isolation.isolate (with default: thread) and let the rest load as
+    threads of their container ...
+
+With a list, it reports what the list forks, so a list that names too much is
+visible too.
 
 `stock` gives up play_launch's `ComponentEvent` visibility as well; prefer
 `observable` over `stock` unless you specifically need the launch file's own
@@ -329,6 +334,31 @@ A clean failure you can see beats a quiet one you cannot.
 
 Note this is about **memory** only. A segfault is still contained to one process
 either way; no cgroup setting changes that.
+
+### A container with isolated composables
+
+A container that forks composables (`--container-mode isolated`, or the ones
+`container.isolation` names) is split into leaves:
+
+```
+container/<c>/              the limits a cgroups.limits rule gives the container
+            ├── .container  the container and its thread composables
+            └── _<fqn>      one leaf per forked composable, with its own rule's limits
+```
+
+A rule whose `match` names a forked composable limits its leaf, so that
+composable's memory limit kills it alone, and its siblings and container keep
+running. The container's own rule limits `container/<c>/`, the container
+together with what it forks, and `.container` is one fault unit
+(`memory.oom.group=1`): an OOM there ends the container and its thread
+composables, as it would any ROS container, and its forked composables follow
+it. Two composables whose names differ only by `/` against `_` (`/a/b`,
+`/a_b`) would share one leaf; the second runs in the container's group, and
+play_launch says so. An `oom_group: true` on the container's own rule still kills the whole
+set when the container's total limit is reached: that is the fault unit you
+asked for. On a host with swap, a process at its `memory_max_mb` pages out
+before it is killed, and is OOM-killed only once it cannot. Memory figures for the container (`metrics.csv`, the web UI) are read
+at `container/<c>/`, the container together with what it forked.
 
 ### What it reports
 
