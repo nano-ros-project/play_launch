@@ -58,6 +58,72 @@ pub fn preload_library() -> eyre::Result<std::path::PathBuf> {
 }
 pub const FILE_NAME: &str = "locks.json";
 
+/// Whether this run measures lock holds (`interception.locks` is not off).
+static MEASURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last second's longest counted holds, for the Health task's
+/// `middleware_locks` premise (#124).
+static LATEST: std::sync::Mutex<Option<LocksNow>> = std::sync::Mutex::new(None);
+
+/// Say that this run measures lock holds.
+pub fn measuring() {
+    MEASURING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this run measures lock holds.
+pub fn is_measuring() -> bool {
+    MEASURING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The processes whose holds this run measures (`expect`).
+static EXPECTED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Name the processes whose holds are measured, as the interception task
+/// names their rings.
+pub fn expect(members: Vec<String>) {
+    let _ = EXPECTED.set(members);
+}
+
+/// The processes whose holds this run measures.
+pub fn expected() -> Vec<String> {
+    EXPECTED.get().cloned().unwrap_or_default()
+}
+
+/// What the run has measured so far; `None` before the first reading.
+pub fn latest() -> Option<LocksNow> {
+    LATEST.lock().unwrap().clone()
+}
+
+/// The longest counted holds so far, per real-time process (#124).
+///
+/// Counted: the middleware's locks (Fast DDS, Cyclone DDS, the rmw layer,
+/// iceoryx; not rcl's or the application's), in the steady state, and while
+/// a node or an endpoint appeared or left once the run had such a change
+/// (`locks.json`'s note: the term is then max(steady, graph change)).
+/// Startup and shutdown are not counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocksNow {
+    pub startup_completed: bool,
+    pub graph_changes: usize,
+    pub processes: Vec<ProcessHold>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessHold {
+    pub member: String,
+    /// The longest counted hold, ns; `None` when none was counted.
+    pub largest_ns: Option<u64>,
+    /// Where its lock was taken.
+    pub site: Option<String>,
+    /// Holds the process had no slot left for.
+    pub lost: Option<u64>,
+}
+
+/// The middleware's libraries (`library`): Fast DDS, Cyclone DDS, rmw,
+/// iceoryx.
+fn middleware(lib: u8) -> bool {
+    matches!(lib, 1..=4)
+}
+
 /// Locks listed per process, longest first; the rest are counted. The
 /// longest of every phase are listed too: a startup's long holds would
 /// otherwise crowd the steady state's out.
@@ -126,8 +192,14 @@ pub(super) struct LockBook {
     by_lock: HashMap<(usize, u64), Lock>,
     /// (ring, site number)
     sites: HashMap<(usize, u32), TopicNameAssembly>,
-    /// Holds a process had no slot left for.
+    /// Holds a process did not count (`locks.c`'s `lost`), the latest
+    /// reading: cumulative over the run.
     lost: HashMap<usize, u64>,
+    /// The largest reading of `lost` taken in startup, and in the counted
+    /// phases (steady, graph change), per process: holds lost while the
+    /// premise counts are those between the two.
+    lost_startup: HashMap<usize, u64>,
+    lost_counted: HashMap<usize, u64>,
 }
 
 fn library(lib: u8) -> &'static str {
@@ -226,14 +298,22 @@ impl LockBook {
         debug_assert_eq!(e.kind, EventKind::LockHolds);
         if e._pad[2] == 1 {
             *self.lost.entry(ring).or_default() = e.topic_hash;
-            return;
         }
+        // A reading of `lost` waits for its phase too.
         self.pending.push_back((ring, *e));
     }
 
     /// Count the events old enough that the run's phase around them is known.
     pub(super) fn settle(&mut self, now_ns: u64) {
-        let before = now_ns.saturating_sub(SETTLED_AFTER.as_nanos() as u64);
+        // Until startup is known to have ended, an event may still fall after
+        // the instant it will be dated to (`run_phase::QUIET` back), so only
+        // events older than that are given a phase.
+        let wait = if self.phases.startup_is_done() {
+            SETTLED_AFTER
+        } else {
+            SETTLED_AFTER + super::run_phase::QUIET + super::run_phase::POLL
+        };
+        let before = now_ns.saturating_sub(wait.as_nanos() as u64);
         while let Some((ring, e)) = self.pending.pop_front_if(|(_, e)| e.monotonic_ns <= before) {
             self.count(ring, &e);
         }
@@ -247,6 +327,16 @@ impl LockBook {
     }
 
     fn count(&mut self, ring: usize, e: &InterceptionEvent) {
+        if e._pad[2] == 1 {
+            let into = match self.phases.of(e.monotonic_ns, e.monotonic_ns) {
+                Phase::Startup => &mut self.lost_startup,
+                Phase::Steady | Phase::GraphChange => &mut self.lost_counted,
+                Phase::Shutdown => return,
+            };
+            let v = into.entry(ring).or_default();
+            *v = (*v).max(e.topic_hash);
+            return;
+        }
         // The holds ended since the last reading; the longest may have begun
         // before it.
         let span = u64::from(e.payload_bytes) * 1_000_000 + e.topic_hash;
@@ -398,6 +488,64 @@ impl LockBook {
                 .collect(),
             holds_not_counted: self.lost.get(&ring).copied(),
         }
+    }
+
+    /// The longest counted holds, per process (`LocksNow`).
+    pub(super) fn now(&self, member: &dyn Fn(usize) -> String) -> LocksNow {
+        let graph_changes = self.phases.graph_changes();
+        let counted =
+            |p: &Phase| *p == Phase::Steady || (graph_changes > 0 && *p == Phase::GraphChange);
+        let mut rings: Vec<usize> = self
+            .by_lock
+            .keys()
+            .map(|k| k.0)
+            .chain(self.lost.keys().copied())
+            .collect();
+        rings.sort_unstable();
+        rings.dedup();
+        let processes = rings
+            .into_iter()
+            .map(|ring| {
+                let mut most = Totals::default();
+                for ((r, _), l) in &self.by_lock {
+                    if *r != ring || !middleware(l.lib) {
+                        continue;
+                    }
+                    for (_, t) in l.phases.iter().filter(|(p, _)| counted(p)) {
+                        most.add(t);
+                    }
+                }
+                ProcessHold {
+                    member: member(ring),
+                    largest_ns: (most.holds > 0).then_some(most.max_wall),
+                    site: (most.holds > 0)
+                        .then(|| {
+                            let l = self.longest(ring, &most, false);
+                            l.site.or(l.site_hidden_by)
+                        })
+                        .flatten(),
+                    // Lost while counted; a process whose readings of
+                    // `lost` grew after startup.
+                    lost: self
+                        .lost_counted
+                        .get(&ring)
+                        .map(|c| {
+                            c.saturating_sub(self.lost_startup.get(&ring).copied().unwrap_or(0))
+                        })
+                        .filter(|n| *n > 0),
+                }
+            })
+            .collect();
+        LocksNow {
+            startup_completed: self.phases.startup_is_done(),
+            graph_changes,
+            processes,
+        }
+    }
+
+    /// Publish `now` for the Health task.
+    pub(super) fn publish(&self, member: &dyn Fn(usize) -> String) {
+        *LATEST.lock().unwrap() = Some(self.now(member));
     }
 
     /// The longest hold for the shutdown log, (us, library): in steady state,

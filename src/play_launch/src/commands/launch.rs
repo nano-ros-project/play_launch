@@ -49,6 +49,16 @@ pub fn handle_launch(cmd_args: &LaunchCommandArgs) -> Result<()> {
             args.parser.into(),
         )
         .await?;
+        // The model built below names its inputs relative to the launch
+        // file's bringup root, its grandparent (#124's stated longest hold).
+        crate::health::premises::set_input_bases(
+            launch_path
+                .ancestors()
+                .skip(2)
+                .take(1)
+                .map(std::path::Path::to_path_buf)
+                .collect(),
+        );
         info!(
             "Parsed: {} node(s), {} container(s), {} composable node(s)",
             dump.node.len(),

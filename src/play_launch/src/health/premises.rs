@@ -5,7 +5,10 @@
 //! rlm's `answer_sound` and the plan meets every premise it can show. Four
 //! premises only a run can show: the kernel holds the planned priorities, no
 //! budget limits real-time work, no callback suspends partway through, and no
-//! run of one publishes several messages on a topic that releases another.
+//! run of one publishes several messages on a topic that releases another. A
+//! fifth, `middleware_locks`, holds where every hold of a middleware lock in a
+//! real-time process stayed within the stated longest (#124); `check
+//! --against` asks for it only of bounds that rest on a stated longest.
 //! Each is held, failed or unknown, and unknown is not held: a premise
 //! nothing read lowers a proved bound just as a failed one does.
 //!
@@ -66,11 +69,72 @@ pub enum Status {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Premise {
     /// `priorities`, `throttling`, `suspension`, `single_publish` or
-    /// `message_order`.
+    /// `message_order` or `middleware_locks`.
     pub premise: &'static str,
     pub status: Status,
     /// What was read, in a sentence.
     pub detail: String,
+    /// `middleware_locks` only: the longest counted hold over every
+    /// real-time process, ns. Written only where every one was measured
+    /// completely, so `check --against` can judge it against the longest it
+    /// states, which may not be the one the run read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub largest_ns: Option<u64>,
+    /// `middleware_locks` only: the longest the run judged against, ns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stated_ns: Option<u64>,
+}
+
+/// What the `middleware_locks` premise is read from (#124).
+#[derive(Debug, Clone, Default)]
+pub struct LockInputs {
+    /// `interception.locks` is on.
+    pub measuring: bool,
+    /// The real-time processes whose holds are measured.
+    pub expected: Vec<String>,
+    pub now: Option<crate::interception::locks::LocksNow>,
+    /// The stated longest hold and where it is stated, `None` when nothing
+    /// states one, or why it could not be read.
+    pub stated: Option<Result<Option<(u64, String)>, String>>,
+}
+
+/// The stated longest hold this run judges against, read once at the start
+/// (`ros::host_terms::stated_lock_longest`).
+static STATED: std::sync::OnceLock<Result<Option<(u64, String)>, String>> =
+    std::sync::OnceLock::new();
+
+pub fn set_stated_lock_longest(stated: Result<Option<(u64, String)>, String>) {
+    let _ = STATED.set(stated);
+}
+
+/// Where a model's relative `meta.inputs` may be found: the directories its
+/// verb knows (the model file's, the launch file's bringup root).
+static BASES: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+pub fn set_input_bases(bases: Vec<std::path::PathBuf>) {
+    let _ = BASES.set(bases);
+}
+
+/// The bases `set_input_bases` gave, the platform file named on the command
+/// line's directory, and the working directory.
+pub fn input_bases(explicit: Option<&Path>) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<std::path::PathBuf> = BASES.get().cloned().unwrap_or_default();
+    out.extend(explicit.and_then(Path::parent).map(Path::to_path_buf));
+    out.extend(std::env::current_dir().ok());
+    out
+}
+
+impl LockInputs {
+    /// This run's: what the interception task and `set_stated_lock_longest`
+    /// published.
+    pub fn of_run() -> Self {
+        LockInputs {
+            measuring: crate::interception::locks::is_measuring(),
+            expected: crate::interception::locks::expected(),
+            now: crate::interception::locks::latest(),
+            stated: STATED.get().cloned(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -100,6 +164,7 @@ pub fn judge(
     host: Option<&HostReads>,
     rows: &[CallbackUse],
     expected: Option<&[String]>,
+    locks: &LockInputs,
 ) -> Vec<Premise> {
     vec![
         priorities(findings, planned),
@@ -107,7 +172,147 @@ pub fn judge(
         suspension(rows, expected),
         single_publish(rows, expected),
         message_order(rows, expected),
+        middleware_locks(locks),
     ]
+}
+
+fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
+    Premise {
+        premise,
+        status,
+        detail,
+        largest_ns: None,
+        stated_ns: None,
+    }
+}
+
+fn us(ns: u64) -> String {
+    if ns < 1_000 {
+        format!("{ns} ns")
+    } else {
+        format!("{:.1} us", ns as f64 / 1e3)
+    }
+}
+
+/// Every counted hold of a middleware lock in a real-time process stayed
+/// within the stated longest (#124). Counted: the steady state, and graph
+/// changes once the run had one (`interception::locks::LocksNow`).
+fn middleware_locks(locks: &LockInputs) -> Premise {
+    let unknown = |detail: String| premise("middleware_locks", Status::Unknown, detail);
+    if !locks.measuring {
+        return unknown(
+            "interception.locks is off, so how long the middleware held its locks was not \
+             measured"
+                .to_string(),
+        );
+    }
+    if locks.expected.is_empty() {
+        return unknown("no real-time process has its lock holds measured".to_string());
+    }
+    let Some(now) = locks.now.as_ref() else {
+        return unknown("no real-time process has reported a lock hold yet".to_string());
+    };
+    // A process that never reported shows nothing: it is not 0.
+    let silent: Vec<&str> = locks
+        .expected
+        .iter()
+        .filter(|m| !now.processes.iter().any(|p| &p.member == *m))
+        .map(String::as_str)
+        .collect();
+    if !silent.is_empty() {
+        return unknown(format!(
+            "no lock hold was reported by {}",
+            silent.join(", ")
+        ));
+    }
+    if !now.startup_completed {
+        return unknown("the run has not completed startup, so no hold is steady yet".to_string());
+    }
+    let lost: Vec<&str> = now
+        .processes
+        .iter()
+        .filter(|p| p.lost.is_some())
+        .map(|p| p.member.as_str())
+        .collect();
+    if !lost.is_empty() {
+        return unknown(format!(
+            "holds were lost in {} (no slot left to count them), so the longest is not known",
+            lost.join(", ")
+        ));
+    }
+    // A process with no counted hold shows nothing yet: its holds wait a
+    // few seconds for their phase to be known, and every DDS node takes
+    // its locks all the time.
+    let quiet: Vec<&str> = now
+        .processes
+        .iter()
+        .filter(|p| p.largest_ns.is_none())
+        .map(|p| p.member.as_str())
+        .collect();
+    if !quiet.is_empty() {
+        return unknown(format!(
+            "no steady hold of a middleware lock was counted yet for {}",
+            quiet.join(", ")
+        ));
+    }
+    let worst = now
+        .processes
+        .iter()
+        .filter_map(|p| Some((p.largest_ns?, p)))
+        .max_by_key(|(ns, _)| *ns);
+    let counted = if now.graph_changes > 0 {
+        format!(
+            "in the steady state and {} graph change(s)",
+            now.graph_changes
+        )
+    } else {
+        "in the steady state".to_string()
+    };
+    let (largest, what) = match worst {
+        Some((ns, p)) => (
+            ns,
+            format!(
+                "{} held a middleware lock {}{} {counted}",
+                p.member,
+                us(ns),
+                p.site
+                    .as_deref()
+                    .map(|s| format!(", taken at {s},"))
+                    .unwrap_or_default()
+            ),
+        ),
+        None => (0, format!("no middleware lock was held {counted}")),
+    };
+    let with = |status, detail: String, stated: Option<u64>| Premise {
+        largest_ns: Some(largest),
+        stated_ns: stated,
+        ..premise("middleware_locks", status, detail)
+    };
+    match &locks.stated {
+        Some(Ok(Some((stated, source)))) if largest > *stated => with(
+            Status::Failed,
+            format!("{what}, past the stated {} ({source})", us(*stated)),
+            Some(*stated),
+        ),
+        Some(Ok(Some((stated, source)))) => with(
+            Status::Held,
+            format!("{what}, within the stated {} ({source})", us(*stated)),
+            Some(*stated),
+        ),
+        Some(Err(why)) => with(
+            Status::Unknown,
+            format!("{what}; the stated longest was not read: {why}"),
+            None,
+        ),
+        Some(Ok(None)) | None => with(
+            Status::Unknown,
+            format!(
+                "{what}; no longest hold is stated (`measured.<target>.middleware_locks` in the \
+                 platform file)"
+            ),
+            None,
+        ),
+    }
 }
 
 fn priorities(findings: &[Finding], planned: usize) -> Premise {
@@ -131,11 +336,7 @@ fn priorities(findings: &[Finding], planned: usize) -> Premise {
             format!("all {planned} real-time process(es) hold their planned policy and priority"),
         )
     };
-    Premise {
-        premise: "priorities",
-        status,
-        detail,
-    }
+    premise("priorities", status, detail)
 }
 
 /// The release as (major, minor).
@@ -186,19 +387,11 @@ fn throttling(host: Option<&HostReads>) -> Premise {
             ),
         },
     };
-    Premise {
-        premise: "throttling",
-        status,
-        detail,
-    }
+    premise("throttling", status, detail)
 }
 
 fn suspension(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
-    let make = |status, detail| Premise {
-        premise: "suspension",
-        status,
-        detail,
-    };
+    let make = |status, detail| premise("suspension", status, detail);
     let Some(expected) = expected else {
         return make(
             Status::Unknown,
@@ -254,11 +447,7 @@ fn suspension(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
 /// A run releases a subscriber once (#393). A message from another thread than
 /// the callback's, or inside one process, is not seen; the detail says so.
 fn single_publish(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
-    let make = |status, detail| Premise {
-        premise: "single_publish",
-        status,
-        detail,
-    };
+    let make = |status, detail| premise("single_publish", status, detail);
     let Some(expected) = expected else {
         return make(
             Status::Unknown,
@@ -309,11 +498,7 @@ const MESSAGE_ORDER: &str = "message_order";
 /// A subscription takes a sender's messages in the order they were sent (#359).
 /// No proof needs it: the figures that count runs one by one do.
 fn message_order(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
-    let make = |status, detail| Premise {
-        premise: MESSAGE_ORDER,
-        status,
-        detail,
-    };
+    let make = |status, detail| premise(MESSAGE_ORDER, status, detail);
     if expected.is_none() {
         return make(
             Status::Unknown,
@@ -469,6 +654,119 @@ mod tests {
         p.iter().find(|p| p.premise == name).unwrap().status
     }
 
+    fn hold(member: &str, ns: Option<u64>) -> crate::interception::locks::ProcessHold {
+        crate::interception::locks::ProcessHold {
+            member: member.into(),
+            largest_ns: ns,
+            site: Some("libfastrtps.so+0x10 eprosima::X".into()),
+            lost: None,
+        }
+    }
+
+    fn locks_with(
+        processes: Vec<crate::interception::locks::ProcessHold>,
+        stated: Option<Result<Option<(u64, String)>, String>>,
+    ) -> LockInputs {
+        let expected = processes.iter().map(|p| p.member.clone()).collect();
+        LockInputs {
+            measuring: true,
+            expected,
+            now: Some(crate::interception::locks::LocksNow {
+                startup_completed: true,
+                graph_changes: 0,
+                processes,
+            }),
+            stated,
+        }
+    }
+
+    fn held_locks() -> LockInputs {
+        locks_with(
+            vec![hold("/lidar", Some(20_000))],
+            Some(Ok(Some((30_000, "measured.posix.middleware_locks".into())))),
+        )
+    }
+
+    /// #124: held only where every real-time process was measured
+    /// completely and its longest counted hold is within the stated one.
+    #[test]
+    fn the_middleware_locks_premise_compares_holds_with_the_stated_longest() {
+        let p = |l: &LockInputs| middleware_locks(l);
+        let ok = p(&held_locks());
+        assert_eq!(ok.status, Status::Held, "{ok:?}");
+        assert_eq!((ok.largest_ns, ok.stated_ns), (Some(20_000), Some(30_000)));
+
+        let past = p(&locks_with(
+            vec![hold("/lidar", Some(20_000)), hold("/brake", Some(45_000))],
+            Some(Ok(Some((30_000, "measured.posix.middleware_locks".into())))),
+        ));
+        assert_eq!(past.status, Status::Failed);
+        assert!(
+            past.detail
+                .contains("/brake held a middleware lock 45.0 us"),
+            "{}",
+            past.detail
+        );
+        assert!(past.detail.contains("eprosima::X"), "{}", past.detail);
+        assert!(
+            past.detail.contains("past the stated 30.0 us"),
+            "{}",
+            past.detail
+        );
+        let c = conditions(std::slice::from_ref(&past));
+        assert_eq!(c[0].key, "premise_failed:middleware_locks");
+        assert!(c[0].detail.contains("/brake"), "{}", c[0].detail);
+
+        // Unknown, with no largest: off, nothing reported, before startup
+        // completes, or holds lost.
+        let unknown_without = |l: LockInputs, says: &str| {
+            let q = p(&l);
+            assert_eq!(q.status, Status::Unknown, "{says}");
+            assert_eq!(q.largest_ns, None, "{says}");
+            assert!(q.detail.contains(says), "{says}: {}", q.detail);
+        };
+        unknown_without(LockInputs::default(), "interception.locks is off");
+        unknown_without(
+            LockInputs {
+                measuring: true,
+                ..Default::default()
+            },
+            "no real-time process",
+        );
+        // An expected process that never reported is not shown to hold.
+        let mut silent = held_locks();
+        silent.expected.push("/brake".into());
+        unknown_without(silent, "no lock hold was reported by /brake");
+        let mut early = held_locks();
+        early.now.as_mut().unwrap().startup_completed = false;
+        unknown_without(early, "not completed startup");
+        let mut lost = held_locks();
+        lost.now.as_mut().unwrap().processes[0].lost = Some(3);
+        unknown_without(lost, "holds were lost in /lidar");
+
+        // Unknown, with the largest, where nothing is stated or it was not
+        // read: `check --against` judges it against its own.
+        for stated in [None, Some(Ok(None)), Some(Err("changed".to_string()))] {
+            let q = p(&locks_with(vec![hold("/lidar", Some(20_000))], stated));
+            assert_eq!(q.status, Status::Unknown);
+            assert_eq!(q.largest_ns, Some(20_000));
+        }
+        // A hold equal to the stated longest is within it.
+        let q = p(&locks_with(
+            vec![hold("/lidar", Some(30_000))],
+            Some(Ok(Some((30_000, "s".into())))),
+        ));
+        assert_eq!(q.status, Status::Held);
+        // A process with no counted hold yet shows nothing: it is not 0.
+        unknown_without(
+            locks_with(
+                vec![hold("/lidar", Some(5)), hold("/brake", None)],
+                Some(Ok(Some((10, "s".into())))),
+            ),
+            "counted yet for /brake",
+        );
+    }
+
     #[test]
     fn each_premise_is_held_only_where_something_shows_it() {
         let nodes = vec!["/lidar".to_string()];
@@ -485,17 +783,23 @@ mod tests {
                 },
             ],
             Some(&nodes),
+            &held_locks(),
         );
         assert!(ok.iter().all(|p| p.status == Status::Held), "{ok:?}");
         assert!(conditions(&ok).is_empty());
 
         // Nothing read: every premise unknown, none held.
-        let none = judge(&[], 0, None, &[], None);
+        let none = judge(&[], 0, None, &[], None, &LockInputs::default());
         assert!(none.iter().all(|p| p.status == Status::Unknown), "{none:?}");
-        assert_eq!(conditions(&none).len(), 5);
+        assert_eq!(conditions(&none).len(), 6);
 
         // Throttling: on, the fair server, and a runtime of the whole period.
-        let on = |h: HostReads| status(&judge(&[], 1, Some(&h), &[], None), "throttling");
+        let on = |h: HostReads| {
+            status(
+                &judge(&[], 1, Some(&h), &[], None, &LockInputs::default()),
+                "throttling",
+            )
+        };
         assert_eq!(on(host("6.8.0-rt", 950_000)), Status::Failed);
         assert_eq!(on(host("6.12.3-rt", -1)), Status::Failed);
         assert_eq!(on(host("6.8.0-rt", 1_000_000)), Status::Held);
@@ -509,8 +813,12 @@ mod tests {
 
         // Suspension: a blocked run fails it; a node with no run, or several
         // threads, leaves it unknown.
-        let s =
-            |rows: &[CallbackUse]| status(&judge(&[], 1, None, rows, Some(&nodes)), "suspension");
+        let s = |rows: &[CallbackUse]| {
+            status(
+                &judge(&[], 1, None, rows, Some(&nodes), &LockInputs::default()),
+                "suspension",
+            )
+        };
         assert_eq!(s(&[row("/lidar", 10, Some(2))]), Status::Failed);
         assert_eq!(s(&[row("/lidar", 10, None)]), Status::Unknown);
         assert_eq!(s(&[]), Status::Unknown);
@@ -528,10 +836,17 @@ mod tests {
             runs: 1,
             most: 2,
         }];
-        let p = judge(&[], 1, None, &[twice], Some(&nodes));
+        let p = judge(&[], 1, None, &[twice], Some(&nodes), &LockInputs::default());
         assert_eq!(status(&p, "single_publish"), Status::Failed);
         assert_eq!(status(&p, "suspension"), Status::Held);
-        let p = judge(&[], 1, None, &[row("/lidar", 0, Some(0))], Some(&nodes));
+        let p = judge(
+            &[],
+            1,
+            None,
+            &[row("/lidar", 0, Some(0))],
+            Some(&nodes),
+            &LockInputs::default(),
+        );
         assert_eq!(status(&p, "single_publish"), Status::Unknown);
 
         // The order of messages: judged, out of order, lost, and never judged.
@@ -558,12 +873,26 @@ mod tests {
                 Status::Unknown,
             ),
         ] {
-            let p = judge(&[], 1, None, std::slice::from_ref(&row), Some(&nodes));
+            let p = judge(
+                &[],
+                1,
+                None,
+                std::slice::from_ref(&row),
+                Some(&nodes),
+                &LockInputs::default(),
+            );
             assert_eq!(status(&p, "message_order"), want, "{row:?}");
             assert_eq!(status(&p, "suspension"), Status::Held);
         }
         // Timers only.
-        let p = judge(&[], 1, None, &[row("/lidar", 10, Some(0))], Some(&nodes));
+        let p = judge(
+            &[],
+            1,
+            None,
+            &[row("/lidar", 10, Some(0))],
+            Some(&nodes),
+            &LockInputs::default(),
+        );
         assert_eq!(status(&p, "message_order"), Status::Unknown);
 
         // A process that lost its schedule.
@@ -575,7 +904,7 @@ mod tests {
             deviations: vec![],
             overtakes: vec![],
         };
-        let p = judge(&[lost], 1, None, &[], None);
+        let p = judge(&[lost], 1, None, &[], None, &LockInputs::default());
         assert_eq!(status(&p, "priorities"), Status::Failed);
         assert!(
             conditions(&p)

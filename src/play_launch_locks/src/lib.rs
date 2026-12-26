@@ -132,6 +132,44 @@ mod tests {
             again.max_wall
         );
 
+        // #124: a hold that is not counted is counted as lost, never
+        // dropped in silence. Ordinary holds lose nothing.
+        let lost = || unsafe { pl_locks_lost() };
+        let before = lost();
+        assert_eq!(
+            before, 0,
+            "nothing lost by the holds above, first calls from new sites included"
+        );
+        unsafe {
+            libc::pthread_mutex_lock(&mut m);
+            libc::pthread_mutex_unlock(&mut m);
+        }
+        assert_eq!(lost(), before, "an ordinary hold");
+        // An unlock with no lock taken on this thread since measuring began.
+        let mut early: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        unsafe {
+            pl_locks_enable(0);
+            libc::pthread_mutex_lock(&mut early);
+            pl_locks_enable(1 | 2 | 4);
+            libc::pthread_mutex_unlock(&mut early);
+        }
+        assert_eq!(lost(), before + 1, "taken before measuring began");
+        // A stack too deep: 40 nested locks, the stack keeps 32; each lock
+        // past it, and each unlock that then finds none, is counted.
+        let mut deep: Vec<libc::pthread_mutex_t> =
+            (0..40).map(|_| libc::PTHREAD_MUTEX_INITIALIZER).collect();
+        for l in deep.iter_mut() {
+            unsafe { libc::pthread_mutex_lock(l) };
+        }
+        for l in deep.iter_mut().rev() {
+            unsafe { libc::pthread_mutex_unlock(l) };
+        }
+        assert_eq!(
+            lost(),
+            before + 1 + 8 + 8,
+            "8 locks past the depth, 8 unlocks"
+        );
+
         // The cost: a lock and unlock pair through the wrappers, measuring,
         // against the same pair forwarded directly.
         let n = 200_000;

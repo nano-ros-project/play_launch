@@ -855,6 +855,10 @@ pub async fn run_interception_task(
                 if crate::runtime_enforcement::monotonic_now_ns() >= next_jobs_ns {
                     next_jobs_ns = crate::runtime_enforcement::monotonic_now_ns() + 1_000_000_000;
                     endpoints.publish_jobs(&members, &names.names);
+                    if locks::is_measuring() {
+                        let member_of = |ring: usize| members.get(ring).cloned().unwrap_or_default();
+                        endpoints.locks.publish(&member_of);
+                    }
                 }
                 drop(drain_cost);
                 // The Entities page: one snapshot a second, built only while
@@ -979,6 +983,9 @@ pub async fn run_interception_task(
     }
     endpoints.locks.settle_all();
     let member_of = |ring: usize| members.get(ring).cloned().unwrap_or_default();
+    if locks::is_measuring() {
+        endpoints.locks.publish(&member_of);
+    }
     match endpoints
         .locks
         .write(&log_dir.join("interception"), &member_of)
