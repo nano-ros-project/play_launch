@@ -19,11 +19,23 @@ pub struct Row {
     pub kind: u8,
 }
 
+/// One (lock, thread) row, as `pl_locks_user_take` fills it.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct UserRow {
+    pub lock: u64,
+    pub holds: u64,
+    pub max_wall: u64,
+    pub tid: i32,
+}
+
 unsafe extern "C" {
     pub fn pl_locks_enable(mode: libc::c_int);
     pub fn pl_locks_take(i: usize, out: *mut Row) -> libc::c_int;
     pub fn pl_locks_site(site: u32) -> *const libc::c_void;
     pub fn pl_locks_lost() -> u64;
+    pub fn pl_locks_user_take(i: usize, out: *mut UserRow) -> libc::c_int;
+    pub fn pl_locks_users_lost() -> u64;
     pub fn pl_real_mutex_lock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
     pub fn pl_real_mutex_unlock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
 }
@@ -169,6 +181,44 @@ mod tests {
             before + 1 + 8 + 8,
             "8 locks past the depth, 8 unlocks"
         );
+
+        // #124 B: each thread's holds of a lock are kept apart. This thread
+        // and another each hold `shared`; the rows name both threads.
+        let mut shared: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        let at = &mut shared as *mut libc::pthread_mutex_t as usize;
+        unsafe {
+            libc::pthread_mutex_lock(&mut shared);
+            libc::pthread_mutex_unlock(&mut shared);
+        }
+        let other = std::thread::spawn(move || {
+            let m = at as *mut libc::pthread_mutex_t;
+            for _ in 0..3 {
+                unsafe {
+                    libc::pthread_mutex_lock(m);
+                    libc::pthread_mutex_unlock(m);
+                }
+            }
+            unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+        })
+        .join()
+        .unwrap();
+        let me = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let mut users = Vec::new();
+        let (mut i, mut row) = (0, UserRow::default());
+        while unsafe { pl_locks_user_take(i, &mut row) } != 0 {
+            i += 1;
+            if row.lock == at as u64 {
+                users.push((row.tid, row.holds, row.max_wall));
+            }
+        }
+        users.sort();
+        let mut want = vec![me, other];
+        want.sort();
+        assert_eq!(users.iter().map(|u| u.0).collect::<Vec<_>>(), want, "{users:?}");
+        let holds_of = |t| users.iter().find(|u| u.0 == t).unwrap().1;
+        assert_eq!((holds_of(me), holds_of(other)), (1, 3));
+        assert!(users.iter().all(|u| u.2 > 0), "{users:?}");
+        assert_eq!(unsafe { pl_locks_users_lost() }, 0);
 
         // The cost: a lock and unlock pair through the wrappers, measuring,
         // against the same pair forwarded directly.

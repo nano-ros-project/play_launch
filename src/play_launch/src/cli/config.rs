@@ -536,6 +536,18 @@ pub enum LockHolds {
     Cpu,
 }
 
+/// Which processes `interception.locks` measures (#124 B).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockProcesses {
+    /// The real-time processes only.
+    #[default]
+    RealTime,
+    /// Every node and container: a lock in shared memory is then seen from
+    /// both its real-time and its other users.
+    All,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct InterceptionSettings {
     /// Enable interception. Unset (the default) leaves the decision to
@@ -582,12 +594,19 @@ pub struct InterceptionSettings {
     /// (play_launch #124): `off` (default), `wall` or `cpu`. Written to
     /// `interception/locks.json` at the end of the run, per lock: holds and
     /// the longest, as the largest seen, never a bound. `wall` costs about
-    /// 35 ns per lock and unlock pair and counts time the holder was
+    /// 40 ns per lock and unlock pair and counts time the holder was
     /// preempted; `cpu` also reads the holder's CPU time, about 750 ns per
     /// pair, for a measurement run. Needs interception and a plan with
     /// real-time nodes.
     #[serde(default)]
     pub locks: LockHolds,
+
+    /// Which processes `locks` measures: `real_time` (default) or `all`.
+    /// Measuring every process shows which threads of other processes take
+    /// a lock a real-time thread takes in shared memory (Fast DDS's
+    /// shared-memory transport), at the same cost per lock in each.
+    #[serde(default)]
+    pub locks_processes: LockProcesses,
 
     /// SPSC ring buffer capacity per child process (default: 65536)
     #[serde(default = "default_ring_capacity")]
@@ -664,6 +683,7 @@ impl Default for InterceptionSettings {
             trace: false,
             events: false,
             locks: LockHolds::Off,
+            locks_processes: LockProcesses::RealTime,
             ring_capacity: default_ring_capacity(),
             declared_fields: Vec::new(),
         }

@@ -221,6 +221,21 @@ pub enum EventKind {
     /// The `IntraEnqueue` at `(stamp_sec << 32) | stamp_nanosec` was
     /// `take_data`'s trigger for data left in the buffer, not a message.
     IntraWithdraw = 38,
+    /// One thread's holds of a lock since the last such event (`crate::locks`,
+    /// #124 B), once a second. Field overload: `handle` = the lock,
+    /// `tid` = the thread, `stamp_sec` = its holds since the last event,
+    /// `topic_hash` = its longest since then in wall ns, `_pad[0]` = its
+    /// scheduling policy as the kernel read it then (0xff when it had ended),
+    /// `_pad[1]` = its real-time priority, `cpu_ns` = its nice value as an
+    /// `i64`, `payload_bytes` = the ms since the last event.
+    LockUser = 39,
+    /// A thread's name (`/proc/self/task/<tid>/comm`), once: `tid` = the
+    /// thread, the name's bytes in `topic_hash` then `handle`, NUL padded.
+    ThreadName = 40,
+    /// A lock that lies in a shared file mapping, as "path+0xoffset", which
+    /// names it the same in every process that maps the file; same chunking
+    /// as `TopicNameDeclared`, keyed by the lock's address in `topic_hash`.
+    LockMapping = 41,
 }
 
 /// A single interception event (56 bytes, `#[repr(C)]`).
@@ -482,6 +497,7 @@ impl InterceptionEvent {
                 | EventKind::NodeNameDeclared
                 | EventKind::TfFramesDeclared
                 | EventKind::LockSite
+                | EventKind::LockMapping
         ));
         debug_assert!(payload.len() <= TOPIC_NAME_CHUNK_BYTES);
         let mut buf = [0u8; TOPIC_NAME_CHUNK_BYTES];

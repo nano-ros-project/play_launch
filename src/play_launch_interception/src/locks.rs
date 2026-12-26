@@ -48,6 +48,17 @@ struct Library {
     row: unsafe extern "C" fn(usize, *mut Row) -> libc::c_int,
     site: unsafe extern "C" fn(u32) -> *const libc::c_void,
     lost: unsafe extern "C" fn() -> u64,
+    /// Absent from a library older than the (lock, thread) table.
+    user: Option<unsafe extern "C" fn(usize, *mut UserRow) -> libc::c_int>,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct UserRow {
+    lock: u64,
+    holds: u64,
+    max_wall: u64,
+    tid: i32,
 }
 
 static LIBRARY: OnceLock<Library> = OnceLock::new();
@@ -79,6 +90,15 @@ fn find() -> Option<Library> {
                 unsafe extern "C" fn(u32) -> *const libc::c_void,
             >(site),
             lost: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> u64>(lost),
+            user: {
+                let user = sym(b"pl_locks_user_take\0");
+                (!user.is_null()).then(|| {
+                    std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(usize, *mut UserRow) -> libc::c_int,
+                    >(user)
+                })
+            },
         })
     }
 }
@@ -95,6 +115,12 @@ struct Reported {
     sites: HashSet<u32>,
     /// When the table was last read.
     at_ns: u64,
+    /// Holds already reported per (lock, thread).
+    user_holds: HashMap<(u64, i32), u64>,
+    /// Threads whose name was sent.
+    named: HashSet<i32>,
+    /// Locks whose mapping was looked up.
+    mapped: HashSet<u64>,
 }
 
 /// Called once, when the process's ring opens.
@@ -119,6 +145,9 @@ pub(crate) fn enable(sink: &Sink) {
         holds: HashMap::new(),
         sites: HashSet::new(),
         at_ns: monotonic_ns(),
+        user_holds: HashMap::new(),
+        named: HashSet::new(),
+        mapped: HashSet::new(),
     });
     // SAFETY: stores a flag the wrappers read.
     unsafe { (library.enable)(mode) };
@@ -172,10 +201,16 @@ fn flush() {
             }
             events.push(hold_event(&row, holds, off));
         }
+        if let Some(user) = library.user {
+            users(user, reported, &mut events);
+        }
         // Read after the table, so no hold in it ended later.
         now = monotonic_ns();
         let ms = (now - since).div_ceil(1_000_000).min(u32::MAX as u64) as u32;
-        for e in events.iter_mut().filter(|e| e.kind == EventKind::LockHolds) {
+        for e in events
+            .iter_mut()
+            .filter(|e| matches!(e.kind, EventKind::LockHolds | EventKind::LockUser))
+        {
             e.monotonic_ns = now;
             e.payload_bytes = ms;
         }
@@ -267,6 +302,146 @@ fn demangled(symbol: &CStr) -> String {
     symbol.to_string_lossy().into_owned()
 }
 
+/// One event per (lock, thread) held since the last call, the thread's name
+/// the first time, and the mapping of a lock in shared memory.
+fn users(
+    user: unsafe extern "C" fn(usize, *mut UserRow) -> libc::c_int,
+    reported: &mut Reported,
+    events: &mut Vec<InterceptionEvent>,
+) {
+    let mut sched: HashMap<i32, (u8, u8, i64)> = HashMap::new();
+    let mut maps: Option<Vec<Mapping>> = None;
+    let mut i = 0;
+    let mut row = UserRow::default();
+    // SAFETY: `row` is a valid `UserRow` for the C side to fill.
+    while unsafe { user(i, &mut row) } != 0 {
+        i += 1;
+        if row.lock == 0 || row.tid == 0 || row.holds == 0 {
+            continue;
+        }
+        let last = reported.user_holds.entry((row.lock, row.tid)).or_insert(0);
+        if *last == row.holds {
+            continue;
+        }
+        let holds = row.holds - *last;
+        *last = row.holds;
+        let (policy, priority, nice) = *sched.entry(row.tid).or_insert_with(|| policy_of(row.tid));
+        if reported.named.insert(row.tid) {
+            events.push(name_event(row.tid));
+        }
+        if reported.mapped.insert(row.lock) {
+            let maps = maps.get_or_insert_with(read_maps);
+            if let Some(name) = shared_name(maps, row.lock) {
+                let chunks = name.as_bytes().chunks(TOPIC_NAME_CHUNK_BYTES);
+                let total = chunks.len() as u8;
+                events.extend(chunks.enumerate().map(|(i, chunk)| {
+                    InterceptionEvent::name_chunk(
+                        EventKind::LockMapping,
+                        row.lock,
+                        i as u8,
+                        total,
+                        chunk,
+                    )
+                }));
+            }
+        }
+        events.push(InterceptionEvent {
+            kind: EventKind::LockUser,
+            _pad: [policy, priority, 0],
+            handle: row.lock,
+            topic_hash: row.max_wall,
+            cpu_ns: nice as u64,
+            stamp_sec: holds.min(i32::MAX as u64) as i32,
+            stamp_nanosec: 0,
+            monotonic_ns: 0,
+            tid: row.tid as u32,
+            payload_bytes: 0,
+        });
+    }
+}
+
+/// A thread's policy, real-time priority and nice value, as the kernel has
+/// them; policy 0xff when the thread has ended.
+fn policy_of(tid: i32) -> (u8, u8, i64) {
+    // SAFETY: plain system calls on a thread id; `param` is plain data.
+    unsafe {
+        let policy = libc::sched_getscheduler(tid);
+        if policy < 0 {
+            return (0xff, 0, 0);
+        }
+        let mut param: libc::sched_param = std::mem::zeroed();
+        libc::sched_getparam(tid, &mut param);
+        let nice = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
+        (
+            (policy & !libc::SCHED_RESET_ON_FORK) as u8,
+            param.sched_priority.clamp(0, 255) as u8,
+            nice as i64,
+        )
+    }
+}
+
+fn name_event(tid: i32) -> InterceptionEvent {
+    let name = std::fs::read(format!("/proc/self/task/{tid}/comm")).unwrap_or_default();
+    let mut buf = [0u8; 16];
+    let name = name.strip_suffix(b"\n").unwrap_or(&name);
+    let n = name.len().min(16);
+    buf[..n].copy_from_slice(&name[..n]);
+    InterceptionEvent {
+        kind: EventKind::ThreadName,
+        _pad: [0; 3],
+        topic_hash: u64::from_ne_bytes(buf[..8].try_into().unwrap()),
+        handle: u64::from_ne_bytes(buf[8..].try_into().unwrap()),
+        cpu_ns: 0,
+        stamp_sec: 0,
+        stamp_nanosec: 0,
+        monotonic_ns: 0,
+        tid: tid as u32,
+        payload_bytes: 0,
+    }
+}
+
+struct Mapping {
+    start: u64,
+    end: u64,
+    offset: u64,
+    shared: bool,
+    path: String,
+}
+
+fn read_maps() -> Vec<Mapping> {
+    let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    text.lines().filter_map(parse_mapping).collect()
+}
+
+/// One line of `/proc/<pid>/maps`.
+fn parse_mapping(line: &str) -> Option<Mapping> {
+    let mut f = line.split_ascii_whitespace();
+    let (start, end) = f.next()?.split_once('-')?;
+    let perms = f.next()?;
+    let offset = u64::from_str_radix(f.next()?, 16).ok()?;
+    let _dev = f.next()?;
+    let _inode = f.next()?;
+    let path = f.collect::<Vec<_>>().join(" ");
+    Some(Mapping {
+        start: u64::from_str_radix(start, 16).ok()?,
+        end: u64::from_str_radix(end, 16).ok()?,
+        offset,
+        shared: perms.as_bytes().get(3) == Some(&b's'),
+        path,
+    })
+}
+
+/// "path+0xoffset" of an address in a shared file mapping; the same lock in
+/// another process that maps the file has the same name.
+fn shared_name(maps: &[Mapping], address: u64) -> Option<String> {
+    let m = maps.iter().find(|m| (m.start..m.end).contains(&address))?;
+    // A shared anonymous mapping (`/dev/zero`) or a memfd is shared only
+    // with a child or through a descriptor, and its name is no file's.
+    let anonymous = m.path.starts_with("/dev/zero") || m.path.starts_with("/memfd:");
+    (m.shared && m.path.starts_with('/') && !anonymous)
+        .then(|| format!("{}+{:#x}", m.path, address - m.start + m.offset))
+}
+
 fn site_events(site: u32, name: &str, events: &mut Vec<InterceptionEvent>) {
     let chunks = name.as_bytes().chunks(TOPIC_NAME_CHUNK_BYTES);
     let total = chunks.len() as u8;
@@ -289,5 +464,32 @@ fn hold_event(row: &Row, holds: u64, off: u64) -> InterceptionEvent {
         monotonic_ns: 0,
         tid: row.site,
         payload_bytes: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_in_a_shared_file_mapping_is_named_by_file_and_offset() {
+        let maps: Vec<Mapping> = [
+            "7f0000000000-7f0000010000 rw-s 00002000 00:1a 1234 /dev/shm/fastrtps_port7411",
+            "7f0000010000-7f0000020000 rw-p 00000000 00:00 0",
+            "7f0000020000-7f0000030000 rw-s 00000000 00:01 77 /dev/zero (deleted)",
+            "7f0000030000-7f0000040000 rw-s 00000000 00:01 78",
+        ]
+        .iter()
+        .filter_map(|l| parse_mapping(l))
+        .collect();
+        assert_eq!(maps.len(), 4);
+        assert_eq!(
+            shared_name(&maps, 0x7f0000000040).as_deref(),
+            Some("/dev/shm/fastrtps_port7411+0x2040")
+        );
+        assert_eq!(shared_name(&maps, 0x7f0000010040), None, "private");
+        assert_eq!(shared_name(&maps, 0x7f0000020008), None, "anonymous, shared");
+        assert_eq!(shared_name(&maps, 0x7f0000030000), None, "anonymous");
+        assert_eq!(shared_name(&maps, 0x10), None, "unmapped");
     }
 }

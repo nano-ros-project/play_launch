@@ -225,12 +225,19 @@ fn middleware_locks(locks: &LockInputs) -> Premise {
             silent.join(", ")
         ));
     }
+    // With `interception.locks_processes: all`, the others report too; the
+    // premise is the real-time processes'.
+    let processes: Vec<&crate::interception::locks::ProcessHold> = now
+        .processes
+        .iter()
+        .filter(|p| locks.expected.contains(&p.member))
+        .collect();
     if !now.startup_completed {
         return unknown("the run has not completed startup, so no hold is steady yet".to_string());
     }
-    let lost: Vec<&str> = now
-        .processes
+    let lost: Vec<&str> = processes
         .iter()
+        .copied()
         .filter(|p| p.lost.is_some())
         .map(|p| p.member.as_str())
         .collect();
@@ -243,9 +250,9 @@ fn middleware_locks(locks: &LockInputs) -> Premise {
     // A process with no counted hold shows nothing yet: its holds wait a
     // few seconds for their phase to be known, and every DDS node takes
     // its locks all the time.
-    let quiet: Vec<&str> = now
-        .processes
+    let quiet: Vec<&str> = processes
         .iter()
+        .copied()
         .filter(|p| p.largest_ns.is_none())
         .map(|p| p.member.as_str())
         .collect();
@@ -255,9 +262,9 @@ fn middleware_locks(locks: &LockInputs) -> Premise {
             quiet.join(", ")
         ));
     }
-    let worst = now
-        .processes
+    let worst = processes
         .iter()
+        .copied()
         .filter_map(|p| Some((p.largest_ns?, p)))
         .max_by_key(|(ns, _)| *ns);
     let counted = if now.graph_changes > 0 {
@@ -757,6 +764,15 @@ mod tests {
             Some(Ok(Some((30_000, "s".into())))),
         ));
         assert_eq!(q.status, Status::Held);
+        // With every process measured (`locks_processes: all`), one that is
+        // not real-time is not the premise's.
+        let mut others = locks_with(
+            vec![hold("/lidar", Some(20_000)), hold("/rviz", Some(9_000_000))],
+            Some(Ok(Some((30_000, "s".into())))),
+        );
+        others.expected.retain(|m| m == "/lidar");
+        let q = p(&others);
+        assert_eq!((q.status, q.largest_ns), (Status::Held, Some(20_000)));
         // A process with no counted hold yet shows nothing: it is not 0.
         unknown_without(
             locks_with(

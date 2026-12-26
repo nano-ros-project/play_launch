@@ -1920,6 +1920,118 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
     let _ = proc.try_wait();
 }
 
+/// #124 B, step 1: which threads take which middleware locks, at which
+/// priority. A talker under SCHED_FIFO and a listener left ordinary, with
+/// every process measured (`locks_processes: all`): the talker's threads are
+/// real-time, each lock it holds names its threads with their policy, and a
+/// lock in Fast DDS's shared memory is joined across the two processes by
+/// file and offset.
+#[test]
+fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
+    let env = fixtures::install_env();
+    let work = tempfile::TempDir::new().unwrap();
+    let launch = work.path().join("pair.launch.xml");
+    std::fs::write(
+        &launch,
+        "<launch><node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"talker\"/>\
+         <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"listener\"/></launch>",
+    )
+    .unwrap();
+    let sched = work.path().join("pair.system.posix.yaml");
+    std::fs::write(
+        &sched,
+        format!(
+            "target: posix\npriority_assignment: manual\noverrides:\n  \
+             talker: {{ sched_class: SCHED_FIFO, priority: 20, core: {} }}\n",
+            first_cpu()
+        ),
+    )
+    .unwrap();
+    let config = work.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        "interception:\n  locks: wall\n  locks_processes: all\n",
+    )
+    .unwrap();
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work.path())
+        .args(["launch", "--disable-web-ui", "--sched-apply", "warn"])
+        .args(["--interception", "on", "--config"])
+        .arg(&config)
+        .arg("--sched")
+        .arg(&sched)
+        .env(
+            "PLAY_LAUNCH_INTERCEPTION_SO",
+            fixtures::repo_root()
+                .join("src/play_launch_interception/target/release/libplay_launch_interception.so"),
+        )
+        .arg(&launch)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Fast DDS's shared-memory transport, which the suite turns off
+    // (`fixtures::play_launch_cmd`), is what this test looks at.
+    cmd.env_remove("FASTRTPS_DEFAULT_PROFILES_FILE");
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+    let log = work.path().join("play_log/latest");
+    // Startup ends 5 s after the graph's last change; then steady seconds.
+    std::thread::sleep(Duration::from_secs(16));
+    // SAFETY: signals the play_launch this test started.
+    unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
+    let file = log.join("interception/locks.json");
+    let start = std::time::Instant::now();
+    while !file.exists() {
+        assert!(start.elapsed().as_secs() < 20, "locks.json never written");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let locks: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let processes = locks["processes"].as_array().unwrap();
+    assert_eq!(processes.len(), 2, "both processes measured: {locks:#}");
+    let s = &locks["sharing"];
+    eprintln!(
+        "sharing: {} real-time threads, {} locks taken by them, {} shared with lower ({} in \
+         shared memory), longest lower hold {} us; {} locks in shared memory",
+        s["real_time_threads"],
+        s["locks_taken_by_real_time"],
+        s["shared_with_lower"],
+        s["in_shared_memory"],
+        s["longest_lower_hold_us"],
+        s["shared_memory_locks"]
+    );
+    assert!(s["real_time_threads"].as_u64().unwrap() >= 1, "{s:#}");
+    assert!(
+        s["locks_taken_by_real_time"].as_u64().unwrap() >= 1,
+        "{s:#}"
+    );
+    // The talker's threads are all at priority 20 (the sweep gives each
+    // thread of a real-time process the same), so what it shares with a
+    // lower thread is in shared memory, with the listener's.
+    assert!(s["shared_memory_locks"].as_u64().unwrap() >= 1, "{s:#}");
+    assert!(s["in_shared_memory"].as_u64().unwrap() >= 1, "{s:#}");
+    assert_eq!(s["shared_with_lower"], s["in_shared_memory"], "{s:#}");
+    // Each lock listed names a real-time thread of the talker above a lower
+    // one, with their policies.
+    for l in s["locks"].as_array().unwrap() {
+        let top = &l["highest"][0];
+        assert_eq!(top["policy"], "fifo", "{l:#}");
+        assert_eq!(top["priority"], 20, "{l:#}");
+        assert!(top["member"].as_str().unwrap().contains("talker"), "{l:#}");
+        let low = &l["lower"][0];
+        assert_ne!(low["policy"], "fifo", "{l:#}");
+        assert!(!low["name"].as_str().unwrap().is_empty(), "{l:#}");
+        assert!(
+            low["member"].as_str().unwrap().contains("listener"),
+            "{l:#}"
+        );
+        assert!(
+            l["lock"].as_str().unwrap().starts_with("/dev/shm/"),
+            "{l:#}"
+        );
+    }
+    let _ = proc.try_wait();
+}
+
 /// Two real-time nodes take both CPUs play_launch may use for 80 ms of every
 /// 100 ms. The monitor above them still judges on time; as an ordinary thread
 /// it waits for them, and the run says so either way.

@@ -1706,8 +1706,26 @@ nearest exported symbol, so a function the library does not export carries its
 neighbour's name. Cyclone DDS takes every lock through its own wrappers, so its
 sites read `site_hidden_by: ddsrt_mutex_lock` instead.
 
+**Which threads share a lock.** The file's `sharing` section lists the
+middleware locks a real-time thread held that a thread of lower priority held
+too: the locks where a real-time thread can wait behind an ordinary one, and
+where priority inheritance would act. For each lock it names the threads of
+the highest priority that held it and the lower ones, with each thread's name,
+policy, priority and longest hold. Each thread's policy is as the kernel had
+it when last read, once a second.
+
+Every thread of a real-time process gets that process's priority, so a lock
+inside one process is shared with lower threads only where that process's
+threads differ. A lock in a shared file mapping (Fast DDS's shared-memory
+transport, `/dev/shm/fastrtps_*`) is one lock in every process that maps it,
+and is named by file and offset, so its holders in several processes are
+listed together. Those other processes are often not real-time, and they are
+measured only with `interception.locks_processes: all`; the default,
+`real_time`, measures the real-time processes only, so the other holders of a
+shared lock are not seen. Measuring a process costs the same per lock in each.
+
 `wall` costs about
-35 ns per lock and unlock pair and counts time the holder was preempted;
+40 ns per lock and unlock pair and counts time the holder was preempted;
 `cpu` also reads the holder's CPU time, about 750 ns per pair, and counts the
 holds that spent more than 20 us off the CPU. On a talker and listener under
 `SCHED_FIFO` the longest Fast DDS hold was about 1 ms and the longest rmw

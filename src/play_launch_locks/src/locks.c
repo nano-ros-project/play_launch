@@ -10,7 +10,7 @@
 //
 // Off until the interceptor calls `pl_locks_enable`, which it finds by
 // name in the process: then each wrapper costs one relaxed load beyond the
-// call it forwards. Measuring costs about 35 ns per lock and unlock pair in
+// call it forwards. Measuring costs about 40 ns per lock and unlock pair in
 // wall time alone, about 750 ns with the holder's CPU time (two system
 // calls), measured by this crate's test.
 //
@@ -21,6 +21,9 @@
 // the holder's CPU time. A reading takes the longest and starts it anew, so
 // the reader can tell in which part of the run a hold ended (play_launch
 // #174). Nothing is a bound: the consumer reports the largest seen.
+//
+// And per lock and thread (#124 B): the holds and the longest, so the reader
+// can tell which threads, at which priority, share a lock.
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -28,7 +31,9 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
 #define PL_SLOTS 16384
 #define PL_CALLERS 4096
@@ -54,6 +59,21 @@ struct pl_lock_slot {
 };
 
 static struct pl_lock_slot slots[PL_SLOTS];
+
+// Who holds each lock (#124 B, step 1): per lock and thread, the holds and,
+// since the table was last read, the longest in wall time. Which threads
+// take a lock, at which priority, is what priority inheritance would act
+// on; the reader asks the kernel each thread's policy.
+#define PL_USERS 32768
+struct pl_user_slot {
+    _Atomic uintptr_t lock;
+    _Atomic int32_t tid;
+    _Atomic uint64_t holds;
+    _Atomic uint64_t longest;
+};
+static struct pl_user_slot users[PL_USERS];
+static _Atomic uint64_t users_lost; // holds with no free (lock, thread) slot
+static __thread int32_t my_tid __attribute__((tls_model("initial-exec")));
 // Holds that were not counted: no free slot, a stack too deep, a wrapper
 // entered from inside another (a signal handler), or an unlock with no lock
 // taken on this thread since measuring began. A reading that is not complete
@@ -202,6 +222,40 @@ static inline void fetch_max(_Atomic uint64_t *v, uint64_t x) {
     }
 }
 
+// A child of fork(2) is a new thread with its parent's thread-locals.
+static void forget_tid(void) { my_tid = 0; }
+__attribute__((constructor)) static void pl_locks_init(void) { pthread_atfork(0, 0, forget_tid); }
+
+// The (lock, thread) slot of this thread's holds of `lock`. A slot is
+// claimed by its lock first and its thread second; a claimer that loses the
+// thread's race moves on.
+static struct pl_user_slot *user_of(const void *lock) {
+    if (!my_tid) my_tid = (int32_t)syscall(SYS_gettid);
+    uintptr_t a = (uintptr_t)lock;
+    size_t i = ((a >> 3) * 31u + (size_t)my_tid) % PL_USERS;
+    for (size_t n = 0; n < 64; n++, i = (i + 1) % PL_USERS) {
+        uintptr_t k = atomic_load_explicit(&users[i].lock, memory_order_acquire);
+        int32_t t = atomic_load_explicit(&users[i].tid, memory_order_acquire);
+        if (k == a && t == my_tid) return &users[i];
+        if (k == 0) {
+            uintptr_t z = 0;
+            if (!atomic_compare_exchange_strong(&users[i].lock, &z, a)) {
+                if (z != a) continue;
+            }
+            int32_t zt = 0;
+            if (atomic_compare_exchange_strong(&users[i].tid, &zt, my_tid) || zt == my_tid)
+                return &users[i];
+            continue;
+        }
+        if (k == a && t == 0) {
+            int32_t zt = 0;
+            if (atomic_compare_exchange_strong(&users[i].tid, &zt, my_tid) || zt == my_tid)
+                return &users[i];
+        }
+    }
+    return 0;
+}
+
 // An entry for a lock this thread took that is not the middleware's: kept so
 // that its unlock finds it, never timed or counted.
 #define LIB_UNTIMED 0xff
@@ -276,6 +330,13 @@ static void given_as(const void *lock, uint8_t *lib_out, uint16_t *site_out) {
             atomic_fetch_add_explicit(&s->off_cpu, 1, memory_order_relaxed);
         fetch_max(&s->longest, wall << PL_SITE_BITS | h.site);
         if (with_cpu) fetch_max(&s->max_cpu, cpu);
+        struct pl_user_slot *u = user_of(lock);
+        if (u) {
+            atomic_fetch_add_explicit(&u->holds, 1, memory_order_relaxed);
+            fetch_max(&u->longest, wall);
+        } else {
+            atomic_fetch_add_explicit(&users_lost, 1, memory_order_relaxed);
+        }
     } else {
         atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
     }
@@ -428,6 +489,27 @@ const void *pl_locks_site(uint32_t site) {
 }
 
 uint64_t pl_locks_lost(void) { return atomic_load(&lost); }
+
+struct pl_user_row {
+    uint64_t lock;
+    uint64_t holds;
+    uint64_t max_wall;
+    int32_t tid;
+};
+
+// Reads (lock, thread) slot `i`; returns 0 past the end. `holds` counts from
+// the start, `max_wall` is the longest since this slot was last read.
+int pl_locks_user_take(size_t i, struct pl_user_row *out) {
+    if (i >= PL_USERS) return 0;
+    struct pl_user_slot *u = &users[i];
+    out->lock = atomic_load_explicit(&u->lock, memory_order_acquire);
+    out->tid = atomic_load_explicit(&u->tid, memory_order_acquire);
+    out->holds = atomic_load_explicit(&u->holds, memory_order_relaxed);
+    out->max_wall = atomic_exchange_explicit(&u->longest, 0, memory_order_relaxed);
+    return 1;
+}
+
+uint64_t pl_locks_users_lost(void) { return atomic_load(&users_lost); }
 
 // The forwarded calls, for measuring the wrappers' own cost.
 int pl_real_mutex_lock(pthread_mutex_t *m) { return REAL(r_lock, "pthread_mutex_lock")(m); }
