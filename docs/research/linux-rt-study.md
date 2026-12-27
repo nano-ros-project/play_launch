@@ -505,6 +505,31 @@ a wrong plan.
 **Recording lock holds** costs 33 to 36 ns per lock in wall time, about 750 ns with CPU
 time.
 
+**What the interceptor adds per callback** (#280), with interception off, on, and on with
+events recorded: the fan-out container of section 5, its process CPU time over 20 s after
+8 s of start-up, three rounds alternating the arms (2026-12-27, host 118: Threadripper
+7960X, 6.8, not PREEMPT_RT, `powersave`;
+[output](../reports/rt-laptop/data/interceptor-overhead.txt); repeat it with `just
+interceptor-overhead` in `tests/fixtures/rt_workspace`). Per callback, us:
+
+| Subscriptions | off | on | events | on - off | events - off |
+|---|---|---|---|---|---|
+| 1 | 114, 104, 100 | 122, 130, 96 | 116, 75, 142 | 9.6 | 5.2 |
+| 10 | 15.4, 14.2, 14.3 | 14.7, 22.6, 19.2 | 20.3, 24.4, 17.0 | 4.2 | 5.9 |
+| 50 | 6.6, 4.8, 4.3 | 10.6, 11.5, 9.2 | 13.1, 13.2, 10.7 | 5.2 | 7.1 |
+
+- **About 5 us per callback with interception, 7 with events recorded,** where the arms
+  stand apart (50 subscriptions). With one subscription the middleware's own threads,
+  which the figure holds too, vary more than that.
+- **It is in every budget `measure` gives,** since `measure` reads a run made with
+  interception on. Run with it on, that is the cost; without, the budget is pessimistic
+  by about that. Neither way is unsafe, so it is reported and never subtracted.
+- **Counting the interceptor's calls does not bound it.** A count of what it does per
+  callback (one `getrusage`, two thread-clock and about three monotonic-clock reads, two
+  ring pushes, the wait set's handles once per wait) comes to 0.6 to 1.5 us, against the
+  measured 5. The rest is signalling the ring, looking up the endpoint, and what all of it
+  does to the caches. A bound from such a count would be too low; do not use one.
+
 ## 8. Choosing the schedule
 
 ### Real-time scheduling against none

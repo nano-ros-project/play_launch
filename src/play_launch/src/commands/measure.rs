@@ -1485,10 +1485,16 @@ fn header(run: &Run, events_path: &Path, model_path: &Path) -> String {
     }
     h.push_str(
         "#\n\
-         # budget is the observed MAXIMUM thread-CPU time of a path's whole callback, up to the\n\
-         # executor's next wait, plus the maximum of the executor's work before a callback, from\n\
-         # the start of its wait. That work grows with the nodes in the container, so measure\n\
-         # again when those change. It includes the interceptor's own, which is the safe side.\n\
+         # budget is the observed MAXIMUM thread-CPU time of a callback, built from parts so it\n\
+         # holds wherever in a wake-up the callback runs: its own work up to its publish, plus\n\
+         # the largest work its executor was seen doing from the start of a wait and after a\n\
+         # callback. That work grows with the callbacks in the process, so measure again when\n\
+         # those change.\n\
+         # Every cost was measured with the interceptor loaded, so it includes the interceptor's\n\
+         # own work: about 5 us per callback on the host it was measured on, 7 with events\n\
+         # recorded (`just interceptor-overhead` in tests/fixtures/rt_workspace measures yours).\n\
+         # Run with interception on, that is the cost; without, the budget is larger than it\n\
+         # needs to be by about that. Both are the safe side.\n\
          # A SCHED_DEADLINE runtime is CPU time, not elapsed time. p50/p99 are\n\
          # shown for judgement, not for pasting: under CBS an invocation that exceeds its runtime\n\
          # is throttled to the next replenishment, so a p99 budget turns the slowest 1% of\n\
