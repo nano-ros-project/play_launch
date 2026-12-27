@@ -978,20 +978,32 @@ pub(crate) async fn play(
     // #49: which composables get a process of their own, decided once for
     // the spawn and every check below.
     let composable_processes = {
-        let configured =
-            crate::execution::isolation::Isolation::new(container_mode, &runtime_config.isolation)?
-                .composable_processes();
+        let configured = crate::execution::isolation::Isolation::of_file(
+            container_mode,
+            &crate::execution::isolation::FileSettings {
+                isolation: runtime_config.isolation.clone(),
+                executor: runtime_config.realtime.executor,
+            },
+        )?
+        .composable_processes();
+        let rclcpp = configured.rclcpp();
         let recorded = ros_launch_resolve::ros::composable_processes::ComposableProcesses::recorded(
             &system_model,
         );
-        crate::execution::isolation::reconcile(
+        let processes = crate::execution::isolation::reconcile(
             &system_model,
             container_mode,
             configured,
             recorded,
             runtime_config.isolation.is_empty(),
             crate::cli::options::container_mode_given_explicitly(),
-        )
+        );
+        // For the models the web UI builds from here on (#402).
+        if rclcpp {
+            processes.on_rclcpp()
+        } else {
+            processes
+        }
     };
 
     // Prepare node and container execution contexts. Phase 46.3b/47.B3: the

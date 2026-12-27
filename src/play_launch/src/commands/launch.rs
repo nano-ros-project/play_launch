@@ -103,8 +103,9 @@ pub fn handle_launch(cmd_args: &LaunchCommandArgs) -> Result<()> {
                 )
             };
         let flag = args.common.containers.container_mode;
-        let mut processes = crate::execution::isolation::Isolation::new(flag, &isolation_settings)?
-            .composable_processes();
+        let mut processes =
+            crate::execution::isolation::Isolation::of_file(flag, &isolation_settings)?
+                .composable_processes();
         let (mut model, mut accepted) = build(processes.clone())?;
         let effective = super::up::effective_container_mode_quiet(
             flag,
@@ -115,7 +116,7 @@ pub fn handle_launch(cmd_args: &LaunchCommandArgs) -> Result<()> {
         );
         if effective != flag {
             processes =
-                crate::execution::isolation::Isolation::new(effective, &isolation_settings)?
+                crate::execution::isolation::Isolation::of_file(effective, &isolation_settings)?
                     .composable_processes();
             (model, accepted) = build(processes.clone())?;
         }

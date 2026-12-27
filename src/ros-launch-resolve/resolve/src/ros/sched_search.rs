@@ -962,7 +962,7 @@ topics:
                 "posix",
                 costs,
                 host,
-                &Containers::of(&self.dump, self.index.composable_processes.stock()),
+                &Containers::of(&self.dump, self.index.composable_processes.rclcpp()),
                 &CallbackRanks::default(),
             ))
         }
@@ -1005,7 +1005,7 @@ topics:
         let kept = format!("{START}'s order meets every limit");
         let notes = start(ComposableProcesses::None, "");
         assert!(notes.contains(&kept), "{notes}");
-        let notes = start(ComposableProcesses::Stock, "");
+        let notes = start(ComposableProcesses::None.on_rclcpp(), "");
         assert!(!notes.contains(&kept), "{notes}");
         let overhead = "measured:\n  posix:\n    overheads:\n      release: { max: 1ms, source: stated, run: r }\n";
         let notes = start(ComposableProcesses::None, overhead);
@@ -1423,7 +1423,7 @@ topics:
                 index: &l.index,
                 target: "posix",
                 costs: &budgets,
-                containers: &Containers::of(&l.dump, l.index.composable_processes.stock()),
+                containers: &Containers::of(&l.dump, l.index.composable_processes.rclcpp()),
                 ranks: &CallbackRanks::default(),
                 band: PriorityBand { min: 10, max: 40 },
                 pinned: &BTreeSet::new(),
