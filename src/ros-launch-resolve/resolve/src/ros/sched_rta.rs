@@ -3650,6 +3650,11 @@ overrides:
         };
         let r = on(&stated, 2);
         assert_eq!(ms(&r, "/lidar"), Some(5.0));
+        // A reservation's bound is a budget, never a proof (#34, mutants).
+        for node in ["/lidar", "/detect", "/brake"] {
+            assert_eq!(row(&kind(&r, node)), "R6", "{node}");
+            assert!(matches!(kind(&r, node), Kind::Bounded { .. }), "{node}");
+        }
         // A message waits 16.75 ms at most: every reservation twice, 26 ms,
         // and the monitor three times, 7.5 ms, on two CPUs.
         assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
@@ -3709,6 +3714,18 @@ overrides:
             CONTRACT,
         );
         assert_eq!(ms(&r, "/lidar"), Some(5.068));
+        {
+            let r = with(
+                "6.8.0-rt",
+                true,
+                QUIET.replace(wake, &wake.replace("0us", "34us")),
+                &stated,
+            );
+            // The message's wait grows too, from 16.75 to 16.852 ms, with
+            // the receiving thread's wake-up (#34, mutants).
+            assert_eq!(ms(&r, "/detect"), Some(16.852 + 12.0));
+            assert_eq!(ms(&r, "/brake"), Some(16.852 + 15.0));
+        }
         // Stated in the platform file, the plan leaves room for both, and
         // the response time is the node's max_latency.
         let plan = format!(
@@ -4448,6 +4465,15 @@ topics:
         );
         assert_eq!(assumes("call: async,"), []);
         assert_eq!(assumes("call: blocking,"), []);
+        // #34 (mutants): with a client, its response callback's premise is
+        // printed; without one, not.
+        let r = on_quiet(&with("call: async,"), PLAN);
+        assert!(r.premises.contains(CLIENT_RESPONSE_PREMISE));
+        assert!(
+            !on_quiet(CONTRACT, PLAN)
+                .premises
+                .contains(CLIENT_RESPONSE_PREMISE)
+        );
         for call in ["call: async,", ""] {
             assert!(
                 ms(&on_quiet(&with(call), PLAN), "/brake").is_some(),
@@ -4572,6 +4598,233 @@ topics:
                 missing(&r, "/lidar")
             );
         }
+    }
+
+    /// #34 (mutants): a subscription's stated arrival curve releases it at
+    /// its rate, with a burst as jitter of `burst - 1` periods. On CPU 2,
+    /// brake at 100 Hz (3 ms every 10 ms) above detect (8 ms): detect
+    /// `8 + 2 + 3 = 13`, then two runs of brake in 13: 16. A burst of 2 adds
+    /// 10 ms of jitter, three runs in 13: 19, and brake's own two runs: 8. At
+    /// 400 Hz brake's 3 ms every 2.5 ms fills the CPU: no bound.
+    #[test]
+    fn a_stated_arrival_curve_releases_a_subscription_at_its_rate_and_burst() {
+        let curve = |c: &str| {
+            CONTRACT.replace(
+                "sub: { obstacles: { link: local } }",
+                &format!("sub: {{ obstacles: {{ link: local, arrival_curve: {c} }} }}"),
+            )
+        };
+        let r = on_quiet(&curve("{ rate: 100Hz, burst: 1 }"), PLAN);
+        assert_eq!(ms(&r, "/detect"), Some(16.0));
+        assert_eq!(ms(&r, "/brake"), Some(5.0));
+        let r = on_quiet(&curve("{ rate: 100Hz, burst: 2 }"), PLAN);
+        assert_eq!(ms(&r, "/detect"), Some(19.0));
+        assert_eq!(ms(&r, "/brake"), Some(8.0));
+        let r = on_quiet(&curve("{ rate: 400Hz, burst: 1 }"), PLAN);
+        assert_eq!(ms(&r, "/detect"), None);
+    }
+
+    /// #34 (mutants): a reserved node run by play_launch's executor (here
+    /// lidar, a composable in an isolated container) has an alarm at the
+    /// fixed priority of its other threads. A message waits for it too: with
+    /// a release overhead of 500 us, detect's and brake's wait grows by
+    /// 0.25 ms on the partition's two CPUs. Its own budget no longer holds
+    /// one run with the alarm in it, which is named.
+    #[test]
+    fn a_reserved_nodes_alarm_takes_cpu_time_from_a_messages_wait() {
+        const RESERVED: &str = "target: posix
+priority_assignment: deadline_monotonic
+reservations: required
+resources: { rt_priority_band: { min: 10, max: 40 } }
+overrides:
+  lidar: { budget: 2ms }
+  detect: { budget: 8ms }
+  brake: { budget: 3ms }
+";
+        let stated = CONTRACT
+            .replace(
+                "sub: { scan: { link: local } }",
+                "sub: { scan: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+            )
+            .replace(
+                "sub: { obstacles: { link: local } }",
+                "sub: { obstacles: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+            );
+        let boxed = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="box" namespace="/">
+    <composable_node pkg="p" plugin="L" name="lidar"/>
+  </node_container>
+  <node pkg="p" exec="detect" name="detect"/>
+  <node pkg="p" exec="brake" name="brake"/>
+</launch>"#;
+        let at = |alarm: &str| {
+            let quiet = QUIET.replace(
+                "release_overhead: { longest: 0us",
+                &format!("release_overhead: {{ longest: {alarm}"),
+            );
+            let partition =
+                format!("{quiet}  reservation_partition: {{ cpus: 2, source: test }}\n");
+            let host = [hosts::model("6.8.0-rt", true, -1), partition];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(boxed, &stated, RESERVED, &host, true)
+        };
+        let r = at("0us");
+        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
+        let r = at("500us");
+        assert_eq!(ms(&r, "/detect"), Some(17.0 + 12.0));
+        assert_eq!(ms(&r, "/brake"), Some(17.0 + 15.0));
+        assert!(
+            missing(&r, "/lidar")
+                .iter()
+                .any(|m| m.contains("a runtime for /lidar of at least one run's")),
+            "{:?}",
+            missing(&r, "/lidar")
+        );
+    }
+
+    /// #34 (mutants): what a message's hand-over to a reserved node cannot
+    /// bound is named, and the node gets no bound for that message:
+    /// - the kernel's limit on real-time work (50 % here) within reach of the
+    ///   reservations;
+    /// - a thread with a fixed priority at or above the reserved node's other
+    ///   threads, which is not reserved (`watch`). At 40 it is above both
+    ///   detect's and brake's; at 10 only at or above brake's, and detect is
+    ///   bounded as before.
+    #[test]
+    fn a_hand_over_names_what_it_cannot_bound() {
+        const RESERVED: &str = "target: posix
+priority_assignment: deadline_monotonic
+reservations: required
+resources: { rt_priority_band: { min: 10, max: 40 } }
+overrides:
+  lidar: { budget: 2ms }
+  detect: { budget: 8ms }
+  brake: { budget: 3ms }
+";
+        let stated = CONTRACT
+            .replace(
+                "sub: { scan: { link: local } }",
+                "sub: { scan: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+            )
+            .replace(
+                "sub: { obstacles: { link: local } }",
+                "sub: { obstacles: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+            );
+        let partition = format!("{QUIET}  reservation_partition: {{ cpus: 2, source: test }}\n");
+        let at = |runtime: i64, plan: &str, launch: &str| {
+            let host = [hosts::model("6.8.0-rt", true, runtime), partition.clone()];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(launch, &stated, plan, &host, false)
+        };
+        let named = |r: &Responses, node: &str, what: &str| {
+            assert!(
+                missing(r, node).iter().any(|m| m.contains(what)),
+                "{node}: {:?}",
+                missing(r, node)
+            );
+        };
+        let r = at(500000, RESERVED, LAUNCH);
+        for node in ["/detect", "/brake"] {
+            named(&r, node, "room below the kernel's limit on real-time work");
+        }
+        let watch = LAUNCH.replace(
+            "</launch>",
+            "  <node pkg=\"p\" exec=\"watch\" name=\"watch\"/>\n</launch>",
+        );
+        let with_watch = |priority: u32| {
+            format!(
+                "{RESERVED}  watch: {{ sched_class: SCHED_FIFO, priority: {priority}, core: 3 }}\n"
+            )
+        };
+        let r = at(-1, &with_watch(40), &watch);
+        for node in ["/detect", "/brake"] {
+            named(&r, node, "how much CPU time /watch takes");
+        }
+        let r = at(-1, &with_watch(10), &watch);
+        named(&r, "/brake", "how much CPU time /watch takes");
+        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
+    }
+
+    /// #34 (mutants): a bound equal to its limit is within it; one unit of
+    /// limit less and it is past. On CPU 2 lidar takes 2 ms, detect 11, brake
+    /// 5; the chain from /scan to /cmd is read from the run below.
+    #[test]
+    fn a_bound_equal_to_its_limit_is_within_it() {
+        let limits = |lidar: &str, detect: &str, brake: &str, chain: &str| {
+            CONTRACT
+                .replace("max_latency: 5ms }", &format!("max_latency: {lidar} }}"))
+                .replace("max_latency: 12ms }", &format!("max_latency: {detect} }}"))
+                .replace("max_latency: 15ms }", &format!("max_latency: {brake} }}"))
+                .replace("max_latency: 60ms }", &format!("max_latency: {chain} }}"))
+        };
+        let late = |r: &Responses| -> Vec<String> {
+            r.diagnostics()
+                .into_iter()
+                .filter(|d| d.rule_id == "response-time" || d.rule_id == "chain-response-time")
+                .map(|d| d.path)
+                .collect()
+        };
+        let r = on_quiet(CONTRACT, PLAN);
+        let total = r.chains[0].total_ms;
+        let exact = format!("{total}ms");
+        let r = on_quiet(&limits("2ms", "11ms", "5ms", &exact), PLAN);
+        assert_eq!(late(&r), Vec::<String>::new());
+        let less = format!("{}ms", total - 0.001);
+        let r = on_quiet(&limits("1.999ms", "10.999ms", "4.999ms", &less), PLAN);
+        assert_eq!(late(&r).len(), 4, "{:?}", late(&r));
+    }
+
+    /// #34 (mutants): what `check` prints follows the verdicts. Late or
+    /// within, at the limit too; each missing fact once among the notes, and
+    /// cited by number; a kind for every bounded path and none for one with
+    /// no bound.
+    #[test]
+    fn the_report_follows_the_verdicts() {
+        // detect takes 11 ms on CPU 2.
+        let at = |max: &str| {
+            on_quiet(
+                &CONTRACT.replace("max_latency: 12ms }", &format!("max_latency: {max} }}")),
+                PLAN,
+            )
+            .render()
+        };
+        assert!(at("10ms").contains("LATE, past 10 ms"), "{}", at("10ms"));
+        assert!(at("11ms").contains("within 11 ms"), "{}", at("11ms"));
+        assert!(!at("11ms").contains("LATE"), "{}", at("11ms"));
+
+        // On a cluster with a lock in the middleware, every node misses the
+        // same fact: one note, cited as 1 by each.
+        let cluster = PLAN.replace("core: 2,", "cpus: [2, 3],");
+        let q = [
+            hosts::model("6.8.0-rt", true, -1),
+            QUIET.replace(
+                "middleware_locks: { longest: 0us",
+                "middleware_locks: { longest: 50us",
+            ),
+        ];
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let r = run(LAUNCH, CONTRACT, &cluster, &q, false);
+        let text = r.render();
+        assert_eq!(
+            text.matches("multiprocessor locking protocol").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.matches("NOT BOUNDED: missing 1").count() >= 3,
+            "{text}"
+        );
+
+        let kinds = |r: &Responses| -> Vec<String> {
+            r.diagnostics()
+                .into_iter()
+                .filter(|d| d.rule_id == "response-kind")
+                .map(|d| d.path)
+                .collect()
+        };
+        assert!(kinds(&r).is_empty(), "{:?}", kinds(&r));
+        let r = on_quiet(CONTRACT, PLAN);
+        assert_eq!(kinds(&r).len(), 3, "{:?}", kinds(&r));
     }
 
     /// #134: a producer pinned to one CPU releases a consumer on a cluster
@@ -4741,6 +4994,117 @@ topics:
             "{}",
             e.message
         );
+    }
+
+    /// A stand-in for ros-contract's Lean checker (#34, mutants): it answers
+    /// every claim `bounded` (accept), `unbounded` (reject), not at all
+    /// (silent), or exits with an error (crash).
+    fn stub_checker(dir: &std::path::Path, mode: &str) -> PathBuf {
+        let exe = dir.join(format!("rta-check-{mode}"));
+        let answer = match mode {
+            "accept" => {
+                "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'bounded'}))"
+            }
+            "reject" => {
+                "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'unbounded'}))"
+            }
+            _ => "pass",
+        };
+        let exit = if mode == "crash" { "sys.exit(1)" } else { "" };
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    c = \
+                 json.loads(line)\n    for k in c['claims']:\n        {answer}\n{exit}\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        exe
+    }
+
+    /// #34 (mutants): what the checker answers decides what reads as proved,
+    /// without Lean. Accepted, a proved bound stays proved and is marked so,
+    /// and a bound beside a message is marked accepted too. Rejected,
+    /// unanswered, or with no checker that runs, a proved bound is lowered
+    /// to bounded, with the reason, and a rejection is listed.
+    #[test]
+    fn what_the_checker_answers_decides_what_reads_as_proved() {
+        let dir = tempfile::tempdir().unwrap();
+        let lidar = |r: &Responses| r.paths.iter().find(|p| p.node == "/lidar").unwrap().clone();
+        let mut r = proved_plan();
+        assert!(matches!(lidar(&r).kind, Kind::Proved { .. }));
+        r.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
+        assert!(matches!(lidar(&r).kind, Kind::Proved { .. }));
+        assert!(lidar(&r).lean);
+        assert!(
+            lidar(&r).describe().contains("accepted its certificate"),
+            "{}",
+            lidar(&r).describe()
+        );
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        let note = r.lean.clone().unwrap();
+        assert!(note.contains("accepted 1 of 1 claims"), "{note}");
+        for (mode, why) in [
+            ("reject", "did not accept its certificate"),
+            ("silent", "did not accept its certificate"),
+            ("crash", "could not be run"),
+        ] {
+            let mut r = proved_plan();
+            r.check_with_lean(&Checker::Found(stub_checker(dir.path(), mode)));
+            match lidar(&r).kind {
+                Kind::Bounded { why: w, .. } => assert!(w.contains(why), "{mode}: {w}"),
+                k => panic!("{mode}: {k:?}"),
+            }
+            assert!(!lidar(&r).lean, "{mode}");
+            assert!(!r.lean_rejected.is_empty(), "{mode}");
+        }
+        let mut r = proved_plan();
+        r.check_with_lean(&Checker::Absent("not built".into()));
+        assert!(!lidar(&r).lean);
+        assert!(
+            r.lean
+                .as_deref()
+                .unwrap()
+                .contains("were not checked (not built)")
+        );
+
+        // Bounds beside a message on their CPU: their arithmetic is checked
+        // too, and only an accepted claim is marked.
+        let claimed = |r: &Responses| -> Vec<bool> {
+            r.paths
+                .iter()
+                .filter(|p| p.message == Some(Message::Claimed))
+                .map(|p| p.lean)
+                .collect()
+        };
+        let mut r = on_quiet(CONTRACT, PLAN);
+        r.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
+        assert_eq!(claimed(&r), [true, true]);
+        for p in r
+            .paths
+            .iter()
+            .filter(|p| p.message == Some(Message::Claimed))
+        {
+            assert!(
+                p.describe().contains("accepted the arithmetic"),
+                "{}",
+                p.describe()
+            );
+        }
+        assert!(
+            r.lean
+                .as_deref()
+                .unwrap()
+                .contains("2 of 2 claims beside a message"),
+            "{:?}",
+            r.lean
+        );
+        let mut r = on_quiet(CONTRACT, PLAN);
+        r.check_with_lean(&Checker::Found(stub_checker(dir.path(), "reject")));
+        assert_eq!(claimed(&r), [false, false]);
+        assert_eq!(r.lean_rejected.len(), 2, "{:?}", r.lean_rejected);
     }
 
     /// ros-contract's Lean checker accepts the plan's own certificate.
@@ -5054,6 +5418,13 @@ topics:
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
             found[0].starts_with("best-effort-starved: real-time work on CPU 2 can take"),
+            "{found:?}"
+        );
+        // In ms, as the message says (#34, mutants): lidar's 20 ms every 20 ms
+        // in a window of the throttle's 1 s period, and one more run that ends
+        // in it.
+        assert!(
+            found[0].contains("can take 1020.00 ms of every 1000 ms"),
             "{found:?}"
         );
         // The same plan with the limit on: not starved, but cut short.
