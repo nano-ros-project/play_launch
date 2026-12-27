@@ -531,6 +531,196 @@ fn solve(
     }
 }
 
+/// How a task of [`global_fp_released`] is released.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// By its own [`Task::arrival`].
+    Own,
+    /// Once for each run of the task at `producer`, in the same cluster, at
+    /// most `transit` after it ends, and possibly at once.
+    After { producer: usize, transit: Fact<Ns> },
+}
+
+/// How many rounds the release jitters of [`global_fp_released`] may take.
+pub const RELEASED_ROUNDS: usize = 64;
+
+/// [`global_fp_with_sections`], where a task can be released by another's
+/// messages (#134). Such a task is released as often as its producer, and
+/// later by up to the producer's own release jitter, the spread of its
+/// response times (`best[producer]` to its bound) and the message's
+/// `transit`: holistic analysis (Tindell and Clark, 1994). Its own `arrival`
+/// is not read.
+///
+/// `best` must be a lower bound on each task's response, which the caller
+/// vouches for: one too high shrinks a jitter and leaves a bound too low. 0
+/// is always safe, and play_launch's `check` passes 0.
+///
+/// The jitters depend on the bounds and the bounds on the jitters, so they
+/// are found together: from none, round by round, never less than the round
+/// before, until nothing changes. Where they still grow after
+/// [`RELEASED_ROUNDS`], as round a cycle of messages, no task in the cluster
+/// has a bound.
+pub fn global_fp_released(
+    cpus: u32,
+    tasks: &[Task],
+    origins: &[Origin],
+    best: &[Ns],
+    sections: Ns,
+) -> Vec<Verdict> {
+    global_fp_released_weakened(cpus, tasks, origins, best, sections, Cut::Nothing)
+}
+
+/// A part of [`global_fp_released`]'s jitter left out, for the tests that
+/// show a simulation notices it (negative controls, #134). Not for analysis.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cut {
+    /// The analysis as it is.
+    Nothing,
+    /// No spread of the producer's response times.
+    NoSpread,
+    /// No release jitter of the producer's own.
+    NoOwnJitter,
+    /// The bounds before any round: no jitter from messages at all.
+    NoRounds,
+}
+
+/// [`global_fp_released`] with a part cut: negative controls only.
+#[doc(hidden)]
+pub fn global_fp_released_weakened(
+    cpus: u32,
+    tasks: &[Task],
+    origins: &[Origin],
+    best: &[Ns],
+    sections: Ns,
+    cut: Cut,
+) -> Vec<Verdict> {
+    assert_eq!(tasks.len(), origins.len());
+    assert_eq!(tasks.len(), best.len());
+    let n = tasks.len();
+    // The task whose own arrival releases `i` in the end; `None` round a
+    // cycle of messages.
+    let root = |mut i: usize| {
+        for _ in 0..=n {
+            match &origins[i] {
+                Origin::Own => return Some(i),
+                Origin::After { producer, .. } => i = *producer,
+            }
+        }
+        None
+    };
+    // Each task's release jitter, or what keeps it unknown.
+    let mut jitter: Vec<Result<Ns, String>> = (0..n)
+        .map(|i| match (&origins[i], root(i)) {
+            (Origin::Own, _) => Ok(0),
+            (Origin::After { .. }, None) => Err(format!(
+                "how often {} is released: its messages come round a cycle",
+                tasks[i].name
+            )),
+            (Origin::After { transit, .. }, Some(_)) => match transit {
+                Fact::Known(_) => Ok(0),
+                Fact::Missing(m) => Err(m.clone()),
+            },
+        })
+        .collect();
+    let mut rounds = 0;
+    loop {
+        let round: Vec<Task> = (0..n)
+            .map(|i| {
+                let arrival = match (&origins[i], &jitter[i]) {
+                    (Origin::Own, _) => tasks[i].arrival.clone(),
+                    (Origin::After { .. }, Err(m)) => Fact::Missing(m.clone()),
+                    (Origin::After { .. }, Ok(j)) => match root(i).map(|r| &tasks[r].arrival) {
+                        Some(Fact::Known(a)) => Fact::Known(Arrival {
+                            period: a.period,
+                            jitter: *j,
+                        }),
+                        Some(Fact::Missing(m)) => Fact::Missing(m.clone()),
+                        None => unreachable!("a cycle has no jitter"),
+                    },
+                };
+                Task {
+                    arrival,
+                    ..tasks[i].clone()
+                }
+            })
+            .collect();
+        let bounds = global_fp_with_sections(cpus, &round, sections);
+        // The jitters from these bounds, along each chain from its root, as
+        // many times as the longest chain can be long.
+        let mut again = jitter.clone();
+        for _ in 0..n {
+            for i in 0..n {
+                let Origin::After {
+                    producer,
+                    transit: Fact::Known(way),
+                } = &origins[i]
+                else {
+                    continue;
+                };
+                if again[i].is_err() {
+                    continue;
+                }
+                let p = *producer;
+                let own = match &origins[p] {
+                    Origin::Own => match &tasks[p].arrival {
+                        Fact::Known(a) => Ok(a.jitter),
+                        Fact::Missing(m) => Err(m.clone()),
+                    },
+                    Origin::After { .. } => again[p].clone(),
+                };
+                let own = match cut {
+                    Cut::NoOwnJitter => own.map(|_| 0),
+                    _ => own,
+                };
+                // The spread of the producer's response times is needed: the
+                // consumer's jitter is in its own limit, `R + J <= T`, as well
+                // as in what it does to others. Without it a consumer whose
+                // runs can start closer than its response is bounded too low
+                // (the exhaustive check's 2-CPU shape, #415 review).
+                let found = own.and_then(|own| match bounds[p].outcome {
+                    Outcome::Bounded(worst) => Ok(own
+                        .saturating_add(match cut {
+                            Cut::NoSpread => 0,
+                            _ => worst.saturating_sub(best[p]),
+                        })
+                        .saturating_add(*way)),
+                    _ => Err(format!(
+                        "a response time for {}, which releases {}",
+                        tasks[p].name, tasks[i].name
+                    )),
+                });
+                // Never less than the round before.
+                again[i] = match (&again[i], found) {
+                    (Ok(old), Ok(new)) => Ok(new.max(*old)),
+                    (_, e) => e,
+                };
+            }
+        }
+        if again == jitter || cut == Cut::NoRounds {
+            return bounds;
+        }
+        if rounds == RELEASED_ROUNDS {
+            let why = format!(
+                "release jitters on the cluster that settle: they still grow after \
+                 {RELEASED_ROUNDS} rounds, as where messages go round a cycle"
+            );
+            return bounds
+                .into_iter()
+                .map(|v| Verdict {
+                    outcome: Outcome::Unbounded {
+                        missing: vec![why.clone()],
+                        known: None,
+                    },
+                    ..v
+                })
+                .collect();
+        }
+        jitter = again;
+        rounds += 1;
+    }
+}
+
 fn dedup(mut v: Vec<String>) -> Vec<String> {
     v.sort();
     v.dedup();
@@ -731,11 +921,93 @@ pub fn global_edf(
 mod tests {
     use super::*;
 
-    /// #134: sections no thread preempts, on two CPUs, worked by hand. `hi`
-    /// alone: `r = 2 + (2 * 1 + 0) / 2 = 3`. `k`: at `r = 3`, one release of
-    /// `hi`, so the sections give `2 * 1 + 1 * 1 * 1 = 3` and `hi` its cap of 1:
-    /// `r = 3 + 4 / 2 = 5`; at `r = 5`, again one release, `hi` does 2:
-    /// `5 = 3 + (3 + 2) / 2`. Without them both are their cost alone.
+    fn released(name: &str, priority: i32, cost: Ns, period: Ns) -> Task {
+        Task {
+            name: name.into(),
+            priority,
+            cost: Fact::Known(cost),
+            arrival: Fact::Known(Arrival { period, jitter: 0 }),
+            section: None,
+        }
+    }
+
+    /// #134: a chain on 2 CPUs, worked by hand. `a` (2 every 10, top) ends
+    /// within 2, so `b` (3, below) is released every 10 with jitter
+    /// `0 + 2 + 1 = 3`; `z` (4 every 20, lowest) meets `a` and `b`: at
+    /// `r = 4`, both capped at 1, `4 + 2 / 2 = 5`; at 5, capped at 2:
+    /// `4 + 4 / 2 = 6`; at 6, `a` does 2, `b` 3 capped at 3: `4 + 5 / 2 = 6`.
+    #[test]
+    fn a_callback_a_message_releases_is_released_as_its_producer_is() {
+        let tasks = [
+            released("a", 9, 2, 10),
+            released("b", 5, 3, 999),
+            released("z", 1, 4, 20),
+        ];
+        let origins = [
+            Origin::Own,
+            Origin::After {
+                producer: 0,
+                transit: Fact::Known(1),
+            },
+            Origin::Own,
+        ];
+        let v = global_fp_released(2, &tasks, &origins, &[0, 0, 0], 0);
+        let of: Vec<Outcome> = v.iter().map(|v| v.outcome.clone()).collect();
+        assert_eq!(
+            of,
+            [
+                Outcome::Bounded(2),
+                Outcome::Bounded(3),
+                Outcome::Bounded(6)
+            ]
+        );
+    }
+
+    /// #134: messages round a cycle give no arrival; a producer without a
+    /// bound leaves its consumer without one, named; a message whose way is
+    /// unknown too.
+    #[test]
+    fn a_cycle_an_unbounded_producer_or_an_unknown_way_leaves_no_bound() {
+        let after = |producer, transit| Origin::After { producer, transit };
+        let tasks = [released("a", 5, 1, 10), released("b", 3, 1, 10)];
+        let v = global_fp_released(
+            2,
+            &tasks,
+            &[after(1, Fact::Known(0)), after(0, Fact::Known(0))],
+            &[0, 0],
+            0,
+        );
+        let missing = |o: &Outcome| match o {
+            Outcome::Unbounded { missing, .. } => missing.join("; "),
+            o => panic!("{o:?}"),
+        };
+        assert!(missing(&v[0].outcome).contains("come round a cycle"));
+        // `a` takes its whole period on one CPU, and more: no bound.
+        let tasks = [released("a", 5, 11, 10), released("b", 3, 1, 10)];
+        let v = global_fp_released(
+            1,
+            &tasks,
+            &[Origin::Own, after(0, Fact::Known(0))],
+            &[0, 0],
+            0,
+        );
+        assert!(
+            missing(&v[1].outcome).contains("a response time for a, which releases b")
+                || missing(&v[1].outcome).contains("every thread at or above"),
+            "{:?}",
+            v[1].outcome
+        );
+        let tasks = [released("a", 5, 1, 10), released("b", 3, 1, 10)];
+        let v = global_fp_released(
+            2,
+            &tasks,
+            &[Origin::Own, after(0, Fact::Missing("the way".into()))],
+            &[0, 0],
+            0,
+        );
+        assert!(missing(&v[1].outcome).contains("the way"));
+    }
+
     /// #134 review: an equal not yet analysed sets its timer up to
     /// `T - J - C` late, which counts in how often it preempts. 2 CPUs,
     /// sections of 2; `a` (5 every 10) is analysed before `b` (1 every 20).
@@ -766,6 +1038,11 @@ mod tests {
         assert_eq!(a(None), 9);
     }
 
+    /// #134: sections no thread preempts, on two CPUs, worked by hand. `hi`
+    /// alone: `r = 2 + (2 * 1 + 0) / 2 = 3`. `k`: at `r = 3`, one release of
+    /// `hi`, so the sections give `2 * 1 + 1 * 1 * 1 = 3` and `hi` its cap of 1:
+    /// `r = 3 + 4 / 2 = 5`; at `r = 5`, again one release, `hi` does 2:
+    /// `5 = 3 + (3 + 2) / 2`. Without them both are their cost alone.
     #[test]
     fn sections_no_thread_preempts_count_m_as_it_waits_and_m_minus_1_per_preemption() {
         let task = |name: &str, priority, cost, period| Task {
