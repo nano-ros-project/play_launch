@@ -67,7 +67,7 @@ it, with its premises. "Standard" means sound by standard analysis only.
 | R5 | 6.12+ with the fair server, not ruled out by the host reads | the server is a budget (`budgeted`), so not `answer_sound` | bounded (charged as a load above all threads) |
 | R6 | `SCHED_DEADLINE` reservations in a partition | `cluster::global_edf` (GFB density test, less the interrupts); a reservation is a budget, so not `answer_sound` | bounded |
 | R6b | `SCHED_OTHER` (`Priority::Default`, nice-only) | nothing | not analysed (no response time) |
-| R7 | several CPUs per thread (from #39, #98) | `cluster::global_fp` (Bertogna-Cirinei) | standard |
+| R7 | several CPUs per thread (from #39, #98) | `cluster::global_fp` (Bertogna-Cirinei) gives a figure. Its premise, that a waiting thread moves to a free CPU at once, does not hold on Linux (#407) | NOT BOUNDED |
 | R8 | the ranked executor (W6), composables on one container thread | `answer_sound` with callback ranks inside a level: one level, a rank and a slot per callback. The executor looks at everything ready before each callback, so none waits one more pass (`waits` false), and it takes one message at a time (`bursts` false). A less urgent callback that is running is the claim's blocking | proved where every callback is periodic and no other thread has the container's priority; otherwise bounded |
 | R9 | multi-threaded executors | nothing | NOT BOUNDED |
 | R10 | a callback that blocks (a lock, a synchronous call) | nothing (`suspends`) | NOT BOUNDED, unless a stated bounding protocol (`middleware_locks`) |

@@ -895,6 +895,10 @@ impl<'a> Builder<'a> {
     /// overlapping it, through `cluster::global_fp_released`. Anything else, and any
     /// fact the analysis lacks, is named.
     ///
+    /// None of these figures is a bound: Linux can leave a waiting thread behind a
+    /// more urgent one beside a free CPU, and one was measured past its figure
+    /// (#407). So `cluster::NOT_PLACED` is missing for every one.
+    ///
     /// `cores` and `on_cpus` are the CPUs' own
     /// threads and their verdicts, before the wake-up latency is added (a
     /// message's `transit` already holds it): a producer there releases a
@@ -924,7 +928,7 @@ impl<'a> Builder<'a> {
                 .filter(|(s, _)| s == set)
                 .map(|(_, t)| t)
                 .collect();
-            let mut shared = Vec::new();
+            let mut shared = vec![cluster::NOT_PLACED.to_string()];
             if let Some(c) = set.iter().find(|c| pinned.contains(c)) {
                 shared.push(format!(
                     "the CPUs {set:?} to themselves: a thread is pinned to CPU {c}, and global \
@@ -3877,6 +3881,18 @@ overrides:
             _ => None,
         }
     }
+    /// The figure of a node free on several CPUs, which is a bound but for the
+    /// kernel's placement (#407): only where that alone is named as missing.
+    fn placed(r: &Responses, node: &str) -> Option<f64> {
+        let p = r.paths.iter().find(|p| p.node == node).unwrap();
+        match &p.outcome {
+            Outcome::Unbounded {
+                missing,
+                known: Some(x),
+            } if *missing == [cluster::NOT_PLACED] => Some(*x as f64 / MS),
+            _ => None,
+        }
+    }
     fn missing<'a>(r: &'a Responses, node: &str) -> Vec<&'a str> {
         let p = r.paths.iter().find(|p| p.node == node).unwrap();
         match &p.outcome {
@@ -4261,8 +4277,10 @@ topics:
         }
 
         // On a set of CPUs of their own: `steer` alone never fills both.
-        near(&with(zero, "cpus: [1, 2]"), "/brake", 4.8);
-        near(&with(stated, "cpus: [1, 2]"), "/brake", 4.82);
+        for (sleep, want) in [(zero, 4.8), (stated, 4.82)] {
+            let got = placed(&with(sleep, "cpus: [1, 2]"), "/brake").unwrap();
+            assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+        }
         let unstated = with("", "cpus: [1, 2]");
         let m = missing(&unstated, "/brake");
         assert!(m.iter().any(|m| m.contains("sleep_setup")), "{m:?}");
@@ -4536,10 +4554,13 @@ topics:
         // Free on two CPUs, each thread runs at once.
         let free = plan("cpus: [2, 3]", "");
         let on_two = |alarm: &str| at(&launch(""), &contract(false), &free, alarm);
-        assert_eq!(ms(&on_two("{ longest: 0us"), "/a"), Some(2.0));
+        assert_eq!(placed(&on_two("{ longest: 0us"), "/a"), Some(2.0));
         let r = on_two("{ longest: 500us");
         // low waits while a and an alarm have both CPUs: 0.5 of its own.
-        assert_eq!([ms(&r, "/a"), ms(&r, "/low")], [Some(2.5), Some(4.5)]);
+        assert_eq!(
+            [placed(&r, "/a"), placed(&r, "/low")],
+            [Some(2.5), Some(4.5)]
+        );
 
         // A reserved node in a process of its own keeps the delay, and pays for its
         // alarm twice: a round in its reservation, a ring beside it.
@@ -4909,27 +4930,24 @@ topics:
     /// and gets no bound; a section the kernel keeps a CPU in is counted, and
     /// a callback a message releases is released as its producer is (#134).
     #[test]
-    fn a_thread_free_on_several_cpus_is_bounded_by_global_fixed_priority() {
+    fn a_thread_free_on_several_cpus_has_a_figure_and_no_bound() {
         let cluster = PLAN.replace("core: 2,", "cpus: [2, 3],");
         let r = on_quiet(CONTRACT, &cluster);
         // lidar's timer: 2 ms, alone at the top of two CPUs.
-        assert_eq!(ms(&r, "/lidar"), Some(2.0), "{:?}", missing(&r, "/lidar"));
+        assert_eq!(
+            placed(&r, "/lidar"),
+            Some(2.0),
+            "{:?}",
+            missing(&r, "/lidar")
+        );
         assert_eq!(
             r.paths.iter().find(|p| p.node == "/lidar").unwrap().cpu,
             None
         );
-        // Past its limit, with no list of what the time is made of: the global
-        // analysis has none (#294).
-        let tight = on_quiet(
-            &CONTRACT.replacen("max_latency: 5ms", "max_latency: 1ms", 1),
-            &cluster,
-        );
-        let late: Vec<String> = tight.diagnostics().into_iter().map(|d| d.message).collect();
-        assert!(
-            late.iter()
-                .any(|m| m.contains("/lidar/") && m.ends_with("past its max_latency 1 ms")),
-            "{late:?}"
-        );
+        assert_eq!(ms(&r, "/lidar"), None, "no bound on Linux (#407)");
+        assert!(r.render().contains("#407"), "{}", r.render());
+        // So a time past its limit is no late callback, and no kept limit.
+        assert_eq!(row(&kind(&r, "/lidar")), "none");
         // detect and brake run on a message (#134): released as lidar is,
         // every 20 ms, later by the spread of their producer's response
         // times and the message's 1 ms. brake (priority 25) has only lidar
@@ -4938,9 +4956,14 @@ topics:
         // `0 + 2 + 1`, its response 10, best unknown so 0, and the way):
         // `8 + floor((2 + 3) / 2) = 10`, where both are capped at
         // `10 - 8 + 1 = 3`. The rounds start with no spread and settle there.
-        assert_eq!(ms(&r, "/brake"), Some(3.0), "{:?}", missing(&r, "/brake"));
         assert_eq!(
-            ms(&r, "/detect"),
+            placed(&r, "/brake"),
+            Some(3.0),
+            "{:?}",
+            missing(&r, "/brake")
+        );
+        assert_eq!(
+            placed(&r, "/detect"),
             Some(10.0),
             "{:?}",
             missing(&r, "/detect")
@@ -4951,7 +4974,6 @@ topics:
             r.premises
         );
         assert!(r.render().contains("push and pull"), "{}", r.render());
-        assert_eq!(row(&kind(&r, "/lidar")), "R7");
 
         // brake pinned to CPU 2, inside the others' set: no bound for them,
         // and none for brake, which they may preempt on its CPU.
@@ -5012,7 +5034,7 @@ topics:
                 false,
             );
             assert_eq!(
-                ms(&r, "/lidar"),
+                placed(&r, "/lidar"),
                 Some(want),
                 "{term}: {:?}",
                 missing(&r, "/lidar")
@@ -5294,9 +5316,19 @@ overrides:
         let r = on_quiet(CONTRACT, &plan);
         assert_eq!(ms(&r, "/lidar"), Some(2.0), "{:?}", missing(&r, "/lidar"));
         // brake alone above detect's thread on two CPUs: its own 3 ms.
-        assert_eq!(ms(&r, "/brake"), Some(3.0), "{:?}", missing(&r, "/brake"));
+        assert_eq!(
+            placed(&r, "/brake"),
+            Some(3.0),
+            "{:?}",
+            missing(&r, "/brake")
+        );
         // detect: 8 + floor(min(W_brake, 1) / 2) = 8.
-        assert_eq!(ms(&r, "/detect"), Some(8.0), "{:?}", missing(&r, "/detect"));
+        assert_eq!(
+            placed(&r, "/detect"),
+            Some(8.0),
+            "{:?}",
+            missing(&r, "/detect")
+        );
 
         // detect released by /scan, which lidar and brake both publish: once
         // for each message from each, no one arrival.
