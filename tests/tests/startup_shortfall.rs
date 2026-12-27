@@ -66,12 +66,17 @@ fn test_shortfall_names_the_container_and_the_missing_fqn() {
     cmd.env_remove("RUST_LOG");
     let _proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
 
-    let text = wait_for(&stdout, "Startup shortfall in", Duration::from_secs(90));
+    // The shortfall is logged first and the machine-readable summary a few
+    // lines after it, in the same pass (`signal_handler`). Waiting for the
+    // shortfall alone read the file between the two once (#480), so wait for
+    // the summary, which is written last; `wait_for` shows the content when it
+    // does not arrive.
+    let text = wait_for(&stdout, "STARTUP_SUMMARY", Duration::from_secs(90));
 
     let line = text
         .lines()
         .find(|l| l.contains("Startup shortfall in"))
-        .unwrap();
+        .unwrap_or_else(|| panic!("no shortfall before the summary:\n{text}"));
     assert!(line.contains("ERROR"), "not at error level: {line}");
     assert!(
         line.contains("/shortfall_container"),
