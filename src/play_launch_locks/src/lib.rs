@@ -214,7 +214,11 @@ mod tests {
         users.sort();
         let mut want = vec![me, other];
         want.sort();
-        assert_eq!(users.iter().map(|u| u.0).collect::<Vec<_>>(), want, "{users:?}");
+        assert_eq!(
+            users.iter().map(|u| u.0).collect::<Vec<_>>(),
+            want,
+            "{users:?}"
+        );
         let holds_of = |t| users.iter().find(|u| u.0 == t).unwrap().1;
         assert_eq!((holds_of(me), holds_of(other)), (1, 3));
         assert!(users.iter().all(|u| u.2 > 0), "{users:?}");
