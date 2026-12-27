@@ -1090,10 +1090,26 @@ fn an_intra_process_subscription_is_judged_on_its_deliveries() {
         "observable",
     );
     fixtures::wait_for_processes(&run.play_log(), 1, Duration::from_secs(15));
-    // The talker publishes once a second: 8 s is past the 3 s bound from
-    // the listener's creation, so a monitor blind to the takes reports an
-    // outage by then.
-    std::thread::sleep(Duration::from_secs(8));
+    // The talker publishes once a second. Run until the listener has heard
+    // six messages: that is past the 3 s bound from the listener's
+    // creation, so a monitor blind to the takes has reported an outage by
+    // then. It used to sleep 8 s, which under the full suite's load could
+    // end before the first message arrived.
+    let heard = |log: &Path| {
+        ["out", "err"]
+            .iter()
+            .map(|f| {
+                std::fs::read_to_string(log.join("node/ipc_container").join(f))
+                    .unwrap_or_default()
+                    .matches("I heard")
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while heard(&run.play_log()) < 6 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let StrictRun { work_dir, proc } = run;
     drop(proc);
     std::thread::sleep(Duration::from_millis(800));

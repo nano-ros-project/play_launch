@@ -2518,12 +2518,14 @@ mod tests {
                 "{step:?} shares its phrasing with another step"
             );
         }
-        assert_eq!(PreExecStep::ALL.len(), 5);
+        assert_eq!(PreExecStep::ALL.len(), 6);
         assert!(PreExecStep::SetPgid.is_fatal());
         assert!(PreExecStep::SetPdeathsig.is_fatal());
         assert!(PreExecStep::InheritControlFd.is_fatal());
         assert!(!PreExecStep::JoinCgroup.is_fatal());
         assert!(!PreExecStep::BiasOomScore.is_fatal());
+        // A ring it cannot keep leaves a process unmonitored, not unstarted.
+        assert!(!PreExecStep::InheritRingFd.is_fatal());
     }
 
     /// The parent-side half: what the child wrote is read back from the
