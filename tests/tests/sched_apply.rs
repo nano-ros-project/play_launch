@@ -2257,6 +2257,17 @@ fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
     // 200 Hz and an ordinary subscriber on its CPU, so the publisher finds
     // the subscriber holding its shared-memory port's lock often enough to
     // see it within a run. Each such wait is on a lower holder.
+    let images = std::process::Command::new("ros2")
+        .envs(&env)
+        .args(["pkg", "prefix", "image_tools"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !images {
+        eprintln!("SKIP: {NAME}: its waits on a lower holder need the image_tools package");
+        return;
+    }
     let s = run(
         "<launch><node pkg=\"image_tools\" exec=\"cam2image\" name=\"talker\">\
          <param name=\"burger_mode\" value=\"true\"/>\
