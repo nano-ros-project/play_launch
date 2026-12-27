@@ -1736,7 +1736,41 @@ The section's fields:
 | `holds_of_unknown_threads` | holds and waits by threads that ended before their policy was read |
 | `holds_not_counted` | holds and waits the table had no room for; above 0, a sharing may be missing |
 | `lock_generations` | inits and destroys of a lock that had been held |
+| `real_time_waits` | each wait of a real-time thread for a middleware lock, by who held the lock: `on_lower`, `on_equal_or_higher` and `holder_unknown` (with `holder_unknown_why`, and `waiter_policy_unknown` for waits of a thread not ranked), each with its waits and longest wait in the steady state and graph changes and over the run, and `longest_on_lower`, the waits on a lower holder with both threads named |
 | `locks` | the shared locks, the most waited-for first (50 at most), each with its `highest` threads, its `lower` ones and the `unknown` ones, and for each thread its process, id, name, policy, priority or nice value, holds, longest hold, waits and longest wait |
+
+**Who held a lock a real-time thread waited for.** When a thread's try to
+take a lock fails, the measuring library reads the holder's thread id from
+the lock before it waits: glibc keeps it there (`__owner` for a mutex,
+`__cur_writer` for a read-write lock's writer). That is a read of glibc's
+layout, so when measuring starts the library checks it on a thread of its
+own (whose id is not the process id): it locks a mutex of every kind the
+middleware uses, and a read-write lock, and looks for that thread's id. If
+it is not found, no holder is read in that process, and its waits count as
+`holder_unknown` (`holder_unreadable_in` names it).
+
+The holder is the thread found holding the lock when the wait began. It
+can let go, and another thread take the lock, before the waiter gets it, so
+`on_lower` says a lower thread held the lock when a real-time thread
+started to wait, not that the whole wait was for it.
+
+A thread id means one living thread only within one pid namespace. So a
+holder is taken for a measured thread only when every process that took the
+lock is in the waiter's namespace, and exactly one thread there that took
+the lock had that id and was seen alive from before the wait to after it
+(otherwise the id could have been reused). Anything else is unknown, with
+the reason in `holder_unknown_why`. One case cannot be seen: a process that
+is not measured, in another namespace, mapping the same shared memory (a
+container sharing `/dev/shm`). Its holders could be taken for a local
+thread with the same id. Measure every process (`locks_processes: all`) and
+keep such processes off the host, or read `on_lower` as an upper bound
+there.
+
+Both threads are ranked by the policy read in the phase of the wait (the
+startup, the steady state, a graph change), as it was at the end of a
+round of about a second. A thread whose policy was not read in that phase
+is not ranked: a waiter is counted in `waiter_policy_unknown`, a holder as
+unknown.
 
 How a lock and a thread are told apart:
 
