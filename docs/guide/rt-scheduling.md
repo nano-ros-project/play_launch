@@ -1706,23 +1706,65 @@ nearest exported symbol, so a function the library does not export carries its
 neighbour's name. Cyclone DDS takes every lock through its own wrappers, so its
 sites read `site_hidden_by: ddsrt_mutex_lock` instead.
 
-**Which threads share a lock.** The file's `sharing` section lists the
-middleware locks a real-time thread held that a thread of lower priority held
-too: the locks where a real-time thread can wait behind an ordinary one, and
-where priority inheritance would act. For each lock it names the threads of
-the highest priority that held it and the lower ones, with each thread's name,
-policy, priority and longest hold. Each thread's policy is as the kernel had
-it when last read, once a second.
+**Which threads share a lock, and who waited.** The file's `sharing`
+section is about where priority inheritance could act: a real-time thread
+waiting for a lock that a thread of lower priority holds. It measures two
+things toward that, and neither is that wait itself:
+
+- **Co-use.** The middleware locks a real-time thread held that a thread of
+  lower priority also held, somewhere in the run. Such a lock is one where
+  the wait can happen, not one where it did.
+- **Waits.** For each thread and lock, how often the thread found the lock
+  held, and its longest wait, timed only when the lock was taken (an
+  uncontended lock costs what it did). Who held the lock at that moment is
+  not recorded, so a real-time thread's wait for a shared lock bounds from
+  above what inheritance could shorten there. It does not show that it
+  would.
+
+The section's fields:
+
+| Field | Meaning |
+|---|---|
+| `real_time_threads` | threads under `fifo`, `rr` or `deadline` seen holding a lock |
+| `locks_taken_by_real_time` | middleware locks a real-time thread held |
+| `shared_with_lower` | of them, those a lower thread held too |
+| `in_shared_memory` | of those, the ones in a shared mapping |
+| `waited_for_by_real_time` | of those, the ones a real-time thread waited for in the steady state or a graph change |
+| `shared_memory_locks` | locks in a shared mapping, whoever held them |
+| `longest_lower_hold_us`, `longest_lower_hold_run_us` | the longest hold of a shared lock by a lower thread, in the steady state and graph changes, and over the run |
+| `longest_real_time_wait_us` | the longest wait of a real-time thread for a lock it shares with lower threads, in the steady state and graph changes |
+| `holds_of_unknown_threads` | holds and waits by threads that ended before their policy was read |
+| `holds_not_counted` | holds and waits the table had no room for; above 0, a sharing may be missing |
+| `lock_generations` | inits and destroys of a lock that had been held |
+| `locks` | the shared locks, the most waited-for first (50 at most), each with its `highest` threads, its `lower` ones and the `unknown` ones, and for each thread its process, id, name, policy, priority or nice value, holds, longest hold, waits and longest wait |
+
+How a lock and a thread are told apart:
+
+- A lock is its address and a generation. Each `pthread_mutex_init` or
+  `destroy` at an address starts a new one, so another lock at a reused
+  address is not merged with the first. A lock with neither (a static
+  initializer, or a `std::mutex`, whose destructor is trivial) keeps one
+  generation for its address.
+- A thread is a serial the library gives it, never reused, so a reused
+  thread id is another thread. Its policy and priority are read once a
+  second while it lives. One that ended before the first reading is
+  `unknown` and counted, never taken for a lower thread.
+- A lock in a shared mapping (Fast DDS's shared-memory transport,
+  `/dev/shm/fastrtps_*`) is one lock in every process that maps it. It is
+  named by the mapped object's device, inode and offset, with the path for
+  reading, so its holders in several processes are listed together and a
+  file made again under the same name is another lock.
 
 Every thread of a real-time process gets that process's priority, so a lock
 inside one process is shared with lower threads only where that process's
-threads differ. A lock in a shared file mapping (Fast DDS's shared-memory
-transport, `/dev/shm/fastrtps_*`) is one lock in every process that maps it,
-and is named by file and offset, so its holders in several processes are
-listed together. Those other processes are often not real-time, and they are
-measured only with `interception.locks_processes: all`; the default,
-`real_time`, measures the real-time processes only, so the other holders of a
-shared lock are not seen. Measuring a process costs the same per lock in each.
+threads differ: none inside a process follows from how play_launch
+schedules, not from the measurement. The other holders of a shared lock are
+often in processes that are not real-time, and they are measured only with
+`interception.locks_processes: all`. That is opt-in: it preloads the
+measuring library into every node and container, at the same cost per lock
+as in a real-time one (below). The default, `real_time`, measures the
+real-time processes only, so the other holders of a shared lock are not
+seen.
 
 `wall` costs about
 40 ns per lock and unlock pair and counts time the holder was preempted;

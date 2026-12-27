@@ -267,6 +267,10 @@ struct ProcessRow {
     locks_not_listed: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     holds_not_counted: Option<u64>,
+    /// Holds and waits whose thread the (lock, thread) table had no room
+    /// for: `sharing` may miss a thread of this process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_holds_not_counted: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -302,10 +306,13 @@ impl LockBook {
         match e.kind {
             EventKind::ThreadName => return self.users.name(ring, e),
             EventKind::LockMapping => return self.users.mapping(ring, e),
-            EventKind::LockUser => return self.pending.push_back((ring, *e)),
+            EventKind::LockUser | EventKind::LockWait => return self.pending.push_back((ring, *e)),
             _ => {}
         }
         debug_assert_eq!(e.kind, EventKind::LockHolds);
+        if e._pad[2] == 2 {
+            return self.users.lost(ring, e);
+        }
         if e._pad[2] == 1 {
             *self.lost.entry(ring).or_default() = e.topic_hash;
         }
@@ -337,7 +344,7 @@ impl LockBook {
     }
 
     fn count(&mut self, ring: usize, e: &InterceptionEvent) {
-        if e.kind == EventKind::LockUser {
+        if matches!(e.kind, EventKind::LockUser | EventKind::LockWait) {
             let span = u64::from(e.payload_bytes) * 1_000_000 + e.topic_hash;
             let phase = self
                 .phases
@@ -505,6 +512,7 @@ impl LockBook {
                 })
                 .collect(),
             holds_not_counted: self.lost.get(&ring).copied(),
+            user_holds_not_counted: self.users.not_counted(ring),
         }
     }
 
@@ -571,9 +579,13 @@ impl LockBook {
     }
 
     /// For the shutdown log: the middleware locks real-time threads held,
-    /// those of them a lower-priority thread held too, and the longest such
-    /// hold in the steady state and graph changes, us.
-    pub(super) fn sharing(&self, member: &dyn Fn(usize) -> String) -> (usize, usize, Option<f64>) {
+    /// those of them a lower-priority thread held too, the longest such hold
+    /// and the longest real-time wait for one, in the steady state and graph
+    /// changes, us.
+    pub(super) fn sharing(
+        &self,
+        member: &dyn Fn(usize) -> String,
+    ) -> (usize, usize, Option<f64>, Option<f64>) {
         self.users.summary(&|r, l| self.lib_of(r, l), member)
     }
 

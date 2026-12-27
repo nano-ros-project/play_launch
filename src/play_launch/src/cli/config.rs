@@ -602,9 +602,10 @@ pub struct InterceptionSettings {
     pub locks: LockHolds,
 
     /// Which processes `locks` measures: `real_time` (default) or `all`.
-    /// Measuring every process shows which threads of other processes take
-    /// a lock a real-time thread takes in shared memory (Fast DDS's
-    /// shared-memory transport), at the same cost per lock in each.
+    /// `all` preloads the measuring library into every node and container,
+    /// at the same cost per lock and unlock pair in each as in a real-time
+    /// one, to show which threads of other processes hold a lock a real-time
+    /// thread holds in shared memory (Fast DDS's shared-memory transport).
     #[serde(default)]
     pub locks_processes: LockProcesses,
 

@@ -1111,6 +1111,7 @@ impl RuleEngine {
                 | EventKind::LockUser
                 | EventKind::ThreadName
                 | EventKind::LockMapping
+                | EventKind::LockWait
         ) {
             return;
         }
@@ -1609,6 +1610,7 @@ impl RuleEngine {
             | EventKind::LockUser
             | EventKind::ThreadName
             | EventKind::LockMapping
+            | EventKind::LockWait
             | EventKind::FirstSpin
             | EventKind::ServiceClientInit
             | EventKind::ServiceServerInit

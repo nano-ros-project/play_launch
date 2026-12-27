@@ -193,6 +193,9 @@ pub enum EventKind {
     /// A chunk of "path+0xoffset" of a lock in a shared file mapping, keyed
     /// by the lock's address.
     LockMapping = 41,
+    /// One thread's waits for a lock: the fields of `LockUser`, `stamp_sec` =
+    /// the waits, `topic_hash` = the longest in wall ns.
+    LockWait = 42,
 }
 
 /// Interception event (56 bytes, matches play_launch_interception::event::InterceptionEvent).
@@ -1014,15 +1017,17 @@ pub async fn run_interception_task(
                     locks::FILE_NAME
                 );
             }
-            let (taken, shared, longest) = endpoints.locks.sharing(&member_of);
+            let (taken, shared, longest, wait) = endpoints.locks.sharing(&member_of);
             if taken > 0 {
-                let longest = longest.map_or("none in the steady state".to_string(), |us| {
-                    format!("the longest such hold {us:.1} us in the steady state")
-                });
+                let us = |v: Option<f64>| v.map_or("none".to_string(), |us| format!("{us:.1} us"));
                 info!(
                     "Interception: real-time threads held {taken} middleware lock(s); a thread of \
-                     lower priority held {shared} of them too, {longest} (interception/{}, \
+                     lower priority also held {shared} of them during the run (co-use, not \
+                     contention). In the steady state the longest hold of one by a lower thread \
+                     was {}, the longest wait for one by a real-time thread {} (interception/{}, \
                      `sharing`)",
+                    us(longest),
+                    us(wait),
                     locks::FILE_NAME
                 );
             }
@@ -1245,7 +1250,8 @@ fn process_event(
         | EventKind::LockSite
         | EventKind::LockUser
         | EventKind::ThreadName
-        | EventKind::LockMapping => {
+        | EventKind::LockMapping
+        | EventKind::LockWait => {
             // Totalled by `locks::LockBook`.
         }
         EventKind::FirstSpin => {
