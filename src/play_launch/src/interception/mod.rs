@@ -17,6 +17,7 @@ pub(crate) mod intra;
 pub mod jobs;
 mod latency;
 pub(crate) mod live;
+mod lock_users;
 pub mod locks;
 pub mod monitor;
 mod order;
@@ -182,6 +183,19 @@ pub enum EventKind {
     /// The `IntraEnqueue` at `(stamp_sec << 32) | stamp_nanosec` was the
     /// buffer's own re-trigger, not a message.
     IntraWithdraw = 38,
+    /// One thread's holds of a lock since the last (#124 B): `handle` = the
+    /// lock, `tid` = the thread, `stamp_sec` = holds, `topic_hash` = the
+    /// longest in wall ns, `_pad` = policy (0xff: ended), real-time
+    /// priority; `cpu_ns` = nice as `i64`, `payload_bytes` = ms since the last.
+    LockUser = 39,
+    /// A thread's name: `tid`, and 16 bytes in `topic_hash` then `handle`.
+    ThreadName = 40,
+    /// A chunk of "path+0xoffset" of a lock in a shared file mapping, keyed
+    /// by the lock's address.
+    LockMapping = 41,
+    /// One thread's waits for a lock: the fields of `LockUser`, `stamp_sec` =
+    /// the waits, `topic_hash` = the longest in wall ns.
+    LockWait = 42,
 }
 
 /// Interception event (56 bytes, matches play_launch_interception::event::InterceptionEvent).
@@ -1062,6 +1076,20 @@ pub async fn run_interception_task(
                     locks::FILE_NAME
                 );
             }
+            let (taken, shared, longest, wait) = endpoints.locks.sharing(&member_of);
+            if taken > 0 {
+                let us = |v: Option<f64>| v.map_or("none".to_string(), |us| format!("{us:.1} us"));
+                info!(
+                    "Interception: real-time threads held {taken} middleware lock(s); a thread of \
+                     lower priority also held {shared} of them during the run (co-use, not \
+                     contention). In the steady state the longest hold of one by a lower thread \
+                     was {}, the longest wait for one by a real-time thread {} (interception/{}, \
+                     `sharing`)",
+                    us(longest),
+                    us(wait),
+                    locks::FILE_NAME
+                );
+            }
             let suspects = endpoints.locks.steady_suspects();
             if suspects > 0 {
                 warn!(
@@ -1277,7 +1305,12 @@ fn process_event(
         EventKind::IntraEnqueue | EventKind::IntraTake | EventKind::IntraWithdraw => {
             // Paired by `EndpointTracker` (`intra.rs`, #364).
         }
-        EventKind::LockHolds | EventKind::LockSite => {
+        EventKind::LockHolds
+        | EventKind::LockSite
+        | EventKind::LockUser
+        | EventKind::ThreadName
+        | EventKind::LockMapping
+        | EventKind::LockWait => {
             // Totalled by `locks::LockBook`.
         }
         EventKind::FirstSpin => {

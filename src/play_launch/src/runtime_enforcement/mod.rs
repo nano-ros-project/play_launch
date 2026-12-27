@@ -1108,6 +1108,10 @@ impl RuleEngine {
                 | EventKind::IntraWithdraw
                 | EventKind::LockHolds
                 | EventKind::LockSite
+                | EventKind::LockUser
+                | EventKind::ThreadName
+                | EventKind::LockMapping
+                | EventKind::LockWait
         ) {
             return;
         }
@@ -1603,6 +1607,10 @@ impl RuleEngine {
             | EventKind::IntraWithdraw
             | EventKind::LockHolds
             | EventKind::LockSite
+            | EventKind::LockUser
+            | EventKind::ThreadName
+            | EventKind::LockMapping
+            | EventKind::LockWait
             | EventKind::FirstSpin
             | EventKind::ServiceClientInit
             | EventKind::ServiceServerInit

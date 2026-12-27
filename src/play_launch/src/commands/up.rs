@@ -1591,8 +1591,9 @@ pub(crate) async fn play(
                     }
                     crate::health::premises::set_stated_lock_longest(stated);
                 }
-                let mark = |env: &mut std::collections::HashMap<String, String>| {
-                    env.insert(jobs::ENV.into(), "1".into());
+                let all = runtime_config.interception.locks_processes
+                    == crate::cli::config::LockProcesses::All;
+                let mark_locks = |env: &mut std::collections::HashMap<String, String>| {
                     if let Some((mode, lib)) = &locks {
                         let lib = lib.display().to_string();
                         let preload = match env.get("LD_PRELOAD") {
@@ -1602,6 +1603,10 @@ pub(crate) async fn play(
                         env.insert("LD_PRELOAD".into(), preload);
                         env.insert(crate::interception::locks::ENV.into(), (*mode).into());
                     }
+                };
+                let mark = |env: &mut std::collections::HashMap<String, String>| {
+                    env.insert(jobs::ENV.into(), "1".into());
+                    mark_locks(env);
                 };
                 // The processes whose holds are measured, by the name the
                 // interception task knows each by (#124: one that never
@@ -1615,6 +1620,8 @@ pub(crate) async fn play(
                             ctx.record.name.as_deref(),
                             ctx.record.exec_name.as_deref(),
                         ));
+                    } else if all {
+                        mark_locks(&mut ctx.cmdline.env);
                     }
                 }
                 for ctx in &mut container_contexts {
@@ -1631,6 +1638,8 @@ pub(crate) async fn play(
                             ctx.node_context.record.name.as_deref(),
                             ctx.node_context.record.exec_name.as_deref(),
                         ));
+                    } else if all {
+                        mark_locks(&mut ctx.node_context.cmdline.env);
                     }
                 }
                 if locks.is_some() {

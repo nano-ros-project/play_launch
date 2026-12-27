@@ -196,8 +196,10 @@ pub enum EventKind {
     /// `payload_bytes` = the ms since that event, `stamp_sec` = holds since the last event, `stamp_nanosec` = of
     /// them, those more than 20 us off the CPU, `_pad[0]` = the library
     /// (`locks.c`: 1 Fast DDS, 2 Cyclone, 3 an rmw, 4 iceoryx, 5 rcl), `_pad[1]`
-    /// = 1 a mutex, 2 a read-write lock. `_pad[2]` = 1: holds no slot was
-    /// left for, `topic_hash` their count.
+    /// = 1 a mutex, 2 a read-write lock. `_pad[2]` = 1: holds not counted,
+    /// `topic_hash` their count; 2: holds and waits the (lock, thread) table
+    /// had no room for, `topic_hash` their count, `cpu_ns` the inits and
+    /// destroys seen of a lock that had been held.
     LockHolds = 32,
     /// A chunk of a lock call site's name, "library+0xoffset symbol", keyed by
     /// the site's number in this process in `topic_hash`; same chunking as
@@ -221,6 +223,29 @@ pub enum EventKind {
     /// The `IntraEnqueue` at `(stamp_sec << 32) | stamp_nanosec` was
     /// `take_data`'s trigger for data left in the buffer, not a message.
     IntraWithdraw = 38,
+    /// One thread's holds of a lock since the last such event (`crate::locks`,
+    /// #124 B), once a second. Field overload: `handle` = the lock,
+    /// `cpu_ns` = its generation (a new one at each init or destroy at the
+    /// address), `stamp_nanosec` = the thread's serial (never reused),
+    /// `tid` = its id, `stamp_sec` = its holds since the last event,
+    /// `topic_hash` = its longest since then in wall ns, `_pad[0]` = its
+    /// scheduling policy as last read while it lived (0xff: never read),
+    /// `_pad[1]` = its real-time priority, `_pad[2]` = its nice value as an
+    /// `i8`, `payload_bytes` = the ms since the last event.
+    LockUser = 39,
+    /// A thread's name (`/proc/self/task/<tid>/comm`), once: `stamp_nanosec`
+    /// = its serial, `tid` = its id, the name's bytes in `topic_hash` then
+    /// `handle`, NUL padded.
+    ThreadName = 40,
+    /// A lock that lies in a shared mapping, as "dev:inode+0xoffset path",
+    /// whose part before the space names it the same in every process that
+    /// maps the object; same chunking as `TopicNameDeclared`, keyed by the
+    /// lock's address in `topic_hash` and its generation in `cpu_ns`.
+    LockMapping = 41,
+    /// One thread's waits for a lock since the last such event: the fields of
+    /// `LockUser`, with `stamp_sec` = the waits and `topic_hash` = the longest
+    /// in wall ns.
+    LockWait = 42,
 }
 
 /// A single interception event (56 bytes, `#[repr(C)]`).
@@ -482,6 +507,7 @@ impl InterceptionEvent {
                 | EventKind::NodeNameDeclared
                 | EventKind::TfFramesDeclared
                 | EventKind::LockSite
+                | EventKind::LockMapping
         ));
         debug_assert!(payload.len() <= TOPIC_NAME_CHUNK_BYTES);
         let mut buf = [0u8; TOPIC_NAME_CHUNK_BYTES];
