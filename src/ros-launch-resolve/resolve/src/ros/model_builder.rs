@@ -932,6 +932,11 @@ fn path_contract(
         reads_stated: decl.reads_stated,
         // rlm K56: set by the caller beside `reads`, node paths only.
         selector_reads: Vec::new(),
+        // rlm #145 (v0.3.72): a node path's modes (the fact) and an event
+        // chain's (the modes it is judged and ranked in), so the shared
+        // derivation ranks a chain only through the paths of its modes, as
+        // `check` routes it (#255).
+        in_mode: decl.in_mode.clone(),
     }
 }
 
