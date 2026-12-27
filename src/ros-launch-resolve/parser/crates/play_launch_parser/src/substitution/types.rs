@@ -132,6 +132,7 @@ impl Substitution {
             Substitution::Command { cmd, error_mode } => {
                 let cmd_str = resolve_substitutions(cmd, context)?;
                 execute_command(&cmd_str, error_mode)
+                    .or_else(|failure| command_missing_package(&cmd_str, failure, context))
             }
             Substitution::FindPackageShare(package_subs) => {
                 let package_name = resolve_substitutions(package_subs, context)?;
@@ -278,14 +279,62 @@ const COMMAND_TIMEOUT_SECS: u32 = 30;
 /// Grace period before SIGKILL after SIGTERM on timeout (seconds).
 const COMMAND_KILL_AFTER_SECS: u32 = 5;
 
-fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, SubstitutionError> {
+/// A `$(command …)` that failed: the error, and what the command wrote that
+/// says why (its stderr, or its merged output under `capture`), for
+/// [`command_missing_package`]. Empty when it never ran.
+struct CommandFailure {
+    error: SubstitutionError,
+    output: String,
+}
+
+impl From<SubstitutionError> for CommandFailure {
+    fn from(error: SubstitutionError) -> Self {
+        Self {
+            error,
+            output: String::new(),
+        }
+    }
+}
+
+/// A failed `$(command …)` in `--missing-packages collect` mode (#434): when
+/// it failed because a package it looked up is not installed (xacro's
+/// `PackageNotFoundError`, which is how a `robot_description` xacro meets an
+/// undeclared URDF dependency), record that package and substitute its
+/// placeholder prefix, so the resolve goes on to find the rest. Any other
+/// failure, and every failure outside collect mode, is the error it was.
+fn command_missing_package(
+    cmd: &str,
+    failure: CommandFailure,
+    context: &LaunchContext,
+) -> Result<String, SubstitutionError> {
+    if !context.collecting_missing_packages() {
+        return Err(failure.error);
+    }
+    let Some((package, detail)) = crate::missing_packages::package_not_found_in(&failure.output)
+    else {
+        return Err(failure.error);
+    };
+    log::warn!(
+        "$(command {cmd}) failed: package '{package}' not found{}; recorded \
+         (--missing-packages collect)",
+        detail
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default()
+    );
+    context.record_missing_package_with(&package, detail);
+    Ok(crate::missing_packages::placeholder_prefix(&package))
+}
+
+fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, CommandFailure> {
     use std::process::Command;
 
     if BLOCK_COMMANDS.load(Ordering::Relaxed) {
         return Err(SubstitutionError::CommandFailed(format!(
             "$(command {}) blocked: command substitutions are disabled via --block-commands.",
             cmd
-        )));
+        ))
+        .into());
     }
     log::warn!(
         "Executing $(command {}) — command substitutions run arbitrary shell commands. \
@@ -307,7 +356,8 @@ fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, S
         return Err(SubstitutionError::CommandFailed(format!(
             "Empty command in $(command {})",
             cmd
-        )));
+        ))
+        .into());
     }
 
     // Wrap with `timeout` to prevent indefinite hangs (e.g., xacro on missing files).
@@ -351,7 +401,8 @@ fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, S
         return Err(SubstitutionError::CommandFailed(format!(
             "$(command {}) timed out after {}s",
             cmd, COMMAND_TIMEOUT_SECS
-        )));
+        ))
+        .into());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -366,14 +417,28 @@ fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, S
         if !stderr.is_empty() {
             msg.push_str(&format!("\nCaptured stderr output: {stderr}"));
         }
-        return Err(SubstitutionError::CommandFailed(msg));
+        // Under `capture` the command's stderr is in its stdout.
+        let output = if *error_mode == CommandErrorMode::Capture {
+            stdout
+        } else {
+            stderr
+        };
+        return Err(CommandFailure {
+            error: SubstitutionError::CommandFailed(msg),
+            output,
+        });
     }
     if !stderr.is_empty() {
         let msg = format!(
             "executed command showed stderr output. Command: {cmd}\nCaptured stderr output:\n{stderr}"
         );
         match error_mode {
-            CommandErrorMode::Strict => return Err(SubstitutionError::CommandFailed(msg)),
+            CommandErrorMode::Strict => {
+                return Err(CommandFailure {
+                    error: SubstitutionError::CommandFailed(msg),
+                    output: stderr,
+                });
+            }
             CommandErrorMode::Warn => log::warn!("{msg}"),
             CommandErrorMode::Ignore => {}
             CommandErrorMode::Capture => return Ok(format!("{stdout}{stderr}")),

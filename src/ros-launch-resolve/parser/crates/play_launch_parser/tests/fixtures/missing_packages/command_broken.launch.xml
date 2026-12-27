@@ -1,0 +1,3 @@
+<launch>
+  <let name="description" value="$(command 'sh $(dirname)/fake_xacro.sh --broken')"/>
+</launch>
