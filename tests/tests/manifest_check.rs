@@ -1206,6 +1206,61 @@ fn w2_reservation_is_refused_for_a_node_that_claims_concurrency() {
     assert!(out.contains("per-thread"), "got:\n{out}");
 }
 
+/// #280: the budgets the platform file states, against the CPU time a
+/// recorded run's callbacks took. `guard` is budgeted 4000 us and one run of
+/// its callback took 5200 us; `rt` is budgeted 3000 us and took 2100 us.
+#[test]
+fn a_budget_below_what_a_run_measured_is_named() {
+    let base = fixtures::repo_root().join("tests/fixtures/contract_w2/launch");
+    let run = tempfile::tempdir().expect("a run directory");
+    std::fs::create_dir(run.path().join("interception")).unwrap();
+    // `--against` compares the run's endpoints too, and needs the file.
+    std::fs::write(run.path().join("interception/endpoints.tsv"), "").unwrap();
+    let row = |node: &str, callback: &str, cost: f64| {
+        format!(
+            r#"{{"node": "{node}", "callback": "{callback}", "runs": 500, "cpu_mean_us": 900.0,
+                "cpu_max_us": {cost}, "cost_max_us": {cost}, "budget_us": null,
+                "over_budget": 0}}"#
+        )
+    };
+    std::fs::write(
+        run.path().join("interception/callbacks.json"),
+        format!(
+            "[{}, {}]",
+            row("/w/guard", "message on /w/a", 5200.0),
+            row("/w/rt", "message on /w/tick", 2100.0)
+        ),
+    )
+    .unwrap();
+    let out = play_launch_cmd()
+        .arg("check")
+        .arg(base.join("bringup.launch.xml"))
+        .arg("--sched")
+        .arg(base.join("bringup.system.posix.yaml"))
+        .arg("--against")
+        .arg(run.path())
+        .output()
+        .expect("play_launch check --against runs");
+    let out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let findings: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("budget-below-measured"))
+        .collect();
+    assert_eq!(findings.len(), 1, "one callback is over its budget:\n{out}");
+    assert!(
+        findings[0].contains("/w/guard") && out.contains("4000 us") && out.contains("5200 us"),
+        "the finding names the node and both figures:\n{out}"
+    );
+    assert!(
+        out.contains("2 callback(s) judged against a stated budget, 1 over it"),
+        "the summary counts what was judged:\n{out}"
+    );
+}
+
 #[test]
 fn w2_an_unenforceable_miss_action_is_reported_not_downgraded() {
     let out = check_with_sched("contract_w2");
