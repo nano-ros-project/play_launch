@@ -53,7 +53,8 @@ pub struct ResolveInputs {
     pub selection: Option<crate::selection::SelectionSpec>,
     /// play_launch #386: fail at the first package that is not installed
     /// (the default), or collect every one. A collect-mode resolve that finds
-    /// any writes the report ([`super::missing_packages`]) and NO model.
+    /// any writes a PARTIAL model (`meta.partial`, schema 8,
+    /// [`super::missing_packages`]) and fails (#406).
     pub missing_packages: super::MissingPackages,
 }
 
@@ -61,7 +62,7 @@ pub fn run(inputs: ResolveInputs) -> Result<()> {
     run_to(inputs, &mut std::io::stdout())
 }
 
-/// [`run`], with the collect-mode report for `-o -` written to `stdout`.
+/// [`run`], with the model for `-o -` written to `stdout`.
 pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> Result<()> {
     if let Some(spec) = &inputs.selection
         && !spec.is_whole()
@@ -92,36 +93,32 @@ pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> 
         inputs.missing_packages,
     ))?;
 
-    if inputs.missing_packages == super::MissingPackages::Collect {
-        let report_out =
-            (inputs.out != "-").then(|| super::missing_packages::report_path(&inputs.out));
-        if unresolved_packages.is_empty() {
-            // Complete: the model is written below. A report left by an
-            // earlier, partial run would contradict it.
-            if let Some(path) = &report_out {
-                match std::fs::remove_file(path) {
-                    Ok(()) => eprintln!("removed {path}, left by an earlier partial resolve"),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e).wrap_err_with(|| format!("removing stale {path}")),
-                }
-            }
-        } else {
-            return write_unresolved_report(
-                &inputs,
-                &dump,
-                &launch_path,
-                &unresolved_packages,
-                report_out.as_deref(),
-                stdout,
-            );
-        }
+    // Collect mode found packages that are not installed (#386, #406): the
+    // model is still built and written, and says it is partial. Only collect
+    // mode ever has any (the default fails at the first).
+    let partial = (!unresolved_packages.is_empty()).then(|| {
+        // `meta.inputs` and node origins are recorded relative to this, so
+        // the references are too (see `model::build_checked_model_accepting`).
+        let input_base = inputs
+            .bringup_root
+            .as_deref()
+            .or_else(|| launch_path.parent().and_then(|p| p.parent()));
+        super::missing_packages::unresolved_packages(
+            &unresolved_packages,
+            &dump,
+            input_base,
+            &launch_path,
+        )
+    });
+    if let Some(packages) = &partial {
+        eprint!("{}", super::missing_packages::summary(packages));
     }
 
     let arg_binding: BTreeMap<String, String> = super::parse_launch_arguments(&launch_arguments)
         .into_iter()
         .collect();
 
-    let (model, accepted) = build_checked_model_accepting(ModelBuildInputs {
+    let built = build_checked_model_accepting(ModelBuildInputs {
         dump: &dump,
         launch_path: Some(&launch_path),
         bringup_root: inputs.bringup_root.as_deref(),
@@ -137,7 +134,23 @@ pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> 
         composable_processes: inputs.composable_processes,
         sched_apply: crate::config::SchedApplyMode::Warn,
         accept_errors: &inputs.accept_errors,
-    })?;
+    });
+    let (mut model, accepted) = match (built, &partial) {
+        (Ok(built), _) => built,
+        (Err(e), None) => return Err(e),
+        // What WAS evaluated does not build into a model (a contract error
+        // in it, say). The missing packages are what a collect-mode run is
+        // for, so they are not lost to it: the partial model then carries
+        // only its `meta`, with the error.
+        (Err(e), Some(_)) => {
+            eprintln!("error: the partial launch tree does not build into a model: {e}");
+            (meta_only_model(&e), Vec::new())
+        }
+    };
+    if let Some(packages) = partial {
+        model.meta.partial = true;
+        model.meta.unresolved_packages = packages;
+    }
     for a in &accepted {
         eprintln!(
             "warning: model emitted under an accepted contract error: {}",
@@ -150,6 +163,13 @@ pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> 
     {
         let selection = crate::selection::evaluate(&model, spec)?;
         print!("{}", crate::selection::render_explain(&model, &selection));
+        if model.meta.partial {
+            eyre::bail!(
+                "the launch tree is partial: {} package(s) not installed; the selection above \
+                 is of what was evaluated (--missing-packages collect)",
+                model.meta.unresolved_packages.len()
+            );
+        }
         return Ok(());
     }
 
@@ -158,7 +178,9 @@ pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> 
         .wrap_err("serializing SystemModel to YAML")?;
 
     if inputs.out == "-" {
-        print!("{yaml}");
+        stdout
+            .write_all(yaml.as_bytes())
+            .wrap_err("writing SystemModel to stdout")?;
     } else {
         std::fs::write(&inputs.out, &yaml)
             .wrap_err_with(|| format!("writing SystemModel to {}", inputs.out))?;
@@ -192,57 +214,39 @@ pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> 
             },
         );
     }
-    Ok(())
+    let written = if inputs.out == "-" {
+        "on stdout".to_string()
+    } else {
+        format!("written to {}", inputs.out)
+    };
+    partial_status(&model, &written)
 }
 
-/// Collect mode found packages that are not installed (#386): write the
-/// report where the model would have gone, and no model. A model on disk is
-/// one `up` may spawn, and this tree was not fully evaluated; until
-/// ros-contract carries `meta.partial` (v0.3.72), not writing it is what
-/// keeps a partial tree from being run.
-fn write_unresolved_report(
-    inputs: &ResolveInputs,
-    dump: &crate::ros::launch_dump::LaunchDump,
-    launch_path: &std::path::Path,
-    refs: &[super::missing_packages::UnresolvedPackageRef],
-    report_out: Option<&str>,
-    stdout: &mut dyn std::io::Write,
-) -> Result<()> {
-    use super::missing_packages::{build_report, summary};
-    // `meta.inputs` and node origins are recorded relative to this, so the
-    // report's files are too (see `model::build_checked_model_accepting`).
-    let input_base = inputs
-        .bringup_root
-        .as_deref()
-        .or_else(|| launch_path.parent().and_then(|p| p.parent()));
-    let report = build_report(refs, dump, input_base, launch_path);
-    let yaml =
-        serde_yaml_ng::to_string(&report).wrap_err("serializing the unresolved-package report")?;
-    eprint!("{}", summary(&report));
-    let Some(path) = report_out else {
-        // `-o -`: the report on stdout, and nothing on disk touched.
-        stdout
-            .write_all(yaml.as_bytes())
-            .wrap_err("writing the unresolved-package report to stdout")?;
-        eyre::bail!(
-            "the launch tree is partial: no SystemModel written (--missing-packages collect)"
-        );
-    };
-    std::fs::write(path, &yaml).wrap_err_with(|| format!("writing {path}"))?;
-    // A model an earlier run wrote at this run's own output path describes
-    // another tree, and `up` would still run it beside this report: it goes.
-    // Only that one path, which this run would have written; never with
-    // `-o -` (returned above).
-    match std::fs::remove_file(&inputs.out) {
-        Ok(()) => eprintln!(
-            "removed {}, written by an earlier resolve; it does not describe this tree",
-            inputs.out
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).wrap_err_with(|| format!("removing stale {}", inputs.out)),
+/// A partial model is written, and the run still fails (exit status 1): the
+/// tree was not fully evaluated, and a script that checks only the status
+/// must not take the model for one it can run. `written` says where the
+/// model went.
+fn partial_status(model: &ros_launch_manifest_model::SystemModel, written: &str) -> Result<()> {
+    if !model.meta.partial {
+        return Ok(());
     }
     eyre::bail!(
-        "the launch tree is partial: report written to {path}, no SystemModel written \
-         (--missing-packages collect)"
+        "the launch tree is partial: {} package(s) not installed; the SystemModel {written} \
+         says so (`meta.partial`, schema {}), and `up` refuses it (--missing-packages collect)",
+        model.meta.unresolved_packages.len(),
+        ros_launch_manifest_model::SCHEMA_VERSION,
     )
+}
+
+/// The partial model when what was evaluated does not build into one: its
+/// `meta` alone, with the error in `meta.diagnostics`.
+fn meta_only_model(error: &eyre::Report) -> ros_launch_manifest_model::SystemModel {
+    let mut model = ros_launch_manifest_model::SystemModel::default();
+    model.meta.version = ros_launch_manifest_model::SCHEMA_VERSION;
+    let (tool, version) = crate::producer::get();
+    model.meta.resolver = Some(ros_launch_manifest_model::ResolverInfo { tool, version });
+    model.meta.diagnostics.push(format!(
+        "error: the partial launch tree does not build into a model: {error}"
+    ));
+    model
 }

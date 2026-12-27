@@ -713,6 +713,10 @@ pub fn capture(inputs: CaptureInputs) -> Result<String> {
         .map_err(|e| eyre::eyre!("reading {}: {e}", inputs.model.display()))?;
     let model = SystemModel::from_yaml_str(&model_text)
         .map_err(|e| eyre::eyre!("parsing {}: {e}", inputs.model.display()))?;
+    // A run is spawned from a complete model (`up` refuses a partial one),
+    // and node keys missing from a partial model would make the run's nodes
+    // read as foreign to it (#406).
+    super::missing_packages::refuse_partial(&model, &inputs.model, "contract capture")?;
     let (model_nodes, model_unnamed) = model_node_keys(&model);
 
     let ep_body = std::fs::read_to_string(&ep_path)

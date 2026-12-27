@@ -31,8 +31,8 @@ pub enum MissingPackages {
     /// Fail at the first one (the default).
     #[default]
     Error,
-    /// Record every one and keep going; when any is missing, write the
-    /// report `<output>.unresolved.yaml` and no model.
+    /// Record every one and keep going; when any is missing, write a
+    /// partial model that names them (`meta.partial`) and exit with status 1.
     Collect,
 }
 
@@ -766,8 +766,9 @@ pub struct ResolveArgs {
     /// `FindPackageShare('x')`, `get_package_share_directory('x')`, ...) and
     /// that is not installed does (#386). `error` (default): fail at the
     /// first one. `collect`: record every one with where it is referenced,
-    /// skip what depends on it, and when any is missing write
-    /// `<output stem>.unresolved.yaml` instead of the model (exit status 1).
+    /// skip what depends on it, and when any is missing write a PARTIAL
+    /// model (`meta.partial`, schema 8) that names them and exit with status
+    /// 1; `up` refuses a partial model (#406).
     /// Needs `--parser rust`.
     #[arg(long, value_enum, default_value = "error")]
     pub missing_packages: MissingPackages,
@@ -1020,8 +1021,9 @@ pub struct DumpArgs {
     /// `FindPackageShare('x')`, `get_package_share_directory('x')`, ...) and
     /// that is not installed does (#386). `error` (default): fail at the
     /// first one. `collect`: record every one with where it is referenced,
-    /// skip what depends on it, and when any is missing write
-    /// `<output stem>.unresolved.yaml` instead of the model (exit status 1).
+    /// skip what depends on it, and when any is missing write a PARTIAL
+    /// model (`meta.partial`, schema 8) that names them and exit with status
+    /// 1; `up` refuses a partial model (#406).
     /// Needs `--parser rust`.
     #[arg(long, value_enum, default_value = "error", global = true)]
     pub missing_packages: MissingPackages,

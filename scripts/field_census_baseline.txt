@@ -130,12 +130,12 @@ middleware_env     # Meta (model, ros-contract v0.3.70). The middleware
                    # writes it empty (absent says nothing); the work that
                    # records it gives it its reader and removes this line.
 
-unresolved_packages  # Meta (model schema 8, ros-contract v0.3.72, rlm #154).
-                     # A partial resolve's missing packages. This resolver
-                     # stops at the first missing package and writes none;
-                     # play_launch #386 makes resolve collect them and `up`
-                     # refuse a partial model through
-                     # `SystemModel::ensure_complete`, which reads it.
-
-referenced_by        # UnresolvedPackage (same as above): where each missing
-                     # package was asked for. Read by #386's report.
+referenced_by        # UnresolvedPackage (model schema 8, ros-contract v0.3.72,
+                     # rlm #154): where each missing package of a partial
+                     # model was asked for. play_launch #406 writes it and
+                     # reads it only to REPORT (resolve's summary, the
+                     # refusal of `up`/`export`/`measure`/`contract capture`,
+                     # `context`'s note), which the census counts as
+                     # transport; its consumer is rosup, outside any tree
+                     # graded here. `unresolved_packages` itself is consumed
+                     # (`ensure_complete` and the refusals).
