@@ -1826,7 +1826,18 @@ impl<'a> Builder<'a> {
             // reservation, so a message waits there first (#263).
             let release_delay = match callbacks.first().map(|c| &c.by) {
                 Some(By::Topic(e)) => match self.hand_over(node) {
-                    Ok(wait) => wait.saturating_add(late),
+                    Ok(wait) => {
+                        // The receiving thread has a fixed priority, free on
+                        // the partition's CPUs: its wait takes the migration
+                        // #407 measured failing.
+                        if matches!(self.host.reservation_cpus(), Fact::Known((m, _)) if m > 1) {
+                            missing.push(format!(
+                                "{} (for the receiving thread of {node}, which hands over {e})",
+                                cluster::NOT_PLACED
+                            ));
+                        }
+                        wait.saturating_add(late)
+                    }
                     Err(why) => {
                         missing.extend(why.into_iter().map(|w| {
                             format!(
@@ -1902,8 +1913,14 @@ impl<'a> Builder<'a> {
                 })
                 .collect(),
         };
+        // On several CPUs the bound takes migration the kernel was not shown to
+        // make (#407).
+        let several = matches!(self.host.reservation_cpus(), Fact::Known((m, _)) if m > 1);
         let mut out = Vec::new();
-        for (v, (names, extra, set_late)) in verdicts.into_iter().zip(of) {
+        for (v, (names, mut extra, set_late)) in verdicts.into_iter().zip(of) {
+            if several {
+                extra.push(cluster::NOT_PLACED_DL.to_string());
+            }
             let outcome = match (v.outcome, extra.is_empty()) {
                 (o, true) => o,
                 (Outcome::Unbounded { mut missing, known }, false) => {
@@ -3881,15 +3898,22 @@ overrides:
             _ => None,
         }
     }
-    /// The figure of a node free on several CPUs, which is a bound but for the
-    /// kernel's placement (#407): only where that alone is named as missing.
+    /// The figure of a node free on several CPUs, or reserved in a partition of
+    /// several, which is a bound but for the kernel's placement (#407): only
+    /// where that alone is named as missing.
     fn placed(r: &Responses, node: &str) -> Option<f64> {
         let p = r.paths.iter().find(|p| p.node == node).unwrap();
         match &p.outcome {
             Outcome::Unbounded {
                 missing,
                 known: Some(x),
-            } if *missing == [cluster::NOT_PLACED] => Some(*x as f64 / MS),
+            } if !missing.is_empty()
+                && missing
+                    .iter()
+                    .all(|m| m.starts_with(cluster::NOT_PLACED) || m == cluster::NOT_PLACED_DL) =>
+            {
+                Some(*x as f64 / MS)
+            }
             _ => None,
         }
     }
@@ -4027,16 +4051,31 @@ overrides:
             run(LAUNCH, contract, RESERVED, &host, false)
         };
         let r = on(&stated, 2);
-        assert_eq!(ms(&r, "/lidar"), Some(5.0));
-        // A reservation's bound is a budget, never a proof (#34, mutants).
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
+        // On two CPUs no reservation is bounded: the partition's migration is
+        // not shown (#407). The figure stays, naming that alone.
         for node in ["/lidar", "/detect", "/brake"] {
-            assert_eq!(row(&kind(&r, node)), "R6", "{node}");
-            assert!(matches!(kind(&r, node), Kind::Bounded { .. }), "{node}");
+            assert_eq!(row(&kind(&r, node)), "none", "{node}");
+            assert!(
+                missing(&r, node).contains(&cluster::NOT_PLACED_DL),
+                "{node}"
+            );
+        }
+        // On one CPU nothing migrates, and that is not named (here the
+        // partition is too small for the three, which is).
+        let one = on(&stated, 1);
+        for node in ["/lidar", "/detect", "/brake"] {
+            let m = missing(&one, node);
+            assert!(
+                !m.iter().any(|m| m.starts_with(cluster::NOT_PLACED)),
+                "{node}: {m:?}"
+            );
+            assert!(!m.contains(&cluster::NOT_PLACED_DL), "{node}: {m:?}");
         }
         // A message waits 16.75 ms at most: every reservation twice, 26 ms,
         // and the monitor three times, 7.5 ms, on two CPUs.
-        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
-        assert_eq!(ms(&r, "/brake"), Some(16.75 + 15.0));
+        assert_eq!(placed(&r, "/detect"), Some(16.75 + 12.0));
+        assert_eq!(placed(&r, "/brake"), Some(16.75 + 15.0));
         // What the receiving threads take is part of the wait: 0.1 ms three times
         // in 17.35 ms, on each of the two CPUs.
         let r = with(
@@ -4048,7 +4087,7 @@ overrides:
             ),
             &stated,
         );
-        assert_eq!(ms(&r, "/brake"), Some(17.35 + 15.0));
+        assert_eq!(placed(&r, "/brake"), Some(17.35 + 15.0));
         let threads = "  middleware_threads: { cost: 0us, period: 10ms, source: test }\n";
         assert!(QUIET.contains(threads));
         let r = with("6.8.0-rt", true, QUIET.replace(threads, ""), &stated);
@@ -4080,7 +4119,7 @@ overrides:
         let light = "  interrupts: { cost: 20us, period: 10ms, source: test }\n";
         assert!(QUIET.contains(line));
         let r = with("6.8.0-rt", true, QUIET.replace(line, light), CONTRACT);
-        assert_eq!(ms(&r, "/lidar"), Some(5.0));
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
         // #263: a wake-up up to 34 us late, and a budget up to 34 us late
         // for a run released less than a period after the one before.
         let wake = "kernel_blocking: { longest: 0us, source: test }";
@@ -4091,7 +4130,7 @@ overrides:
             QUIET.replace(wake, &wake.replace("0us", "34us")),
             CONTRACT,
         );
-        assert_eq!(ms(&r, "/lidar"), Some(5.068));
+        assert_eq!(placed(&r, "/lidar"), Some(5.068));
         {
             let r = with(
                 "6.8.0-rt",
@@ -4101,8 +4140,8 @@ overrides:
             );
             // The message's wait grows too, from 16.75 to 16.852 ms, with
             // the receiving thread's wake-up (#34, mutants).
-            assert_eq!(ms(&r, "/detect"), Some(16.852 + 12.0));
-            assert_eq!(ms(&r, "/brake"), Some(16.852 + 15.0));
+            assert_eq!(placed(&r, "/detect"), Some(16.852 + 12.0));
+            assert_eq!(placed(&r, "/brake"), Some(16.852 + 15.0));
         }
         // Stated in the platform file, the plan leaves room for both, and
         // the response time is the node's max_latency.
@@ -4117,7 +4156,7 @@ overrides:
         let host = [hosts::model("6.8.0-rt", true, -1), partition];
         let host: Vec<&str> = host.iter().map(String::as_str).collect();
         let r = run(LAUNCH, CONTRACT, &plan, &host, false);
-        assert_eq!(ms(&r, "/lidar"), Some(5.0));
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
         for (release, preempt, quiet, what) in [
             (
                 "6.8.0-rt",
@@ -4156,7 +4195,7 @@ overrides:
             ),
         ] {
             let r = with(release, preempt, quiet, CONTRACT);
-            assert_eq!(ms(&r, "/lidar"), None, "{what}");
+            assert_eq!(placed(&r, "/lidar"), None, "{what}");
             let m = missing(&r, "/lidar");
             assert!(m.iter().any(|m| m.contains(what)), "{what}: {m:?}");
         }
@@ -4174,7 +4213,7 @@ overrides:
         };
         for setup in ["sleep_setup: 20us, ", ""] {
             let r = sleeps(setup);
-            assert_eq!(ms(&r, "/lidar"), Some(5.0 + 20.0 + 5.0));
+            assert_eq!(placed(&r, "/lidar"), Some(5.0 + 20.0 + 5.0));
             assert!(
                 r.render()
                     .contains("a timer set late inside the reservation 25.00 ms")
@@ -4189,7 +4228,7 @@ overrides:
         );
         // Released by another node's message, with no stream stated.
         let r = on(CONTRACT, 2);
-        assert_eq!(ms(&r, "/lidar"), Some(5.0));
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
         assert!(
             missing(&r, "/brake")
                 .iter()
@@ -4581,9 +4620,9 @@ topics:
             run(&launch(""), &contract(false), &plan, &host, true)
         };
         let r = reserved("{ longest: 0us", ", sleep_setup: 0us");
-        assert_eq!(ms(&r, "/a"), Some(10.0));
+        assert_eq!(placed(&r, "/a"), Some(10.0));
         let r = reserved("{ longest: 0us", ", sleep_setup: 100us");
-        assert_eq!(ms(&r, "/a"), Some(10.0 + 30.0), "its timer can be late");
+        assert_eq!(placed(&r, "/a"), Some(10.0 + 30.0), "its timer can be late");
         let m = reserved("{ longest: 500us", ", sleep_setup: 0us");
         let m = missing(&m, "/a");
         assert!(m[0].contains("at least one run's 2500000 ns"), "{m:?}");
@@ -5111,10 +5150,10 @@ overrides:
             run(boxed, &stated, RESERVED, &host, true)
         };
         let r = at("0us");
-        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
+        assert_eq!(placed(&r, "/detect"), Some(16.75 + 12.0));
         let r = at("500us");
-        assert_eq!(ms(&r, "/detect"), Some(17.0 + 12.0));
-        assert_eq!(ms(&r, "/brake"), Some(17.0 + 15.0));
+        assert_eq!(placed(&r, "/detect"), Some(17.0 + 12.0));
+        assert_eq!(placed(&r, "/brake"), Some(17.0 + 15.0));
         assert!(
             missing(&r, "/lidar")
                 .iter()
@@ -5184,7 +5223,7 @@ overrides:
         }
         let r = at(-1, &with_watch(10), &watch);
         named(&r, "/brake", "how much CPU time /watch takes");
-        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
+        assert_eq!(placed(&r, "/detect"), Some(16.75 + 12.0));
     }
 
     /// #34 (mutants): a bound equal to its limit is within it; one unit of
