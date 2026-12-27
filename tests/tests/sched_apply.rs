@@ -1596,7 +1596,7 @@ fn a_real_time_callback_that_blocks_or_overruns_is_reported() {
 #[test]
 fn a_callback_is_judged_against_its_own_paths_execution_time() {
     let env = fixtures::install_env();
-    let run = |cost: &str| -> (String, Vec<serde_json::Value>) {
+    let run = |cost: &str| -> (String, Vec<serde_json::Value>, serde_json::Value) {
         let work = tempfile::TempDir::new().unwrap();
         let script = work.path().join("w.py");
         std::fs::write(
@@ -1688,9 +1688,20 @@ fn a_callback_is_judged_against_its_own_paths_execution_time() {
         }
         std::thread::sleep(Duration::from_millis(200));
         let _ = proc.try_wait();
+        // #437: the run's premise, node by node.
+        let premises: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(log.join("premises.json")).unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        let costs = premises["premises"]
+            .as_array()
+            .and_then(|a| a.iter().find(|q| q["premise"] == "callback_costs"))
+            .cloned()
+            .unwrap_or_default();
         (
             std::fs::read_to_string(log.join("health.jsonl")).unwrap_or_default(),
             serde_json::from_str(&std::fs::read_to_string(&table).unwrap()).unwrap(),
+            costs,
         )
     };
     let row = |rows: &[serde_json::Value], callback: &str| {
@@ -1700,7 +1711,9 @@ fn a_callback_is_judged_against_its_own_paths_execution_time() {
             .unwrap_or_else(|| panic!("no {callback} of /w in {rows:#?}"))
     };
 
-    let (journal, rows) = run("budgets: { watch: 1ms, brake: 8ms }");
+    let (journal, rows, costs) = run("budgets: { watch: 1ms, brake: 8ms }");
+    assert_eq!(costs["status"], "failed", "{costs:#}");
+    assert_eq!(costs["nodes"]["/w"]["status"], "failed", "{costs:#}");
     let timer = row(&rows, "timer");
     assert_eq!(timer["budget_us"], 1000.0, "{timer:#}");
     assert_eq!(timer["budget_from"], "path `watch`", "{timer:#}");
@@ -1712,7 +1725,8 @@ fn a_callback_is_judged_against_its_own_paths_execution_time() {
     assert!(journal.contains("rt_budget_exceeded:/w"), "{journal}");
 
     // The negative control: one figure for the node.
-    let (journal, rows) = run("budget: 8ms");
+    let (journal, rows, costs) = run("budget: 8ms");
+    assert_eq!(costs["nodes"]["/w"]["status"], "held", "{costs:#}");
     let timer = row(&rows, "timer");
     assert_eq!(
         (timer["budget_us"].as_f64(), timer["over_budget"].as_u64()),

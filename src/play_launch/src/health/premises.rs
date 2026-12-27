@@ -8,7 +8,10 @@
 //! run of one publishes several messages on a topic that releases another. A
 //! fifth, `middleware_locks`, holds where every hold of a middleware lock in a
 //! real-time process stayed within the stated longest (#124); `check
-//! --against` asks for it only of bounds that rest on a stated longest.
+//! --against` asks for it only of bounds that rest on a stated longest. A
+//! sixth, `callback_costs`, is judged node by node: no callback ran longer
+//! than the execution time the analysis charges it (#437); `check
+//! --against` asks it of the nodes that can run on a bound's CPU.
 //! Each is held, failed or unknown, and unknown is not held: a premise
 //! nothing read lowers a proved bound just as a failed one does.
 //!
@@ -21,7 +24,7 @@
 use super::{Condition, Severity, Subject};
 use crate::{execution::sched_audit::Finding, interception::jobs::CallbackUse};
 use serde::Serialize;
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 pub const FILE_NAME: &str = "premises.json";
 /// The version of the file's layout, which `check --against` reads.
@@ -83,6 +86,18 @@ pub struct Premise {
     /// `middleware_locks` only: the longest the run judged against, ns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stated_ns: Option<u64>,
+    /// `callback_costs` only: each real-time node's own status, so `check
+    /// --against` lowers only the bounds that rest on a node's costs
+    /// (#437). `None` where no callback was reported (interception off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<BTreeMap<String, NodePremise>>,
+}
+
+/// One node's part of the `callback_costs` premise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NodePremise {
+    pub status: Status,
+    pub detail: String,
 }
 
 /// What the `middleware_locks` premise is read from (#124).
@@ -183,6 +198,141 @@ fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
         detail,
         largest_ns: None,
         stated_ns: None,
+        nodes: None,
+    }
+}
+
+/// The premise a run records for the stated execution times (#437).
+pub const CALLBACK_COSTS: &str = "callback_costs";
+
+/// No callback of a real-time node ran longer than the execution time the
+/// response-time analysis charges it (#437). Judged node by node, on the
+/// figures `interception::jobs` judged each callback against
+/// (`ros::callback_figures`):
+///
+/// - failed: a callback judged against exactly what the analysis charges it
+///   ran over it;
+/// - unknown: a callback was judged against another figure (`budget_exact`
+///   false), a callback the model names did not run (the node's timer, a
+///   subscription of a path), no callback of the node ran, or the run lost
+///   events;
+/// - held: otherwise.
+///
+/// `figures` is the real-time nodes and their figures, `None` when the
+/// interceptor reports no callbacks.
+pub fn callback_costs(
+    rows: &[CallbackUse],
+    figures: Option<&std::collections::HashMap<String, crate::interception::jobs::Figures>>,
+) -> Premise {
+    let Some(figures) = figures else {
+        return premise(
+            CALLBACK_COSTS,
+            Status::Unknown,
+            "the interceptor reports no callbacks (interception is off), so whether one ran \
+             longer than its stated execution time is not known"
+                .to_string(),
+        );
+    };
+    let mut nodes = BTreeMap::new();
+    for (node, f) in figures {
+        let rows: Vec<&CallbackUse> = rows
+            .iter()
+            .filter(|r| &r.node == node && r.callback != crate::interception::jobs::NOTHING)
+            .collect();
+        let over: Vec<String> = rows
+            .iter()
+            .filter(|r| r.budget_exact && r.over_budget > 0)
+            .map(|r| {
+                format!(
+                    "{}: {} of {} runs over {:.0} us ({})",
+                    r.callback,
+                    r.over_budget,
+                    r.runs,
+                    r.budget_us.unwrap_or_default(),
+                    r.budget_from.as_deref().unwrap_or("its figure")
+                )
+            })
+            .collect();
+        let mut unknown: Vec<String> = rows
+            .iter()
+            .filter(|r| !r.budget_exact)
+            .map(|r| {
+                format!(
+                    "{} judged against {}",
+                    r.callback,
+                    r.budget_from.as_deref().unwrap_or("no figure")
+                )
+            })
+            .collect();
+        let ran = |callback: &str| rows.iter().any(|r| r.callback == callback && r.runs > 0);
+        if f.timer.is_some() && !ran("timer") {
+            unknown.push("its timer did not run".to_string());
+        }
+        for topic in f.topics.keys() {
+            if !ran(&format!("message on {topic}")) {
+                unknown.push(format!("no message on {topic} ran"));
+            }
+        }
+        if rows.is_empty() {
+            unknown.push("no callback ran".to_string());
+        }
+        if rows.iter().any(|r| r.order_lost) {
+            unknown.push("the run lost events, so not every run was counted".to_string());
+        }
+        let (status, detail) = if !over.is_empty() {
+            (Status::Failed, over.join("; "))
+        } else if !unknown.is_empty() {
+            (Status::Unknown, unknown.join("; "))
+        } else {
+            (
+                Status::Held,
+                format!(
+                    "{} callback{} within {}",
+                    rows.len(),
+                    if rows.len() == 1 { "" } else { "s" },
+                    if rows.len() == 1 {
+                        "its figure"
+                    } else {
+                        "their figures"
+                    }
+                ),
+            )
+        };
+        nodes.insert(node.clone(), NodePremise { status, detail });
+    }
+    let of = |s: Status| -> Vec<String> {
+        nodes
+            .iter()
+            .filter(|(_, n)| n.status == s)
+            .map(|(name, n)| format!("{name} ({})", n.detail))
+            .collect()
+    };
+    let (status, detail) = if !of(Status::Failed).is_empty() {
+        (
+            Status::Failed,
+            format!(
+                "callbacks ran longer than the analysis charges them: {}",
+                of(Status::Failed).join(", ")
+            ),
+        )
+    } else if !of(Status::Unknown).is_empty() {
+        (
+            Status::Unknown,
+            format!("not shown for {}", of(Status::Unknown).join(", ")),
+        )
+    } else {
+        (
+            Status::Held,
+            format!(
+                "every callback of {} real-time node{} ran within what the analysis charges it",
+                nodes.len(),
+                if nodes.len() == 1 { "" } else { "s" }
+            ),
+        )
+    };
+    Premise {
+        nodes: Some(nodes),
+        ..premise(CALLBACK_COSTS, status, detail)
     }
 }
 
@@ -927,5 +1077,104 @@ mod tests {
                 .iter()
                 .any(|c| c.key == "premise_failed:priorities")
         );
+    }
+}
+
+#[cfg(test)]
+mod callback_costs_tests {
+    use super::*;
+    use crate::interception::jobs::Figures;
+    use ros_launch_resolve::ros::callback_figures::Figure;
+    use std::collections::HashMap;
+
+    fn figure(ns: u64, exact: bool) -> Figure {
+        Figure {
+            ns,
+            from: "path `p`".into(),
+            exact,
+        }
+    }
+
+    fn row(node: &str, callback: &str, over: u64, exact: bool) -> CallbackUse {
+        CallbackUse {
+            node: node.into(),
+            callback: callback.into(),
+            runs: 20,
+            budget_us: Some(1000.0),
+            budget_from: Some("path `p`".into()),
+            budget_exact: exact,
+            over_budget: over,
+            ..Default::default()
+        }
+    }
+
+    fn figures() -> HashMap<String, Figures> {
+        let timed = Figures {
+            timer: Some(figure(1_000_000, true)),
+            ..Default::default()
+        };
+        HashMap::from([("/a".to_string(), timed.clone()), ("/b".to_string(), timed)])
+    }
+
+    fn status(p: &Premise, node: &str) -> Status {
+        p.nodes.as_ref().unwrap()[node].status
+    }
+
+    /// #437: a node whose exact callback overran fails, and only it.
+    #[test]
+    fn an_exact_overrun_fails_its_node_only() {
+        let p = callback_costs(
+            &[row("/a", "timer", 3, true), row("/b", "timer", 0, true)],
+            Some(&figures()),
+        );
+        assert_eq!(p.status, Status::Failed);
+        assert_eq!(status(&p, "/a"), Status::Failed);
+        assert_eq!(status(&p, "/b"), Status::Held);
+        assert!(
+            p.detail.contains("/a (timer: 3 of 20 runs over 1000 us"),
+            "{}",
+            p.detail
+        );
+    }
+
+    /// The negative control: no overrun, every node held.
+    #[test]
+    fn no_overrun_holds() {
+        let p = callback_costs(
+            &[row("/a", "timer", 0, true), row("/b", "timer", 0, true)],
+            Some(&figures()),
+        );
+        assert_eq!(p.status, Status::Held);
+        assert_eq!(status(&p, "/a"), Status::Held);
+    }
+
+    /// A callback judged against another figure, a callback the model names
+    /// that did not run, and a node with no callback are not shown; with
+    /// interception off nothing is.
+    #[test]
+    fn what_the_run_cannot_show_is_unknown() {
+        let loose = callback_costs(
+            &[
+                row("/a", "timer", 0, false),
+                row("/b", "message on /x", 0, true),
+            ],
+            Some(&figures()),
+        );
+        assert_eq!(loose.status, Status::Unknown);
+        assert_eq!(status(&loose, "/a"), Status::Unknown);
+        let b = &loose.nodes.as_ref().unwrap()["/b"].detail;
+        assert!(b.contains("its timer did not run"), "{b}");
+        let none = callback_costs(&[], Some(&figures()));
+        assert!(
+            none.nodes.as_ref().unwrap()["/a"]
+                .detail
+                .contains("no callback ran")
+        );
+        // A loose figure overrun is not a failure: the analysis's may be
+        // smaller or larger.
+        let over = callback_costs(&[row("/a", "timer", 5, false)], Some(&figures()));
+        assert_eq!(status(&over, "/a"), Status::Unknown);
+        let off = callback_costs(&[], None);
+        assert_eq!((off.status, off.nodes), (Status::Unknown, None));
     }
 }

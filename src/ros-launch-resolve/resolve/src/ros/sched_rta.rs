@@ -221,6 +221,10 @@ pub struct PathResponse {
     /// The clients, as `<node>/cli.<endpoint>`, that the bound takes not to
     /// wait for their answer, though no contract says so (#265).
     pub assumes: Vec<String>,
+    /// The real-time nodes whose stated execution times the bound rests on:
+    /// those that can run on its CPU (#437). Every one, where the path has
+    /// no one CPU.
+    pub depends_on: BTreeSet<String>,
 }
 
 /// What the certificate says of a bound on a CPU where a message releases a
@@ -365,7 +369,21 @@ struct RunPremise {
     /// process, ns, so a check stating another longest judges it again.
     #[serde(default)]
     largest_ns: Option<u64>,
+    /// `callback_costs` only: each real-time node's own status.
+    #[serde(default)]
+    nodes: Option<BTreeMap<String, RunNode>>,
 }
+
+#[derive(Debug, serde::Deserialize)]
+struct RunNode {
+    status: String,
+    detail: String,
+}
+
+/// The premise a run records for the stated execution times (play_launch
+/// #437): judged node by node, and a bound needs it held for every node it
+/// rests on ([`PathResponse::depends_on`]).
+const COSTS_PREMISE: &str = "callback_costs";
 
 /// The premise a run records for the middleware's locks (play_launch #124).
 const LOCK_PREMISE: &str = "middleware_locks";
@@ -2459,7 +2477,22 @@ pub(super) fn responses_of(
                         }
                     })
             };
+            let depends_on = builder
+                .placed
+                .iter()
+                .filter(|(n, p)| {
+                    cpu.is_none()
+                        || **n == node
+                        || p.reserved
+                        || p.cpu == *cpu
+                        || p.cluster
+                            .as_ref()
+                            .is_some_and(|c| cpu.is_some_and(|cpu| c.contains(&cpu)))
+                })
+                .map(|(n, _)| n.to_string())
+                .collect();
             out.paths.push(PathResponse {
+                depends_on,
                 callbacks: names,
                 lean: false,
                 message: of_message,
@@ -2664,7 +2697,10 @@ impl Responses {
                     .premises
                     .iter()
                     .filter(|q| {
-                        q.status != "held" && q.premise != RUN_ORDER && q.premise != LOCK_PREMISE
+                        q.status != "held"
+                            && q.premise != RUN_ORDER
+                            && q.premise != LOCK_PREMISE
+                            && q.premise != COSTS_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
@@ -2672,6 +2708,16 @@ impl Responses {
                     .into_iter()
                     .filter(|n| !p.premises.iter().any(|q| q.premise == *n))
                     .collect();
+                // Every bound rests on the stated execution times. Judged by
+                // node below, where the run recorded them by node; else as a
+                // whole.
+                match p.premises.iter().find(|q| q.premise == COSTS_PREMISE) {
+                    None => missing.push(COSTS_PREMISE),
+                    Some(q) if q.nodes.is_none() && q.status != "held" => {
+                        not_held.push(format!("{COSTS_PREMISE} {} ({})", q.status, q.detail))
+                    }
+                    Some(_) => {}
+                }
                 // The bounds rest on a stated longest hold only where one is
                 // stated; then the run's holds must be within it. The run
                 // judged them against what it was given; this check judges
@@ -2717,7 +2763,7 @@ impl Responses {
                 }
             }
         };
-        if let Some(why) = read.ok().filter(|_| self.in_order).and_then(|p| {
+        if let Some(why) = read.as_ref().ok().filter(|_| self.in_order).and_then(|p| {
             let order = p.premises.iter().find(|q| q.premise == RUN_ORDER);
             match order {
                 None => Some("not recorded".to_string()),
@@ -2740,6 +2786,55 @@ impl Responses {
             }
         }
         let Some(why) = why else {
+            // Each bound needs the costs of the nodes it rests on.
+            let Some((window, nodes)) = read.as_ref().ok().and_then(|p| {
+                let q = p.premises.iter().find(|q| q.premise == COSTS_PREMISE)?;
+                Some((
+                    format!(
+                        "the run at {} ({} to {})",
+                        run.display(),
+                        utc(p.run.start_unix_ms),
+                        utc(p.run.end_unix_ms)
+                    ),
+                    q.nodes.as_ref()?,
+                ))
+            }) else {
+                return;
+            };
+            let mut lowered = 0;
+            for p in &mut self.paths {
+                let Kind::Proved { row } = p.kind else {
+                    continue;
+                };
+                let not: Vec<String> = p
+                    .depends_on
+                    .iter()
+                    .filter_map(|n| match nodes.get(n) {
+                        Some(r) if r.status == "held" => None,
+                        Some(r) => Some(format!("{n} {} ({})", r.status, r.detail)),
+                        None => Some(format!("{n} not recorded")),
+                    })
+                    .collect();
+                if !not.is_empty() {
+                    lowered += 1;
+                    p.kind = Kind::Bounded {
+                        row,
+                        why: format!(
+                            "a premise was not shown to hold on {window}: {COSTS_PREMISE} of {}",
+                            not.join(", ")
+                        ),
+                    };
+                }
+            }
+            if lowered > 0
+                && let Some(backed) = &mut self.backed_by
+            {
+                backed.push_str(&format!(
+                    ", except {lowered} bound{} whose nodes' execution times it did not show \
+                     ({COSTS_PREMISE})",
+                    if lowered == 1 { "" } else { "s" }
+                ));
+            }
             return;
         };
         for p in &mut self.paths {
@@ -5772,9 +5867,20 @@ topics:
         };
         // The quiet host states a longest hold of 0 us: a run that held no
         // lock past it.
-        let held_locks =
-            r#",{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}"#;
-        let write = |suspension: &str, last: &str| write_with(suspension, last, held_locks);
+        // #437: and whose callbacks ran within their execution times.
+        let costs = |lidar: &str, detect: &str, brake: &str| {
+            format!(
+                r#",{{"premise":"callback_costs","status":"held","detail":"d","nodes":{{
+                "/lidar":{{"status":"{lidar}","detail":"timer: 3 of 20 runs over"}},
+                "/detect":{{"status":"{detect}","detail":"d"}},
+                "/brake":{{"status":"{brake}","detail":"message on /obstacles: 2 of 20 runs over"}}}}}}"#
+            )
+        };
+        let held_costs = costs("held", "held", "held");
+        let held_locks = format!(
+            r#",{{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}}{held_costs}"#
+        );
+        let write = |suspension: &str, last: &str| write_with(suspension, last, &held_locks);
 
         // No premises.json: lowered.
         let mut r = proved();
@@ -5835,13 +5941,17 @@ topics:
                 k => panic!("{says}: {k:?}"),
             }
         };
-        lowered("", "middleware_locks not recorded");
+        lowered(&held_costs, "middleware_locks not recorded");
         lowered(
-            r#",{"premise":"middleware_locks","status":"unknown","detail":"interception.locks is off"}"#,
+            &format!(
+                r#",{{"premise":"middleware_locks","status":"unknown","detail":"interception.locks is off"}}{held_costs}"#
+            ),
             "middleware_locks unknown (interception.locks is off)",
         );
         lowered(
-            r#",{"premise":"middleware_locks","status":"held","detail":"/lidar","largest_ns":2500}"#,
+            &format!(
+                r#",{{"premise":"middleware_locks","status":"held","detail":"/lidar","largest_ns":2500}}{held_costs}"#
+            ),
             "held 2.5 us, past the stated 0.0 us",
         );
         // Judged against this check's statement, not the run's: a hold the
@@ -5851,10 +5961,79 @@ topics:
         write_with(
             "held",
             "single_publish",
-            r#",{"premise":"middleware_locks","status":"failed","detail":"/lidar","largest_ns":2500}"#,
+            &format!(
+                r#",{{"premise":"middleware_locks","status":"failed","detail":"/lidar","largest_ns":2500}}{held_costs}"#
+            ),
         );
         r.against_run(run.path());
         assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
+
+        // #437: every bound rests on the stated execution times. A run that
+        // recorded none backs no bound.
+        let locks0 =
+            r#",{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}"#;
+        lowered(locks0, "callback_costs not recorded");
+        // One by node: /brake's callback overran on CPU 3, and /lidar's
+        // bound on CPU 2 does not rest on it: it stays proved.
+        write_with(
+            "held",
+            "single_publish",
+            &format!("{locks0}{}", costs("held", "held", "failed")),
+        );
+        let mut r = proved();
+        r.against_run(run.path());
+        assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
+        // /lidar's own overran: its bound is lowered, naming it.
+        write_with(
+            "held",
+            "single_publish",
+            &format!("{locks0}{}", costs("failed", "held", "held")),
+        );
+        let mut r = proved();
+        r.against_run(run.path());
+        match kind(&r, "/lidar") {
+            Kind::Bounded { why, .. } => assert!(
+                why.contains("callback_costs of /lidar failed (timer: 3 of 20 runs over)"),
+                "{why}"
+            ),
+            k => panic!("{k:?}"),
+        }
+        let backed = r.backed_by.as_deref().unwrap();
+        assert!(
+            backed.contains("except 1 bound whose nodes' execution times it did not show"),
+            "{backed}"
+        );
+        // An unknown node lowers the same way; a held one does not.
+        write_with(
+            "held",
+            "single_publish",
+            &format!("{locks0}{}", costs("unknown", "held", "held")),
+        );
+        let mut r = proved();
+        r.against_run(run.path());
+        match kind(&r, "/lidar") {
+            Kind::Bounded { why, .. } => assert!(why.contains("/lidar unknown"), "{why}"),
+            k => panic!("{k:?}"),
+        }
+        // Interception off: the premise as a whole, unknown, lowers every one.
+        write_with(
+            "held",
+            "single_publish",
+            &format!(
+                r#"{locks0},{{"premise":"callback_costs","status":"unknown","detail":"interception is off"}}"#
+            ),
+        );
+        let mut r = proved();
+        r.against_run(run.path());
+        match kind(&r, "/lidar") {
+            Kind::Bounded { why, .. } => {
+                assert!(
+                    why.contains("callback_costs unknown (interception is off)"),
+                    "{why}"
+                )
+            }
+            k => panic!("{k:?}"),
+        }
     }
 
     /// #359: where a figure counts runs in the order their messages were sent, a
@@ -5869,6 +6048,13 @@ topics:
             // The quiet host states a longest hold of 0 us (#124).
             all.push(
                 r#"{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}"#
+                    .to_string(),
+            );
+            // #437: every node's callbacks within their execution times.
+            all.push(
+                r#"{"premise":"callback_costs","status":"held","detail":"d","nodes":{
+                "/lidar":{"status":"held","detail":"d"},"/detect":{"status":"held","detail":"d"},
+                "/brake":{"status":"held","detail":"d"}}}"#
                     .to_string(),
             );
             all.extend((!order.is_empty()).then(|| {
