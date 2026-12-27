@@ -132,10 +132,25 @@ middleware_env     # Meta (model, ros-contract v0.3.70). The middleware
 
 referenced_by        # UnresolvedPackage (model schema 8, ros-contract v0.3.72,
                      # rlm #154): where each missing package of a partial
-                     # model was asked for. play_launch #406 writes it and
-                     # reads it only to REPORT (resolve's summary, the
-                     # refusal of `up`/`export`/`measure`/`contract capture`,
-                     # `context`'s note), which the census counts as
-                     # transport; its consumer is rosup, outside any tree
-                     # graded here. `unresolved_packages` itself is consumed
-                     # (`ensure_complete` and the refusals).
+                     # model was asked for. play_launch #406 writes it, and
+                     # in this repository it is read for DISPLAY only:
+                     # `package_lines` in `resolve/src/verbs/missing_packages.rs`
+                     # prints the first reference and a count, and resolve's
+                     # summary, `context`'s note and the refusals of
+                     # `up`/`export`/`measure`/`contract capture` all print
+                     # through it. No rule, derivation or runtime decision
+                     # reads it. Outside the trees graded here, rosup's
+                     # `check --launch` reads it, also to print where each
+                     # package is needed. `unresolved_packages` itself is
+                     # consumed (`ensure_complete` and the refusals).
+                     #
+                     # The census classifies a read by its FILE, not its
+                     # purpose: the display reads above count as transport
+                     # because they sit under `resolve/src/verbs/` ("CLI
+                     # reporting"). The same read under
+                     # `src/play_launch/src/commands/` counts as consuming
+                     # ("verb implementation"), and so does one in a
+                     # `#[cfg(test)]` module in such a file, which the
+                     # path-based ignore list cannot see. Either would drop
+                     # this line from the census while nothing acted on the
+                     # field, so keep display reads of it in the verbs module.
