@@ -1681,7 +1681,8 @@ fn a_callback_is_judged_against_its_own_paths_execution_time() {
         while !table.exists() {
             assert!(
                 start.elapsed().as_secs() < 30,
-                "callbacks.json never written: {}", std::fs::read_to_string(work.path().join("err")).unwrap_or_default()
+                "callbacks.json never written: {}",
+                std::fs::read_to_string(work.path().join("err")).unwrap_or_default()
             );
             std::thread::sleep(Duration::from_millis(200));
         }
