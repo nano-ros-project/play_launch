@@ -2062,8 +2062,42 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
             .sum();
         assert_eq!(Some(sum), fast["holds"].as_u64(), "{fast:#}");
     }
-    // The run's own detector of a graph change counted as steady.
-    assert_eq!(locks["steady_suspects"], 0, "{locks:#}");
+    // The run's own detector of a graph change counted as steady. Under load
+    // a node can record the guest's endpoints more than a second after
+    // play_launch's graph event, and those holds are filed as steady (#463,
+    // seen at `GraphCache::add_reader` and `add_writer`). Until graph-change
+    // work is classified by its site (#473), a suspect is allowed only at a
+    // site that records a graph change, each named.
+    let suspects: Vec<String> = processes
+        .iter()
+        .flat_map(|p| p["locks"].as_array().cloned().unwrap_or_default())
+        .filter(|l| l["suspect"] == true)
+        .map(|l| {
+            l["phases"]["steady"]["site"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        locks["steady_suspects"].as_u64(),
+        Some(suspects.len() as u64),
+        "{locks:#}"
+    );
+    for site in &suspects {
+        let records = site
+            .split_once("rmw_dds_common::GraphCache::")
+            .is_some_and(|(_, f)| {
+                ["add_", "remove_", "update_", "associate_", "dissociate_"]
+                    .iter()
+                    .any(|c| f.starts_with(c))
+            });
+        assert!(
+            records,
+            "a steady suspect at {site}, no graph-change site: {locks:#}"
+        );
+        eprintln!("steady suspect (#473): {site}");
+    }
     let _ = proc.try_wait();
 }
 
