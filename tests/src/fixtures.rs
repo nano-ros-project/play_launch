@@ -19,6 +19,12 @@ static CALL_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// run alone uses 119, so a test sharing its domain can start participants
 /// that never match anyone. `PLAY_LAUNCH_TEST_DOMAIN_LOCKS` names another
 /// directory.
+///
+/// The lock keeps apart only processes that take it: this suite's tests,
+/// from any checkout of this user. Another user's processes, and ROS
+/// processes outside the suite (a hand-run launch, another project's
+/// tests), take no lock and can still be on the same domain;
+/// `record_discovery` lists them when a test's participants never match.
 pub fn domain_lock_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("PLAY_LAUNCH_TEST_DOMAIN_LOCKS") {
         return PathBuf::from(dir);
