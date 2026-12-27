@@ -13,6 +13,15 @@ const SIGNAL_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(20
 /// Timeout for draining background tasks during cleanup
 const CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Background tasks that write part of the run's record on the way out
+/// (#426): the interception task's summary files (`calls.json`,
+/// `stats_summary.json`, `locks.json`, ...). These are waited for past
+/// [`CLEANUP_TIMEOUT`], up to [`RECORD_FLUSH_TIMEOUT`]: under load, draining
+/// the rings and writing them can take longer than 2 s, and an aborted task
+/// leaves a run with no summary and nothing saying why.
+const RECORD_WRITERS: &[&str] = &["interception"];
+const RECORD_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Interval for printing startup progress statistics
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -99,7 +108,7 @@ pub(crate) async fn wait_for_completion_unix<F>(
     pgid: i32,
     ctx: CompletionContext,
     mut background_tasks: FuturesUnordered<F>,
-    _task_names: Vec<&'static str>,
+    task_names: Vec<&'static str>,
     cleanup_guard: &CleanupGuard,
 ) where
     F: std::future::Future<
@@ -110,6 +119,8 @@ pub(crate) async fn wait_for_completion_unix<F>(
         >,
 {
     use crate::process::kill_process_group;
+    // The tasks not yet finished, for the record writers' longer wait.
+    let mut pending: Vec<&'static str> = task_names;
     use futures::stream::StreamExt;
 
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -211,6 +222,7 @@ pub(crate) async fn wait_for_completion_unix<F>(
             // Background service task completion/failure - logged but doesn't trigger shutdown
             Some((task_name, result)) = background_tasks.next() => {
                 background_tasks_completed += 1;
+                pending.retain(|n| *n != task_name);
                 debug!("Background service task '{}' completed during main loop ({}/{})", task_name, background_tasks_completed, ctx.total_tasks);
                 match result {
                     Ok(Ok(())) => {
@@ -258,6 +270,7 @@ pub(crate) async fn wait_for_completion_unix<F>(
     // After that, we'll just exit - the tasks will be aborted
     let cleanup_timeout = tokio::time::sleep(CLEANUP_TIMEOUT);
     tokio::pin!(cleanup_timeout);
+    let mut flushing = false;
 
     // Track which tasks complete during cleanup
     let mut tasks_completed_in_cleanup: Vec<&str> = Vec::new();
@@ -268,6 +281,32 @@ pub(crate) async fn wait_for_completion_unix<F>(
 
             // Timeout: give up on waiting for background tasks and force exit
             _ = &mut cleanup_timeout => {
+                // A task that writes the run's record gets longer, once.
+                let writing: Vec<&str> = pending
+                    .iter()
+                    .copied()
+                    .filter(|n| RECORD_WRITERS.contains(n))
+                    .collect();
+                if !writing.is_empty() {
+                    if !flushing {
+                        flushing = true;
+                        info!(
+                            "Waiting up to {} s for {} to write the run's files",
+                            RECORD_FLUSH_TIMEOUT.as_secs(),
+                            writing.join(", ")
+                        );
+                        cleanup_timeout.as_mut().reset(
+                            tokio::time::Instant::now() + RECORD_FLUSH_TIMEOUT - CLEANUP_TIMEOUT,
+                        );
+                        continue;
+                    }
+                    warn!(
+                        "{} did not finish writing the run's files within {} s; its summary \
+                         files may be missing or incomplete",
+                        writing.join(", "),
+                        RECORD_FLUSH_TIMEOUT.as_secs()
+                    );
+                }
                 let completed_in_cleanup = tasks_completed_in_cleanup.len();
                 if completed_in_cleanup > 0 {
                     debug!("Cleanup timeout: {} tasks completed, exiting", completed_in_cleanup);
@@ -308,6 +347,12 @@ pub(crate) async fn wait_for_completion_unix<F>(
             // Drain background tasks
             Some((task_name, result)) = background_tasks.next() => {
                 tasks_completed_in_cleanup.push(task_name);
+                pending.retain(|n| *n != task_name);
+                // Past the ordinary bound only for the record: once it is
+                // written, stop waiting for the rest.
+                if flushing && !pending.iter().any(|n| RECORD_WRITERS.contains(n)) {
+                    break;
+                }
 
                 match result {
                     Ok(Ok(())) => {

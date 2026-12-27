@@ -2895,3 +2895,57 @@ fn a_node_holds_only_its_own_ring() {
         assert_eq!(*n, 1, "{member} holds {n} rings: {held:?}");
     }
 }
+
+/// #426: the interception task writes its summary files after the run's
+/// shutdown begins. On a loaded host that took longer than the 2 s play_launch
+/// gave its background tasks, the task was dropped, and the run ended with no
+/// `stats_summary.json` (or `calls.json`) and nothing saying why. The task
+/// that writes the run's record is now waited for longer. Here its shutdown
+/// is held 5 s, past the old bound.
+#[test]
+fn a_slow_shutdown_still_writes_the_interception_summaries() {
+    let env = fixtures::install_env();
+    let launch = fixtures::test_workspace_path("simple_test").join("launch/pure_nodes.launch.xml");
+    let work_dir = tempfile::TempDir::new().expect("failed to create work dir");
+    let config_path = write_config(
+        work_dir.path(),
+        "interception:\n  enabled: true\n  stats: true\n",
+    );
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work_dir.path());
+    cmd.args([
+        "launch",
+        "--disable-web-ui",
+        "--disable-monitoring",
+        "--disable-diagnostics",
+        "--container-mode",
+        "stock",
+        "--config",
+        config_path.to_str().unwrap(),
+        launch.to_str().unwrap(),
+    ]);
+    cmd.env("PLAY_LAUNCH_INTERCEPTION_SO", interception_so_path());
+    cmd.env("PLAY_LAUNCH_TEST_INTERCEPTION_FLUSH_DELAY_MS", "5000");
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("failed to spawn play_launch");
+    let play_log = work_dir.path().join("play_log/latest");
+    fixtures::wait_for_processes(&play_log, 2, Duration::from_secs(15));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        proc.terminate(SHUTDOWN_GRACE).is_some(),
+        "play_launch did not exit within {}s of SIGTERM",
+        SHUTDOWN_GRACE.as_secs()
+    );
+    let stats = play_log.join("interception/stats_summary.json");
+    assert!(
+        stats.is_file(),
+        "no stats_summary.json after a 5 s shutdown; play_launch.log:\n{}",
+        std::fs::read_to_string(play_log.join("play_launch.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("write the run's files") || l.contains("Cleanup"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}
