@@ -221,9 +221,9 @@ pub struct PathResponse {
     /// The clients, as `<node>/cli.<endpoint>`, that the bound takes not to
     /// wait for their answer, though no contract says so (#265).
     pub assumes: Vec<String>,
-    /// The real-time nodes whose stated execution times the bound rests on:
-    /// those that can run on its CPU (#437). Every one, where the path has
-    /// no one CPU.
+    /// The real-time nodes whose stated execution times the bound rests on
+    /// (#437, `Builder::depends_on`): those that can run on its CPUs and,
+    /// transitively, the producers whose responses are release jitters there.
     pub depends_on: BTreeSet<String>,
 }
 
@@ -490,6 +490,49 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    /// The real-time nodes whose stated execution times a bound of `node`
+    /// rests on (#437): those that can run on a CPU `node` can, and,
+    /// transitively, every node whose response feeds the release of one of
+    /// them (a message's producer: its jitter and response time are a
+    /// consumer's release jitter, #134), with those that share its CPUs.
+    fn depends_on(&self, node: &str) -> BTreeSet<String> {
+        // The CPUs a placement can run on; `None`: any.
+        let cpus = |p: &Placed| -> Option<Vec<u32>> {
+            if p.reserved {
+                return None;
+            }
+            p.cpu.map(|c| vec![c]).or_else(|| p.cluster.clone())
+        };
+        let share = |a: &str, b: &str| -> bool {
+            let (Some(pa), Some(pb)) = (self.placed.get(a), self.placed.get(b)) else {
+                return false;
+            };
+            match (cpus(pa), cpus(pb)) {
+                (Some(x), Some(y)) => x.iter().any(|c| y.contains(c)),
+                _ => true,
+            }
+        };
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        let mut todo = vec![node.to_string()];
+        while let Some(n) = todo.pop() {
+            if !out.insert(n.clone()) {
+                continue;
+            }
+            for m in self.placed.keys() {
+                if !out.contains(*m) && share(&n, m) {
+                    todo.push(m.to_string());
+                }
+            }
+            for e in self.graph.edges.iter().filter(|e| e.to == n) {
+                if self.placed.contains_key(e.from.as_str()) && !out.contains(&e.from) {
+                    todo.push(e.from.clone());
+                }
+            }
+        }
+        out.retain(|n| self.placed.contains_key(n.as_str()));
+        out
+    }
+
     fn new(
         graph: &'a GlobalDataflowGraph,
         index: &'a ManifestIndex,
@@ -2477,20 +2520,7 @@ pub(super) fn responses_of(
                         }
                     })
             };
-            let depends_on = builder
-                .placed
-                .iter()
-                .filter(|(n, p)| {
-                    cpu.is_none()
-                        || **n == node
-                        || p.reserved
-                        || p.cpu == *cpu
-                        || p.cluster
-                            .as_ref()
-                            .is_some_and(|c| cpu.is_some_and(|cpu| c.contains(&cpu)))
-                })
-                .map(|(n, _)| n.to_string())
-                .collect();
+            let depends_on = builder.depends_on(node);
             out.paths.push(PathResponse {
                 depends_on,
                 callbacks: names,
@@ -5215,6 +5245,37 @@ overrides:
         assert!(kinds(&r).is_empty(), "{:?}", kinds(&r));
         let r = on_quiet(CONTRACT, PLAN);
         assert_eq!(kinds(&r).len(), 3, "{:?}", kinds(&r));
+    }
+
+    /// #437: a bound rests on the execution times of the nodes that can run
+    /// on its CPUs and, transitively, of every producer whose response is a
+    /// release jitter there. lidar alone on CPU 1 releases detect, free on
+    /// CPUs 2 and 3, which releases brake alone on CPU 4. lidar's bound
+    /// rests on nothing it does not release into; brake's on both producers.
+    #[test]
+    fn a_bound_rests_on_the_producers_that_release_into_it() {
+        let plan = PLAN
+            .replace("priority: 30, core: 2,", "priority: 30, core: 1,")
+            .replace("priority: 20, core: 2,", "priority: 20, cpus: [2, 3],")
+            .replace("priority: 25, core: 2,", "priority: 25, core: 4,");
+        let r = on_quiet(CONTRACT, &plan);
+        let of = |node: &str| {
+            let p = r.paths.iter().find(|p| p.node == node).unwrap();
+            p.depends_on.iter().map(String::as_str).collect::<Vec<_>>()
+        };
+        assert_eq!(of("/lidar"), ["/lidar"]);
+        assert_eq!(
+            of("/detect"),
+            ["/detect", "/lidar"],
+            "the cluster's producer on CPU 1"
+        );
+        assert_eq!(
+            of("/brake"),
+            ["/brake", "/detect", "/lidar"],
+            "per CPU, transitively"
+        );
+        // One that releases nothing into the cluster: brake, a consumer of it.
+        assert!(!of("/detect").contains(&"/brake"));
     }
 
     /// #134: a producer pinned to one CPU releases a consumer on a cluster

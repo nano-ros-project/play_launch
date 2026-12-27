@@ -11,7 +11,7 @@
 //! --against` asks for it only of bounds that rest on a stated longest. A
 //! sixth, `callback_costs`, is judged node by node: no callback ran longer
 //! than the execution time the analysis charges it (#437); `check
-//! --against` asks it of the nodes that can run on a bound's CPU.
+//! --against` asks it of the nodes a bound rests on.
 //! Each is held, failed or unknown, and unknown is not held: a premise
 //! nothing read lowers a proved bound just as a failed one does.
 //!
