@@ -1195,6 +1195,29 @@ pub(crate) async fn play(
                         Err(e) => warn!("Interception setup failed for container: {:#}", e),
                     }
                 }
+                // #421: a ring of its own for each composable its container
+                // forks; sharing the container's would make two writers.
+                for load in &mut load_node_contexts {
+                    let Some(fqn) = load.model_fqn.clone() else {
+                        continue;
+                    };
+                    if !composable_processes.own_process(&fqn) {
+                        continue;
+                    }
+                    match crate::interception::setup_composable_ring(
+                        &fqn,
+                        &runtime_config.interception,
+                    ) {
+                        Ok((consumer, args)) => {
+                            load.record.extra_args.extend(args);
+                            interception_consumers.push(consumer);
+                        }
+                        Err(e) => warn!(
+                            "Interception setup failed for composable {fqn}: {e:#}; its \
+                             process runs unmonitored"
+                        ),
+                    }
+                }
                 debug!(
                     "Interception: {} consumers created",
                     interception_consumers.len()

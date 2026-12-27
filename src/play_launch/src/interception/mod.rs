@@ -371,6 +371,36 @@ pub fn setup_child_interception(
     })
 }
 
+/// The extra arguments of an isolated composable's load naming its own ring
+/// (#421): `"<shm_fd>,<event_fd>"` as the container inherits them, and the
+/// name its interceptor reports under. Read by `play_launch_container`'s fork
+/// path, which starts the composable with this ring in place of its own.
+pub const RING_ARG: &str = "play_launch.interception_ring";
+pub const MEMBER_ARG: &str = "play_launch.interception_member";
+
+/// A ring for a composable that runs in a process of its own, forked by its
+/// container (#421). An SPSC ring takes one writer, so the composable cannot
+/// share its container's. The fds are inherited by the container, as every
+/// ring's are; the returned extra arguments tell it which pair is this
+/// composable's. Everything else the interceptor reads, the child inherits
+/// from its container's environment.
+pub fn setup_composable_ring(
+    node_name: &str,
+    config: &InterceptionSettings,
+) -> eyre::Result<(ChildConsumer, [(String, String); 2])> {
+    let mut env = HashMap::new();
+    let consumer =
+        setup_child_interception(node_name, &mut env, Path::new(""), config, None, None)?;
+    let args = [
+        (
+            RING_ARG.to_string(),
+            format!("{},{}", consumer.shm_fd, consumer.event_fd),
+        ),
+        (MEMBER_ARG.to_string(), node_name.to_string()),
+    ];
+    Ok((consumer, args))
+}
+
 // ---------------------------------------------------------------------------
 // Aggregation state
 // ---------------------------------------------------------------------------
