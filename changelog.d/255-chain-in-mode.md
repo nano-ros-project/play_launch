@@ -1,0 +1,1 @@
+- **Fixed:** A real-time plan ranks an event chain only through the paths that run in the chain's modes (ros-contract v0.3.72). A path limited by `in_mode` to another mode used to be raised into the chain's priority band, although it never runs while the chain is judged; it now ranks as the node's other work.

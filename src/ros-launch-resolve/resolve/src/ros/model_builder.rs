@@ -932,6 +932,11 @@ fn path_contract(
         reads_stated: decl.reads_stated,
         // rlm K56: set by the caller beside `reads`, node paths only.
         selector_reads: Vec::new(),
+        // rlm #145 (v0.3.72): a node path's modes (the fact) and an event
+        // chain's (the modes it is judged and ranked in), so the shared
+        // derivation ranks a chain only through the paths of its modes, as
+        // `check` routes it (#255).
+        in_mode: decl.in_mode.clone(),
     }
 }
 
@@ -2614,6 +2619,11 @@ pub fn build_system_model(
             // Register K20: whose `measured:` facts are folded in.
             target: index.measured_target.clone(),
             discovery_allowance_ms: index.discovery_allowance_ms,
+            // rlm #154: a partial resolve is play_launch #386's work; this
+            // producer stops at the first missing package, so a model it
+            // writes is complete.
+            partial: false,
+            unresolved_packages: Vec::new(),
         },
         structure,
         contracts,
