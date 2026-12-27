@@ -114,7 +114,8 @@ def main() -> int:
     args = a.parse_args()
     print(f"process CPU time per callback, us (schedstat, window {args.window:.0f} s);"
           " each arm alternated, repeats shown apart")
-    print("n | " + " | ".join(ARMS) + " | on - off | events - off")
+    print("n | " + " | ".join(ARMS) + " | on - off: mean [least .. most of a round]"
+          " | events - off: mean [least .. most]")
     for n in args.ns:
         got = {arm: [] for arm in ARMS}
         for r in range(args.repeat):
@@ -122,8 +123,14 @@ def main() -> int:
                 got[arm].append(run(n, arm, args.warmup, args.window, args.out / f"n{n}-{arm}-{r}"))
         mean = {arm: sum(v) / len(v) for arm, v in got.items()}
         cells = [" ".join(f"{x:.2f}" for x in got[arm]) for arm in ARMS]
-        print(f"{n} | " + " | ".join(cells)
-              + f" | {mean['on'] - mean['off']:.2f} | {mean['events'] - mean['off']:.2f}")
+
+        def delta(arm: str) -> str:
+            # The repeats paired in the order they ran: the spread of one
+            # arm against `off` within a round.
+            pairs = [a - b for a, b in zip(got[arm], got["off"])]
+            return f"{mean[arm] - mean['off']:.2f} [{min(pairs):.2f} .. {max(pairs):.2f}]"
+
+        print(f"{n} | " + " | ".join(cells) + f" | {delta('on')} | {delta('events')}")
         sys.stdout.flush()
     return 0
 
