@@ -110,6 +110,88 @@ pub(super) struct Users {
     /// Per ring: holds and waits the table had no room for, and the inits and
     /// destroys of a held lock, as last read (both count from the start).
     lost: HashMap<usize, (u64, u64)>,
+    /// (ring, lock, generation's low 16 bits, waiter serial, holder id as
+    /// read in the waiter's pid namespace): waits per phase (option 4).
+    holders: HashMap<(usize, u64, u32, u32, i32), PerPhase>,
+    /// Per ring: its pid namespace (inode), from `ThreadName`.
+    namespaces: HashMap<usize, u64>,
+    /// Per ring: whether its holders can be read (the self-test passed).
+    readable: HashMap<usize, bool>,
+}
+
+/// Why a wait's holder is not known.
+const NOT_READ: &str = "not read";
+const NOT_MEASURED: &str = "not a measured thread of the waiter's pid namespace";
+const AMBIGUOUS: &str = "more than one measured thread with its id";
+const NO_POLICY: &str = "its policy was never read";
+
+#[derive(Debug, Serialize)]
+struct ThreadRef {
+    member: String,
+    tid: i32,
+    name: String,
+    policy: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    priority: Option<u8>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct WaitClass {
+    /// Waits in the steady state and graph changes.
+    waits: u64,
+    longest_us: Option<f64>,
+    /// Over the whole run.
+    waits_run: u64,
+    longest_run_us: Option<f64>,
+}
+
+impl WaitClass {
+    fn add(&mut self, p: &PerPhase) {
+        let (n, longest, run) = totals(p);
+        let steady: u64 = p
+            .iter()
+            .filter(|(ph, _)| counted(**ph))
+            .map(|(_, h)| h.0)
+            .sum();
+        self.waits += steady;
+        self.waits_run += n;
+        if let Some(l) = longest {
+            self.longest_us = Some(self.longest_us.unwrap_or(0.0).max(us(l)));
+        }
+        if n > 0 {
+            self.longest_run_us = Some(self.longest_run_us.unwrap_or(0.0).max(us(run)));
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WaitRow {
+    library: &'static str,
+    lock: String,
+    waiter: ThreadRef,
+    holder: ThreadRef,
+    waits: u64,
+    longest_us: Option<f64>,
+    longest_run_us: f64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(super) struct Waits {
+    note: &'static str,
+    /// Processes whose holders cannot be read: their load-time self-test of
+    /// glibc's lock layout failed, so every holder there reads unknown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    holder_unreadable_in: Vec<String>,
+    /// A real-time thread's waits for a middleware lock, by who held it:
+    /// a thread of lower priority, one of the same or higher, or unknown.
+    on_lower: WaitClass,
+    on_equal_or_higher: WaitClass,
+    holder_unknown: WaitClass,
+    /// The unknown ones in the steady state and graph changes, by reason.
+    holder_unknown_why: BTreeMap<&'static str, u64>,
+    /// The waits on a lower holder, longest first in the steady state and
+    /// graph changes (20 at most).
+    longest_on_lower: Vec<WaitRow>,
 }
 
 fn counted(phase: Phase) -> bool {
@@ -221,7 +303,27 @@ pub(super) struct Sharing {
     lock_generations: u64,
     locks: Vec<SharedLock>,
     locks_not_listed: usize,
+    /// Who held the locks real-time threads waited for (option 4).
+    real_time_waits: Waits,
 }
+
+/// What the shutdown log says of `sharing`, in the steady state and graph
+/// changes.
+pub(super) struct Summary {
+    /// Middleware locks real-time threads held, and those a lower thread held.
+    pub taken: usize,
+    pub shared: usize,
+    pub longest_lower_hold_us: Option<f64>,
+    /// The longest wait of a real-time thread for a shared lock.
+    pub longest_wait_us: Option<f64>,
+    /// Waits of a real-time thread on a lower-priority holder, the longest.
+    pub on_lower: u64,
+    pub on_lower_longest_us: Option<f64>,
+}
+
+/// A lock's group: (in shared memory, its name), and its (ring, lock,
+/// generation) in each process.
+type Group<'a> = (&'a (bool, String), &'a Vec<LockKey>);
 
 impl Users {
     pub(super) fn name(&mut self, ring: usize, e: &InterceptionEvent) {
@@ -233,6 +335,176 @@ impl Users {
         let t = self.threads.entry((ring, e.stamp_nanosec)).or_default();
         t.name = String::from_utf8_lossy(&b[..n]).into_owned();
         t.tid = e.tid as i32;
+        if e.cpu_ns != 0 {
+            self.namespaces.insert(ring, e.cpu_ns);
+        }
+    }
+
+    /// A `LockHolder` event: waits of one thread for a lock, by its holder.
+    pub(super) fn holder(&mut self, ring: usize, phase: Phase, e: &InterceptionEvent) {
+        let t = self.threads.entry((ring, e.stamp_nanosec)).or_default();
+        if t.tid == 0 {
+            t.tid = e.payload_bytes as i32;
+        }
+        if e._pad[0] != 0xff {
+            (t.policy, t.priority, t.nice) = (e._pad[0], e._pad[1], e._pad[2] as i8);
+        }
+        let c = self
+            .holders
+            .entry((
+                ring,
+                e.handle,
+                e.cpu_ns as u32 & 0xffff,
+                e.stamp_nanosec,
+                e.tid as i32,
+            ))
+            .or_default()
+            .entry(phase)
+            .or_default();
+        c.0 += e.stamp_sec.max(0) as u64;
+        c.1 = c.1.max(e.topic_hash);
+    }
+
+    fn thread_ref(&self, member: &dyn Fn(usize) -> String, ring: usize, serial: u32) -> ThreadRef {
+        let t = self
+            .threads
+            .get(&(ring, serial))
+            .cloned()
+            .unwrap_or_default();
+        ThreadRef {
+            member: member(ring),
+            tid: t.tid,
+            name: t.name.clone(),
+            policy: t.policy_name(),
+            priority: matches!(t.policy, 1 | 2).then_some(t.priority),
+        }
+    }
+
+    /// The measured thread that held a lock of `members` when a thread of
+    /// `ring` read `holder` from it. Only a thread of the waiter's pid
+    /// namespace that held one of these locks can be it: an id means one
+    /// thread only within a namespace, and an id that no holder of the lock
+    /// has is another process's, unmeasured or in another namespace.
+    fn resolve(
+        &self,
+        members: &[LockKey],
+        ring: usize,
+        holder: i32,
+    ) -> Result<(usize, u32), &'static str> {
+        if holder == 0 {
+            return Err(NOT_READ);
+        }
+        let Some(ns) = self.namespaces.get(&ring).filter(|n| **n != 0) else {
+            return Err(NOT_MEASURED);
+        };
+        let mut found: Vec<(usize, u32)> = members
+            .iter()
+            .filter(|k| self.namespaces.get(&k.0) == Some(ns))
+            .flat_map(|k| self.by_lock[k].keys().map(move |s| (k.0, *s)))
+            .filter(|(r, s)| self.threads.get(&(*r, *s)).is_some_and(|t| t.tid == holder))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        match found.as_slice() {
+            [one] => Ok(*one),
+            [] => Err(NOT_MEASURED),
+            _ => Err(AMBIGUOUS),
+        }
+    }
+
+    fn waits(
+        &self,
+        groups: &BTreeMap<(bool, String), Vec<LockKey>>,
+        library: &dyn Fn(usize, u64) -> Option<u8>,
+        member: &dyn Fn(usize) -> String,
+    ) -> Waits {
+        let mut group_of: HashMap<(usize, u64, u32), Group> = HashMap::new();
+        for (g, members) in groups {
+            for k in members {
+                group_of.insert((k.0, k.1, k.2 & 0xffff), (g, members));
+            }
+        }
+        let mut out = Waits {
+            note: "Each wait of a real-time thread for a middleware lock, by who held the lock: \
+                   the holder's thread id is read from the lock when it was found held (a \
+                   layout glibc's self-test at load confirmed), and taken for a measured thread \
+                   only where one thread of the waiter's pid namespace that held this lock has \
+                   that id. The holder read is the one that made the thread wait; it can have \
+                   let go and another taken it before the waiter woke. Holders in processes \
+                   that are not measured are unknown.",
+            holder_unreadable_in: self
+                .readable
+                .iter()
+                .filter(|(_, ok)| !**ok)
+                .map(|(r, _)| member(*r))
+                .collect(),
+            ..Default::default()
+        };
+        out.holder_unreadable_in.sort();
+        let mut rows = Vec::new();
+        for (&(ring, lock, low, serial, holder), per) in &self.holders {
+            let Some(&(g, members)) = group_of.get(&(ring, lock, low)) else {
+                continue;
+            };
+            let lib = members
+                .iter()
+                .filter_map(|&(r, l, _)| library(r, l))
+                .max()
+                .unwrap_or(0);
+            if !(1..=4).contains(&lib) {
+                continue;
+            }
+            let Some(waiter) = self.threads.get(&(ring, serial)).and_then(Thread::rank) else {
+                continue;
+            };
+            if waiter < 100 {
+                continue;
+            }
+            let unknown = |out: &mut Waits, why: &'static str| {
+                out.holder_unknown.add(per);
+                *out.holder_unknown_why.entry(why).or_default() += per
+                    .iter()
+                    .filter(|(ph, _)| counted(**ph))
+                    .map(|(_, h)| h.0)
+                    .sum::<u64>();
+            };
+            match self.resolve(members, ring, holder) {
+                Err(why) => unknown(&mut out, why),
+                Ok((hr, hs)) => match self.threads.get(&(hr, hs)).and_then(Thread::rank) {
+                    None => unknown(&mut out, NO_POLICY),
+                    Some(r) if r < waiter => {
+                        out.on_lower.add(per);
+                        let (_, longest, run) = totals(per);
+                        rows.push(WaitRow {
+                            library: super::locks::library(lib),
+                            lock: if g.0 {
+                                self.mappings
+                                    .get(&members[0])
+                                    .and_then(TopicNameAssembly::assembled)
+                                    .unwrap_or_default()
+                            } else {
+                                format!("{lock:#x}")
+                            },
+                            waiter: self.thread_ref(member, ring, serial),
+                            holder: self.thread_ref(member, hr, hs),
+                            waits: totals(per).0,
+                            longest_us: longest.map(us),
+                            longest_run_us: us(run),
+                        });
+                    }
+                    Some(_) => out.on_equal_or_higher.add(per),
+                },
+            }
+        }
+        rows.sort_by(|a, b| {
+            b.longest_us
+                .unwrap_or(-1.0)
+                .total_cmp(&a.longest_us.unwrap_or(-1.0))
+                .then(b.longest_run_us.total_cmp(&a.longest_run_us))
+        });
+        rows.truncate(20);
+        out.longest_on_lower = rows;
+        out
     }
 
     pub(super) fn mapping(&mut self, ring: usize, e: &InterceptionEvent) {
@@ -249,16 +521,20 @@ impl Users {
         self.lost.get(&ring).map(|l| l.0).filter(|n| *n > 0)
     }
 
-    /// `locks.c`'s `users_lost` and `generations`, as last read.
+    /// `locks.c`'s `users_lost` and `generations`, as last read, and
+    /// whether the holder of a lock can be read there.
     pub(super) fn lost(&mut self, ring: usize, e: &InterceptionEvent) {
         self.lost.insert(ring, (e.topic_hash, e.cpu_ns));
+        self.readable.insert(ring, e.stamp_sec == 1);
     }
 
     /// A `LockUser` or `LockWait` event.
     pub(super) fn count(&mut self, ring: usize, phase: Phase, e: &InterceptionEvent) {
         let serial = e.stamp_nanosec;
         let t = self.threads.entry((ring, serial)).or_default();
-        t.tid = e.tid as i32;
+        if t.tid == 0 {
+            t.tid = e.tid as i32;
+        }
         if e._pad[0] != 0xff {
             (t.policy, t.priority, t.nice) = (e._pad[0], e._pad[1], e._pad[2] as i8);
         }
@@ -327,6 +603,7 @@ impl Users {
             groups.entry(group).or_default().push(key);
         }
         let shared_memory_locks = groups.keys().filter(|k| k.0).count();
+        let real_time_waits = self.waits(&groups, library, member);
         let real_time_threads = self
             .threads
             .values()
@@ -471,24 +748,25 @@ impl Users {
             lock_generations: self.lost.values().map(|l| l.1).sum(),
             locks: shared,
             locks_not_listed,
+            real_time_waits,
         }
     }
 
-    /// For the shutdown log: (locks real-time threads held, of them shared
-    /// with lower, longest lower hold us, longest real-time wait us), in the
-    /// steady state and graph changes.
+    /// For the shutdown log.
     pub(super) fn summary(
         &self,
         library: &dyn Fn(usize, u64) -> Option<u8>,
         member: &dyn Fn(usize) -> String,
-    ) -> (usize, usize, Option<f64>, Option<f64>) {
+    ) -> Summary {
         let s = self.sharing(library, member);
-        (
-            s.locks_taken_by_real_time,
-            s.shared_with_lower,
-            s.longest_lower_hold_us,
-            s.longest_real_time_wait_us,
-        )
+        Summary {
+            taken: s.locks_taken_by_real_time,
+            shared: s.shared_with_lower,
+            longest_lower_hold_us: s.longest_lower_hold_us,
+            longest_wait_us: s.longest_real_time_wait_us,
+            on_lower: s.real_time_waits.on_lower.waits,
+            on_lower_longest_us: s.real_time_waits.on_lower.longest_us,
+        }
     }
 }
 
@@ -688,6 +966,114 @@ mod tests {
         assert_eq!(l.lower[0].tid, 12);
         assert_eq!(l.lower[0].holds, 2);
         assert_eq!(l.unknown[0].policy, "unknown");
+    }
+
+    fn named(u: &mut Users, ring: usize, serial: u32, tid: i32, ns: u64) {
+        let mut b = [0u8; 16];
+        b[..1].copy_from_slice(b"t");
+        u.name(
+            ring,
+            &InterceptionEvent {
+                kind: EventKind::ThreadName,
+                _pad: [0; 3],
+                topic_hash: u64::from_ne_bytes(b[..8].try_into().unwrap()),
+                handle: 0,
+                cpu_ns: ns,
+                stamp_sec: 0,
+                stamp_nanosec: serial,
+                monotonic_ns: 0,
+                tid: tid as u32,
+                payload_bytes: 0,
+            },
+        );
+    }
+
+    /// `serial` (thread id `serial` + 1000) waited for lock `lock`, held by
+    /// thread id `holder`.
+    fn held_by(
+        lock: u64,
+        serial: u32,
+        policy: u8,
+        prio: u8,
+        holder: i32,
+        wall: u64,
+    ) -> InterceptionEvent {
+        InterceptionEvent {
+            kind: EventKind::LockHolder,
+            tid: holder as u32,
+            payload_bytes: serial + 1000,
+            ..user(lock, serial, policy, prio, wall)
+        }
+    }
+
+    /// Option 4: each real-time wait by who held the lock. A holder is a
+    /// measured thread of the waiter's namespace that held the same lock;
+    /// anything else is unknown, never a thread that happens to share its id.
+    #[test]
+    fn a_real_time_wait_is_counted_by_its_holder() {
+        let mut u = Users::default();
+        let lock = 0x1000;
+        mapped(&mut u, 0, lock, 0, "00:1a:7+0x40 /dev/shm/fastrtps_port1");
+        mapped(&mut u, 1, 0x2000, 0, "00:1a:7+0x40 /dev/shm/fastrtps_port1");
+        mapped(&mut u, 2, 0x3000, 0, "00:1a:7+0x40 /dev/shm/fastrtps_port1");
+        // Ring 0: the real-time waiter (serial 1, id 1001) at FIFO 50.
+        // Ring 1: a lower holder (serial 1, id 2001) and one at FIFO 60
+        // (serial 2, id 2002), same namespace. Ring 2: a container in another
+        // namespace whose thread has id 2001 too.
+        named(&mut u, 0, 1, 1001, 77);
+        named(&mut u, 1, 1, 2001, 77);
+        named(&mut u, 1, 2, 2002, 77);
+        named(&mut u, 2, 1, 2001, 99);
+        u.count(0, Phase::Steady, &user(lock, 1, 1, 50, 1_000));
+        u.count(1, Phase::Steady, &user(0x2000, 1, 0, 0, 30_000));
+        u.count(1, Phase::Steady, &user(0x2000, 2, 1, 60, 3_000));
+        u.count(2, Phase::Steady, &user(0x3000, 1, 0, 0, 3_000));
+        for e in [
+            held_by(lock, 1, 1, 50, 2001, 40_000),
+            held_by(lock, 1, 1, 50, 2002, 5_000),
+            held_by(lock, 1, 1, 50, 0, 1_000),
+            held_by(lock, 1, 1, 50, 4242, 2_000),
+        ] {
+            u.holder(0, Phase::Steady, &e);
+        }
+        u.holder(0, Phase::Startup, &held_by(lock, 1, 1, 50, 2001, 90_000));
+        let w = u.sharing(&|_, _| Some(1), &member).real_time_waits;
+        assert_eq!((w.on_lower.waits, w.on_lower.waits_run), (1, 2));
+        assert_eq!(w.on_lower.longest_us, Some(40.0));
+        assert_eq!(w.on_lower.longest_run_us, Some(90.0));
+        assert_eq!(w.on_equal_or_higher.waits, 1);
+        assert_eq!(w.holder_unknown.waits, 2);
+        assert_eq!(w.holder_unknown_why[NOT_READ], 1);
+        assert_eq!(w.holder_unknown_why[NOT_MEASURED], 1);
+        let row = &w.longest_on_lower[0];
+        assert_eq!((row.waiter.tid, row.holder.tid), (1001, 2001));
+        assert_eq!(
+            (row.holder.member.as_str(), row.holder.policy),
+            ("/p1", "other")
+        );
+
+        // Were the lower holder's process in the waiter's namespace and the
+        // container's not, the id resolves to the former only; were the
+        // container in the waiter's namespace too, the id is ambiguous.
+        named(&mut u, 2, 1, 2001, 77);
+        let w = u.sharing(&|_, _| Some(1), &member).real_time_waits;
+        assert_eq!(w.on_lower.waits, 0);
+        assert_eq!(w.holder_unknown_why[AMBIGUOUS], 1);
+    }
+
+    #[test]
+    fn a_process_whose_holders_cannot_be_read_is_named() {
+        let mut u = Users::default();
+        let lost = |readable: i32| InterceptionEvent {
+            kind: EventKind::LockHolds,
+            _pad: [0, 0, 2],
+            stamp_sec: readable,
+            ..user(0, 0, 0, 0, 0)
+        };
+        u.lost(0, &lost(1));
+        u.lost(1, &lost(0));
+        let w = u.sharing(&|_, _| Some(1), &member).real_time_waits;
+        assert_eq!(w.holder_unreadable_in, ["/p1"]);
     }
 
     #[test]

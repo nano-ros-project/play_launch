@@ -93,6 +93,23 @@ static _Atomic uint32_t next_serial = 1;
 static pthread_key_t exit_key;
 static _Atomic int exit_key_ok;
 static __thread uint32_t my_serial __attribute__((tls_model("initial-exec")));
+
+// Who held each lock a thread waited for (#124 B, option 4): per (lock, its
+// generation, the waiter, the holder's thread id as glibc keeps it in the
+// lock), the waits and, since last read, the longest. The id is read from
+// the lock just before the wait, once the lock was found held, and only
+// when the load-time self-test showed that glibc keeps it where it is read;
+// 0 otherwise. A holder can let go and another take it before the waiter
+// wakes: this is the one that made it wait.
+#define PL_HOLDERS 65536
+struct pl_holder_slot {
+    _Atomic uint64_t key;  // lock address, 0 while free
+    _Atomic uint64_t who;  // (gen & 0xffff) << 48 | waiter serial << 32 | holder id
+    _Atomic uint64_t waits;
+    _Atomic uint64_t longest;
+};
+static struct pl_holder_slot holders[PL_HOLDERS];
+static _Atomic int owner_readable; // the self-test passed
 // Holds that were not counted: no free slot, a stack too deep, a wrapper
 // entered from inside another (a signal handler), or an unlock with no lock
 // taken on this thread since measuring began. A reading that is not complete
@@ -249,9 +266,12 @@ static void thread_ended(void *serial) {
 // A child of fork(2) is a new thread with its parent's thread-locals.
 static void forget_serial(void) { my_serial = 0; }
 
+static int owner_self_test(void);
+
 __attribute__((constructor)) static void pl_locks_init(void) {
     pthread_atfork(0, 0, forget_serial);
     if (pthread_key_create(&exit_key, thread_ended) == 0) atomic_store(&exit_key_ok, 1);
+    atomic_store(&owner_readable, owner_self_test());
 }
 
 // This thread's serial, given at its first hold; 0 when the table is full.
@@ -306,17 +326,53 @@ static int middleware(uint8_t lib, int mode) {
 }
 
 // A wait of `wait` ns for `lock` before this thread took it.
-static void waited(const void *lock, uint8_t lib, int mode, uint64_t wait) {
+static struct pl_holder_slot *holder_of(const void *lock, uint32_t gen, uint32_t me,
+                                        int32_t holder) {
+    uint64_t a = (uintptr_t)lock;
+    uint64_t w = (uint64_t)(gen & 0xffff) << 48 | (uint64_t)me << 32 | (uint32_t)holder;
+    uint64_t h = a ^ (w * 0x9e3779b97f4a7c15u);
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9u;
+    h = (h ^ (h >> 27)) * 0x94d049bb133111ebu;
+    h ^= h >> 31;
+    size_t i = h % PL_HOLDERS;
+    for (size_t n = 0; n < 256; n++, i = (i + 1) % PL_HOLDERS) {
+        uint64_t k = atomic_load_explicit(&holders[i].key, memory_order_acquire);
+        if (k == a && atomic_load_explicit(&holders[i].who, memory_order_acquire) == w)
+            return &holders[i];
+        if (k == 0) {
+            uint64_t z = 0;
+            if (!atomic_compare_exchange_strong(&holders[i].key, &z, a) && z != a) continue;
+            k = a;
+        }
+        if (k == a && atomic_load_explicit(&holders[i].who, memory_order_acquire) == 0) {
+            uint64_t zt = 0;
+            if (atomic_compare_exchange_strong(&holders[i].who, &zt, w) || zt == w)
+                return &holders[i];
+        }
+    }
+    return 0;
+}
+
+// A wait of `wait` ns for `lock`, held by thread `holder` (0: unknown),
+// before this thread took it.
+static void waited(const void *lock, uint8_t lib, int mode, uint64_t wait, int32_t holder) {
     if (!middleware(lib, mode)) return;
     struct pl_lock_slot *s = slot_of(lock);
-    struct pl_user_slot *u =
-        s ? user_of(lock, atomic_load_explicit(&s->gen, memory_order_relaxed)) : 0;
+    uint32_t gen = s ? atomic_load_explicit(&s->gen, memory_order_relaxed) : 0;
+    struct pl_user_slot *u = s ? user_of(lock, gen) : 0;
     if (!u) {
         atomic_fetch_add_explicit(&users_lost, 1, memory_order_relaxed);
         return;
     }
     atomic_fetch_add_explicit(&u->waits, 1, memory_order_relaxed);
     fetch_max(&u->longest_wait, wait);
+    struct pl_holder_slot *hs = holder_of(lock, gen, my_serial, holder);
+    if (!hs) {
+        atomic_fetch_add_explicit(&users_lost, 1, memory_order_relaxed);
+        return;
+    }
+    atomic_fetch_add_explicit(&hs->waits, 1, memory_order_relaxed);
+    fetch_max(&hs->longest, wait);
 }
 
 // An entry for a lock this thread took that is not the middleware's: kept so
@@ -331,7 +387,7 @@ static void push(const void *lock, uint64_t wall, uint64_t cpu, uint16_t site, u
 // `lib`, `site`: the library and site to take it as, else 0xff to find them
 // from the caller.
 static void taken_as(const void *lock, const void *caller, uint8_t kind, uint8_t lib,
-                     uint16_t site, uint64_t wait) {
+                     uint16_t site, uint64_t wait, int32_t holder) {
     int mode = atomic_load_explicit(&on, memory_order_relaxed);
     if (!mode) return;
     if (inside || depth >= PL_DEPTH) {
@@ -340,7 +396,7 @@ static void taken_as(const void *lock, const void *caller, uint8_t kind, uint8_t
     }
     inside = 1;
     if (lib == 0xff) lib = lib_of(caller, &site);
-    if (wait) waited(lock, lib, mode, wait);
+    if (wait) waited(lock, lib, mode, wait, holder);
     if (lib != LIB_OTHER || (mode & 2)) {
         uint64_t cpu = (mode & 4) ? ns(CLOCK_THREAD_CPUTIME_ID) : 0;
         push(lock, ns(CLOCK_MONOTONIC), cpu, site, lib, kind);
@@ -350,8 +406,9 @@ static void taken_as(const void *lock, const void *caller, uint8_t kind, uint8_t
     inside = 0;
 }
 
-static void taken(const void *lock, const void *caller, uint8_t kind, uint64_t wait) {
-    taken_as(lock, caller, kind, 0xff, 0, wait);
+static void taken(const void *lock, const void *caller, uint8_t kind, uint64_t wait,
+                  int32_t holder) {
+    taken_as(lock, caller, kind, 0xff, 0, wait, holder);
 }
 
 // Ends this thread's hold of `lock`; `*lib`, `*site`: what it was taken as,
@@ -426,12 +483,18 @@ static void given(const void *lock) {
 // and timed: an uncontended lock costs what it did. The try and the lock it
 // stands for return the same results (`EBUSY` only for a lock another
 // thread, or for an error-checking or normal mutex this thread, holds).
-#define WAITED(try_call, block_call, wait_out)                                   \
+// `owner`: the holder's thread id as glibc keeps it in the lock, read once it
+// was found held; 0 when the self-test did not pass.
+#define WAITED(try_call, block_call, owner, wait_out, holder_out)                \
     ({                                                                           \
         int r_ = atomic_load_explicit(&on, memory_order_relaxed) ? (try_call) : EBUSY; \
         *(wait_out) = 0;                                                         \
+        *(holder_out) = 0;                                                       \
         if (r_ == EBUSY) {                                                       \
             uint64_t t0_ = atomic_load_explicit(&on, memory_order_relaxed) ? ns(CLOCK_MONOTONIC) : 0; \
+            if (t0_ && atomic_load_explicit(&owner_readable, memory_order_relaxed)) \
+                *(holder_out) = (int32_t)atomic_load_explicit(                   \
+                    (_Atomic int *)&(owner), memory_order_relaxed) & 0x3fffffff; \
             r_ = (block_call);                                                   \
             if (t0_) *(wait_out) = ns(CLOCK_MONOTONIC) - t0_ + 1;                \
         }                                                                        \
@@ -440,31 +503,34 @@ static void given(const void *lock) {
 
 int pthread_mutex_lock(pthread_mutex_t *m) {
     uint64_t wait;
+    int32_t holder;
     int r = WAITED(REAL(r_trylock, "pthread_mutex_trylock")(m),
-                   REAL(r_lock, "pthread_mutex_lock")(m), &wait);
-    if (r == 0) taken(m, __builtin_return_address(0), KIND_MUTEX, wait);
+                   REAL(r_lock, "pthread_mutex_lock")(m), m->__data.__owner, &wait, &holder);
+    if (r == 0) taken(m, __builtin_return_address(0), KIND_MUTEX, wait, holder);
     return r;
 }
 
 int pthread_mutex_trylock(pthread_mutex_t *m) {
     int r = REAL(r_trylock, "pthread_mutex_trylock")(m);
-    if (r == 0) taken(m, __builtin_return_address(0), KIND_MUTEX, 0);
+    if (r == 0) taken(m, __builtin_return_address(0), KIND_MUTEX, 0, 0);
     return r;
 }
 
 int pthread_mutex_timedlock(pthread_mutex_t *m, const struct timespec *t) {
     uint64_t wait;
+    int32_t holder;
     int r = WAITED(REAL(r_trylock, "pthread_mutex_trylock")(m),
-                   REAL(r_timedlock, "pthread_mutex_timedlock")(m, t), &wait);
-    if (r == 0) taken(m, __builtin_return_address(0), KIND_MUTEX, wait);
+                   REAL(r_timedlock, "pthread_mutex_timedlock")(m, t), m->__data.__owner, &wait, &holder);
+    if (r == 0) taken(m, __builtin_return_address(0), KIND_MUTEX, wait, holder);
     return r;
 }
 
 int pthread_mutex_clocklock(pthread_mutex_t *m, clockid_t c, const struct timespec *t) {
     uint64_t wait;
+    int32_t holder;
     int r = WAITED(REAL(r_trylock, "pthread_mutex_trylock")(m),
-                   REAL(r_clocklock, "pthread_mutex_clocklock")(m, c, t), &wait);
-    if (r == 0) taken(m, __builtin_return_address(0), KIND_MUTEX, wait);
+                   REAL(r_clocklock, "pthread_mutex_clocklock")(m, c, t), m->__data.__owner, &wait, &holder);
+    if (r == 0) taken(m, __builtin_return_address(0), KIND_MUTEX, wait, holder);
     return r;
 }
 
@@ -475,29 +541,31 @@ int pthread_mutex_unlock(pthread_mutex_t *m) {
 
 int pthread_rwlock_rdlock(pthread_rwlock_t *l) {
     uint64_t wait;
+    int32_t holder;
     int r = WAITED(REAL(r_tryrdlock, "pthread_rwlock_tryrdlock")(l),
-                   REAL(r_rdlock, "pthread_rwlock_rdlock")(l), &wait);
-    if (r == 0) taken(l, __builtin_return_address(0), KIND_RWLOCK, wait);
+                   REAL(r_rdlock, "pthread_rwlock_rdlock")(l), l->__data.__cur_writer, &wait, &holder);
+    if (r == 0) taken(l, __builtin_return_address(0), KIND_RWLOCK, wait, holder);
     return r;
 }
 
 int pthread_rwlock_wrlock(pthread_rwlock_t *l) {
     uint64_t wait;
+    int32_t holder;
     int r = WAITED(REAL(r_trywrlock, "pthread_rwlock_trywrlock")(l),
-                   REAL(r_wrlock, "pthread_rwlock_wrlock")(l), &wait);
-    if (r == 0) taken(l, __builtin_return_address(0), KIND_RWLOCK, wait);
+                   REAL(r_wrlock, "pthread_rwlock_wrlock")(l), l->__data.__cur_writer, &wait, &holder);
+    if (r == 0) taken(l, __builtin_return_address(0), KIND_RWLOCK, wait, holder);
     return r;
 }
 
 int pthread_rwlock_tryrdlock(pthread_rwlock_t *l) {
     int r = REAL(r_tryrdlock, "pthread_rwlock_tryrdlock")(l);
-    if (r == 0) taken(l, __builtin_return_address(0), KIND_RWLOCK, 0);
+    if (r == 0) taken(l, __builtin_return_address(0), KIND_RWLOCK, 0, 0);
     return r;
 }
 
 int pthread_rwlock_trywrlock(pthread_rwlock_t *l) {
     int r = REAL(r_trywrlock, "pthread_rwlock_trywrlock")(l);
-    if (r == 0) taken(l, __builtin_return_address(0), KIND_RWLOCK, 0);
+    if (r == 0) taken(l, __builtin_return_address(0), KIND_RWLOCK, 0, 0);
     return r;
 }
 
@@ -516,7 +584,7 @@ int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {
     uint16_t site;
     given_as(m, &lib, &site);
     int r = REAL_COND(r_wait, "pthread_cond_wait")(c, m);
-    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site, 0);
+    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site, 0, 0);
     return r;
 }
 
@@ -528,7 +596,7 @@ int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const struct t
     uint16_t site;
     given_as(m, &lib, &site);
     int r = REAL_COND(r_timedwait, "pthread_cond_timedwait")(c, m, t);
-    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site, 0);
+    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site, 0, 0);
     return r;
 }
 
@@ -538,7 +606,7 @@ int pthread_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t k,
     uint16_t site;
     given_as(m, &lib, &site);
     int r = REAL(r_clockwait, "pthread_cond_clockwait")(c, m, k, t);
-    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site, 0);
+    taken_as(m, __builtin_return_address(0), KIND_MUTEX, lib, site, 0, 0);
     return r;
 }
 
@@ -588,6 +656,62 @@ int pthread_rwlock_init(pthread_rwlock_t *l, const pthread_rwlockattr_t *a) {
 int pthread_rwlock_destroy(pthread_rwlock_t *l) {
     new_generation(l);
     return REAL(r_rw_destroy, "pthread_rwlock_destroy")(l);
+}
+
+// Whether glibc keeps a lock's holder where `WAITED` reads it, on this glibc:
+// a mutex of every kind the middleware uses (normal, recursive,
+// error-checking, adaptive; private and process-shared; with priority
+// inheritance too) holds this thread's id in `__owner` while it is locked
+// and 0 once it is not, and a read-write lock its writer's in
+// `__cur_writer`. Any difference and no holder is read: a holder reads
+// unknown, never a guess (#124 B, option 4).
+static int owner_self_test(void) {
+    mutex_fn lock = REAL(r_lock, "pthread_mutex_lock");
+    mutex_fn unlock = REAL(r_unlock, "pthread_mutex_unlock");
+    mutex_init_fn init = REAL(r_mutex_init, "pthread_mutex_init");
+    mutex_fn destroy = REAL(r_mutex_destroy, "pthread_mutex_destroy");
+    rw_init_fn rw_init = REAL(r_rw_init, "pthread_rwlock_init");
+    rw_fn wrlock = REAL(r_wrlock, "pthread_rwlock_wrlock");
+    rw_fn rw_unlock = REAL(r_rwunlock, "pthread_rwlock_unlock");
+    rw_fn rw_destroy = REAL(r_rw_destroy, "pthread_rwlock_destroy");
+    if (!lock || !unlock || !init || !destroy || !rw_init || !wrlock || !rw_unlock || !rw_destroy)
+        return 0;
+    const int me = (int)syscall(SYS_gettid);
+    const int types[] = {PTHREAD_MUTEX_NORMAL, PTHREAD_MUTEX_RECURSIVE, PTHREAD_MUTEX_ERRORCHECK,
+                         PTHREAD_MUTEX_ADAPTIVE_NP};
+    int ok = 1;
+    for (int t = 0; t < 4 && ok; t++)
+        for (int shared = 0; shared < 2 && ok; shared++)
+            for (int inherit = 0; inherit < 2 && ok; inherit++) {
+                pthread_mutexattr_t a;
+                pthread_mutex_t m;
+                if (pthread_mutexattr_init(&a) != 0) return 0;
+                pthread_mutexattr_settype(&a, types[t]);
+                if (shared) pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED);
+                if (inherit) pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+                if (init(&m, &a) != 0) {
+                    pthread_mutexattr_destroy(&a);
+                    return 0;
+                }
+                pthread_mutexattr_destroy(&a);
+                ok = m.__data.__owner == 0 && lock(&m) == 0 && m.__data.__owner == me &&
+                     unlock(&m) == 0 && m.__data.__owner == 0;
+                destroy(&m);
+            }
+    {
+        pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        ok = ok && lock(&m) == 0 && m.__data.__owner == me && unlock(&m) == 0 &&
+             m.__data.__owner == 0;
+    }
+    pthread_rwlock_t l;
+    if (ok && rw_init(&l, 0) == 0) {
+        ok = l.__data.__cur_writer == 0 && wrlock(&l) == 0 && l.__data.__cur_writer == me &&
+             rw_unlock(&l) == 0 && l.__data.__cur_writer == 0;
+        rw_destroy(&l);
+    } else {
+        ok = 0;
+    }
+    return ok;
 }
 
 // ---- for the Rust side ----
@@ -668,6 +792,32 @@ int pl_locks_thread(uint32_t serial, int32_t *tid, int *alive) {
 
 uint64_t pl_locks_users_lost(void) { return atomic_load(&users_lost); }
 uint64_t pl_locks_generations(void) { return atomic_load(&generations); }
+
+int pl_locks_owner_readable(void) { return atomic_load(&owner_readable); }
+
+struct pl_holder_row {
+    uint64_t lock;
+    uint64_t waits;
+    uint64_t max_wait;
+    uint32_t gen; // its low 16 bits
+    uint32_t serial;
+    int32_t holder;
+};
+
+// Reads (lock, generation, waiter, holder) slot `i`; returns 0 past the end.
+// `waits` counts from the start, `max_wait` is the longest since last read.
+int pl_locks_holder_take(size_t i, struct pl_holder_row *out) {
+    if (i >= PL_HOLDERS) return 0;
+    struct pl_holder_slot *h = &holders[i];
+    out->lock = atomic_load_explicit(&h->key, memory_order_acquire);
+    uint64_t w = atomic_load_explicit(&h->who, memory_order_acquire);
+    out->gen = (uint32_t)(w >> 48);
+    out->serial = (uint32_t)(w >> 32) & 0xffff;
+    out->holder = (int32_t)(uint32_t)w;
+    out->waits = atomic_load_explicit(&h->waits, memory_order_relaxed);
+    out->max_wait = atomic_exchange_explicit(&h->longest, 0, memory_order_relaxed);
+    return 1;
+}
 
 // The forwarded calls, for measuring the wrappers' own cost.
 int pl_real_mutex_lock(pthread_mutex_t *m) { return REAL(r_lock, "pthread_mutex_lock")(m); }

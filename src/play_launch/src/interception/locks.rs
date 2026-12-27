@@ -306,7 +306,9 @@ impl LockBook {
         match e.kind {
             EventKind::ThreadName => return self.users.name(ring, e),
             EventKind::LockMapping => return self.users.mapping(ring, e),
-            EventKind::LockUser | EventKind::LockWait => return self.pending.push_back((ring, *e)),
+            EventKind::LockUser | EventKind::LockWait | EventKind::LockHolder => {
+                return self.pending.push_back((ring, *e));
+            }
             _ => {}
         }
         debug_assert_eq!(e.kind, EventKind::LockHolds);
@@ -350,6 +352,15 @@ impl LockBook {
                 .phases
                 .of(e.monotonic_ns.saturating_sub(span), e.monotonic_ns);
             return self.users.count(ring, phase, e);
+        }
+        if e.kind == EventKind::LockHolder {
+            // `payload_bytes` is the waiter's id here: the waits ended within
+            // the second read, the longest began its length before.
+            let phase = self.phases.of(
+                e.monotonic_ns.saturating_sub(1_000_000_000 + e.topic_hash),
+                e.monotonic_ns,
+            );
+            return self.users.holder(ring, phase, e);
         }
         if e._pad[2] == 1 {
             let into = match self.phases.of(e.monotonic_ns, e.monotonic_ns) {
@@ -582,10 +593,7 @@ impl LockBook {
     /// those of them a lower-priority thread held too, the longest such hold
     /// and the longest real-time wait for one, in the steady state and graph
     /// changes, us.
-    pub(super) fn sharing(
-        &self,
-        member: &dyn Fn(usize) -> String,
-    ) -> (usize, usize, Option<f64>, Option<f64>) {
+    pub(super) fn sharing(&self, member: &dyn Fn(usize) -> String) -> super::lock_users::Summary {
         self.users.summary(&|r, l| self.lib_of(r, l), member)
     }
 

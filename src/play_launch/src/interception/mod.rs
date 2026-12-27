@@ -196,6 +196,12 @@ pub enum EventKind {
     /// One thread's waits for a lock: the fields of `LockUser`, `stamp_sec` =
     /// the waits, `topic_hash` = the longest in wall ns.
     LockWait = 42,
+    /// Who held a lock a thread waited for: `handle` = the lock, `cpu_ns` =
+    /// its generation's low 16 bits, `stamp_nanosec` = the waiter's serial,
+    /// `payload_bytes` = its thread id, `tid` = the holder's id in the
+    /// waiter's pid namespace (0: not read), `stamp_sec` = the waits,
+    /// `topic_hash` = the longest in wall ns, `_pad` = the waiter's policy.
+    LockHolder = 43,
 }
 
 /// Interception event (56 bytes, matches play_launch_interception::event::InterceptionEvent).
@@ -1017,17 +1023,22 @@ pub async fn run_interception_task(
                     locks::FILE_NAME
                 );
             }
-            let (taken, shared, longest, wait) = endpoints.locks.sharing(&member_of);
-            if taken > 0 {
+            let s = endpoints.locks.sharing(&member_of);
+            if s.taken > 0 {
                 let us = |v: Option<f64>| v.map_or("none".to_string(), |us| format!("{us:.1} us"));
                 info!(
-                    "Interception: real-time threads held {taken} middleware lock(s); a thread of \
-                     lower priority also held {shared} of them during the run (co-use, not \
+                    "Interception: real-time threads held {} middleware lock(s); a thread of \
+                     lower priority also held {} of them during the run (co-use, not \
                      contention). In the steady state the longest hold of one by a lower thread \
-                     was {}, the longest wait for one by a real-time thread {} (interception/{}, \
-                     `sharing`)",
-                    us(longest),
-                    us(wait),
+                     was {}, the longest wait for one by a real-time thread {}; {} wait(s) of \
+                     a real-time thread were on a lower-priority holder, the longest {} \
+                     (interception/{}, `sharing`)",
+                    s.taken,
+                    s.shared,
+                    us(s.longest_lower_hold_us),
+                    us(s.longest_wait_us),
+                    s.on_lower,
+                    us(s.on_lower_longest_us),
                     locks::FILE_NAME
                 );
             }
@@ -1251,7 +1262,8 @@ fn process_event(
         | EventKind::LockUser
         | EventKind::ThreadName
         | EventKind::LockMapping
-        | EventKind::LockWait => {
+        | EventKind::LockWait
+        | EventKind::LockHolder => {
             // Totalled by `locks::LockBook`.
         }
         EventKind::FirstSpin => {

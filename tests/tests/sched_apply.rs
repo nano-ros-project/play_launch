@@ -2045,6 +2045,14 @@ fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
         );
         assert!(s["shared_memory_locks"].as_u64().unwrap() >= 1, "{s:#}");
         assert_eq!(s["holds_not_counted"], 0, "{s:#}");
+        // Option 4: the holder can be read in every process here (glibc's
+        // layout passed the self-test), and each real-time wait is counted
+        // by who held the lock.
+        let w = &s["real_time_waits"];
+        assert!(w["holder_unreadable_in"].is_null(), "{w:#}");
+        for class in ["on_lower", "on_equal_or_higher", "holder_unknown"] {
+            assert!(w[class]["waits_run"].is_u64(), "{class}: {w:#}");
+        }
         s
     };
 

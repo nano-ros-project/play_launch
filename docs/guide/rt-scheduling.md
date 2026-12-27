@@ -1736,7 +1736,25 @@ The section's fields:
 | `holds_of_unknown_threads` | holds and waits by threads that ended before their policy was read |
 | `holds_not_counted` | holds and waits the table had no room for; above 0, a sharing may be missing |
 | `lock_generations` | inits and destroys of a lock that had been held |
+| `real_time_waits` | each wait of a real-time thread for a middleware lock, by who held the lock: `on_lower`, `on_equal_or_higher` and `holder_unknown` (with `holder_unknown_why`), each with its waits and longest wait in the steady state and graph changes and over the run, and `longest_on_lower`, the waits on a lower holder with both threads named |
 | `locks` | the shared locks, the most waited-for first (50 at most), each with its `highest` threads, its `lower` ones and the `unknown` ones, and for each thread its process, id, name, policy, priority or nice value, holds, longest hold, waits and longest wait |
+
+**Who held a lock a real-time thread waited for.** When a thread finds a
+lock held, the measuring library reads the holder's thread id from the lock
+before it waits: glibc keeps it there (`__owner` for a mutex, `__cur_writer`
+for a read-write lock's writer). That is a read of glibc's layout, so at
+load the library locks a mutex of every kind the middleware uses, and a
+read-write lock, and checks that its own id is found there. If not, no
+holder is read in that process and its waits count as `holder_unknown`
+(`holder_unreadable_in` names it). A thread id means one thread only within
+one pid namespace, so the holder is taken for a measured thread only where
+one thread of the waiter's namespace that held the same lock has that id.
+A holder in a process that is not measured, or in another namespace (a
+container sharing the shared memory), is unknown, never a thread that
+happens to have the same id. The holder read is the one that made the
+thread wait; it can let go, and another take the lock, before the waiter
+wakes. A reader's wait for a read-write lock held by readers reads no
+holder.
 
 How a lock and a thread are told apart:
 

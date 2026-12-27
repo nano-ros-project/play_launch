@@ -32,6 +32,18 @@ pub struct UserRow {
     pub serial: u32,
 }
 
+/// One (lock, waiter, holder) row, as `pl_locks_holder_take` fills it.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct HolderRow {
+    pub lock: u64,
+    pub waits: u64,
+    pub max_wait: u64,
+    pub generation: u32,
+    pub serial: u32,
+    pub holder: i32,
+}
+
 unsafe extern "C" {
     pub fn pl_locks_enable(mode: libc::c_int);
     pub fn pl_locks_take(i: usize, out: *mut Row) -> libc::c_int;
@@ -41,6 +53,8 @@ unsafe extern "C" {
     pub fn pl_locks_users_lost() -> u64;
     pub fn pl_locks_thread(serial: u32, tid: *mut i32, alive: *mut libc::c_int) -> libc::c_int;
     pub fn pl_locks_generations() -> u64;
+    pub fn pl_locks_owner_readable() -> libc::c_int;
+    pub fn pl_locks_holder_take(i: usize, out: *mut HolderRow) -> libc::c_int;
     pub fn pl_real_mutex_lock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
     pub fn pl_real_mutex_unlock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
 }
@@ -261,6 +275,22 @@ mod tests {
         assert_eq!(waited.len(), 1, "{waited:?}");
         assert!(waited[0].max_wait >= 15_000_000, "{waited:?}");
         assert_ne!(thread(waited[0].serial).0, me);
+        // Who it waited for: this thread, read from the lock by glibc's
+        // layout, which the load-time self-test vouched for.
+        assert_eq!(unsafe { pl_locks_owner_readable() }, 1);
+        let mut held_by = Vec::new();
+        let (mut i, mut row) = (0, HolderRow::default());
+        while unsafe { pl_locks_holder_take(i, &mut row) } != 0 {
+            i += 1;
+            if row.lock == at as u64 {
+                held_by.push(row);
+            }
+        }
+        assert_eq!(held_by.len(), 1, "{held_by:?}");
+        assert_eq!(held_by[0].holder, me, "{held_by:?}");
+        assert_eq!(held_by[0].serial, waited[0].serial);
+        assert_eq!(held_by[0].waits, 1);
+        assert!(held_by[0].max_wait >= 15_000_000, "{held_by:?}");
 
         // A lock destroyed and initialized again at its address is another
         // lock: a new generation, not merged with the first.
