@@ -169,13 +169,17 @@ impl EnvironmentVariable {
 #[derive(Clone)]
 pub struct Parameter {
     name: Py<PyAny>,
+    default: Option<Py<PyAny>>,
 }
 
 #[pymethods]
 impl Parameter {
+    /// `default` is `launch_ros` Jazzy's: what the substitution performs to
+    /// when no `SetParameter` set the name.
     #[new]
-    fn new(name: Py<PyAny>) -> Self {
-        Self { name }
+    #[pyo3(signature = (name, *, default=None))]
+    fn new(name: Py<PyAny>, default: Option<Py<PyAny>>) -> Self {
+        Self { name, default }
     }
 
     fn __str__(&self, py: Python) -> PyResult<String> {
@@ -193,7 +197,13 @@ impl Parameter {
     /// `SubstitutionFailure` (the engine's `$(param)`).
     fn perform(&self, py: Python, context: &Bound<'_, PyAny>) -> PyResult<String> {
         let name_str = sub_utils::perform_or_to_string(&self.name, py, context)?;
-        sub_utils::resolve_call("param", vec![name_str])
+        match (
+            sub_utils::resolve_call("param", vec![name_str]),
+            &self.default,
+        ) {
+            (Err(_), Some(default)) => sub_utils::perform_or_to_string(default, py, context),
+            (result, _) => result,
+        }
     }
 }
 
