@@ -292,7 +292,7 @@ pub struct AppendEnvironmentVariable {
 #[pymethods]
 impl AppendEnvironmentVariable {
     #[new]
-    #[pyo3(signature = (name, value, *, prepend=None, separator=None, condition=None, **_kwargs))]
+    #[pyo3(signature = (name, value, prepend=None, separator=None, *, condition=None, **_kwargs))]
     fn new(
         name: Py<PyAny>,
         value: Py<PyAny>,

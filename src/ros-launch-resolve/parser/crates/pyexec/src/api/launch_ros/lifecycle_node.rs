@@ -135,10 +135,15 @@ impl LifecycleNode {
 ///
 /// LifecycleTransition(
 ///     lifecycle_node_names=['my_lifecycle_node'],
-///     transition_id=3,  # e.g., configure, activate, etc.
-///     transition_label='activate'
+///     transition_ids=[Transition.TRANSITION_CONFIGURE,
+///                     Transition.TRANSITION_ACTIVATE],
 /// )
 /// ```
+///
+/// `transition_ids` is `launch_ros`'s; `transition_id` and
+/// `transition_label` are this stand-in's older spellings, still accepted.
+/// The names were `Vec<String>`, so a substitution among them was a
+/// `TypeError` where `launch_ros` takes any `SomeSubstitutionsType`.
 ///
 /// Triggers a lifecycle state transition for managed nodes.
 /// For static analysis, we just capture the intent without executing transitions.
@@ -146,7 +151,9 @@ impl LifecycleNode {
 #[derive(Clone)]
 pub struct LifecycleTransition {
     #[allow(dead_code)] // Stored for API compatibility
-    lifecycle_node_names: Vec<String>,
+    lifecycle_node_names: Py<PyAny>,
+    #[allow(dead_code)] // Stored for API compatibility
+    transition_ids: Option<Py<PyAny>>,
     #[allow(dead_code)] // Stored for API compatibility
     transition_id: Option<i32>,
     #[allow(dead_code)] // Stored for API compatibility
@@ -156,40 +163,48 @@ pub struct LifecycleTransition {
 #[pymethods]
 impl LifecycleTransition {
     #[new]
-    #[pyo3(signature = (*, lifecycle_node_names, transition_id=None, transition_label=None, **_kwargs))]
+    #[pyo3(signature = (
+        *,
+        lifecycle_node_names,
+        transition_ids=None,
+        transition_id=None,
+        transition_label=None,
+        **_kwargs
+    ))]
     fn new(
-        lifecycle_node_names: Vec<String>,
+        lifecycle_node_names: Py<PyAny>,
+        transition_ids: Option<Py<PyAny>>,
         transition_id: Option<i32>,
         transition_label: Option<String>,
         _kwargs: Option<&Bound<'_, PyDict>>,
     ) -> Self {
         log::debug!(
-            "Python Launch LifecycleTransition: nodes={:?}, transition={:?}",
-            lifecycle_node_names,
+            "Python Launch LifecycleTransition: transition={:?}",
             transition_label
         );
         // For static analysis, we just capture the action
         // We don't actually trigger lifecycle transitions
         Self {
             lifecycle_node_names,
+            transition_ids,
             transition_id,
             transition_label,
         }
     }
 
-    fn __repr__(&self) -> String {
+    fn __repr__(&self, py: Python) -> String {
+        let nodes = self
+            .lifecycle_node_names
+            .bind(py)
+            .repr()
+            .map(|r| r.to_string())
+            .unwrap_or_default();
         if let Some(ref label) = self.transition_label {
-            format!(
-                "LifecycleTransition(nodes={:?}, transition='{}')",
-                self.lifecycle_node_names, label
-            )
+            format!("LifecycleTransition(nodes={nodes}, transition='{label}')")
         } else if let Some(id) = self.transition_id {
-            format!(
-                "LifecycleTransition(nodes={:?}, transition_id={})",
-                self.lifecycle_node_names, id
-            )
+            format!("LifecycleTransition(nodes={nodes}, transition_id={id})")
         } else {
-            format!("LifecycleTransition(nodes={:?})", self.lifecycle_node_names)
+            format!("LifecycleTransition(nodes={nodes})")
         }
     }
 }
