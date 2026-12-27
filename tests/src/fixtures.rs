@@ -9,10 +9,32 @@ use std::{
 /// across all nextest worker processes (each test binary is a separate process).
 static CALL_COUNTER: AtomicU32 = AtomicU32::new(0);
 
+/// Where the domain locks live: one directory for the whole host (per
+/// user), not per checkout. It used to be `tmp/ros_domains/` under the
+/// repository root, so two suites run from two checkouts (a worktree beside
+/// the main one, as several sessions on one host do) each claimed domains
+/// without seeing the other's claims, and could put two launches on one
+/// domain (#356). A domain is a host-wide resource: Fast DDS gives at most
+/// 120 participants a port on one domain of a host, and an isolated Autoware
+/// run alone uses 119, so a test sharing its domain can start participants
+/// that never match anyone. `PLAY_LAUNCH_TEST_DOMAIN_LOCKS` names another
+/// directory.
+pub fn domain_lock_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PLAY_LAUNCH_TEST_DOMAIN_LOCKS") {
+        return PathBuf::from(dir);
+    }
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(run) if Path::new(&run).is_dir() => Path::new(&run).join("play_launch/ros_domains"),
+        _ => std::env::temp_dir()
+            .join(format!("play_launch-{}", unsafe { libc::getuid() }))
+            .join("ros_domains"),
+    }
+}
+
 /// Return a ROS_DOMAIN_ID no other concurrent test process holds.
 ///
 /// Each id is claimed with an exclusive `flock` on
-/// `tmp/ros_domains/<id>.lock` under the repository root, held until this
+/// `<id>.lock` in [`domain_lock_dir`], shared by every checkout, held until this
 /// process exits — the kernel drops it then, crash or not, so nothing goes
 /// stale. Ids range over the valid DDS domains 1..=232 (FastDDS's port
 /// formula overflows u16 above 232); the search starts at a pid-derived
@@ -32,7 +54,7 @@ pub fn next_domain_id() -> u32 {
     const DOMAINS: u32 = 232;
     static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
 
-    let dir = repo_root().join("tmp/ros_domains");
+    let dir = domain_lock_dir();
     let _ = std::fs::create_dir_all(&dir);
     let pid = std::process::id();
     let seq = CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -930,7 +952,7 @@ impl Drop for WorkDir {
 ///
 /// It records `ros2 topic info -v` for each topic and `ros2 node list`, both
 /// `--no-daemon` on the test's domain; the domain; which processes hold the
-/// domain's lock under `tmp/ros_domains/` (see [`next_domain_id`]); and every
+/// domain's lock in [`domain_lock_dir`] (see [`next_domain_id`]); and every
 /// process of this user whose environment names that domain, which is how a
 /// process outside the suite, which takes no lock, shows up. Best effort:
 /// each `ros2` call is bounded to 20 s, and a failure is written, never
@@ -999,7 +1021,7 @@ pub fn record_discovery(work: &Path, cmd: &Command, topics: &[&str]) {
     let _ = writeln!(out, "\n$ ros2 node list\n{}", ros2(&["node", "list"]));
 
     // Who holds this domain's lock: /proc/locks names the inode.
-    let lock = repo_root().join(format!("tmp/ros_domains/{domain}.lock"));
+    let lock = domain_lock_dir().join(format!("{domain}.lock"));
     let _ = writeln!(out, "\nholders of {}:", lock.display());
     if let Ok(meta) = std::fs::metadata(&lock) {
         use std::os::unix::fs::MetadataExt;
