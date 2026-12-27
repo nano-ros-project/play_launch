@@ -630,11 +630,19 @@ Composable nodes don't have separate directories — metadata in parent containe
   waits on) and `status/held`. A multi-week effort gets a `kind/tracking`
   issue with a task list. `docs/issues/` is the old markdown tracker, kept as
   history; nothing new goes there (its README maps the moved numbers).
-- **Every change goes through a pull request.** `main` requires the CI job
-  `gate` (an aggregate of every other job) with the branch up to date with
-  `main`. Anyone may arm auto-merge once the PR is ready; there is no merge
-  queue. Merges are rebase or squash only, and history stays linear (a
-  ruleset also forbids force-pushes and deleting `main`).
+- **Every change goes through a pull request and the merge queue**
+  (2026-12-28). `main` requires the CI job `gate` (an aggregate of every
+  other job), on the PR and again on the queue's `merge_group` build, which
+  tests the PR on top of `main` and whatever is queued ahead of it, up to
+  five merged together. Anyone may arm auto-merge (`gh pr merge --squash
+  --auto`) once the PR is ready, which enqueues it when its own `gate` is
+  green. Do not merge `main` into or rebase a queued PR by hand: the queue
+  tests it on top of `main`, and each push re-runs the whole CI (in the week
+  to 2026-12-27 that made play_launch about a quarter of the organisation's
+  hosted-runner minutes). A push to `main` runs only `unit` and `jazzy`, to
+  keep the sccache entries fresh, since the queue already tested that
+  commit. Merges are squash only, and history stays linear (a ruleset also
+  forbids force-pushes and deleting `main`).
 - **Submodules move in lockstep**: merge in the submodule first, on the
   tracking branch `.gitmodules` names, then bump the pin to the merged
   commit (see Submodules below; `just check-submodule-pins` runs in CI).
