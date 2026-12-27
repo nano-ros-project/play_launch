@@ -984,6 +984,15 @@ pub async fn run_interception_task(
         }
     }
 
+    // For tests (#426): a shutdown whose summaries take this long, as they
+    // can on a loaded host, still leaves them written.
+    if let Some(ms) = std::env::var("PLAY_LAUNCH_TEST_INTERCEPTION_FLUSH_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        tokio::time::sleep(tokio::time::Duration::from_millis(ms)).await;
+    }
+
     // The monitor reads what the rings still hold, then closes the queue.
     shared.stop();
     loop {

@@ -1,0 +1,1 @@
+- **Fixed:** on a loaded host, a run could end without its interception summaries (`stats_summary.json`, `calls.json`, `locks.json` and the others) and nothing said why (#426). They are written after shutdown begins, and play_launch waited only 2 s for its background tasks. It now waits up to 30 s for the task that writes them, says so, and warns if they were still not written.
