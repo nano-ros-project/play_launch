@@ -3690,3 +3690,110 @@ def generate_launch_description():
         record.dropped_actions
     );
 }
+
+/// #465: a plain Python `str` parameter stays a string whatever its text —
+/// `normalize_parameter_dict` wraps it in `yaml.dump` — while a
+/// substitution's result is typed by YAML rules. A string the spawner would
+/// re-type (a JSON document, `true`, `5`, `~`) is single-quoted. Every
+/// expectation is what stock launch_ros (Humble) evaluates the value to.
+#[test]
+fn a_python_str_parameter_stays_a_string() {
+    let _guard = python_test_guard();
+    let fixture = get_fixture_path("python_str_params.launch.py");
+    let record = parse_launch_file(&fixture, HashMap::new()).expect("parses");
+    let node = &record.node[0];
+    let params: HashMap<&str, &str> = node
+        .params
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let expected = [
+        (
+            "graph_json",
+            r#"'{"reference": "a", "lidars": [{"name": "a", "topics": ["/x"]}]}'"#,
+        ),
+        ("s_flow_list", "'[a, b]'"),
+        ("s_true", "'true'"),
+        ("s_yes", "'yes'"),
+        ("s_float", "'1.0'"),
+        ("s_int", "'5'"),
+        ("s_tilde", "'~'"),
+        ("s_null", "'null'"),
+        ("s_hex", "'0x10'"),
+        ("s_empty", "''"),
+        ("s_mapping", "a: b"),
+        ("s_quoted", "'''x'''"),
+        ("s_plain", "hello"),
+        ("subst_list", "['a', 'b']"),
+        ("subst_true", "True"),
+        ("subst_empty", "''"),
+        ("mixed", "11.0"),
+        ("strs", "['true', '1', '{a}']"),
+        ("subst_lists", "[True, False]"),
+        ("nested.inner.leaf", r#"'{"k": 1}'"#),
+        ("nested.inner.n", "2"),
+        ("b", "True"),
+        ("i", "3"),
+        ("f", "2.0"),
+        ("ints", "[1, 2]"),
+        ("int_float", "[1.0, 2.5]"),
+        ("pv_true", "'true'"),
+        ("pv_list", "'[1, 2]'"),
+        ("pv_json_str", r#"'{"a": 1}'"#),
+        ("pv_subst", "True"),
+        ("pv_subst_str", "'true'"),
+        ("pv_int", "5"),
+    ];
+    let mut wrong = Vec::new();
+    for (name, value) in expected {
+        if params.get(name) != Some(&value) {
+            wrong.push(format!(
+                "{name}: expected {value:?}, got {:?}",
+                params.get(name)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let globals: HashMap<&str, &str> = node
+        .global_params
+        .iter()
+        .flatten()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    // `SetParameter` reaches the node as `-p name:=value`, which rcl reads
+    // with YAML rules: `'true'` is a boolean there. A mapping, which rcl
+    // refuses on the command line, is kept as its text.
+    assert_eq!(globals.get("g_true"), Some(&"True"));
+    assert_eq!(globals.get("g_json"), Some(&r#"{"g": 1}"#));
+}
+
+/// What stock refuses stays refused: a `str` with a non-`str` `value_type`,
+/// strings and substitutions that together read as a mapping, and a list
+/// whose elements are not all of one type.
+#[test]
+fn a_python_str_parameter_stock_refuses_is_refused() {
+    let _guard = python_test_guard();
+    for (value, needle) in [
+        (
+            "ParameterValue('5', value_type=int)",
+            "is not an instance of",
+        ),
+        ("['{\"x\": ', LaunchConfiguration('c'), '}']", "mapping"),
+    ] {
+        let f = write_temp_launch_file(&format!(
+            "from launch import LaunchDescription\n\
+             from launch.actions import DeclareLaunchArgument\n\
+             from launch.substitutions import LaunchConfiguration\n\
+             from launch_ros.actions import Node\n\
+             from launch_ros.parameter_descriptions import ParameterValue\n\
+             def generate_launch_description():\n    \
+             return LaunchDescription([DeclareLaunchArgument('c', default_value='v'),\n        \
+             Node(package='demo_nodes_cpp', executable='talker', name='t',\n             \
+             parameters=[{{'p': {value}}}])])\n"
+        ));
+        let err = parse_launch_file(f.path(), HashMap::new())
+            .expect_err(value)
+            .to_string();
+        assert!(err.contains(needle), "{value}: {err}");
+    }
+}

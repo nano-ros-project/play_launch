@@ -298,7 +298,10 @@ When anything is missing, the tree is partial, and the model says so:
   `meta.diagnostics`: the missing packages are never lost to it.
 - `up`, `export --model`, `measure` and `contract capture` refuse a partial
   model, naming each missing package and where it was asked for.
-  `context` reads it, and notes on stderr that it is partial.
+  `context` reads it, and notes on stderr that it is partial and that a
+  value under `/play_launch-unresolved-package/` is a placeholder.
+  `scripts/count_processes.py` refuses it; `scripts/verify_graph.py` grades
+  it with a warning naming the missing packages.
 - A reader that predates schema 8 refuses a partial model by its version.
 
 When nothing is missing, the model is written exactly as without the flag,

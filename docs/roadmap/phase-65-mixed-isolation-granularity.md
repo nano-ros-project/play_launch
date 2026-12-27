@@ -125,8 +125,14 @@ over the control channel is refused, since it would run on the reader thread.
   through component events (already true in observable); an isolated one
   through the child machinery (already true in isolated). The web UI should
   say which boundary each composable has.
-- W3: measure on the AutoSDV stack with the edge-storm harness; record the
-  numbers in this document.
+- W3 (done, #49): measured on Autoware 1.5.0's planning simulator (the AutoSDV
+  stack and an Orin were not at hand), on 48 CPUs and on 12, against both
+  pure modes: `docs/reports/isolation-granularity/`. Isolating 24 of 70
+  composables added one process and one DDS participant per isolated
+  composable (52, 76, 122 processes). In steady state the mix used CPU like
+  threads (about 33 CPU-seconds a minute against 130 to 167 for every
+  composable a process). On 12 CPUs its startup cost fell between the two
+  (35, 90 and 181 CPU-seconds; peak load1 8, 20 and 40).
 - W4 (done, #49): revisit the advisory ("isolated starts N extra processes...") to
   recommend the policy list instead of a mode flip.
 

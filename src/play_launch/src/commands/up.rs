@@ -393,7 +393,8 @@ pub(crate) async fn play(
     if !cgroup_limits.is_empty() && cgroups.is_none() {
         warn!(
             "cgroups.limits: {} rule(s) configured but NONE were applied — play_launch cannot \
-             create cgroups here. Start it under `systemd-run --user --scope` to enable them.",
+             create cgroups here. Start it under `systemd-run --user --scope -p Delegate=yes` to \
+             enable them.",
             cgroup_limits.len()
         );
     }
@@ -634,6 +635,7 @@ pub(crate) async fn play(
         && model_plan
             .as_ref()
             .is_some_and(|p| p.real_time_nodes().next().is_some());
+    let health_intra_process_off = std::sync::Arc::new(std::sync::OnceLock::new());
     tokio::spawn(crate::health::run_health_task(
         crate::health::HealthInputs {
             log_dir: log_dir.clone(),
@@ -649,6 +651,7 @@ pub(crate) async fn play(
             real_time_nodes,
             known_nodes: runtime_config.known_nodes.clone(),
             ignore: runtime_config.health_ignore.clone(),
+            intra_process_off: health_intra_process_off.clone(),
             shutdown: shutdown_signal.clone(),
         },
     ));
@@ -1004,6 +1007,42 @@ pub(crate) async fn play(
         } else {
             processes
         }
+    };
+
+    // #375: composables loaded with intra-process comms off, so the run sees
+    // their messages. Applied to the model, so the LoadNode requests and the
+    // run-time monitor agree on it; it changes the system under test, and
+    // the run says so.
+    let system_model = {
+        let (changed, applied) = crate::execution::intra_process_off::apply(
+            &system_model,
+            &runtime_config.composable_node_loading.intra_process_off,
+            &composable_processes,
+        )?;
+        for fqn in &applied.off {
+            info!(
+                "{fqn}: loaded with intra-process comms off (composable_node_loading.\
+                 intra_process_off), which its launch file turns on. Its messages are copied \
+                 through the middleware: the system under test differs from the launch file's"
+            );
+        }
+        for fqn in &applied.own_process {
+            info!(
+                "{fqn}: composable_node_loading.intra_process_off changes nothing, since it runs \
+                 in a process of its own and its intra-process comms find no peer"
+            );
+        }
+        for glob in &applied.unmatched {
+            warn!(
+                "composable_node_loading.intra_process_off: '{glob}' matches no composable whose \
+                 launch file turns on intra-process comms"
+            );
+        }
+        if !applied.off.is_empty() {
+            crate::util::run_log::record_intra_process_off(applied.off.clone());
+        }
+        let _ = health_intra_process_off.set(applied.off.clone());
+        changed.map_or(system_model, std::sync::Arc::new)
     };
 
     // Prepare node and container execution contexts. Phase 46.3b/47.B3: the

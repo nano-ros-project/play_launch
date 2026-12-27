@@ -284,7 +284,7 @@ a rule with none is comparing the running system against itself.
 | `max-response-runtime` | error | `nodes.<n>.srv.<e>.max_response` | a server answered a request later than its `max_response` after taking it, or had not answered it when the bound passed (reported then). The take and the response are paired in the server's process by the request's sequence number and writer |
 | `max-response-unverified` | log only | `nodes.<n>.srv.<e>.max_response` | the server sent a response whose request it was not seen to take, so that response time is not known; once per server, never counted as a violation and never passed |
 | `call-timeout` | observation (warning, not counted) | `nodes.<n>.cli.<e>.timeout` | a client got no response within its `timeout`, so its `on_timeout` follows. The timeout is the degraded path the contract declares and the static walk charges it, so this is written beside the violations but never counted and never fails a strict run. It names the server's `max_response` verdict so far, and how many responses the client took after its timeout (counted, not judged) |
-| `on-timeout-runtime` | error | `nodes.<n>.cli.<e>.on_timeout` | what a client did once its `timeout` passed broke its `on_timeout` (ros-contract K52): a retry sent before its backoff ended, or, for `{ reaction: <chain> }`, no publish on the chain's outputs within R of the last attempt's timeout, R being the route the static check charged the reaction. A publish within R does not show the reaction held, since nothing links the client's give-up to it, so that case, a late retry without the client path's release jitter, and `{ enters: <mode> }` are `on-timeout-unverified` (log only, once per client), never passed |
+| `on-timeout-runtime` | error | `nodes.<n>.cli.<e>.on_timeout` | what a client did once its `timeout` passed broke its `on_timeout` (ros-contract K52): a retry sent before its backoff ended, or, for `{ reaction: <chain> }`, no publish on the chain's outputs within R of the last attempt's timeout, R being the route the static check charged the reaction. A publish within R shows the reaction held only where it carries the stamp of an input of the chain the client's node published after the timeout, and every path of that node publishing the input is released by the call, which no trigger states yet (ros-contract #160): so that case, logged with the path, a late retry without the client path's release jitter, and `{ enters: <mode> }` are `on-timeout-unverified` (log only, once per client), never passed |
 | `lossless-runtime` | error / warning | `topics.<t>.lossless`, each subscriber's own `max_latency` | error: on a `lossless` topic, a subscriber did not take a sample within its own `max_latency` of the publish (never, or late; late counts as lost). Over a link whose clocks are not synchronised only a sample never taken counts. Each publish is matched to its takes by `header.stamp`, or for a type without one by its writer's GID and publication sequence number (Fast DDS, Zenoh), and decided at least 1 s after it, since the rings drain in turn; a subscription is charged from its creation plus the discovery allowance, and by sequence number only from the first sample it took from each writer (a writer that restarts has a new GID, so a new first). warning: a DDS `MESSAGE_LOST` event |
 | `depends-on-runtime` | warning | `topics.<t>.depends_on` | a subscriber of the topic took a sample before its node had taken any sample of the topic it depends on, though one was published after the node's own subscription to that topic was created and the discovery allowance (`discovery: { allowance }`) passed: it could not use that sample. Once per subscription. Which sample of the other topic a given one needs is the application's, so only "none yet" is judged |
 | `depends-on-unverified` | log only | `topics.<t>.depends_on` | a sample was taken before any sample of the topic it depends on could have reached its node (none published since its subscription to it was created and matched), or by a node interception could not name; once per topic, never counted as a violation |
@@ -424,6 +424,44 @@ Per take, the on-time test of `outage-runtime`, `transport-runtime`,
 own sample identity instead, the writer's GID and publication sequence
 number, which Fast DDS and Zenoh give a take and Cyclone DDS does not
 (#329, #349).
+
+**An intra-process delivery carries no stamp on Humble.** Composables that
+share a container's process (`observable`, the default, and `stock`) and
+load with `use_intra_process_comms: true` hand messages over through
+rclcpp's intra-process transport, around `rcl_publish`/`rcl_take`. Their
+deliveries are still seen, through rclcpp's tracepoints, but no hook gets
+the message, so a latency over them, `lossless`, and a chain starting at
+such an input stay unverified.
+
+To judge them, you can turn the transport off for named composables:
+
+```yaml
+composable_node_loading:
+  intra_process_off: ["/sensing/lidar/*"]   # globs over composable FQNs; [] by default
+```
+
+Each matched composable whose launch file turns the comms on is loaded with
+them off, so its messages go through rcl and are judged like any other.
+**This trades fidelity for observability: the run is no longer the system
+the launch file describes.** Each subscriber gets its own copy through the
+middleware where it got a pointer, which costs CPU, memory bandwidth and
+latency. For a multi-megabyte point cloud that cost is real, so a latency
+judged this way is the latency of the copied transport. The run says so:
+
+- `play_launch.log` names each composable, and `run_info.json` lists them
+  (`intra_process_off`);
+- the Health page has an info issue `intra_process_off` for each, and a
+  warning `intra_process_still_on` for a subscription that still takes over
+  the intra-process transport, because the node turns it on in its own code,
+  which a load option does not reach;
+- `play_launch measure` notes that its figures for them are not the
+  production figures, and `check --against` reports
+  `against-transport-differs` for each, since a bound the run backs holds
+  for the copied transport.
+
+The setting is never implied by a contract. Under `isolated` it changes
+nothing, since each composable is a process of its own and the transport
+finds no peer. A glob that matches no such composable is a warning.
 
 **When a publisher is expected to send.** `max_outage` accrues only while
 the current mode's contract has a path publishing the topic active (ros-contract

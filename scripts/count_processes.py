@@ -12,12 +12,20 @@ still accepted read-only for old record.json files that may still be lying
 around (same node+container count, different shape), but nothing in this
 repo produces one anymore.
 
+A PARTIAL model (#406: `meta.partial`, written by `resolve
+--missing-packages collect`) is refused, naming the packages in
+`meta.unresolved_packages`. Its node list stops where those packages were
+needed, so the expected count is short by an amount nothing in the model
+states, and a count is all this script reports: there is no part of the
+verdict a partial model leaves right. `up` refuses such a model too, so a
+run made from it does not exist.
+
 Usage:
     count_processes.py <system_model.yaml|record.json> [--play-log-dir <dir>]
 
 Exit codes:
     0: counts match
-    1: counts mismatch or error
+    1: counts mismatch or error (a partial model included)
 """
 
 import argparse
@@ -32,12 +40,42 @@ except ImportError:
     sys.exit(2)
 
 
+class PartialModel(Exception):
+    """The model is partial (#406); the message names what is missing."""
+
+
+def missing_packages(model: dict) -> list[str]:
+    """One line per `meta.unresolved_packages` entry of a partial model (the
+    package, and where it was first asked for), else `[]`."""
+    meta = (model or {}).get("meta") or {}
+    if not meta.get("partial"):
+        return []
+    lines = []
+    for p in meta.get("unresolved_packages") or []:
+        refs = p.get("referenced_by") or []
+        origin = (refs[0].get("origin") or {}) if refs else {}
+        at = origin.get("file") or ""
+        if at and origin.get("line") is not None:
+            at += f":{origin['line']}"
+        lines.append(f"{p.get('package')} ({at})" if at else str(p.get("package")))
+    return lines or ["(none listed)"]
+
+
 def count_expected(input_path: Path) -> int:
     """Count expected processes (plain nodes + containers) from a SystemModel
     YAML, or — for old files — a record.json."""
     if input_path.suffix in (".yaml", ".yml"):
         with open(input_path) as f:
             model = yaml.safe_load(f)
+        missing = missing_packages(model)
+        if missing:
+            raise PartialModel(
+                f"{input_path} is a PARTIAL model (resolved with --missing-packages "
+                "collect): these packages are not installed, so the nodes they would "
+                "have added are not in it and the expected count would be short:\n"
+                + "".join(f"  {p}\n" for p in missing)
+                + "Install them and resolve again."
+            )
         nodes = (model or {}).get("structure", {}).get("nodes", {}) or {}
         containers = sum(1 for inst in nodes.values() if inst.get("is_container"))
         composables = sum(
@@ -91,7 +129,11 @@ def main():
         print(f"ERROR: input file not found: {args.model}", file=sys.stderr)
         return 1
 
-    expected = count_expected(args.model)
+    try:
+        expected = count_expected(args.model)
+    except PartialModel as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 1
     print(f"Expected processes: {expected}")
 
     play_log_dir = args.play_log_dir

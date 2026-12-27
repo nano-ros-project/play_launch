@@ -305,8 +305,8 @@ rclcpp's executor at `SCHED_FIFO` 20; 30 s a run;
 - **The search for the next callback did not grow with n** here; the wait's tail did.
 - **A wake-up with no callback came with nearly every message,** at every n, and its CPU
   time grew with n (mean 12 to 22 us). No budget holds it.
-- The figures for one subscription are higher than for ten, which the governor likely
-  explains. To be repeated on the laptop.
+- The figures for one subscription are higher than for ten. The laptop does not show that
+  (below).
 - **What causes them** (#234): on Humble, rclcpp's executor triggers its own interrupt
   guard condition at the end of every callback (`Executor::execute_any_executable`), so
   its next wait returns at once with nothing to take. ltrace of one node with one
@@ -315,6 +315,28 @@ rclcpp's executor at `SCHED_FIFO` 20; 30 s a run;
   callback. The same under Cyclone DDS, and in rclcpp's `component_container`. It is
   tied to the callbacks run, not to the messages that arrive. Jazzy's executor has no
   such trigger, and play_launch's ranked executor triggers its guard only when it starts.
+
+The same on the laptop (2026-12-28, PREEMPT_RT, tuned, Jazzy), every thread of the
+container on CPU 4:
+
+| n | callbacks per wake-up, p50/max | wait to the first, p50/p99/max us | followed by another | last, to the next wait | never first | never last | wake-ups with none: count |
+|---|---|---|---|---|---|---|---|
+| 1 | 1/1 | 22/40/46 | - | 5.1/11/18 | 0 of 1 | 0 of 1 | 1 |
+| 10 | 10/10 | 18/20/24 | 3.2/4.4/16 | 5.8/7.1/12 | 9 of 10 | 9 of 10 | 1 |
+| 50 | 50/50 | 53/57/64 | 3.1/4.5/19 | 12/13/17 | 49 of 50 | 49 of 50 | 1 |
+
+- **The odd figure for one subscription is gone:** its last callback takes 5 us, not 35,
+  and less than with ten. This does not name the cause, since the governor, the kernel, the
+  CPU and the ROS distribution all differ from host 118.
+- **The CPU matters more than the size.** With no CPU named, one subscription waited 54 us
+  for its first callback (p50) and not 22.
+- **The wait and the rebuild grow with the wait set:** from 10 to 50 subscriptions, 18 to
+  53 us and 6 to 12 us. The search for the next callback does not.
+- **Every wake-up ran all n callbacks,** with the same one first and the same one last each
+  time. The likely reason: the middleware's threads have the executor's priority and CPU
+  here, so a message reaches every subscription before the executor looks. A budget from one position alone
+  would be too low by up to 53 us here.
+- **No wake-up without a callback** but one at the start, as expected of Jazzy.
 
 ### How late a timer starts
 
@@ -336,6 +358,41 @@ time (2026-12-26, [output](../reports/rt-laptop/data/timer-alarm.txt)). A 50 ms 
   654 times for 12,426 timer callbacks: mostly the executor wakes by itself first.
 - **One wake-up took at most 13 us,** and the executor's round with nothing to run after it
   32 us. The analysis charges both for every timer.
+
+### Threads free on several CPUs
+
+2026-12-27 and 28, #407 ([output](../reports/rt-laptop/data/shared-cpus.txt),
+[placement](../reports/rt-laptop/data/shared-cpus-placement.c) and
+[response](../reports/rt-laptop/data/shared-cpus-response.c) programs, plain threads, no
+ROS). **Linux does not schedule threads that are free on several CPUs as the analysis
+assumes, and a thread ended after its calculated time.** Global fixed priority takes it
+that a waiting thread moves to another CPU of its set as soon as one is free.
+
+Two CPUs, period 5 ms, `SCHED_FIFO`: `hi1` runs 2 ms, `hi0` 1 ms, and `k`, less urgent,
+0.2 ms from 0.1 ms after them. Two least urgent threads of the same process call
+`membarrier` in a loop. Times are of `k`, in ms, from its timer's time:
+
+| | jobs | calculated | median | longest | over |
+|---|---|---|---|---|---|
+| free on both CPUs | 28,000 | 1.85 | 1.12 | 2.13 | 13 |
+| the same, pinned: `hi1` on one CPU, `hi0` and `k` on the other | 28,000 | 1.55 | 1.11 | 1.16 | 0 |
+
+- **Mostly `k` moves in about 6 us** after a CPU becomes free, and in 65 us at most.
+- **Sometimes it stays** behind the more urgent thread on its own CPU, for as long as that
+  one runs, beside a free CPU: 134 of 34,000 cycles in one series, 1 in about 10,000 in
+  the system above. No section length bounds that. It needs the less urgent threads'
+  system calls: 0 of 40,000 without them, and 0 or 1 with them in another process.
+- **Sometimes it starts on the free CPU and then stands still** for 0.5 to 1 ms. It neither
+  blocks nor is preempted, and the time is not counted as its CPU time. In each of the 3
+  such jobs whose interrupts were counted, `k`'s CPU got one irq-work interrupt, which is
+  what the kernel pushes waiting real-time threads with. It may last that long; not
+  confirmed. Where `k` stayed on its CPU (4 jobs) there was none.
+- **Pinned threads showed neither** in 46,000 jobs, part of them in turn with free ones,
+  nor in 18,000 more where only the least urgent threads were free.
+- Page faults are not the cause: with all memory touched and locked beforehand it stays.
+
+The cause of both is open. `check` gives no bound for such nodes since 2026-12-28.
+**Give each real-time node one CPU.**
 
 ## 6. The middleware
 
@@ -518,16 +575,27 @@ interceptor-overhead` in `tests/fixtures/rt_workspace`). Per callback, us:
 | 10 | 15.4, 14.2, 14.3 | 14.7, 22.6, 19.2 | 20.3, 24.4, 17.0 | 4.2 | 5.9 |
 | 50 | 6.6, 4.8, 4.3 | 10.6, 11.5, 9.2 | 13.1, 13.2, 10.7 | 5.2 | 7.1 |
 
-- **About 5 us per callback with interception, 7 with events recorded,** where the arms
-  stand apart (50 subscriptions). With one subscription the middleware's own threads,
-  which the figure holds too, vary more than that.
+The same on the laptop (2026-12-28, PREEMPT_RT, tuned, Jazzy), the container alone on a
+CPU kept free:
+
+| Subscriptions | off | on | events | on - off, mean and range | events - off, mean and range |
+|---|---|---|---|---|---|
+| 1 | 71, 72, 71 | 76, 69, 70 | 71, 75, 56 | -0.2 (-3.2 to 4.4) | -4.0 (-15 to 3.0) |
+| 10 | 10.2, 9.8, 10.4 | 11.7, 12.1, 11.8 | 12.1, 12.1, 12.1 | 1.8 (1.5 to 2.3) | 2.0 (1.7 to 2.3) |
+| 50 | 4.9, 4.8, 4.9 | 6.5, 6.4, 6.5 | 6.4, 6.4, 6.4 | 1.6 (1.6 to 1.6) | 1.5 (1.5 to 1.6) |
+
+- **On the laptop, 1.6 to 1.8 us per callback,** and recording events adds nothing that
+  can be seen. On host 118 it was about 5 us, and 7 with events (50 subscriptions). So the
+  figure belongs to the machine and its settings: measure it where it matters.
+- **With one subscription it cannot be read on either machine.** The middleware's own
+  threads, which the figure holds too, vary more than that.
 - **It is in every budget `measure` gives,** since `measure` reads a run made with
   interception on. Run with it on, that is the cost; without, the budget is pessimistic
   by about that. Neither way is unsafe, so it is reported and never subtracted.
 - **Counting the interceptor's calls does not bound it.** A count of what it does per
   callback (one `getrusage`, two thread-clock and about three monotonic-clock reads, two
   ring pushes, the wait set's handles once per wait) comes to 0.6 to 1.5 us, against the
-  measured 5. The rest is signalling the ring, looking up the endpoint, and what all of it
+  measured 5 on host 118. The rest is signalling the ring, looking up the endpoint, and what all of it
   does to the caches. A bound from such a count would be too low; do not use one.
 
 ## 8. Choosing the schedule
@@ -733,6 +801,9 @@ Each of these went wrong here once.
 - **Look at the kernel log of the run.** `nouveau` logged 64 errors in one second of one
   hour, whose longest delays were 46 us on a reserved CPU and 392 us elsewhere. That hour
   is not used in section 4.
+- **`/proc/interrupts` has a column for each CPU that is online**, not for each CPU. With SMT
+  off, the fifth column was CPU 8. A first count here showed no timer interrupt on CPUs
+  that timers wake, and that gave it away. Read the header.
 - **Two clock readings are one only if nothing runs between them.** Ten jobs read as late
   because a more urgent node ran between two lines of the test node (section 8). Check a
   surprising time against something it cannot change, here the timer's grid.
@@ -754,6 +825,7 @@ Each of these went wrong here once.
 | An executor's work between callbacks when the next one is already waiting, with many subscriptions, and without the interceptor | not measured; section 5, #280 |
 | How long an executor takes from reading the clock to its sleep | not measured alone; the 88 us of section 5 hold it |
 | The NVIDIA driver, SMT on, 6.12 or later (fair server), reservations inside a partition | not measured |
+| Why Linux leaves a thread behind a more urgent one beside a free CPU, and what holds it still after a move | section 5, #407; needs a kernel trace |
 | Any other machine | everything in sections 3, 4, 6 and 7 is one laptop |
 
 ## 12. Bugs these measurements found

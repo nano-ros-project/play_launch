@@ -94,8 +94,9 @@ def dump_yaml(value) -> str:
 def param_value_to_str(value) -> str:
     """Render a parameter value for the spawned node.
 
-    Strings pass through verbatim. They are already the exact text the node expects, and
-    YAML-encoding them wraps them in quotes and escapes their newlines -- which silently
+    Strings pass through verbatim, unless the model builder would re-type them (a JSON
+    document, `5`, `true`: #465); those are single-quoted (`quote_if_ambiguous`). They
+    are already the exact text the node expects, and YAML-encoding them wraps them in quotes and escapes their newlines -- which silently
     destroyed `robot_description`, whose value is a whole URDF document. robot_state_publisher
     then aborted with "Error document empty", nothing published /robot_description, and
     acb_bridge waited for it forever.
@@ -105,5 +106,55 @@ def param_value_to_str(value) -> str:
     is "True" where ROS wants "true".
     """
     if isinstance(value, str):
+        return quote_if_ambiguous(value)
+    return dump_yaml(value)
+
+
+def global_param_value_to_str(value) -> str:
+    """Render a `SetParameter` value for the spawned node.
+
+    Unlike a node's own `str` parameter, a string here is passed verbatim, so
+    the model builder types it by shape: launch_ros hands every global
+    parameter to the process as `-p name:=value`, and rcl reads that text with
+    YAML rules (`SetParameter('x', 'true')` reaches the node as a boolean).
+    """
+    if isinstance(value, str):
         return value
     return dump_yaml(value)
+
+
+_YAML_STR_TAG = "tag:yaml.org,2002:str"
+
+
+def is_ambiguous(s: str) -> bool:
+    """Whether the model builder or the spawner would re-type this string.
+
+    The Python mirror of `play_launch_parser::param_value::is_ambiguous`: the
+    record carries a parameter as text and the model builder types it by
+    shape, so `'5'`, `'true'` or a JSON document `'{"a": 1}'` would come back
+    an integer, a boolean or a mapping (#465). PyYAML's own resolver decides
+    the rest (`~`, `null`, `yes`, `0x10`).
+    """
+    if s in ("", "true", "True", "false", "False") or s.startswith("'"):
+        return True
+    if s.lstrip().startswith(("[", "{")):
+        return True
+    try:
+        float(s)
+        return True
+    except ValueError:
+        pass
+    tag = yaml.resolver.Resolver().resolve(yaml.nodes.ScalarNode, s, (True, False))
+    return tag != _YAML_STR_TAG
+
+
+def quote_if_ambiguous(s: str) -> str:
+    """A string as text that stays a string: as is, or YAML single-quoted.
+
+    Single quotes, not `yaml.dump`: the model builder reads exactly this form
+    back (doubled quotes inside), and it keeps newlines as they are, which a
+    `robot_description` needs.
+    """
+    if is_ambiguous(s):
+        return "'" + s.replace("'", "''") + "'"
+    return s

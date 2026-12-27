@@ -45,6 +45,27 @@ use std::{
 // Where a finding is
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    /// Each contract source's span index, built once (#457): building one
+    /// walks every key of the file, and `site` and `contract_line` are
+    /// asked for a line once per finding. Keyed by the text itself, so two
+    /// manifests never share an index.
+    static SPANS: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<SpanIndex>>> =
+        Default::default();
+}
+
+/// The span index of `source`, built at most once per thread.
+pub(crate) fn spans_of(source: &str) -> std::rc::Rc<SpanIndex> {
+    SPANS.with(|c| {
+        if let Some(s) = c.borrow().get(source) {
+            return s.clone();
+        }
+        let s = std::rc::Rc::new(SpanIndex::build(source));
+        c.borrow_mut().insert(source.to_string(), s.clone());
+        s
+    })
+}
+
 /// `<contract file>:<line>` for a dotted contract path in `scope_id`'s
 /// manifest. Falls back to the nearest enclosing key that the span index
 /// knows, and to the bare file name when none is found.
@@ -57,7 +78,7 @@ pub(crate) fn site(index: &ManifestIndex, scope_id: usize, dotted: &str) -> Stri
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let spans = SpanIndex::build(&m.source);
+    let spans = spans_of(&m.source);
     let mut p = dotted.to_string();
     loop {
         if let Some(r) = spans.get(&p) {

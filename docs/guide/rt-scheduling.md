@@ -1916,13 +1916,15 @@ that rests on this says so: `assumes that no callback waits for the answer of
 kernel can hold a CPU for as long as it likes. The time the known facts give is
 still worth reading there.
 
-**Several CPUs.** Nodes whose plan gives them one set of several CPUs
-(`cpus: [2, 3]`) are analysed together by global fixed priority. A node there
-needs one periodic callback, and the set must hold no node pinned to one of its
-CPUs, overlap no other set, and carry no host term above the nodes or lock in
-the middleware; otherwise it says which. The bound assumes the kernel moves a
-waiting thread to any CPU of the set running a lower priority (Linux's push and
-pull), which the table prints.
+**Several CPUs.** A node whose plan gives it several CPUs (`cpus: [2, 3]`) is
+NOT BOUNDED. The analysis for such nodes, global fixed priority, assumes that a
+waiting thread moves to another CPU of its set as soon as one is free. Linux does
+not always do that. On a PREEMPT_RT 6.8.1 kernel a thread was seen to wait behind a
+more urgent one beside a free CPU, for as long as that one ran, and to end after the
+time the analysis gave (#407). The table still prints that time as `over ... ms`.
+**Give each real-time node one CPU of its own set (`core: 2`)** to get a bound, or let
+`priority_assignment: response_time` choose the CPUs: it places every node on one.
+(Until 2026-12-28 `check` gave a bound here, which was not safe.)
 
 What is not analysed, and says so: a node with `concurrency:` or a container
 with several threads. A service

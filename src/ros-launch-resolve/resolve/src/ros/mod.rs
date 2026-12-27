@@ -37,6 +37,7 @@ pub mod premises;
 pub(crate) mod publish_age;
 pub(crate) mod recovery;
 pub mod rlm_lock;
+pub mod run_transport;
 pub(crate) mod safety_function;
 pub mod sched_derive;
 pub mod sched_loader;

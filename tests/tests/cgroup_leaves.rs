@@ -30,6 +30,8 @@ fn user_scope_available() -> bool {
             "--collect",
             "-p",
             "MemorySwapMax=0",
+            "-p",
+            "Delegate=yes",
             "--",
             "sh",
             "-c",
@@ -111,7 +113,8 @@ fn start(config_text: &str) -> (fixtures::WorkDir, ManagedProcess, PathBuf) {
     let mut cmd = Command::new("systemd-run");
     // No swap in the scope: with swap room a 1 MiB limit is met by paging
     // out rather than by an OOM kill, so the result would depend on how full
-    // the host's swap is.
+    // the host's swap is. Delegated, as the guide says: without it systemd 253
+    // and later stops the whole scope at the first OOM kill (#466).
     cmd.args([
         "--user",
         "--scope",
@@ -119,6 +122,8 @@ fn start(config_text: &str) -> (fixtures::WorkDir, ManagedProcess, PathBuf) {
         "--collect",
         "-p",
         "MemorySwapMax=0",
+        "-p",
+        "Delegate=yes",
         "--",
     ]);
     cmd.arg(fixtures::play_launch_bin());
