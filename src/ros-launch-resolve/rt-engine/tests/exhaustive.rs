@@ -406,6 +406,7 @@ fn longest_on(core: &Core, cpus: usize, picks: Picks, horizon: Ns) -> (Vec<Ns>, 
 
 fn cb(name: &str, cost: Ns, releases: Vec<Release>) -> Callback {
     Callback {
+        tail: 0,
         name: name.into(),
         cost: Fact::Known(cost),
         best: None,

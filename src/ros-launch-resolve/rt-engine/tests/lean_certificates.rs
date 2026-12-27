@@ -124,6 +124,7 @@ fn a_load_of_several_windows_is_a_case_the_lean_checker_accepts() {
             priority: 1,
             dispatch: Dispatch::AnyOrder,
             callbacks: vec![Callback {
+                tail: 0,
                 name: "long.cb".into(),
                 cost: Fact::Known(30_000),
                 best: None,
@@ -310,6 +311,7 @@ fn claims_beside_messages_are_kept_exactly_where_the_lean_checker_accepts_them()
             priority: priority as i32,
             dispatch: Dispatch::AnyOrder,
             callbacks: vec![Callback {
+                tail: 0,
                 name: name.into(),
                 cost: Fact::Known(cost),
                 best: None,
@@ -373,4 +375,95 @@ fn claims_beside_messages_are_kept_exactly_where_the_lean_checker_accepts_them()
         assert_eq!(a["answer"] == "bounded", *kept, "{a}");
     }
     eprintln!("lean-rta: {} claims beside messages agree", kept.len());
+}
+
+/// #234: the executor's tail (rlm format 4, `r_ends: "callback"`). Each
+/// system of the domain with a tail of 1 on its first thread's callback:
+/// every bounded verdict is a claim the checker answers `bounded`. As a
+/// control, the claims of the same systems analysed without the tail, stated
+/// with it, are refused where the tail moves the bound: the checker charges
+/// the tail, so a bound that left it out is not backed.
+#[test]
+fn a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused() {
+    let producer = || Producer {
+        name: "ros-launch-rt-engine".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let premises = Premises {
+        budgeted: false,
+        suspends: false,
+    };
+    let (mut lines, mut control) = (Vec::new(), Vec::new());
+    let (mut claims, mut moved) = (0, 0);
+    for (n, core) in domain().iter().enumerate() {
+        let mut tailed = core.clone();
+        tailed.threads[0].callbacks[0].tail = 1;
+        let with = analyse(std::slice::from_ref(&tailed)).verdicts.remove(0);
+        let without = analyse(std::slice::from_ref(core)).verdicts.remove(0);
+        let Ok(c) = case(
+            &tailed,
+            &with,
+            &format!("tail-{n:04}"),
+            producer(),
+            premises,
+        ) else {
+            continue;
+        };
+        assert_eq!(c.format, 4);
+        assert_eq!(c.r_ends, Some("callback"));
+        claims += c.claims.len();
+        lines.push(serde_json::to_string(&c).unwrap());
+        // The same facts, the bounds found without the tail.
+        if let Ok(mut c) = case(
+            &tailed,
+            &without,
+            &format!("untailed-{n:04}"),
+            producer(),
+            premises,
+        ) {
+            let tighter = |claim: &ros_launch_rt_engine::certificate::Claim| {
+                with.iter().any(|v| {
+                    matches!((&v.outcome, without.iter().find(|w| w.callback == v.callback)),
+                        (ros_launch_rt_engine::Outcome::Bounded(a), Some(w))
+                            if matches!(w.outcome, ros_launch_rt_engine::Outcome::Bounded(b) if b < *a)
+                            && claim.r == match w.outcome { ros_launch_rt_engine::Outcome::Bounded(b) => b, _ => 0 })
+                })
+            };
+            c.claims.retain(tighter);
+            moved += c.claims.len();
+            if !c.claims.is_empty() {
+                control.push(serde_json::to_string(&c).unwrap());
+            }
+        }
+    }
+    eprintln!(
+        "{} tail cases, {claims} claims; {moved} claims the tail moves",
+        lines.len()
+    );
+    assert!(claims > 0 && moved > 0);
+    let Ok(exe) = std::env::var("RTA_CHECK") else {
+        eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable");
+        return;
+    };
+    let answers = ask(&exe, lines.join("\n") + "\n");
+    assert_eq!(answers.len(), claims, "one answer per claim");
+    let rejected: Vec<_> = answers
+        .iter()
+        .filter(|a| a["answer"] != "bounded")
+        .collect();
+    assert!(
+        rejected.is_empty(),
+        "tail claims the proof does not back: {rejected:#?}"
+    );
+    let answers = ask(&exe, control.join("\n") + "\n");
+    let accepted = answers.iter().filter(|a| a["answer"] == "bounded").count();
+    eprintln!(
+        "lean-rta: {} of {} bounds found without the tail refused",
+        answers.len() - accepted,
+        answers.len()
+    );
+    assert!(
+        accepted < answers.len(),
+        "a bound that leaves the tail out was never refused"
+    );
 }
