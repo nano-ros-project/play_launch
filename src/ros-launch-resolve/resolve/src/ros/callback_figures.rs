@@ -8,17 +8,22 @@
 //! timer, a message on a topic, a request or a response. So:
 //!
 //! - a message callback runs the paths whose input is its subscription, and
-//!   is judged against the most of their `execution.path_exec_ms`: what the
-//!   analysis charges it;
+//!   is judged against the most of their `execution.path_exec_ms`. That is
+//!   what the analysis charges it where the node has one subscription to
+//!   the topic, or its subscriptions' figures are equal;
 //! - a timer callback: a run does not tell a node's timers apart, so it is
 //!   judged against the most of the node's timer paths. That is what the
-//!   analysis charges only where they are one figure;
-//! - any other callback is judged against the node's longest figure, which is
-//!   its own `budget` only where the node has one figure: the model does not
-//!   carry `budget` apart from the paths' figures.
+//!   analysis charges only where they are one figure and every timer path
+//!   states one;
+//! - any other callback is judged against the node's longest figure. The
+//!   analysis charges it the node's own `budget`, which the model does not
+//!   carry apart from the paths' figures, so this is exact only for a node
+//!   with no path;
+//! - a node under `SCHED_DEADLINE` is judged against its reservation's
+//!   runtime, which the analysis does not charge a callback as such.
 //!
-//! A judgement that is not what the analysis charges is named, never
-//! counted as monitoring the premise.
+//! A judgement that is not what the analysis charges says so (`exact`), and
+//! never counts as monitoring the premise.
 
 use ros_launch_manifest_model::SystemModel;
 use ros_launch_manifest_sched::EffectiveTrigger;
@@ -30,20 +35,31 @@ pub struct Figure {
     /// ns.
     pub ns: u64,
     /// Where it comes from, for a reader: "path `brake`", "the most of
-    /// paths `a`, `b`", "the node's longest of 3 figures".
+    /// paths `a`, `b`", "the node's longest figure".
     pub from: String,
     /// Whether it is what the response-time analysis charges the callback.
     pub exact: bool,
 }
 
+impl Figure {
+    fn loose(mut self, why: &str) -> Self {
+        if self.exact {
+            self.from = format!("{}: {why}", self.from);
+        }
+        self.exact = false;
+        self
+    }
+}
+
 /// The figures of one node's callbacks.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodeFigures {
-    /// A timer callback.
+    /// A timer callback, where the node has a timer path.
     pub timer: Option<Figure>,
     /// A message callback, by topic.
     pub topics: BTreeMap<String, Figure>,
-    /// Any other callback: a request, a response, or a message no path takes.
+    /// Any other callback: a request, a response, a message no path takes,
+    /// a timer of a node with no timer path.
     pub other: Option<Figure>,
     /// Whether the model names a callback of the node that runs no path: a
     /// service or action of its, or a subscription no path takes.
@@ -59,25 +75,36 @@ impl NodeFigures {
             && (!self.has_other || self.other.as_ref().is_none_or(|f| f.exact))
     }
 
-    /// The figure for a timer callback.
-    pub fn of_timer(&self) -> Option<&Figure> {
-        self.timer.as_ref().or(self.other.as_ref())
-    }
-
-    pub fn of_message(&self, topic: &str) -> Option<&Figure> {
-        self.topics.get(topic).or(self.other.as_ref())
-    }
-
     /// The figure for a callback as `callbacks.json` names it: `timer`,
     /// `message on <topic>`, `request on <service>`, `response from
     /// <service>`.
-    pub fn of_callback(&self, callback: &str) -> Option<&Figure> {
+    pub fn of_callback(&self, callback: &str) -> Option<Figure> {
         if callback == "timer" {
-            self.of_timer()
+            // A timer in no path: the analysis charges it nothing.
+            self.timer.clone().or_else(|| {
+                self.other
+                    .clone()
+                    .map(|f| f.loose("a timer no path names, which no bound charges"))
+            })
         } else if let Some(topic) = callback.strip_prefix("message on ") {
-            self.of_message(topic)
+            self.topics.get(topic).or(self.other.as_ref()).cloned()
         } else {
-            self.other.as_ref()
+            self.other.clone()
+        }
+    }
+
+    /// The same figures, none exact, each saying `why`: for a callback whose
+    /// node the run does not know, judged by its process's.
+    pub fn unattributed(&self, why: &str) -> Self {
+        NodeFigures {
+            timer: self.timer.clone().map(|f| f.loose(why)),
+            topics: self
+                .topics
+                .iter()
+                .map(|(t, f)| (t.clone(), f.clone().loose(why)))
+                .collect(),
+            other: self.other.clone().map(|f| f.loose(why)),
+            has_other: self.has_other,
         }
     }
 
@@ -110,8 +137,8 @@ fn names(paths: &[&str]) -> String {
 
 /// The figures of `node`'s callbacks. `path_exec_ms` is the model's
 /// `execution.path_exec_ms` (or the plan's, before the model is built);
-/// `longest` the node's task `budget`, ns; `reserved` whether it runs under
-/// `SCHED_DEADLINE`, which keeps the task's `budget` for every callback.
+/// `longest` the node's task `budget`, ns; `reserved` whether its task's
+/// class is `SCHED_DEADLINE`.
 pub fn of_node(
     model: &SystemModel,
     path_exec_ms: &BTreeMap<String, f64>,
@@ -127,14 +154,9 @@ pub fn of_node(
         .map(|(k, p)| (k.rsplit_once('/').unwrap().1, p))
         .collect();
     let figure_of = |path: &str| path_exec_ms.get(&format!("{node}/{path}")).copied();
-    let own_figures: BTreeSet<u64> = paths
-        .iter()
-        .filter_map(|(p, _)| figure_of(p).map(ns))
-        .collect();
     // A model from before v0.3.72, or one resolved without a platform file,
     // has no figure for a path: then nothing tells the node's figures apart.
-    let unstated = !paths.is_empty() && own_figures.is_empty();
-    let figures: BTreeSet<u64> = own_figures.iter().copied().chain(longest).collect();
+    let unstated = !paths.is_empty() && paths.iter().all(|(p, _)| figure_of(p).is_none());
     let subscribed: BTreeSet<&str> = model
         .structure
         .topics
@@ -156,18 +178,35 @@ pub fn of_node(
         .flat_map(|s| s.server.iter().chain(&s.client))
         .any(|e| node_of(e) == Some(node));
     let has_other = served || subscribed.iter().any(|e| !taken.contains(e));
-    let other = longest.map(|ns| Figure {
-        ns,
-        from: if reserved {
-            "the node's reservation".to_string()
+    let other = longest.map(|ns| {
+        if reserved {
+            Figure {
+                ns,
+                from: "the reservation's runtime, which the analysis does not charge a callback"
+                    .to_string(),
+                exact: false,
+            }
         } else if unstated {
-            "the node's longest figure; the model states none for a path".to_string()
-        } else if figures.len() > 1 {
-            format!("the node's longest of {} figures", figures.len())
+            Figure {
+                ns,
+                from: "the node's longest figure; the model states none for a path".to_string(),
+                exact: false,
+            }
+        } else if paths.is_empty() {
+            Figure {
+                ns,
+                from: "the node's `budget`".to_string(),
+                exact: true,
+            }
         } else {
-            "the node's `budget`".to_string()
-        },
-        exact: reserved || (!unstated && figures.len() <= 1),
+            Figure {
+                ns,
+                from: "the node's longest figure; the analysis charges its own `budget`, which \
+                       the model does not carry"
+                    .to_string(),
+                exact: false,
+            }
+        }
     });
     if reserved || unstated {
         return NodeFigures {
@@ -177,22 +216,14 @@ pub fn of_node(
             has_other: has_other || !paths.is_empty(),
         };
     }
-    // The most of `of`'s figures; `None` when one has none.
-    let most = |of: &[&str], exact_if_one: bool| -> Option<Figure> {
-        let each: Vec<u64> = of
+    // The most of `of`'s figures, and whether they are one; `None` when one
+    // has none.
+    let most = |of: &[&str]| -> Option<(u64, bool)> {
+        let each: BTreeSet<u64> = of
             .iter()
             .map(|p| figure_of(p).map(ns))
             .collect::<Option<_>>()?;
-        let distinct: BTreeSet<u64> = each.iter().copied().collect();
-        Some(Figure {
-            ns: *distinct.last()?,
-            from: if of.len() == 1 {
-                format!("path {}", names(of))
-            } else {
-                format!("the most of paths {}", names(of))
-            },
-            exact: !exact_if_one || distinct.len() == 1,
-        })
+        Some((*each.last()?, each.len() == 1))
     };
     let timed: Vec<&str> = paths
         .iter()
@@ -202,35 +233,82 @@ pub fn of_node(
     let timer = if timed.is_empty() {
         None
     } else {
-        most(&timed, true).map(|mut f| {
-            if !f.exact {
-                f.from = format!(
+        match most(&timed) {
+            Some((ns, true)) => Some(Figure {
+                ns,
+                from: if timed.len() == 1 {
+                    format!("path {}", names(&timed))
+                } else {
+                    format!("timer paths {}", names(&timed))
+                },
+                exact: true,
+            }),
+            Some((ns, false)) => Some(Figure {
+                ns,
+                from: format!(
                     "the most of timer paths {}: a run does not tell the node's timers apart",
                     names(&timed)
-                );
-            }
-            f
-        })
+                ),
+                exact: false,
+            }),
+            // A timer path with no figure: the analysis charges it none.
+            None => other
+                .clone()
+                .map(|f| f.loose("a timer path states no figure")),
+        }
     };
     let mut topics = BTreeMap::new();
     for (topic, wiring) in &model.structure.topics {
-        let eps: BTreeSet<&str> = wiring
+        let eps: Vec<&str> = wiring
             .subscribers
             .iter()
             .filter(|e| node_of(e) == Some(node))
             .map(String::as_str)
             .collect();
-        if eps.is_empty() {
+        // Each subscription's callback: the most of the paths it runs, or
+        // the node's own `budget` where it runs none.
+        let mut each: Vec<(Vec<&str>, Option<(u64, bool)>)> = Vec::new();
+        for ep in &eps {
+            let of: Vec<&str> = paths
+                .iter()
+                .filter(|(_, p)| p.input.iter().any(|i| i == ep))
+                .map(|(n, _)| *n)
+                .collect();
+            let m = if of.is_empty() { None } else { most(&of) };
+            each.push((of, m));
+        }
+        if each.is_empty() || each.iter().any(|(of, m)| of.is_empty() || m.is_none()) {
+            // One runs no path, or a path of it states no figure: `other`.
             continue;
         }
-        let of: Vec<&str> = paths
-            .iter()
-            .filter(|(_, p)| p.input.iter().any(|i| eps.contains(i.as_str())))
-            .map(|(n, _)| *n)
-            .collect();
-        if let Some(f) = (!of.is_empty()).then(|| most(&of, false)).flatten() {
-            topics.insert(topic.clone(), f);
-        }
+        let all: Vec<&str> = each.iter().flat_map(|(of, _)| of.iter().copied()).collect();
+        let distinct: BTreeSet<u64> = each.iter().filter_map(|(_, m)| m.map(|m| m.0)).collect();
+        let ns = *distinct.last().unwrap();
+        topics.insert(
+            topic.clone(),
+            if distinct.len() == 1 {
+                Figure {
+                    ns,
+                    from: if all.len() == 1 {
+                        format!("path {}", names(&all))
+                    } else {
+                        format!("the most of paths {}", names(&all))
+                    },
+                    exact: true,
+                }
+            } else {
+                Figure {
+                    ns,
+                    from: format!(
+                        "the most of paths {}: the node subscribes to {topic} {} times, which a \
+                         run does not tell apart",
+                        names(&all),
+                        eps.len()
+                    ),
+                    exact: false,
+                }
+            },
+        );
     }
     NodeFigures {
         timer,
@@ -290,16 +368,17 @@ execution:
         assert_eq!(timer.from, "path `watch`");
     }
 
-    /// A request, and a message no path takes, have the node's longest; with
-    /// two figures that is not the node's own `budget`, so it is named and
-    /// the node is not judged exactly.
+    /// A request, and a message no path takes, have the node's longest. The
+    /// analysis charges them the node's own `budget`, which the model does
+    /// not carry apart from the paths' figures, so neither is exact on a node
+    /// with a path.
     #[test]
     fn a_callback_no_path_names_has_the_longest_and_is_not_exact() {
         let f = of(&model(MODEL), false);
         for callback in ["request on /reset", "message on /log", "response from /x"] {
             let o = f.of_callback(callback).unwrap();
             assert_eq!((o.ns, o.exact), (3_256_000, false), "{callback}");
-            assert_eq!(o.from, "the node's longest of 2 figures");
+            assert!(o.from.contains("does not carry"), "{}", o.from);
         }
         assert!(f.has_other);
         assert!(!f.exact());
@@ -335,7 +414,8 @@ execution:
         );
     }
 
-    /// A reservation keeps the task's `budget` for every callback; a model
+    /// A reservation is judged against its runtime, which the analysis does
+    /// not charge a callback as such; a model
     /// with no figure for a path (before ros-contract v0.3.72) judges every
     /// callback against the node's longest, and says so.
     #[test]
@@ -343,15 +423,94 @@ execution:
         let f = of(&model(MODEL), true);
         assert!(f.topics.is_empty() && f.timer.is_none());
         let o = f.of_callback("message on /cmd").unwrap();
-        assert_eq!(
-            (o.ns, o.exact, &o.from[..]),
-            (3_256_000, true, "the node's reservation")
+        assert_eq!((o.ns, o.exact), (3_256_000, false));
+        assert!(
+            o.from.starts_with("the reservation's runtime"),
+            "{}",
+            o.from
         );
+        assert!(!f.exact());
         let old = model(MODEL);
         let f = of_node(&old, &BTreeMap::new(), "/n", Some(3_256_000), false);
         let o = f.of_callback("timer").unwrap();
         assert_eq!((o.ns, o.exact), (3_256_000, false));
         assert!(o.from.contains("the model states none"), "{}", o.from);
         assert!(!f.exact());
+    }
+
+    /// The review's case: one path, `budgets: { watch: 3ms }` over `budget:
+    /// 1ms`, so the model's only figure is 3 ms. A subscription no path
+    /// takes is charged 1 ms by the analysis and judged against 3 ms here:
+    /// not exact, and the node not judged exactly.
+    #[test]
+    fn a_pathless_callback_on_a_node_with_a_path_is_not_exact() {
+        let m = model(
+            "meta:\n  version: 7\nstructure:\n  topics:\n    /log: { type: t, sub: [/n/log] }\n\
+             contracts:\n  node_paths:\n    /n/watch: { output: [], trigger: { kind: timer, value: { rate_hz: 10.0 } } }\n\
+             execution:\n  path_exec_ms: { /n/watch: 3.0 }\n",
+        );
+        let f = of_node(&m, &m.execution.path_exec_ms, "/n", Some(3_000_000), false);
+        let log = f.of_callback("message on /log").unwrap();
+        assert_eq!((log.ns, log.exact), (3_000_000, false));
+        assert!(f.has_other);
+        assert!(!f.exact());
+        // A node with no path: its one figure is its `budget`.
+        let bare = of_node(&m, &m.execution.path_exec_ms, "/q", Some(1_000_000), false);
+        let o = bare.of_callback("request on /x").unwrap();
+        assert_eq!((o.ns, o.exact), (1_000_000, true));
+    }
+
+    /// Two subscriptions of one node to one topic are two callbacks a run
+    /// does not tell apart: exact only where their figures are equal.
+    #[test]
+    fn two_subscriptions_to_one_topic_are_exact_only_with_one_figure() {
+        let two = |a: f64, b: f64| {
+            model(&format!(
+                "meta:\n  version: 7\nstructure:\n  topics:\n    /cmd: {{ type: t, sub: [/n/a, /n/b] }}\n\
+                 contracts:\n  node_paths:\n    /n/pa: {{ input: [/n/a], output: [] }}\n    \
+                 /n/pb: {{ input: [/n/b], output: [] }}\n\
+                 execution:\n  path_exec_ms: {{ /n/pa: {a}, /n/pb: {b} }}\n"
+            ))
+        };
+        let at = |m: &SystemModel| {
+            of_node(m, &m.execution.path_exec_ms, "/n", Some(3_000_000), false)
+                .of_callback("message on /cmd")
+                .unwrap()
+        };
+        let f = at(&two(1.0, 3.0));
+        assert_eq!((f.ns, f.exact), (3_000_000, false));
+        assert!(f.from.contains("subscribes to /cmd 2 times"), "{}", f.from);
+        let f = at(&two(3.0, 3.0));
+        assert_eq!((f.ns, f.exact), (3_000_000, true));
+    }
+
+    /// A timer path with no figure is charged none by the analysis, and a
+    /// timer no path names is in no bound: neither is exact.
+    #[test]
+    fn a_timer_without_a_figure_is_not_exact() {
+        let m = model(MODEL);
+        let mut figures = m.execution.path_exec_ms.clone();
+        figures.remove("/n/watch");
+        let f = of_node(&m, &figures, "/n", Some(3_256_000), false);
+        let t = f.of_callback("timer").unwrap();
+        assert_eq!((t.ns, t.exact), (3_256_000, false));
+        let no_timer = MODEL.replace(
+            "    /n/watch: { output: [], trigger: { kind: timer, value: { rate_hz: 100.0 } } }\n",
+            "",
+        );
+        let f = of(&model(&no_timer), false);
+        assert!(f.timer.is_none());
+        assert!(!f.of_callback("timer").unwrap().exact);
+    }
+
+    /// A callback whose node the run does not know (a timer in a shared
+    /// container) is judged by its process's figures, none of them exact.
+    #[test]
+    fn an_unattributed_callback_is_never_exact() {
+        let f = of(&model(MODEL), false).unattributed("its node is not known");
+        let t = f.of_callback("timer").unwrap();
+        assert_eq!((t.ns, t.exact), (137_000, false));
+        assert!(t.from.ends_with("its node is not known"), "{}", t.from);
+        assert!(!f.of_callback("message on /cmd").unwrap().exact);
     }
 }

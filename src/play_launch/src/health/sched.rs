@@ -509,3 +509,40 @@ mod cpu_watch_tests {
         assert!(c[0].detail.contains("the kernel refused the program"));
     }
 }
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn detail(exact: bool) -> String {
+        callback_conditions(&[CallbackUse {
+            node: "/brake".into(),
+            callback: "request on /reset".into(),
+            runs: 10,
+            cost_max_us: 3_400.0,
+            budget_us: Some(3_256.0),
+            budget_from: Some("the node's longest figure".into()),
+            budget_exact: exact,
+            over_budget: 2,
+            ..Default::default()
+        }])[0]
+            .detail
+            .clone()
+    }
+
+    /// #433: the overrun names its figure and where it comes from, and a
+    /// figure that is not what the analysis charges says a smaller overrun
+    /// goes unseen.
+    #[test]
+    fn an_overrun_names_its_figure_and_whether_it_is_exact() {
+        let loose = detail(false);
+        assert!(
+            loose.contains(
+                "2 of 10 runs used more CPU time than stated (3256 us, the node's longest figure)"
+            ),
+            "{loose}"
+        );
+        assert!(loose.contains("a smaller overrun is not seen"), "{loose}");
+        assert!(!detail(true).contains("a smaller overrun"));
+    }
+}

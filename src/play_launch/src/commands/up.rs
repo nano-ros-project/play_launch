@@ -1535,7 +1535,9 @@ pub(crate) async fn play(
                         &system_model.execution.path_exec_ms,
                         fqn,
                         plan.budget_ns(fqn),
-                        plan.for_fqn(fqn).is_some_and(|t| t.reservation.is_some()),
+                        // `check`'s test: the task's class is SCHED_DEADLINE.
+                        plan.for_fqn(fqn)
+                            .is_some_and(|t| t.policy == crate::sched::SchedPolicy::Deadline),
                     )
                 };
                 let mut expected: std::collections::HashMap<_, _> = plan
@@ -1557,6 +1559,21 @@ pub(crate) async fn play(
                         .filter_map(|l| l.model_fqn.clone())
                         .map(|fqn| (fqn.clone(), figures(&fqn)))
                         .collect();
+                    // A callback of a composable whose node the run does not
+                    // know, such as a timer's, is listed under its container
+                    // and judged by the container's figures: never exactly.
+                    let hosts: std::collections::HashSet<String> = load_node_contexts
+                        .iter()
+                        .filter(|l| inside.iter().any(|(f, _)| Some(f) == l.model_fqn.as_ref()))
+                        .map(|l| l.record.target_container_name.clone())
+                        .collect();
+                    for host in hosts {
+                        if let Some(f) = expected.get_mut(&host) {
+                            *f = f.unattributed(
+                                "a callback of its container, whose composable is not known",
+                            );
+                        }
+                    }
                     expected.extend(inside);
                 }
                 let real_time = |fqn: Option<&str>| fqn.is_some_and(|f| expected.contains_key(f));

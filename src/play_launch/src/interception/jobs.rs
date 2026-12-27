@@ -305,7 +305,7 @@ impl JobBook {
                 let figure = if e.name.is_some() || callback == "timer" {
                     figures.of_callback(&callback)
                 } else {
-                    figures.other.as_ref()
+                    figures.other.clone()
                 };
                 // Wall time in a process with several executor threads holds
                 // the wait on the executor's lock (play_launch #202).
@@ -318,10 +318,14 @@ impl JobBook {
                     cpu_max_us: us(t.cpu_max),
                     elapsed_max_us: own.then(|| us(t.elapsed_max)),
                     cost_max_us: us(t.cost_max),
-                    budget_us: figure.map(|f| us(f.ns)),
-                    budget_from: figure.map(|f| f.from.clone()),
-                    budget_exact: figure.is_some_and(|f| f.exact),
-                    over_budget: figure.and_then(|f| t.over.get(&f.ns)).copied().unwrap_or(0),
+                    budget_us: figure.as_ref().map(|f| us(f.ns)),
+                    budget_exact: figure.as_ref().is_some_and(|f| f.exact),
+                    over_budget: figure
+                        .as_ref()
+                        .and_then(|f| t.over.get(&f.ns))
+                        .copied()
+                        .unwrap_or(0),
+                    budget_from: figure.map(|f| f.from),
                     sent_several: t
                         .several
                         .iter()
