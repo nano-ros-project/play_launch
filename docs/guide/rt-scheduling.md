@@ -331,6 +331,9 @@ overrides:
     # its own work up to its publish, plus the largest work its executor had from the
     # start of a wait (91 us, before the subscription to /perception/objects), plus the largest it had after a callback's
     # publish (112 us, after the subscription to /perception/objects). Each is the largest seen in this run, not a bound.
+    # Of each callback's share, the tail, from its end to the next return of the wait
+    # (#234): 135 us, the largest work after a callback (112 us) plus the largest before
+    # a wait returned (23 us, before the subscription to /perception/objects). The budget below holds it.
     budget: 3243us   # measured as run: 3237us
 
 # Not measured — these carry real cost, it just wasn't observable:
@@ -350,7 +353,10 @@ before pasting:
   figure as the run had it is printed beside it, and the line under `cost` says where
   the callback was seen. A timer's own work is its whole job, so for a timer the work
   after it is counted twice; a process none of whose callbacks published gets the
-  figure as run. `response` is wall clock from the take to the
+  figure as run. The comment above `budget` also says how much of it is the tail each
+  callback leaves: from the callback's end to the next return of the executor's wait,
+  plus, where the executor wakes up once more after its callbacks (rclcpp's on Humble),
+  the largest such wake-up. A platform file cannot state the tail apart yet. `response` is wall clock from the take to the
   publish, so it holds preemption and DDS wakeup, and nothing after the publish. Seeing 3 ms of cost against 40 ms of response is
   normal on a loaded machine, and declaring the 40 would waste eight times the
   bandwidth the node actually needs.
