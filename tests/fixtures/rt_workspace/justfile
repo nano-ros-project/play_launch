@@ -52,6 +52,19 @@ build:
     . /opt/ros/{{ros_distro}}/setup.bash
     colcon build --base-paths src --symlink-install
 
+# What the interceptor adds per callback (play_launch #280): the fan-out
+# container's process CPU time with interception off, on, and on with events
+# recorded, per callback, with each round's spread. A few minutes per n.
+# `just build` first; the play_launch install is the repo's.
+# Example: just interceptor-overhead --ns 50 --repeat 3
+interceptor-overhead *ARGS:
+    #!/usr/bin/env bash
+    set -e
+    . /opt/ros/{{ros_distro}}/setup.bash
+    . ../../../install/setup.bash
+    . install/setup.bash
+    cd ../../.. && python3 docs/reports/rt-laptop/data/interceptor-overhead.py {{ARGS}}
+
 # Compare Rust and Python parser outputs — SystemModel shape (Phase 47:
 # the parser-parity gate runs on the model; record.json is retired).
 # Self-contained: resolves both parsers itself. Also exercises the

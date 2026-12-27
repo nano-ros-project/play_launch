@@ -1941,8 +1941,12 @@ executor was seen doing before a callback and after one, in any position of a wa
   each, it was at most 0.07 ms with one node in the container, 0.11 ms with four and
   0.15 ms with ten. The comment above a budget names the container and what it held.
   **Measure again when you add nodes to a container or remove them.**
-- **It includes the interceptor's own work,** which a run without interception does not
-  have. That is the safe side.
+- **It includes the interceptor's own work,** since `measure` reads a run made with
+  interception on. On one host that was about 5 us per callback, and 7 us with events
+  recorded (a Threadripper, not PREEMPT_RT; one container, 50 subscriptions). Run with
+  interception on, that is part of the cost; without it, the budget is larger than it
+  needs to be by about that much. Both are the safe side. `just interceptor-overhead` in
+  `tests/fixtures/rt_workspace` measures it on your host.
 - **A bound counts the last callback's share too,** though the callback has ended by
   then. So it is longer than it must be, by up to those 0.07 to 0.15 ms, until the
   certificates state that work apart (#234).
