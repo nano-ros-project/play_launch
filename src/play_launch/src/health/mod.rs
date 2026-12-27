@@ -930,6 +930,8 @@ pub const CONDITION_KINDS: &[&str] = &[
     "failed",
     "fd_growth",
     "foreign_node",
+    "intra_process_off",
+    "intra_process_still_on",
     "large_udp_message",
     "log_flood",
     "memory_growth",
