@@ -1928,6 +1928,14 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
 /// shares nothing with a lower thread.
 #[test]
 fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
+    const NAME: &str = "which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded";
+    // The talker is real-time only where the helper can apply it; without
+    // that, no thread is real-time and nothing can be shared with a lower
+    // one (a CI runner without `just setcap` read 0 real-time threads).
+    if !fixtures::host_can_apply_rt_sched() {
+        eprintln!("SKIP: {NAME}: needs `just setcap`");
+        return;
+    }
     let env = fixtures::install_env();
     let run = |listener: &str| -> serde_json::Value {
         let work = tempfile::TempDir::new().unwrap();
@@ -1993,8 +2001,10 @@ fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
             if steady {
                 break;
             }
+            // Unloaded, about 5 s; the bound only ends a run that never
+            // gets there, inside nextest's limit for this test.
             assert!(
-                start.elapsed().as_secs() < 40,
+                start.elapsed().as_secs() < 60,
                 "no steady lock hold was counted"
             );
             std::thread::sleep(Duration::from_millis(250));
