@@ -1,3 +1,4 @@
+// NOTE, 2026-12-28: burn() ends by the thread's CPU clock, which can miss time (#471). Use shared-cpus-work.c.
 // What a waiting SCHED_FIFO thread waits for when another CPU of its set frees
 // (play_launch #407). Threads may run on the CPUs of `set`:
 //   hi[m]  most urgent, released together, one per CPU; hi[0] ends first, each in turn

@@ -1,6 +1,6 @@
 # Real-time ROS 2 on Linux: what was measured, and what it means
 
-**Dates:** 2026-08-05 to 2026-12-25. **Place to look first** for any number about
+**Dates:** 2026-08-05 to 2026-12-28. **Place to look first** for any number about
 play_launch and real-time Linux.
 **Covers:** the measurements on the PREEMPT_RT laptop, the earlier scheduling
 comparisons on other hosts, and what each says for the design.
@@ -362,8 +362,9 @@ time (2026-12-26, [output](../reports/rt-laptop/data/timer-alarm.txt)). A 50 ms 
 ### Threads free on several CPUs
 
 2026-12-27 and 28, #407 ([output](../reports/rt-laptop/data/shared-cpus.txt),
-[placement](../reports/rt-laptop/data/shared-cpus-placement.c) and
-[response](../reports/rt-laptop/data/shared-cpus-response.c) programs, plain threads, no
+[fixed work](../reports/rt-laptop/data/shared-cpus-work.txt); programs for the
+[placement](../reports/rt-laptop/data/shared-cpus-placement.c) and the
+[response](../reports/rt-laptop/data/shared-cpus-work.c), plain threads, no
 ROS). **Linux does not schedule threads that are free on several CPUs as the analysis
 assumes, and a thread ended after its calculated time.** Global fixed priority takes it
 that a waiting thread moves to another CPU of its set as soon as one is free.
@@ -374,7 +375,7 @@ Two CPUs, period 5 ms, `SCHED_FIFO`: `hi1` runs 2 ms, `hi0` 1 ms, and `k`, less 
 
 | | jobs | calculated | median | longest | over |
 |---|---|---|---|---|---|
-| free on both CPUs | 28,000 | 1.85 | 1.12 | 2.13 | 13 |
+| free on both CPUs | 21,000 | 1.85 | 1.12 | 2.16 | 2 |
 | the same, pinned: `hi1` on one CPU, `hi0` and `k` on the other | 28,000 | 1.55 | 1.11 | 1.16 | 0 |
 
 - **Mostly `k` moves in about 6 us** after a CPU becomes free, and in 65 us at most.
@@ -382,17 +383,50 @@ Two CPUs, period 5 ms, `SCHED_FIFO`: `hi1` runs 2 ms, `hi0` 1 ms, and `k`, less 
   one runs, beside a free CPU: 134 of 34,000 cycles in one series, 1 in about 10,000 in
   the system above. No section length bounds that. It needs the less urgent threads'
   system calls: 0 of 40,000 without them, and 0 or 1 with them in another process.
-- **Sometimes it starts on the free CPU and then stands still** for 0.5 to 1 ms. It neither
-  blocks nor is preempted, and the time is not counted as its CPU time. In each of the 3
-  such jobs whose interrupts were counted, `k`'s CPU got one irq-work interrupt, which is
-  what the kernel pushes waiting real-time threads with. It may last that long; not
-  confirmed. Where `k` stayed on its CPU (4 jobs) there was none.
-- **Pinned threads showed neither** in 46,000 jobs, part of them in turn with free ones,
+- **Pinned threads never did** in 46,000 jobs, part of them in turn with free ones,
   nor in 18,000 more where only the least urgent threads were free.
 - Page faults are not the cause: with all memory touched and locked beforehand it stays.
+- **The system matters.** With the lengths of `hi0` and `hi1` changing from cycle to cycle
+  it came 2 and 30 times in 5,000 jobs; the calculated 2.65 ms was not passed there.
+- **The scheduler feature `RT_PUSH_IPI`** (how the kernel tells another CPU to hand over a
+  waiting thread) may have to do with it: 2 of 22,500 jobs with it on, 0 with it off. Too
+  few to say.
 
-The cause of both is open. `check` gives no bound for such nodes since 2026-12-28.
+The cause is open. `check` gives no bound for such nodes since 2026-12-28.
 **Give each real-time node one CPU.**
+
+**Corrected on 2026-12-28.** An earlier version of this section said that a thread sometimes
+stands still on the free CPU for 0.5 to 1 ms, and counted 13 late jobs of 28,000. That was
+the test program: `k` worked until its CPU clock had moved 0.2 ms, and that clock can miss
+time (next part), so `k` worked too long. With a fixed amount of work it never stood still.
+
+### The CPU clock can miss time
+
+2026-12-28, #471. **Under PREEMPT_RT a thread's CPU clock can show less than it ran:** up to
+one tick (1 ms here) for each stretch on the CPU. A soft interrupt can be preempted there,
+one of `ktimers` or one that any thread runs itself, as when it sends a UDP message. The
+kernel then books the time of the thread that preempted it as interrupt time, and takes it
+off the clock of whoever runs next. In a traced job 210 us were booked wrongly and 209 us
+were missing. `measure` and the budget monitor read this clock.
+
+| | callbacks or jobs | lost more than 0.1 ms |
+|---|---|---|
+| Made to provoke it: an ordinary thread sends UDP all the time | 12,000 | 3,022 |
+| The same thread only computes | 12,000 | 0 |
+| `rt_av_demo` on one CPU, live nodes ([output](../reports/rt-laptop/data/cpu-clock-live.txt)): `detect` and `lidar` | 14,873 | 1 (0.48 ms) |
+| the same, `brake` | 10,766 | 0 |
+
+- **On these live nodes it is rare.** Four setups: as shipped, with UDP only, and both beside
+  an ordinary node that sends 1 MB images at 30 Hz. `detect` and `lidar` are always
+  preempted, so they were judged by a fixed amount of work. `brake` nearly always keeps
+  the CPU, so its clock was compared with the wall in a series of its own: at most 15 us
+  behind.
+- **Why so much rarer:** the ordinary nodes spend little of their time in soft interrupts,
+  so the urgent thread seldom meets one. That is the likely reason, not a measured one.
+- Not measured: ordinary nodes' own clocks, and nodes that send or receive much more.
+- **The time that may be missing is far more than what was:** a callback after a sleep may
+  have lost 2 ms by the rule, and nearly all of these did sleep before. So `may_be_over`
+  says what cannot be excluded, not what happened.
 
 ## 6. The middleware
 
@@ -807,6 +841,15 @@ Each of these went wrong here once.
 - **Two clock readings are one only if nothing runs between them.** Ten jobs read as late
   because a more urgent node ran between two lines of the test node (section 8). Check a
   surprising time against something it cannot change, here the timer's grid.
+- **Work that ends by a clock tests that clock.** A loop that ran until the thread's CPU
+  clock had moved 0.2 ms made jobs look stalled, because the clock missed time (section 5).
+  Do a fixed number of steps, and check the spread: the same loop compiled without
+  optimisation varied by 10%, with it by 1%.
+- **Check the load before a long run.** A test node that worked 3.6 times too long put more
+  than 100% of real-time work on one CPU. `ktimers` has priority 1, so no ordinary timer
+  fired on that CPU any more: play_launch, confined to it too, did not stop its nodes for
+  7 minutes after SIGTERM, and `ps` hung for the whole laptop. Try 8 s first, and use
+  `timeout -k`.
 - **Name what is running.** The first explanation of the unnamed threads (a kernel thread
   with a borrowed priority) was plausible and wrong.
 
@@ -825,7 +868,8 @@ Each of these went wrong here once.
 | An executor's work between callbacks when the next one is already waiting, with many subscriptions, and without the interceptor | not measured; section 5, #280 |
 | How long an executor takes from reading the clock to its sleep | not measured alone; the 88 us of section 5 hold it |
 | The NVIDIA driver, SMT on, 6.12 or later (fair server), reservations inside a partition | not measured |
-| Why Linux leaves a thread behind a more urgent one beside a free CPU, and what holds it still after a move | section 5, #407; needs a kernel trace |
+| Why Linux leaves a thread behind a more urgent one beside a free CPU | section 5, #407; needs a kernel trace |
+| Whether `tsc=noirqtime` (x86) or `irqtime=0` (arm64) stops the CPU clock from missing time | by the kernel's source it does; section 5, #471; needs a reboot |
 | Any other machine | everything in sections 3, 4, 6 and 7 is one laptop |
 
 ## 12. Bugs these measurements found
