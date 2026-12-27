@@ -271,7 +271,8 @@ systemd-run --user --scope -p Delegate=yes play_launch up system_model.yaml
 **Keep `-p Delegate=yes`.** Without it, systemd 253 and later (Ubuntu 24.04) stops
 the whole launch when one process in the scope is killed for lack of memory, so a
 `memory_max_mb` on one node takes every node with it. With it, only the node, or
-the container with `oom_group: true`, is killed. In a service unit, write
+the container with `oom_group: true`, is killed. play_launch warns at the start where
+a `memory_max_mb` is configured and systemd would stop everything. In a service unit, write
 `Delegate=yes` in its `[Service]` section.
 
 You will see one line confirming it:
