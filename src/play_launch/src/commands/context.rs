@@ -34,13 +34,18 @@ pub fn handle_context(args: &ContextArgs) -> Result<()> {
     Ok(())
 }
 
-/// The stderr note for a partial model: what is missing, and that the tree
-/// shown stops where those packages were needed. `None` for a complete one.
+/// The stderr note for a partial model: what is missing, that the tree
+/// shown stops where those packages were needed, and that a value which
+/// needed one holds a placeholder path, not a real one. `None` for a
+/// complete one.
 fn partial_note(model: &SystemModel) -> Option<String> {
     model.meta.partial.then(|| {
         format!(
             "note: this SystemModel is PARTIAL (resolved with --missing-packages collect); \
-             what these packages would have added is not shown, and `up` refuses it.\n{}",
+             what these packages would have added is not shown, and `up` refuses it. \
+             A value that needed one of them (a parameter file, an argument) holds a \
+             placeholder path under `{}/<package>/`, not an installed one.\n{}",
+            play_launch_parser::missing_packages::PLACEHOLDER_ROOT,
             ros_launch_resolve::verbs::missing_packages::summary(&model.meta.unresolved_packages)
         )
     })
@@ -442,10 +447,83 @@ mod tests {
             note.contains("PARTIAL") && note.contains("`up` refuses it"),
             "{note}"
         );
+        // A value that needed a missing package holds a placeholder path
+        // (`skipped: value`); the note says where such paths point.
+        assert!(
+            note.contains("placeholder path under `/play_launch-unresolved-package/<package>/`"),
+            "{note}"
+        );
         assert!(
             note.contains("  planning_launch (launch/bringup.launch.xml:4)\n"),
             "{note}"
         );
         assert_eq!(partial_note(&SystemModel::default()), None);
+    }
+
+    /// #406: a value that needed a missing package (`skipped: value`) holds a
+    /// placeholder path in the partial model, and `context --node` shows the
+    /// node with it rather than failing on a path that does not exist.
+    #[test]
+    fn context_shows_a_placeholder_value_of_a_partial_model() {
+        let (_dir, path) = crate::commands::partial_model_file();
+        let mut model =
+            SystemModel::from_yaml_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let placeholder = format!(
+            "{}/config/planner.param.yaml",
+            play_launch_parser::missing_packages::placeholder_share("planning_launch")
+        );
+        // The fixture's package, now also asked for by a value (line 9). Built
+        // whole rather than pushed onto: reading `referenced_by` in this file
+        // would count as consuming in `scripts/field_census.py`, which
+        // classifies by path and cannot see a `#[cfg(test)]` module.
+        let reference = |line, skipped| ros_launch_manifest_model::PackageReference {
+            origin: ros_launch_manifest_model::SourceOrigin {
+                file: "launch/bringup.launch.xml".to_string(),
+                line: Some(line),
+                key: None,
+            },
+            scope: Some("bringup/bringup.launch.xml".to_string()),
+            skipped,
+        };
+        model.meta.unresolved_packages = vec![ros_launch_manifest_model::UnresolvedPackage {
+            package: "planning_launch".to_string(),
+            referenced_by: vec![
+                reference(4, ros_launch_manifest_model::Skipped::Include),
+                reference(9, ros_launch_manifest_model::Skipped::Value),
+            ],
+        }];
+        model
+            .structure
+            .nodes
+            .get_mut("/talker")
+            .unwrap()
+            .params_files
+            .push(placeholder.clone());
+        std::fs::write(&path, model.to_yaml_string().unwrap()).unwrap();
+
+        handle_context(&ContextArgs {
+            model: path.display().to_string(),
+            tree: false,
+            node: Some("/talker".to_string()),
+            launch: None,
+            all: false,
+        })
+        .unwrap();
+        let read = SystemModel::from_yaml_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let files = &read.structure.nodes["/talker"].params_files;
+        assert_eq!(files, &vec![placeholder.clone()]);
+        assert!(
+            files[0].starts_with(play_launch_parser::missing_packages::PLACEHOLDER_ROOT),
+            "{files:?}"
+        );
+        let note = partial_note(&read).unwrap();
+        assert!(
+            note.contains(play_launch_parser::missing_packages::PLACEHOLDER_ROOT),
+            "{note}"
+        );
+        assert!(
+            note.contains("  planning_launch (launch/bringup.launch.xml:4, and 1 more)\n"),
+            "{note}"
+        );
     }
 }
