@@ -1154,6 +1154,116 @@ fn an_intra_process_subscription_is_judged_on_its_deliveries() {
     );
 }
 
+/// #375: `composable_node_loading.intra_process_off` names composables to
+/// load with intra-process comms off. Run on `intra_process.launch.xml`
+/// with `glob`, until the listener has heard six messages: the play_log,
+/// `play_launch.log`, and the listener's `endpoint_stats.json` row.
+fn run_intra_process_off(glob: &str) -> (tempfile::TempDir, PathBuf, String, serde_json::Value) {
+    let work = tempfile::TempDir::new().expect("tempdir");
+    let overlay_root = work.path().join("contracts");
+    write_intra_process_contract(&overlay_root.join("_/launch"));
+    let config =
+        format!("composable_node_loading:\n  intra_process_off: [\"{glob}\"]\ninterception:\n");
+    let run = spawn_launch_file(
+        &overlay_root,
+        Some(&config),
+        &["--enforce-rules", "warn"],
+        "intra_process.launch.xml",
+        "observable",
+    );
+    fixtures::wait_for_processes(&run.play_log(), 1, Duration::from_secs(15));
+    let heard = |log: &Path| {
+        ["out", "err"]
+            .iter()
+            .map(|f| {
+                std::fs::read_to_string(log.join("node/ipc_container").join(f))
+                    .unwrap_or_default()
+                    .matches("I heard")
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while heard(&run.play_log()) < 6 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Health journals each second; let one more pass.
+    std::thread::sleep(Duration::from_millis(1500));
+    let log = run.play_log().canonicalize().expect("play_log/latest");
+    let StrictRun { work_dir, proc } = run;
+    drop(proc);
+    std::thread::sleep(Duration::from_millis(800));
+    let output = std::fs::read_to_string(log.join("play_launch.log")).unwrap_or_default();
+    let stats =
+        std::fs::read_to_string(log.join("interception/endpoint_stats.json")).unwrap_or_default();
+    let rows: serde_json::Value = serde_json::from_str(&stats).expect("endpoint_stats.json");
+    let listener = rows
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["topic"] == "/ipc/chatter" && r["direction"] == "sub")
+        .cloned()
+        .unwrap_or_else(|| panic!("no listener row: {stats}"));
+    assert!(
+        heard(&log) >= 6,
+        "the listener heard fewer than six messages, so the run shows nothing"
+    );
+    (work_dir, log, output, listener)
+}
+
+/// #375: with the pair's intra-process comms off, the listener takes over
+/// rcl (its row is not intra-process, and its takes are rcl's), the chain
+/// is no longer noted as starting at an intra-process input, and the run
+/// says the system differs from the launch file's: `play_launch.log`,
+/// `run_info.json` and a Health info issue name each composable. The
+/// negative control names another composable, and nothing changes.
+#[test]
+fn intra_process_off_routes_a_named_composable_through_rcl() {
+    let (_run, log, output, listener) = run_intra_process_off("/ipc/*");
+    // Written only when true.
+    assert_ne!(listener["intra_process"], true, "{listener}");
+    assert!(
+        listener["messages"].as_u64().unwrap_or(0) >= 4,
+        "{listener}"
+    );
+    assert!(
+        !output.contains("its input /ipc/chatter is delivered over rclcpp's"),
+        "{output}"
+    );
+    assert!(
+        output.contains("/ipc/listener: loaded with intra-process comms off"),
+        "{output}"
+    );
+    let info: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(log.join("run_info.json")).expect("run_info.json"),
+    )
+    .unwrap();
+    assert_eq!(
+        info["intra_process_off"],
+        serde_json::json!(["/ipc/listener", "/ipc/talker"]),
+        "{info}"
+    );
+    let health = std::fs::read_to_string(log.join("health.jsonl")).unwrap_or_default();
+    assert!(
+        health.contains("intra_process_off:/ipc/listener"),
+        "{health}"
+    );
+    assert!(!health.contains("intra_process_still_on"), "{health}");
+
+    let (_run, log, output, listener) = run_intra_process_off("/other/*");
+    assert_eq!(listener["intra_process"], true, "{listener}");
+    assert!(
+        output.contains("its input /ipc/chatter is delivered over rclcpp's"),
+        "{output}"
+    );
+    assert!(
+        output.contains("'/other/*' matches no composable"),
+        "{output}"
+    );
+    let info = std::fs::read_to_string(log.join("run_info.json")).unwrap_or_default();
+    assert!(!info.contains("intra_process_off"), "{info}");
+}
+
 /// `check` says the same before a run (#364): `chain-intra-process` (info)
 /// for the chain under `observable`, and nothing under `isolated`, where
 /// each composable is its own process.

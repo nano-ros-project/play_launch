@@ -207,6 +207,11 @@ pub struct RunInfo {
     /// whose contracts had no error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted_errors: Option<Vec<String>>,
+    /// #375: the composables loaded with intra-process comms off, which
+    /// their launch file turns on. A figure taken from this run for one of
+    /// them is not its production figure (`measure`, `check --against`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intra_process_off: Option<Vec<String>>,
     /// Whether the contract monitor judged every event within
     /// `realtime.monitor_delay_ms`, written at the end of a run that judges
     /// a contract (play_launch #142).
@@ -235,6 +240,7 @@ impl RunInfo {
             selection: None,
             verdict: None,
             accepted_errors: None,
+            intra_process_off: None,
             detection: None,
         }
     }
@@ -388,6 +394,11 @@ pub fn record_accepted_errors(errors: Vec<String>) {
     update_run_info(|info| info.accepted_errors = Some(errors));
 }
 
+/// Record the composables loaded with intra-process comms off (#375).
+pub fn record_intra_process_off(composables: Vec<String>) {
+    update_run_info(|info| info.intra_process_off = Some(composables));
+}
+
 /// Record whether the run's detection time was bounded (play_launch #142).
 pub fn record_detection(value: serde_json::Value) {
     update_run_info(|info| info.detection = Some(value));
@@ -455,6 +466,7 @@ mod tests {
             selection: None,
             verdict: None,
             accepted_errors: None,
+            intra_process_off: None,
             detection: None,
         };
         let path = attach(dir.path(), info).unwrap();

@@ -34,6 +34,9 @@ pub struct MeasureArgs {
 }
 
 pub fn handle_measure(args: &MeasureArgs) -> eyre::Result<()> {
+    // #375: figures from a run that turned a composable's intra-process
+    // comms off are not that composable's production figures.
+    print!("{}", render_intra_process_off(&args.run_dir));
     // Phase 95: the service calls the run made, from `calls.json`, which is
     // written whenever interception ran (no `--record-events` needed).
     let calls = find_calls(&args.run_dir);
@@ -1281,6 +1284,41 @@ fn from_parts(
     }
 }
 
+/// The composables the run loaded with intra-process comms off (#375), from
+/// the `run_info.json` of the run `run_arg` names (the run directory, or a
+/// file in it or its `interception/`).
+pub(crate) fn intra_process_off_of(run_arg: &Path) -> Vec<String> {
+    run_arg
+        .ancestors()
+        .take(3)
+        .map(|d| d.join(crate::util::run_log::RUN_INFO_FILE_NAME))
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v["intra_process_off"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// One comment per composable the run loaded with intra-process comms off.
+fn render_intra_process_off(run_arg: &Path) -> String {
+    intra_process_off_of(run_arg)
+        .iter()
+        .map(|fqn| {
+            format!(
+                "# NOTE: {}.
+",
+                crate::execution::intra_process_off::caveat(fqn)
+            )
+        })
+        .collect()
+}
+
 fn render(
     results: &[PathResult],
     run: &Run,
@@ -1558,6 +1596,31 @@ fn header(run: &Run, events_path: &Path, model_path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #375: a run that loaded a composable with intra-process comms off
+    /// says so for each, found from the run directory or a file in it.
+    #[test]
+    fn a_run_with_intra_process_off_says_its_figures_are_not_production() {
+        let run = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(run.path().join("interception")).unwrap();
+        assert_eq!(render_intra_process_off(run.path()), "");
+        std::fs::write(
+            run.path().join("run_info.json"),
+            r#"{"version": "x", "intra_process_off": ["/ipc/listener"]}"#,
+        )
+        .unwrap();
+        for arg in [
+            run.path().to_path_buf(),
+            run.path().join("interception/events.jsonl"),
+        ] {
+            let out = render_intra_process_off(&arg);
+            assert!(
+                out.starts_with("# NOTE: /ipc/listener ran with rclcpp's intra-process comms off")
+                    && out.contains("not its production figures"),
+                "{out}"
+            );
+        }
+    }
 
     /// #234: the tail is the work after a callback, plus the work before the
     /// wait returned, plus, where the executor wakes up once more after its

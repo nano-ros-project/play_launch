@@ -307,6 +307,11 @@ pub(crate) struct LiveRow {
     /// that took no stamped message.
     pub latency: Option<LatencySummary>,
     pub flags: Vec<Flag>,
+    /// Fed over rclcpp's intra-process transport (#364); read by Health
+    /// (#375), not sent to the page.
+    #[serde(skip)]
+    #[cfg_attr(test, ts(skip))]
+    pub intra_process: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -686,6 +691,7 @@ impl EndpointTracker {
                 qos: ep.qos.map(|q| q.view()),
                 latency: latencies[i].clone(),
                 flags: fl,
+                intra_process: ep.intra_process,
             });
         }
         // Incompatibilities were counted once per side; report pairs' sides

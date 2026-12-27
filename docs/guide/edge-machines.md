@@ -582,6 +582,7 @@ startup:
 composable_node_loading:
   max_concurrent_load_node_spawn: 10   # 0 = unlimited; service path only
   control_socket: true                 # false = always use the LoadNode service
+  intra_process_off: []                # globs: load these with intra-process comms off (#375)
   control_hello_timeout_ms: 10000      # then fall back to LoadNode
   ack_timeout_ms: 5000                 # unacknowledged load -> ask the container
   report_timeout_secs: 45              # silence -> ask the container
