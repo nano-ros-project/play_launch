@@ -305,8 +305,8 @@ rclcpp's executor at `SCHED_FIFO` 20; 30 s a run;
 - **The search for the next callback did not grow with n** here; the wait's tail did.
 - **A wake-up with no callback came with nearly every message,** at every n, and its CPU
   time grew with n (mean 12 to 22 us). No budget holds it.
-- The figures for one subscription are higher than for ten, which the governor likely
-  explains. To be repeated on the laptop.
+- The figures for one subscription are higher than for ten. The laptop does not show that
+  (below).
 - **What causes them** (#234): on Humble, rclcpp's executor triggers its own interrupt
   guard condition at the end of every callback (`Executor::execute_any_executable`), so
   its next wait returns at once with nothing to take. ltrace of one node with one
@@ -315,6 +315,28 @@ rclcpp's executor at `SCHED_FIFO` 20; 30 s a run;
   callback. The same under Cyclone DDS, and in rclcpp's `component_container`. It is
   tied to the callbacks run, not to the messages that arrive. Jazzy's executor has no
   such trigger, and play_launch's ranked executor triggers its guard only when it starts.
+
+The same on the laptop (2026-12-28, PREEMPT_RT, tuned, Jazzy), every thread of the
+container on CPU 4:
+
+| n | callbacks per wake-up, p50/max | wait to the first, p50/p99/max us | followed by another | last, to the next wait | never first | never last | wake-ups with none: count |
+|---|---|---|---|---|---|---|---|
+| 1 | 1/1 | 22/40/46 | - | 5.1/11/18 | 0 of 1 | 0 of 1 | 1 |
+| 10 | 10/10 | 18/20/24 | 3.2/4.4/16 | 5.8/7.1/12 | 9 of 10 | 9 of 10 | 1 |
+| 50 | 50/50 | 53/57/64 | 3.1/4.5/19 | 12/13/17 | 49 of 50 | 49 of 50 | 1 |
+
+- **The odd figure for one subscription is gone:** its last callback takes 5 us, not 35,
+  and less than with ten. This does not name the cause, since the governor, the kernel, the
+  CPU and the ROS distribution all differ from host 118.
+- **The CPU matters more than the size.** With no CPU named, one subscription waited 54 us
+  for its first callback (p50) and not 22.
+- **The wait and the rebuild grow with the wait set:** from 10 to 50 subscriptions, 18 to
+  53 us and 6 to 12 us. The search for the next callback does not.
+- **Every wake-up ran all n callbacks,** with the same one first and the same one last each
+  time. The likely reason: the middleware's threads have the executor's priority and CPU
+  here, so a message reaches every subscription before the executor looks. A budget from one position alone
+  would be too low by up to 53 us here.
+- **No wake-up without a callback** but one at the start, as expected of Jazzy.
 
 ### How late a timer starts
 
@@ -518,16 +540,27 @@ interceptor-overhead` in `tests/fixtures/rt_workspace`). Per callback, us:
 | 10 | 15.4, 14.2, 14.3 | 14.7, 22.6, 19.2 | 20.3, 24.4, 17.0 | 4.2 | 5.9 |
 | 50 | 6.6, 4.8, 4.3 | 10.6, 11.5, 9.2 | 13.1, 13.2, 10.7 | 5.2 | 7.1 |
 
-- **About 5 us per callback with interception, 7 with events recorded,** where the arms
-  stand apart (50 subscriptions). With one subscription the middleware's own threads,
-  which the figure holds too, vary more than that.
+The same on the laptop (2026-12-28, PREEMPT_RT, tuned, Jazzy), the container alone on a
+CPU kept free:
+
+| Subscriptions | off | on | events | on - off, mean and range | events - off, mean and range |
+|---|---|---|---|---|---|
+| 1 | 71, 72, 71 | 76, 69, 70 | 71, 75, 56 | -0.2 (-3.2 to 4.4) | -4.0 (-15 to 3.0) |
+| 10 | 10.2, 9.8, 10.4 | 11.7, 12.1, 11.8 | 12.1, 12.1, 12.1 | 1.8 (1.5 to 2.3) | 2.0 (1.7 to 2.3) |
+| 50 | 4.9, 4.8, 4.9 | 6.5, 6.4, 6.5 | 6.4, 6.4, 6.4 | 1.6 (1.6 to 1.6) | 1.5 (1.5 to 1.6) |
+
+- **On the laptop, 1.6 to 1.8 us per callback,** and recording events adds nothing that
+  can be seen. On host 118 it was about 5 us, and 7 with events (50 subscriptions). So the
+  figure belongs to the machine and its settings: measure it where it matters.
+- **With one subscription it cannot be read on either machine.** The middleware's own
+  threads, which the figure holds too, vary more than that.
 - **It is in every budget `measure` gives,** since `measure` reads a run made with
   interception on. Run with it on, that is the cost; without, the budget is pessimistic
   by about that. Neither way is unsafe, so it is reported and never subtracted.
 - **Counting the interceptor's calls does not bound it.** A count of what it does per
   callback (one `getrusage`, two thread-clock and about three monotonic-clock reads, two
   ring pushes, the wait set's handles once per wait) comes to 0.6 to 1.5 us, against the
-  measured 5. The rest is signalling the ring, looking up the endpoint, and what all of it
+  measured 5 on host 118. The rest is signalling the ring, looking up the endpoint, and what all of it
   does to the caches. A bound from such a count would be too low; do not use one.
 
 ## 8. Choosing the schedule
