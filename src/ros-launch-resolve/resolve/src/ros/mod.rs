@@ -6,6 +6,7 @@
 //! which is layer 3's job (RFC-0060).
 pub mod acknowledge;
 pub mod budget_book;
+pub mod callback_figures;
 pub mod callback_ranks;
 pub mod causal_dag_global;
 pub mod causal_graph;

@@ -407,11 +407,27 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             let costs = ros_launch_manifest_sched::parse_platform_file(&resolved.path)
                 .map(|f| crate::ros::sched_loader::Costs::of(&f))
                 .unwrap_or_default();
+            let model = crate::ros::sched_derive::pre_sched_model(&dump, Some(&index));
             let premises = crate::ros::premises::render(&crate::ros::premises::premises(
                 &derived,
                 &costs,
                 &crate::ros::premises::reacting_nodes(&index),
                 &|node| containers.run_by_rank(node, &index),
+                &|node| {
+                    let task = derived
+                        .plan
+                        .tasks
+                        .iter()
+                        .find(|t| t.members.iter().any(|m| m == node));
+                    crate::ros::callback_figures::of_node(
+                        &model,
+                        &derived.path_exec_ms,
+                        node,
+                        task.and_then(|t| t.budget_us).map(|us| us * 1000),
+                        task.is_some_and(|t| t.sched_class.as_deref() == Some("SCHED_DEADLINE")),
+                    )
+                    .exact()
+                },
             ));
             if !premises.is_empty() {
                 crate::say_raw!("{premises}");

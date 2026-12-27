@@ -53,6 +53,7 @@ pub fn premises(
     costs: &Costs,
     reacting: &BTreeSet<String>,
     by_rank: &dyn Fn(&str) -> bool,
+    each_its_own: &dyn Fn(&str) -> bool,
 ) -> Vec<Premise> {
     if !matches!(derived.target.as_str(), "posix" | "native") {
         return Vec::new();
@@ -74,8 +75,12 @@ pub fn premises(
     }
     let total = nodes.len();
     let stated = nodes.iter().filter(|n| costs.longest(n).is_some()).count();
-    // The model has one figure for a node, its longest.
-    let several = nodes.iter().filter(|n| costs.all(n).len() > 1).count();
+    // A node with several figures whose callbacks a run cannot each judge
+    // against what the analysis charges it (`callback_figures`, #433).
+    let several = nodes
+        .iter()
+        .filter(|n| costs.all(n).len() > 1 && !each_its_own(n))
+        .count();
     let reserved = real_time
         .iter()
         .any(|t| t.sched_class.as_deref() == Some("SCHED_DEADLINE"));
@@ -116,8 +121,9 @@ pub fn premises(
                  CPU time is compared with it when interception is on{}{}",
                 if several > 0 {
                     format!(
-                        ". Nodes that state several figures (`budgets`): {several}. There each callback is \
-                         compared with the longest only"
+                        ". Nodes that state several figures (`budgets`) where a run cannot judge each \
+                         callback against its own: {several}. There a callback is compared with the \
+                         largest of several figures"
                     )
                 } else {
                     String::new()
@@ -327,6 +333,7 @@ mod tests {
             provenance: Default::default(),
             chain_member_nodes: Default::default(),
             suppressed_contradictions: 0,
+            path_exec_ms: Default::default(),
         }
     }
 
@@ -336,9 +343,15 @@ mod tests {
     #[test]
     fn threads_free_on_several_cpus_assume_eager_preemption() {
         let eager = |plan: &DerivedSchedPlan| {
-            premises(plan, &Costs::default(), &BTreeSet::new(), &|_| false)
-                .into_iter()
-                .find(|p| p.claim.contains("eager preemption"))
+            premises(
+                plan,
+                &Costs::default(),
+                &BTreeSet::new(),
+                &|_| false,
+                &|_| false,
+            )
+            .into_iter()
+            .find(|p| p.claim.contains("eager preemption"))
         };
         let mut plan = derived("posix", &[("/a", "SCHED_FIFO"), ("/b", "SCHED_FIFO")]);
         assert_eq!(eager(&plan), None, "no CPU set: nothing analysed globally");
@@ -364,7 +377,7 @@ mod tests {
     fn only_a_reservation_enforces_the_cpus_and_a_missing_budget_is_counted() {
         let isolation = |plan: &DerivedSchedPlan| {
             let budgets = std::collections::BTreeMap::from([("/a".to_string(), 5000)]).into();
-            let p = premises(plan, &budgets, &BTreeSet::new(), &|_| false);
+            let p = premises(plan, &budgets, &BTreeSet::new(), &|_| false, &|_| false);
             let find = |claim: &str| p.iter().find(|p| p.claim.contains(claim)).unwrap();
             let budget = &find("longer than its stated execution time").by;
             assert!(budget.starts_with("1 of 2"), "{budget}");
@@ -385,6 +398,7 @@ mod tests {
                 &fifo,
                 &Costs::default(),
                 &BTreeSet::new(),
+                &|_| false,
                 &|_| false
             ))
             .contains("ASSUMED")
@@ -395,10 +409,12 @@ mod tests {
     fn the_order_is_enforced_only_when_every_node_has_our_executor() {
         let plan = derived("posix", &[("/a", "SCHED_FIFO"), ("/b", "SCHED_FIFO")]);
         let order = |by_rank: &dyn Fn(&str) -> bool| {
-            premises(&plan, &Costs::default(), &BTreeSet::new(), by_rank)
-                .into_iter()
-                .find(|p| p.claim.contains("order the analysis takes"))
-                .unwrap()
+            premises(&plan, &Costs::default(), &BTreeSet::new(), by_rank, &|_| {
+                false
+            })
+            .into_iter()
+            .find(|p| p.claim.contains("order the analysis takes"))
+            .unwrap()
         };
         assert_eq!(order(&|_| true).backing, Backing::Enforced);
         let one = order(&|n| n == "/a");
@@ -411,7 +427,7 @@ mod tests {
         let plan = derived("posix", &[("/a", "SCHED_FIFO"), ("/b", "SCHED_OTHER")]);
         let last = |nodes: &[&str]| {
             let reacting = nodes.iter().map(|n| n.to_string()).collect();
-            premises(&plan, &Costs::default(), &reacting, &|_| false)
+            premises(&plan, &Costs::default(), &reacting, &|_| false, &|_| false)
                 .pop()
                 .unwrap()
         };
@@ -433,6 +449,7 @@ mod tests {
                 &derived("posix", &[("/a", "SCHED_OTHER")]),
                 &none,
                 &BTreeSet::new(),
+                &|_| false,
                 &|_| false
             )
             .is_empty()
@@ -442,6 +459,7 @@ mod tests {
                 &derived("zephyr", &[("/a", "SCHED_FIFO")]),
                 &none,
                 &BTreeSet::new(),
+                &|_| false,
                 &|_| false
             )
             .is_empty()

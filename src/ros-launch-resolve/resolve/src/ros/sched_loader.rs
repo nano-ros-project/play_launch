@@ -491,6 +491,11 @@ pub struct DerivedSchedPlan {
     /// intended or override-derivative noise (45.1b) — surfaced in the
     /// structured summary line (45.1c) so suppression is visible, not silent.
     pub suppressed_contradictions: usize,
+    /// `"<node FQN>/<path>"` -> the execution time of the callback the path
+    /// runs in, ms: the platform file's `budgets`, else the node's `budget`
+    /// (ros-contract #153, the model's `execution.path_exec_ms`). A path of
+    /// a node with neither has none.
+    pub path_exec_ms: BTreeMap<String, f64>,
     // Phase 45.10 — the 45.4 embedding fields (`chains`/`nodes`/`ranks`/
     // `overrides`) were removed: the resolved plan is no longer embedded in
     // the model (`execution.sched` is gone), so there is nothing to carry
@@ -994,6 +999,15 @@ pub fn derive_sched_plan(
     // `ChainElement` shape, embedded verbatim) — factored out so there is
     // one implementation for both the fresh-derive and model-reader paths.
     let chain_member_nodes = chain_member_nodes_from_chains(&input.chains);
+    let path_exec_ms: BTreeMap<String, f64> = input
+        .nodes
+        .iter()
+        .flat_map(|n| n.paths.iter().map(move |p| (n, p)))
+        .filter_map(|(n, p)| {
+            let us = costs.path(&n.name, &p.name)?;
+            Some((format!("{}/{}", n.name, p.name), us as f64 / 1000.0))
+        })
+        .collect();
 
     // Defensive FQN-consistency check (44.4 review, Important-3): a chain
     // segment resolves node identity from the CONTRACT side
@@ -1404,6 +1418,7 @@ pub fn derive_sched_plan(
         provenance,
         chain_member_nodes,
         suppressed_contradictions,
+        path_exec_ms,
     })
 }
 
@@ -4053,6 +4068,7 @@ overrides:
             provenance: BTreeMap::new(),
             chain_member_nodes: BTreeSet::new(),
             suppressed_contradictions: 0,
+            path_exec_ms: Default::default(),
         }
     }
 

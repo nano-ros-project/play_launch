@@ -132,6 +132,7 @@ mod tests {
             provenance: Default::default(),
             chain_member_nodes: Default::default(),
             suppressed_contradictions: 0,
+            path_exec_ms: Default::default(),
         };
         check(&plan, host).into_iter().map(|d| d.rule_id).collect()
     }
