@@ -128,7 +128,12 @@ fn assert_composables_loaded(play_log: &std::path::Path, expected: usize) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
-        if text.contains("Startup complete") {
+        // A startup with failures logs its STARTUP_SUMMARY a few lines after
+        // "Startup complete with failures", and the summary is what names a
+        // missing composable below: read before it, the check passed on
+        // nothing (#480).
+        let failed = text.contains("Startup complete with failures");
+        if text.contains("Startup complete") && (!failed || text.contains("STARTUP_SUMMARY")) {
             break;
         }
         assert!(
