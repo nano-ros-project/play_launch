@@ -3661,9 +3661,11 @@ overrides:
                 transport(b.graph, "/lidar", "/detect", Some("/scan")).0,
                 transport(b.graph, "/lidar", "/brake", Some("/slow")).0,
                 transport(b.graph, "/detect", "/brake", Some("/obstacles")).0,
+                transport(b.graph, "/detect", "/brake", None).0,
+                transport(b.graph, "/lidar", "/detect", None).0,
             ]
         });
-        assert_eq!(read, [1.0, 5.0, 1.0]);
+        assert_eq!(read, [1.0, 5.0, 1.0, 1.0, 1.0]);
     }
 
     /// #429: a path that publishes once at start-up releases no callback,
@@ -3694,6 +3696,7 @@ overrides:
         let launch = r#"<launch>
   <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
     <composable_node pkg="p" plugin="L" name="lidar"/>
+    <composable_node pkg="p" plugin="X" name="x"/>
   </node_container>
   <node_container pkg="rclcpp_components" exec="component_container" name="two" namespace="/">
     <composable_node pkg="p" plugin="D" name="detect"/>
@@ -3702,7 +3705,10 @@ overrides:
 </launch>"#;
         let plan = PLAN
             .replace("priority: 30, core: 2,", "priority: 30, cpus: [2, 3],")
-            .replace("priority: 20, core: 2,", "priority: 20, core: 4,");
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_RR, priority: 20, core: 4,",
+            );
         let host = hosts::host(&quiet().iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
         let (one, two) = with_builder(launch, CONTRACT, &plan, &host, false, |b| {
             let of = |c: &str| {
@@ -3711,6 +3717,9 @@ overrides:
                     b.cluster_of(c),
                     b.place("/lidar").map(|p| p.task.core),
                     b.place("/detect").map(|p| p.task.core),
+                    // x has no schedule of its own: its container's, which is
+                    // lidar's.
+                    b.place("/x").map(|p| p.cluster.clone()),
                 )
             };
             (of("/one"), of("/two"))
@@ -3720,6 +3729,12 @@ overrides:
         assert_eq!(two.1, None);
         assert_eq!(one.2, Some(None), "lidar: free on [2, 3]");
         assert_eq!(one.3, Some(Some(4)), "detect: on its container's CPU 4");
+        assert_eq!(two.0.as_deref(), Some("SCHED_RR"));
+        assert_eq!(
+            one.4,
+            Some(Some(vec![2, 3])),
+            "x: lidar's set, in its container"
+        );
     }
 
     fn quiet() -> Vec<String> {
