@@ -325,8 +325,13 @@ overrides:
     #   of which up to the publish: p50 3.00 p99 3.02 max 3.04 ms; the rest is what the callback and
     #   its executor do after it
     #   plus its executor's work before it: p50 48 p99 71 max 91 us, in its own process as it was (callbacks seen: 3)
+    #   seen first in a wake-up 1977 times, followed by another callback 0, last 1977
     #   response min 3.01 p50 3.02 p99 3.04 max 6.13 ms (cost + preemption + wakeup)
-    budget: 3237us
+    # budget is built from the parts, so it holds wherever in a wake-up a callback ran:
+    # its own work up to its publish, plus the largest work its executor had from the
+    # start of a wait (91 us, before the subscription to /perception/objects), plus the largest it had after a callback's
+    # publish (112 us, after the subscription to /perception/objects). Each is the largest seen in this run, not a bound.
+    budget: 3243us   # measured as run: 3237us
 
 # Not measured — these carry real cost, it just wasn't observable:
 #   /planning/planner/replan: declared, but no matching traffic in this run
@@ -336,8 +341,16 @@ It prints to stdout and never edits your platform file. Four things to know
 before pasting:
 
 - **It reports two numbers.** `cost` is CPU time: the whole callback, up to the
-  executor's next wait. `budget` takes its maximum plus that of the executor's work
-  before a callback. `response` is wall clock from the take to the
+  executor's next wait. `budget` is built from parts (#280): the callback's own work up
+  to its publish, plus the largest work its executor had from the start of a wait to a
+  callback, plus the largest it had after a callback's publish, each from whichever
+  callback of the process it came with. So it holds wherever in a wake-up the callback
+  runs, which a run need not have shown: one message can make several callbacks ready,
+  and only the first carries the wait and only the last rebuilds the wait set. The
+  figure as the run had it is printed beside it, and the line under `cost` says where
+  the callback was seen. A timer's own work is its whole job, so for a timer the work
+  after it is counted twice; a process none of whose callbacks published gets the
+  figure as run. `response` is wall clock from the take to the
   publish, so it holds preemption and DDS wakeup, and nothing after the publish. Seeing 3 ms of cost against 40 ms of response is
   normal on a loaded machine, and declaring the 40 would waste eight times the
   bandwidth the node actually needs.
@@ -1920,16 +1933,20 @@ one for all of them, since rclcpp may pick any first.
 
 **A budget must hold the executor's own work.** After a callback an executor, rclcpp's
 or play_launch's, rebuilds its wait set, waits, and picks the next one. A bound, a proved
-one too, holds only if the `budget` covers that work. One from `play_launch measure` does:
-it is the longest callback, from its take or timer call to the executor's next wait, plus
-the executor's longest work from there to the next callback.
+one too, holds only if the `budget` covers that work. One from `play_launch measure` does,
+as far as the run showed it: the callback's own longest work, plus the longest work its
+executor was seen doing before a callback and after one, in any position of a wake-up.
 
 - **That work depends on the container.** Measured on one laptop with nodes of four timers
   each, it was at most 0.07 ms with one node in the container, 0.11 ms with four and
   0.15 ms with ten. The comment above a budget names the container and what it held.
   **Measure again when you add nodes to a container or remove them.**
-- **It includes the interceptor's own work,** which a run without interception does not
-  have. That is the safe side.
+- **It includes the interceptor's own work,** since `measure` reads a run made with
+  interception on. On one host that was about 5 us per callback, and 7 us with events
+  recorded (a Threadripper, not PREEMPT_RT; one container, 50 subscriptions). Run with
+  interception on, that is part of the cost; without it, the budget is larger than it
+  needs to be by about that much. Both are the safe side. `just interceptor-overhead` in
+  `tests/fixtures/rt_workspace` measures it on your host.
 - **A bound counts the last callback's share too,** though the callback has ended by
   then. So it is longer than it must be, by up to those 0.07 to 0.15 ms, until the
   certificates state that work apart (#234).

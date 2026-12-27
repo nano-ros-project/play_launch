@@ -12,6 +12,7 @@ pub(crate) mod calls;
 pub(crate) mod chains;
 pub(crate) mod discovery;
 pub(crate) mod endpoint_stats;
+pub mod executor_work;
 pub mod fields;
 pub(crate) mod intra;
 pub mod jobs;

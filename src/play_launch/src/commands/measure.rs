@@ -1042,16 +1042,31 @@ fn woken_rows(events_path: &Path) -> Vec<serde_json::Value> {
 
 /// The wake-ups of each executor that ran no callback, from the run's
 /// `callbacks.json` (#280). Their CPU time is in no budget.
-fn woken_for_nothing(events_path: &Path) -> String {
+fn woken_for_nothing(events_path: &Path, run: &Run) -> String {
+    // The run's span, from what it recorded.
+    let times = run
+        .events
+        .iter()
+        .map(|e| e.t)
+        .chain(run.jobs.iter().chain(&run.message_jobs).map(|j| j.t));
+    let (first, last) = times.fold((u64::MAX, 0), |(a, b), t| (a.min(t), b.max(t)));
+    let seconds = (last > first).then(|| (last - first) as f64 / 1e9);
     woken_rows(events_path)
         .iter()
         .map(|r| {
+            let node = r["node"].as_str().unwrap_or("?");
+            let runs = r["runs"].as_u64().unwrap_or(0);
             format!(
-                "# {}: its executor woke up {} times with no callback to run, for at most {:.0} \
-                 us of CPU time.\n#   No budget below holds that.\n",
-                r["node"].as_str().unwrap_or("?"),
-                r["runs"],
-                r["cost_max_us"].as_f64().unwrap_or(0.0).ceil()
+                "# {node}: its executor woke up {runs} times with no callback to run{}, for at \
+                 most {:.0} us\n#   of CPU time each, {:.1} us on average, with {} callbacks seen \
+                 in it. No budget below\n#   holds that.\n",
+                seconds.map_or(String::new(), |s| format!(
+                    " ({:.1} a second)",
+                    runs as f64 / s
+                )),
+                r["cost_max_us"].as_f64().unwrap_or(0.0).ceil(),
+                r["cpu_mean_us"].as_f64().unwrap_or(0.0),
+                measure::callbacks_of(run, node)
             )
         })
         .collect()
@@ -1153,6 +1168,76 @@ fn executor_of(run: &Run, model: &SystemModel, node: &str) -> String {
     }
 }
 
+/// Where in its executor's wake-ups the path's callback was seen (#280): a
+/// cost holds the executor's work of those positions only.
+fn positions(
+    s: &measure::PathStats,
+    work: Option<&crate::interception::executor_work::ExecutorWork>,
+) -> String {
+    let Some(p) = s.callback.as_deref().and_then(|c| work?.positions.get(c)) else {
+        return String::new();
+    };
+    let mut out = format!(
+        "    #   seen first in a wake-up {} times, followed by another callback {}, last {}\n",
+        p.first, p.followed, p.last
+    );
+    if p.first == 0 {
+        out.push_str(
+            "    #   never seen first: the cost above holds no executor work from a wait\n",
+        );
+    }
+    if p.last == 0 {
+        out.push_str(
+            "    #   never seen last: the cost above holds no rebuilding of the wait set\n",
+        );
+    }
+    out
+}
+
+/// How the budget below was built (#280).
+fn from_parts(
+    paths: &[&PathResult],
+    work: Option<&crate::interception::executor_work::ExecutorWork>,
+) -> String {
+    let Some(w) = work else {
+        return String::new();
+    };
+    let measured: Vec<&measure::PathStats> = paths
+        .iter()
+        .filter_map(|r| match &r.outcome {
+            Outcome::Measured(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    match (&w.wait, &w.after) {
+        (Some(wait), Some(after)) => {
+            let mut out = format!(
+                "    # budget is built from the parts, so it holds wherever in a wake-up a callback \
+                 ran:\n    # its own work up to its publish, plus the largest work its executor \
+                 had from the\n    # start of a wait ({} us, before {}), plus the largest it had \
+                 after a callback's\n    # publish ({} us, after {}). Each is the largest seen in \
+                 this run, not a bound.\n",
+                wait.ns.div_ceil(1000),
+                wait.from,
+                after.ns.div_ceil(1000),
+                after.from
+            );
+            if measured.iter().any(|s| s.until_publish.is_none()) {
+                out.push_str(
+                    "    # A timer's own work is its whole job, which already holds the work after \
+                     it: that\n    # part is counted twice for a timer.\n",
+                );
+            }
+            out
+        }
+        (Some(_), None) => "    # budget is as the run measured it: no callback of its process \
+             published, so the work\n    # after a callback could not be told from the \
+             callback's own.\n"
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
 fn render(
     results: &[PathResult],
     run: &Run,
@@ -1162,8 +1247,9 @@ fn render(
 ) -> String {
     let mut out = String::new();
     out.push_str(&header(run, events_path, model_path));
-    out.push_str(&woken_for_nothing(events_path));
+    out.push_str(&woken_for_nothing(events_path, run));
     let ranked = run_by_rank(events_path);
+    let work = crate::interception::executor_work::of_run(run);
 
     // Group by node: `overrides` is node-keyed, costs are per path.
     let mut by_node: BTreeMap<&str, Vec<&PathResult>> = BTreeMap::new();
@@ -1174,9 +1260,12 @@ fn render(
     let mut measured_any = false;
     let mut body = String::new();
     for (node, paths) in &by_node {
-        let Some(budget_us) = measure::node_budget_us(paths) else {
+        let ring = container_of(run, model, node).unwrap_or(node);
+        let work = work.get(ring);
+        let Some(budget_us) = measure::node_budget_us(paths, work) else {
             continue;
         };
+        let as_run_us = measure::node_as_run_us(paths, work).unwrap_or(budget_us);
         measured_any = true;
         body.push_str(&format!("  {}:\n", node_key(node)));
         for r in paths {
@@ -1227,6 +1316,7 @@ fn render(
                             .to_string()
                     }
                 });
+                body.push_str(&positions(s, work));
                 body.push_str(&format!(
                     "    #   response min {} p50 {} p99 {} max {} ms (cost + preemption + wakeup)\n",
                     ms(s.response.min),
@@ -1272,8 +1362,15 @@ fn render(
         // an integrator pastes into a platform file, so emitting the
         // deprecated name would keep seeding new files with the form the
         // deprecation lint then flags.
-        body.push_str(&format!("    budget: {budget_us}us\n"));
-        let each = measure::path_budgets_us(paths);
+        body.push_str(&from_parts(paths, work));
+        if budget_us == as_run_us {
+            body.push_str(&format!("    budget: {budget_us}us\n"));
+        } else {
+            body.push_str(&format!(
+                "    budget: {budget_us}us   # measured as run: {as_run_us}us\n"
+            ));
+        }
+        let each = measure::path_budgets_us(paths, work);
         if !each.is_empty() {
             body.push_str(
                 "    # The longest of the callback that each path runs in.\n    budgets:\n",
@@ -1282,7 +1379,6 @@ fn render(
                 body.push_str(&format!("      {path}: {us}us\n"));
             }
         }
-        let ring = container_of(run, model, node).unwrap_or(node);
         let on_ring = |n: &String| container_of(run, model, n) == Some(ring);
         if ranked.contains(*node) || ranked.iter().any(on_ring) {
             body.push_str(
@@ -1389,10 +1485,16 @@ fn header(run: &Run, events_path: &Path, model_path: &Path) -> String {
     }
     h.push_str(
         "#\n\
-         # budget is the observed MAXIMUM thread-CPU time of a path's whole callback, up to the\n\
-         # executor's next wait, plus the maximum of the executor's work before a callback, from\n\
-         # the start of its wait. That work grows with the nodes in the container, so measure\n\
-         # again when those change. It includes the interceptor's own, which is the safe side.\n\
+         # budget is the observed MAXIMUM thread-CPU time of a callback, built from parts so it\n\
+         # holds wherever in a wake-up the callback runs: its own work up to its publish, plus\n\
+         # the largest work its executor was seen doing from the start of a wait and after a\n\
+         # callback. That work grows with the callbacks in the process, so measure again when\n\
+         # those change.\n\
+         # Every cost was measured with the interceptor loaded, so it includes the interceptor's\n\
+         # own work: about 5 us per callback on the host it was measured on, 7 with events\n\
+         # recorded (`just interceptor-overhead` in tests/fixtures/rt_workspace measures yours).\n\
+         # Run with interception on, that is the cost; without, the budget is larger than it\n\
+         # needs to be by about that. Both are the safe side.\n\
          # A SCHED_DEADLINE runtime is CPU time, not elapsed time. p50/p99 are\n\
          # shown for judgement, not for pasting: under CBS an invocation that exceeds its runtime\n\
          # is throttled to the next replenishment, so a p99 budget turns the slowest 1% of\n\

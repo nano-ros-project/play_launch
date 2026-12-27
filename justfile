@@ -1034,6 +1034,30 @@ mutants-engine jobs="6":
         -j {{jobs}} -o "$out"
     echo "missed mutants: $out/mutants.out/missed.txt"
 
+# Each surviving mutant is a change to `check`'s response-time assembly in
+# resolve (`sched_rta.rs`, `publish_age.rs`) that no test notices (#34, PR 4).
+# Same setup as `mutants-engine`: copies outside the repository. Tests run
+# with nextest in release, each job on `threads` test threads.
+mutants-resolve jobs="4" threads="8":
+    #!/usr/bin/env bash
+    set -e
+    command -v cargo-mutants >/dev/null || { echo "cargo-mutants is not installed: cargo install cargo-mutants"; exit 1; }
+    out="$PWD/tmp/mutants-resolve"
+    mkdir -p "$out"
+    # Tests find the repository three directories above the crate: each copy
+    # sits at `$base/s/<copy>/resolve`, and `$base` links to the repository's
+    # top-level entries.
+    base=$(mktemp -d)
+    trap 'rm -rf "$base"' EXIT
+    for e in "$PWD"/*; do ln -s "$e" "$base/$(basename "$e")"; done
+    mkdir "$base/s"
+    cd src/ros-launch-resolve
+    TMPDIR="$base/s" cargo mutants -p ros-launch-resolve \
+        -f resolve/src/ros/sched_rta.rs -f resolve/src/ros/publish_age.rs \
+        --test-tool nextest --profile release \
+        -j {{jobs}} -o "$out" -- --lib --test-threads {{threads}}
+    echo "missed mutants: $out/mutants.out/missed.txt"
+
 # Bump the pinned `ros-contract` tag (the repository was ros-launch-manifest;
 # its crates keep the ros-launch-manifest-* names) everywhere it is named.
 #

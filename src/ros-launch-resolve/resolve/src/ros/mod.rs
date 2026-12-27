@@ -7,6 +7,7 @@
 pub mod acknowledge;
 pub mod budget_against;
 pub mod budget_book;
+pub mod callback_figures;
 pub mod callback_ranks;
 pub mod causal_dag_global;
 pub mod causal_graph;

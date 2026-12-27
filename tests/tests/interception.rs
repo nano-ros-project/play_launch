@@ -435,6 +435,18 @@ contracts:
     );
     let (steady, _) = row("/take_steady/tick");
     assert!(steady < 20.0, "nothing was injected: {steady}\n{stdout}");
+    // #280: where each callback was seen in its executor's wake-ups. Each
+    // node runs one timer, so each callback is a wake-up's first and last.
+    assert!(
+        stdout.contains("seen first in a wake-up") && !stdout.contains("never seen first"),
+        "the positions are printed:\n{stdout}"
+    );
+    // A timer publishes from no take, so the work after a callback cannot be
+    // told from its own, and the budget is as the run measured it.
+    assert!(
+        stdout.contains("budget is as the run measured it"),
+        "{stdout}"
+    );
 }
 
 /// The file is per-message data, so a run with interception off must not

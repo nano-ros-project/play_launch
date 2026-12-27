@@ -281,6 +281,33 @@ executor, start-up included. To show that the count works, a rclpy node was made
 every 50 ms: 388 such wake-ups in 20 s, for 104 us of CPU time on average and 228 us at
 most. So one costs about as much as a callback that does nothing.
 
+### Callbacks one message makes ready together
+
+One message can make several callbacks ready at once, and the executor then runs them back
+to back. The interceptor charges by position: the first carries the work from the start of
+the wait, each one carries the search for the next, and the last carries rebuilding the
+wait set. A container holding one node with n subscriptions to one topic, fed at 100 Hz,
+callbacks that only count (2026-12-27, host 118: not PREEMPT_RT, untuned, `powersave`;
+rclcpp's executor at `SCHED_FIFO` 20; 30 s a run;
+[output](../reports/rt-laptop/data/executor-fanout.txt), fixture
+`tests/fixtures/rt_workspace/launch/fanout.launch.xml`):
+
+| n | callbacks per wake-up, p50/max | wait to the first, p50/p99/max us | followed by another | last, to the next wait | never first | never last | wake-ups with none: count, mean, max us |
+|---|---|---|---|---|---|---|---|
+| 1 | 1/1 | 45/55/74 | - | 35/53/60 | 0 of 1 | 0 of 1 | 2956, 11.9, 35 |
+| 10 | 9/10 | 50/68/484 | 8/38/61 | 12/31/41 | 7 of 10 | 6 of 10 | 2956, 14.8, 41 |
+| 50 | 25/50 | 34/101/606 | 3.4/12/56 | 6.5/17/27 | 26 of 50 | 41 of 50 | 2954, 21.8, 58 |
+
+- **Most callbacks were never seen in one of the positions.** With 50, 26 never came first
+  and 41 never came last, so a cost measured for them held no wait and no rebuild, though
+  they can take either place in another run. Since then `play_launch measure` builds a
+  budget from parts that hold in every position, and says where each callback was seen.
+- **The search for the next callback did not grow with n** here; the wait's tail did.
+- **A wake-up with no callback came with nearly every message,** at every n, and its CPU
+  time grew with n (mean 12 to 22 us). No budget holds it.
+- The figures for one subscription are higher than for ten, which the governor likely
+  explains. To be repeated on the laptop.
+
 ### How late a timer starts
 
 An executor that waits through `rcl_wait` reads the clock, and then sleeps for the time
@@ -469,6 +496,31 @@ a wrong plan.
 
 **Recording lock holds** costs 33 to 36 ns per lock in wall time, about 750 ns with CPU
 time.
+
+**What the interceptor adds per callback** (#280), with interception off, on, and on with
+events recorded: the fan-out container of section 5, its process CPU time over 20 s after
+8 s of start-up, three rounds alternating the arms (2026-12-27, host 118: Threadripper
+7960X, 6.8, not PREEMPT_RT, `powersave`;
+[output](../reports/rt-laptop/data/interceptor-overhead.txt); repeat it with `just
+interceptor-overhead` in `tests/fixtures/rt_workspace`). Per callback, us:
+
+| Subscriptions | off | on | events | on - off | events - off |
+|---|---|---|---|---|---|
+| 1 | 114, 104, 100 | 122, 130, 96 | 116, 75, 142 | 9.6 | 5.2 |
+| 10 | 15.4, 14.2, 14.3 | 14.7, 22.6, 19.2 | 20.3, 24.4, 17.0 | 4.2 | 5.9 |
+| 50 | 6.6, 4.8, 4.3 | 10.6, 11.5, 9.2 | 13.1, 13.2, 10.7 | 5.2 | 7.1 |
+
+- **About 5 us per callback with interception, 7 with events recorded,** where the arms
+  stand apart (50 subscriptions). With one subscription the middleware's own threads,
+  which the figure holds too, vary more than that.
+- **It is in every budget `measure` gives,** since `measure` reads a run made with
+  interception on. Run with it on, that is the cost; without, the budget is pessimistic
+  by about that. Neither way is unsafe, so it is reported and never subtracted.
+- **Counting the interceptor's calls does not bound it.** A count of what it does per
+  callback (one `getrusage`, two thread-clock and about three monotonic-clock reads, two
+  ring pushes, the wait set's handles once per wait) comes to 0.6 to 1.5 us, against the
+  measured 5. The rest is signalling the ring, looking up the endpoint, and what all of it
+  does to the caches. A bound from such a count would be too low; do not use one.
 
 ## 8. Choosing the schedule
 

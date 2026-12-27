@@ -1,0 +1,10 @@
+# play_launch #280: the fan-out container runs at SCHED_FIFO, so the run
+# records each of its callbacks and each wake-up that ran none
+# (interception/callbacks.json is written for real-time processes only).
+# With no contract to rank by, the container runs rclcpp's executor.
+target: posix
+priority_assignment: manual
+
+overrides:
+  fanout_container: { priority: 20, sched_class: SCHED_FIFO }
+  fanout_component: { priority: 20, sched_class: SCHED_FIFO }

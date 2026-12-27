@@ -1,0 +1,1 @@
+- **Added:** `just interceptor-overhead` in `tests/fixtures/rt_workspace` measures what the interceptor adds per callback on your host, with interception off, on, and on with events recorded. `play_launch measure` says that its costs include that work, and why that is the safe side (#280).
