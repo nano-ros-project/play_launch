@@ -1,0 +1,1 @@
+- **Added:** each callback in `interception/events.jsonl` that follows a wait records, as `p`, the CPU time from the return of the executor's wait to the callback's start (picking and taking). The rest of `w`, from the entry of the wait to its return, is the tail of the callback before it, at the boundary ros-contract's format 4 states (#234).

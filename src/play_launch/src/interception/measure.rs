@@ -94,6 +94,12 @@ pub struct JobRecord {
     /// asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub w: Option<u32>,
+    /// Of `w`, the CPU nanoseconds after the executor's wait returned: picking
+    /// the callback and taking it (#234). The rest of `w`, from the entry of
+    /// the wait to its return, belongs to the tail of the job before it. Only
+    /// on a callback that carries `w`; absent in a run recorded before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p: Option<u32>,
 }
 
 /// Which side of the wire an event is.
@@ -1248,6 +1254,7 @@ mod tests {
             tid,
             l: None,
             w: None,
+            p: None,
         }
     }
 

@@ -85,6 +85,10 @@ struct Open {
     /// start: the executor's work that no callback's own time holds (#280). 0
     /// when it followed another callback without a wait.
     between_ns: u64,
+    /// Of `between_ns`, the part after the wait returned: picking the
+    /// callback and taking (play_launch #234). The rest, from the entry of
+    /// `rcl_wait` to its return, is the tail of the job before the wait.
+    pick_ns: u64,
 }
 
 type Sink = Arc<Mutex<Producer<InterceptionEvent>>>;
@@ -107,6 +111,8 @@ thread_local! {
     static LAST_WAIT_SET: Cell<usize> = const { Cell::new(0) };
     /// The thread's CPU time when it last went to wait, until a callback starts.
     static WAITED_FROM: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The thread's CPU time when its last wait returned (#234).
+    static WAIT_RETURNED: Cell<Option<u64>> = const { Cell::new(None) };
     /// A fingerprint of the handles this thread's last wait set held, so a
     /// wait whose set is unchanged takes no lock.
     static LAST_WAITED: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
@@ -154,8 +160,12 @@ fn before(
     let now = Reading::now();
     close(sink, &now);
     let waited_from = WAITED_FROM.with(|w| w.take());
+    let returned = WAIT_RETURNED.with(|w| w.take());
     let open = Open {
         between_ns: waited_from.map_or(0, |w| now.cpu_ns.saturating_sub(w)),
+        pick_ns: waited_from
+            .and(returned)
+            .map_or(0, |r| now.cpu_ns.saturating_sub(r)),
         trigger,
         id: id as u64,
         start: now,
@@ -166,6 +176,7 @@ fn before(
     if ret != 0 {
         OPEN.with(|o| *o.borrow_mut() = None);
         WAITED_FROM.with(|w| w.set(waited_from));
+        WAIT_RETURNED.with(|w| w.set(returned));
     }
     INSIDE.with(|i| i.set(false));
     ret
@@ -211,6 +222,14 @@ pub(crate) unsafe fn before_wait(wait_set: *const c_void) {
     {
         let event = empty_wake(cpu_ns.saturating_sub(from));
         crate::drop_counter::push_or_count(&mut sink.lock(), &event);
+    }
+}
+
+/// The executor's wait returned: what follows until the callback starts is
+/// the callback's (#234).
+pub(crate) fn after_wait() {
+    if SINK.get().is_some() {
+        WAIT_RETURNED.with(|w| w.set(Some(thread_cpu_ns())));
     }
 }
 
@@ -274,7 +293,10 @@ fn job_event(open: &Open, end: &Reading, shared: bool) -> InterceptionEvent {
             open.late_ns.is_some() as u8,
         ],
         topic_hash: end.mono_ns.saturating_sub(start.mono_ns),
-        stamp_sec: count(start.gave_up, end.gave_up) as i32,
+        // Low 16 bits: times the thread gave up the CPU; high 16 bits: the
+        // pick, in units of 100 ns (#234). Both saturate.
+        stamp_sec: (count(start.gave_up, end.gave_up).min(0xFFFF) as u32
+            | (open.pick_ns.div_ceil(100).min(0xFFFF) as u32) << 16) as i32,
         stamp_nanosec: u32::try_from(open.between_ns).unwrap_or(u32::MAX),
         handle: open.id,
         monotonic_ns: end.mono_ns,
@@ -332,8 +354,16 @@ mod tests {
         let ws = &ws as *const WaitSet as *const c_void;
         let timer = 0xC3;
 
+        let burn = |ns| {
+            let before = thread_cpu_ns();
+            while thread_cpu_ns() < before + ns {}
+        };
         // SAFETY: `ws` is laid out as rcl's wait set.
         unsafe { before_wait(ws) };
+        // #234: 1 ms inside the wait, then 0.5 ms picking after it returns.
+        burn(1_000_000);
+        after_wait();
+        burn(500_000);
         before_callback(Trigger::Timer, timer, || 0);
         std::thread::sleep(Duration::from_millis(2));
         // The poll, which finds no message: the old hook also dropped the
@@ -375,7 +405,14 @@ mod tests {
         assert_eq!(message_job._pad[0], Trigger::Message as u8);
         // #280: the timer's callback came after a wait, so the CPU time since
         // that wait started is with it. The message's followed it without one.
-        assert!(timer_job.stamp_nanosec > 0, "{timer_job:?}");
+        assert!(timer_job.stamp_nanosec >= 1_500_000, "{timer_job:?}");
+        // #234: of that, the part after the wait returned, in 100 ns units.
+        let pick_ns = (timer_job.stamp_sec as u32 >> 16) as u64 * 100;
+        assert!(
+            (500_000..1_000_000).contains(&pick_ns),
+            "the pick is what followed the return: {pick_ns}"
+        );
+        assert_eq!(message_job.stamp_sec as u32 >> 16, 0, "{message_job:?}");
         assert_eq!(message_job.stamp_nanosec, 0, "{message_job:?}");
         assert_eq!(message_job.handle, executor_sub.0 as u64);
     }
@@ -383,6 +420,7 @@ mod tests {
     fn timer(start: Reading, late_ns: Option<u64>) -> Open {
         Open {
             between_ns: 0,
+            pick_ns: 0,
             trigger: Trigger::Timer,
             id: 7,
             start,

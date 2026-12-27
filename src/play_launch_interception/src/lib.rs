@@ -2326,7 +2326,9 @@ pub unsafe extern "C" fn rcl_wait(wait_set: *mut c_void, timeout: i64) -> rcl_re
     unsafe { jobs::before_wait(wait_set) };
     // SAFETY: rcl_wait's own wait set.
     unsafe { spin::before_wait(wait_set) };
-    unsafe { original(wait_set, timeout) }
+    let ret = unsafe { original(wait_set, timeout) };
+    jobs::after_wait();
+    ret
 }
 
 /// How long ago the tick `rcl_timer_call` is about to serve was due, on the

@@ -1902,6 +1902,7 @@ mod tests {
                 tid: 1,
                 l: None,
                 w: Some(20_000),
+                p: None,
             }],
             ..Run::default()
         };

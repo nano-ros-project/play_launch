@@ -155,6 +155,7 @@ mod tests {
             tid: 7,
             l: None,
             w: Some(w),
+            p: None,
         }
     }
 
