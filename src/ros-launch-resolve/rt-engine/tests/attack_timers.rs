@@ -289,6 +289,7 @@ fn bounds(s: &System, told: Told) -> Vec<Vec<Option<Ns>>> {
             .collect();
     }
     let callback = |name, cost, release| Callback {
+        tail: 0,
         name,
         cost: Fact::Known(cost),
         best: None,
@@ -439,6 +440,7 @@ fn brake_and_steer() {
         priority,
         dispatch: Dispatch::AnyOrder,
         callbacks: vec![Callback {
+            tail: 0,
             name: name.into(),
             cost: Fact::Known(4_800 * US),
             best: None,
@@ -499,6 +501,7 @@ fn brake_and_steer() {
 #[test]
 fn a_node_below_what_its_message_releases() {
     let callback = |name: &str, cost, release| Callback {
+        tail: 0,
         name: name.into(),
         cost: Fact::Known(cost),
         best: None,
@@ -553,6 +556,7 @@ fn a_chain_below_a_rare_node_that_outlasts_its_period() {
         priority,
         dispatch: Dispatch::AnyOrder,
         callbacks: vec![Callback {
+            tail: 0,
             name: name.into(),
             cost: Fact::Known(cost * US),
             best: None,

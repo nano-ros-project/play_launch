@@ -154,7 +154,10 @@ pub fn longest_from_arrival(
         for (j, c) in t.callbacks.iter().enumerate() {
             for r in &c.releases {
                 match r {
-                    Release::Every(Fact::Known(a)) => stream(i, j, known(&c.cost), a, random),
+                    Release::Every(Fact::Known(a)) => {
+                        // A run is its callback and then its tail (#234).
+                        stream(i, j, known(&c.cost) + c.tail, a, random)
+                    }
                     Release::Every(Fact::Missing(what)) => panic!("the simulator needs {what}"),
                     Release::After { callback, transit } => {
                         follows.push((callback, i, j, known(transit)));
@@ -301,7 +304,10 @@ pub fn longest_from_arrival(
                     } else {
                         at
                     },
-                    left: known(&core.threads[thread].callbacks[callback].cost),
+                    left: {
+                        let c = &core.threads[thread].callbacks[callback];
+                        known(&c.cost) + c.tail
+                    },
                     thread,
                     callback,
                     started: false,

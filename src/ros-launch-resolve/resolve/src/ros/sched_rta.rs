@@ -1371,6 +1371,7 @@ impl<'a> Builder<'a> {
             let mut mine: Vec<Callback> = callbacks
                 .iter()
                 .map(|c| Callback {
+                    tail: 0,
                     name: format!("{node}/{}", c.name),
                     cost: cost(&c.paths),
                     best: self.best(node, c),
@@ -1389,6 +1390,7 @@ impl<'a> Builder<'a> {
             // executor; counted where a term states what that costs.
             if let Some((cost, arrival, _)) = self.host.parameter_services() {
                 mine.push(Callback {
+                    tail: 0,
                     name: format!("{node}/parameter services"),
                     cost: Fact::Known(cost),
                     best: None,
@@ -1397,6 +1399,7 @@ impl<'a> Builder<'a> {
                 });
             }
             mine.extend(servers.into_iter().flatten().map(|(ep, s)| Callback {
+                tail: 0,
                 name: format!("{node}/{ep}"),
                 cost: cost(&[]),
                 best: None,
@@ -1416,6 +1419,7 @@ impl<'a> Builder<'a> {
             // A response is taken on the client's own executor and runs its
             // callback (or completes its future) there (GitHub #35).
             mine.extend(clients.into_iter().flatten().map(|(ep, props)| Callback {
+                tail: 0,
                 name: format!("{node}/{ep} response"),
                 cost: cost(&[]),
                 best: None,
@@ -4501,6 +4505,7 @@ topics:
     #[test]
     fn an_alarm_is_added_to_the_timer_it_is_for() {
         let callback = |name: &str| Callback {
+            tail: 0,
             name: name.into(),
             cost: Fact::Known(5),
             best: None,

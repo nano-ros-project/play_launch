@@ -6,7 +6,8 @@
 //! busy period's length and each job's start and end, and tests the
 //! inequalities once. This module writes, for one CPU, the case
 //! `lake exe rta-check` reads: the format of record is rlm's
-//! `proofs/docs/rta-check-format.md` (version 1).
+//! `proofs/docs/rta-check-format.md` (version 1, or version 4 where a
+//! callback states a tail).
 //!
 //! **What comes from the analysis.** The claim `R` and the busy period's
 //! length are the verdict's own number: for a thread with one callback the
@@ -29,12 +30,27 @@
 //! above the threads it delays. Every premise the checker reads is stated
 //! false, which is what such a core is; a core that does not fit is refused
 //! with the reason ([`Unfit`]), never written with a guess.
+//!
+//! **The executor's tail** (#234, rlm format 4). Where a callback states a
+//! tail ([`crate::Callback::tail`]), each task's cost is its callback's, its
+//! tail is `facts.tail_cost`, and `R` ends at the end of the callback
+//! (`r_ends: "callback"`, `answerOwnTail`): every job that can delay the
+//! claimed one is charged its cost and its tail, an earlier job of the
+//! claimed task included, and the claimed job's finish asks only for its
+//! callback's cost. The engine's bound reaches the end of the tail, so it
+//! meets that claim. One executor thread per container shares no lock
+//! between levels, so no `tail_lock` is stated, and each task holds its own
+//! level, which `taskTailsHold` asks.
 
 use crate::{Arrival, Core, Dispatch, Fact, Ns, Outcome, Release, Verdict};
 use serde::Serialize;
 
-/// The case format this writes (`format` in rlm's document).
+/// The case format this writes (`format` in rlm's document) where no
+/// callback states a tail.
 pub const FORMAT: u32 = 1;
+
+/// The case format where a callback states a tail (rlm #129).
+pub const FORMAT_TAIL: u32 = 4;
 
 /// One case: one core and the claims to check on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -45,6 +61,9 @@ pub struct Case {
     pub facts: Facts,
     pub origin: &'static str,
     pub check: &'static str,
+    /// Format 4: where `R` ends. Always `"callback"` here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub r_ends: Option<&'static str>,
     pub claims: Vec<Claim>,
 }
 
@@ -61,6 +80,28 @@ pub struct Facts {
     pub locks: bool,
     pub tail: bool,
     pub slot: Vec<u32>,
+    /// Format 4: each task's own tail, for the tasks that state one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail_cost: Option<Vec<TailCost>>,
+}
+
+/// One task's tail (`facts.tail_cost`, format 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TailCost {
+    pub task: usize,
+    pub cost: Ns,
+}
+
+impl Facts {
+    /// The tasks with each one's tail charged to its cost: what the checker
+    /// judges every job but the claimed one's finish by.
+    fn charged(&self) -> Vec<Task> {
+        let mut tasks = self.tasks.clone();
+        for t in self.tail_cost.iter().flatten() {
+            tasks[t.task].cost = tasks[t.task].cost.saturating_add(t.cost);
+        }
+        tasks
+    }
 }
 
 /// `Rta.Task`, with the per-task premises of `CoreFacts`.
@@ -166,6 +207,8 @@ pub fn case(
     // (urgency, rank, cost, arrival, name): a thread's urgency is
     // 2 * priority, a load's just above the threads it delays.
     let mut work: Vec<(i64, u32, Ns, Arrival, Option<String>)> = Vec::new();
+    // Each task's tail, by task.
+    let mut tails: Vec<Ns> = Vec::new();
     for t in &core.threads {
         if let Some(m) = t.missing.first() {
             return Err(Unfit::Missing(m.clone()));
@@ -193,6 +236,7 @@ pub fn case(
             let rank = ranks.iter().position(|&r| r == cb.rank).unwrap() as u32;
             let urgency = 2 * t.priority as i64;
             work.push((urgency, rank, cost, arrival, Some(cb.name.clone())));
+            tails.push(cb.tail);
         }
     }
     for l in &core.loads {
@@ -202,6 +246,7 @@ pub fn case(
         };
         let urgency = l.above.map_or(i64::MAX, |p| 2 * p as i64 + 1);
         work.push((urgency, 0, cost, arrival, None));
+        tails.push(0);
     }
     let blocking = core
         .blocking
@@ -230,6 +275,22 @@ pub fn case(
             bursts: false,
         })
         .collect();
+    let tail_cost: Option<Vec<TailCost>> = tails.iter().any(|&t| t > 0).then(|| {
+        tails
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 0)
+            .map(|(task, &cost)| TailCost { task, cost })
+            .collect()
+    });
+    let facts = Facts {
+        slot: (0..tasks.len() as u32).collect(),
+        tasks,
+        locks: false,
+        tail: tail_cost.is_some(),
+        tail_cost,
+    };
+    let charged = facts.charged();
     let mut claims = Vec::new();
     for (i, (.., name)) in work.iter().enumerate() {
         let Some(name) = name else { continue };
@@ -242,21 +303,18 @@ pub fn case(
         claims.push(Claim {
             task: i,
             r,
-            found: found(&tasks, i, blocking, r),
+            found: found(&charged, i, blocking, r, facts.tasks[i].cost),
         });
     }
+    let tailed = facts.tail;
     Ok(Case {
-        format: FORMAT,
+        format: if tailed { FORMAT_TAIL } else { FORMAT },
         id: id.to_string(),
         producer,
-        facts: Facts {
-            slot: (0..tasks.len() as u32).collect(),
-            tasks,
-            locks: false,
-            tail: false,
-        },
+        facts,
         origin: "actual",
         check: "answer",
+        r_ends: tailed.then_some("callback"),
         claims,
     })
 }
@@ -272,10 +330,11 @@ impl Case {
     /// state why. On any other core a claim that fails is a defect of the
     /// engine and must reach the checker, so this is not called there.
     pub fn drop_unstated(&mut self) -> Vec<usize> {
-        let tasks = &self.facts.tasks;
+        let charged = self.facts.charged();
+        let own = |i: usize| self.facts.tasks[i].cost;
         let (kept, dropped) = std::mem::take(&mut self.claims)
             .into_iter()
-            .partition::<Vec<_>, _>(|c| solves(tasks, c.task, &c.found, c.r));
+            .partition::<Vec<_>, _>(|c| solves_up_to(&charged, c.task, &c.found, c.r, own(c.task)));
         self.claims = kept;
         dropped.into_iter().map(|c| c.task).collect()
     }
@@ -334,9 +393,11 @@ fn demand(t: &Task, window: Ns) -> Ns {
 }
 
 /// The busy period of length `length` (the engine's window) and the least
-/// start and end of each of its jobs that meet `Rta.Solves`. `section` is what
-/// the core states as blocking.
-fn found(tasks: &[Task], i: usize, section: Ns, length: Ns) -> Found {
+/// start and end of each of its jobs that meet `Rta.Solves`, or with a tail
+/// `SolvesUpTo`. `section` is what the core states as blocking. `tasks` are
+/// charged their tails ([`Facts::charged`]); `own` is task `i`'s callback
+/// cost, all its job's finish asks for.
+fn found(tasks: &[Task], i: usize, section: Ns, length: Ns, own: Ns) -> Found {
     let me = &tasks[i];
     // A callback of this level and a lower rank that has started runs on.
     let running = tasks
@@ -387,8 +448,8 @@ fn found(tasks: &[Task], i: usize, section: Ns, length: Ns) -> Found {
         let s = least(base, &|s| {
             base.saturating_add(before.iter().map(|t| demand(t, s + 1)).sum::<Ns>())
         });
-        let f = least(s.saturating_add(me.cost), &|f| {
-            s.saturating_add(me.cost).saturating_add(
+        let f = least(s.saturating_add(own), &|f| {
+            s.saturating_add(own).saturating_add(
                 preempts
                     .iter()
                     .map(|t| demand(t, f).saturating_sub(demand(t, s + 1)))
@@ -410,7 +471,14 @@ fn found(tasks: &[Task], i: usize, section: Ns, length: Ns) -> Found {
 /// actual release, on separate threads: a mirror of
 /// `Check.solves`. It is not the oracle; `lake exe rta-check` is, and
 /// `tests/lean_certificates.rs` compares the two.
+#[cfg(test)]
 fn solves(tasks: &[Task], i: usize, w: &Found, r: Ns) -> bool {
+    solves_up_to(tasks, i, w, r, tasks[i].cost)
+}
+
+/// [`solves`] with `own` in place of task `i`'s cost in its job's finish only:
+/// `Check.solvesUpTo` (`Check/OwnTail.lean`), `tasks` charged their tails.
+fn solves_up_to(tasks: &[Task], i: usize, w: &Found, r: Ns, own: Ns) -> bool {
     let me = &tasks[i];
     let ahead = |t: &Task| (t.level, t.rank) <= (me.level, me.rank);
     let before = |m: usize| m != i && ahead(&tasks[m]);
@@ -436,7 +504,7 @@ fn solves(tasks: &[Task], i: usize, w: &Found, r: Ns) -> bool {
         let s = w.starts.get(q).copied().unwrap_or(0);
         let f = w.ends.get(q).copied().unwrap_or(0);
         w.blocking + q as Ns * me.cost + sum(&before, &|t| demand(t, s + 1)) <= s
-            && s + me.cost
+            && s + own
                 + sum(&preempts, &|t| {
                     demand(t, f).saturating_sub(demand(t, s + 1))
                 })
@@ -456,6 +524,7 @@ mod tests {
             priority,
             dispatch: Dispatch::AnyOrder,
             callbacks: vec![Callback {
+                tail: 0,
                 name: format!("{name}.cb"),
                 cost: Fact::Known(cost),
                 best: None,
@@ -550,6 +619,39 @@ mod tests {
     }
 
     #[test]
+    fn a_tail_is_stated_in_format_4() {
+        let mut core = Core {
+            threads: vec![thread("a", 5, 1, 9, 0), thread("b", 3, 1, 9, 0)],
+            ..Default::default()
+        };
+        core.threads[1].callbacks[0].tail = 2;
+        let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
+        let c = case(&core, &verdicts, "tail", producer(), NONE).unwrap();
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["format"], 4);
+        assert_eq!(json["r_ends"], "callback");
+        assert_eq!(json["facts"]["tail"], true);
+        // Each task's cost is its callback's; the tail is listed apart, for
+        // the tasks that have one.
+        assert_eq!(json["facts"]["tasks"][1]["cost"], 1);
+        assert_eq!(
+            json["facts"]["tail_cost"],
+            serde_json::json!([{ "task": 1, "cost": 2 }])
+        );
+        let charged = c.facts.charged();
+        for claim in &c.claims {
+            let own = c.facts.tasks[claim.task].cost;
+            assert!(solves_up_to(
+                &charged,
+                claim.task,
+                &claim.found,
+                claim.r,
+                own
+            ));
+        }
+    }
+
+    #[test]
     fn the_case_has_the_format_of_record() {
         let core = Core {
             threads: vec![thread("only", 5, 1, 4, 0)],
@@ -559,6 +661,7 @@ mod tests {
         let json =
             serde_json::to_value(case(&core, &verdicts, "one", producer(), NONE).unwrap()).unwrap();
         assert_eq!(json["format"], 1);
+        assert!(json.get("r_ends").is_none() && json["facts"].get("tail_cost").is_none());
         assert_eq!(json["origin"], "actual");
         assert_eq!(json["check"], "answer");
         assert_eq!(json["facts"]["slot"], serde_json::json!([0]));

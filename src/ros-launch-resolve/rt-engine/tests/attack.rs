@@ -26,7 +26,11 @@ fn random_core(r: &mut Random) -> Core {
                     // A simulated run takes exactly its cost, so that is its
                     // best case too.
                     let cost = 1 + r.below(1500);
+                    // Sometimes the executor's work after the callback
+                    // (#234), which the simulator runs right after it.
+                    let tail = r.below(2) * r.below(400);
                     Callback {
+                        tail,
                         name: format!("t{t}/c{c}"),
                         cost: Fact::Known(cost),
                         best: Some(cost),
@@ -175,6 +179,12 @@ fn the_attack_notices_every_term_left_out() {
         assert!(over > 0, "leaving out {what} went unnoticed");
     };
     without("blocking", &|c| c.blocking.clear());
+    // #234: a tail is work on the CPU; a bound that leaves it out is beaten.
+    without("a tail", &|c| {
+        for cb in c.threads.iter_mut().flat_map(|t| &mut t.callbacks) {
+            cb.tail = 0;
+        }
+    });
     without("a load", &|c| c.loads.clear());
     // Each window of a load is read (#161): one stated at half what the
     // work releases in it lets a response past its bound, and that is
@@ -262,6 +272,7 @@ fn messages(r: &mut Random) -> (Core, Ns) {
                     };
                     before.push(name.clone());
                     Callback {
+                        tail: 0,
                         name,
                         cost: Fact::Known(1 + r.below(1200)),
                         best: None,
@@ -304,6 +315,7 @@ fn with_receivers(core: &Core, cost: Ns) -> (Core, Vec<String>) {
                 priority: t.priority,
                 dispatch: Dispatch::AnyOrder,
                 callbacks: vec![Callback {
+                    tail: 0,
                     name: name.clone(),
                     cost: Fact::Known(cost),
                     best: None,
@@ -425,6 +437,7 @@ fn chain_that_falls_behind(r: &mut Random) -> Core {
         priority,
         dispatch: Dispatch::AnyOrder,
         callbacks: vec![Callback {
+            tail: 0,
             name: name.into(),
             cost: Fact::Known(cost),
             best: None,
@@ -499,6 +512,7 @@ fn counting_runs_one_by_one_needs_them_in_order() {
         priority,
         dispatch: Dispatch::AnyOrder,
         callbacks: vec![Callback {
+            tail: 0,
             name: name.into(),
             cost: Fact::Known(cost),
             best: None,
