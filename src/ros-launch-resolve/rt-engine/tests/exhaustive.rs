@@ -820,57 +820,64 @@ fn no_run_of_a_chain_on_two_cpus_passes_its_global_bound() {
     }
 }
 
-/// The chain enumeration has power (#134): the producer's own jitter cut,
-/// the rounds cut, and a bound one unit short, are each passed. In the
-/// targeted shape `z` takes 14, its bound: `a` released 12 late releases `b`
-/// 8 before the next on-time one.
+/// The chain enumeration has power (#134): each part of the jitter cut, and
+/// a bound one unit short, are passed.
+///
+/// - On 1 CPU, `z` takes 14, its bound: `a`, released 12 late, releases `b`
+///   8 before the next on-time one. With the producer's own jitter cut, or
+///   no rounds, `z`'s bound is 11.
+/// - On 2 CPUs (#415 review), `c` above everything runs 7 after `p`, whose
+///   response spreads from 2 to 6 behind `h1` and `h2`. Two runs of `c` can
+///   then start 4 apart, and the second waits: `c` takes 8. With the spread
+///   cut, `c`'s jitter is 0 and its bound 7. With it, `R + J = 7 + 6 > 8`,
+///   and `c` has no bound. The consumer's own jitter is in its own limit.
 #[test]
 fn the_chain_enumeration_notices_a_part_of_the_jitter_cut() {
     use ros_launch_rt_engine::cluster::Cut;
-    // Targeted shapes, where a consumer's jitter puts two of its runs close
-    // together over a long thread below it. On one CPU, where the analysis
-    // carries the least pessimism, so a jitter cut shows.
-    let shapes = [(
-        "a producer released up to 12 late",
-        vec![
-            thread("a", 8, vec![cb("a/c", 1, vec![every(20, 12)])]),
-            thread("b", 7, vec![cb("b/c", 3, vec![after("a/c", 0)])]),
-            thread("z", 1, vec![cb("z/c", 6, vec![every(40, 0)])]),
-        ],
-    )];
-    let seen: Vec<(Core, Vec<Ns>)> = shapes
+    let shapes = [
+        (
+            1,
+            vec![
+                thread("a", 8, vec![cb("a/c", 1, vec![every(20, 12)])]),
+                thread("b", 7, vec![cb("b/c", 3, vec![after("a/c", 0)])]),
+                thread("z", 1, vec![cb("z/c", 6, vec![every(40, 0)])]),
+            ],
+        ),
+        (
+            2,
+            vec![
+                thread("c", 10, vec![cb("c/c", 7, vec![after("p/c", 0)])]),
+                thread("h1", 9, vec![cb("h1/c", 2, vec![every(8, 0)])]),
+                thread("h2", 8, vec![cb("h2/c", 2, vec![every(8, 0)])]),
+                thread("p", 5, vec![cb("p/c", 2, vec![every(8, 0)])]),
+            ],
+        ),
+    ];
+    let seen: Vec<(u32, Core, Vec<Ns>)> = shapes
         .iter()
-        .map(|(_, threads)| {
+        .map(|(cpus, threads)| {
             let core = Core {
                 threads: threads.clone(),
                 loads: vec![],
                 blocking: vec![],
             };
-            let (seen, _) = longest_on(&core, 1, Picks::FifoPerCallback, 40);
-            (core, seen)
+            let (seen, _) = longest_on(&core, *cpus as usize, Picks::FifoPerCallback, 40);
+            (*cpus, core, seen)
         })
         .collect();
     let passed = |cut| {
-        seen.iter().any(|(core, seen)| {
-            global_bounds_cut(core, 1, cut)
+        seen.iter().any(|(cpus, core, seen)| {
+            global_bounds_cut(core, *cpus, cut)
                 .iter()
                 .zip(seen)
                 .any(|(b, s)| b.is_some_and(|b| *s > b))
         })
     };
     assert!(!passed(Cut::Nothing), "a targeted shape passes its bound");
-    // Not noticed: the spread of the producer's response times cut
-    // (`Cut::NoSpread`). In every shape tried, 2 and 3 stages on 1 and 2
-    // CPUs, targeted or drawn, a run reaches at most the bound without it:
-    // - a thread below the producer meets whatever delays the producer, and
-    //   its `W_i` counts that work, with a carry-in job, beside the
-    //   consumer's;
-    // - a thread above the producer delays it, and that delay is in the
-    //   analysed spread. With `R + J <= T` for the consumer, two of the
-    //   consumer's releases then stay further apart than that thread's
-    //   window can hold.
-    // No proof, so the term stays (#134).
-    for cut in [Cut::NoOwnJitter, Cut::NoRounds] {
+    assert_eq!(seen[1].2[0], 8, "c's longest run on 2 CPUs");
+    assert_eq!(global_bounds_cut(&seen[1].1, 2, Cut::NoSpread)[0], Some(7));
+    assert_eq!(global_bounds(&seen[1].1, 2)[0], None);
+    for cut in [Cut::NoSpread, Cut::NoOwnJitter, Cut::NoRounds] {
         let random = check_global(|c| global_bounds_cut(c, 2, cut))
             .iter()
             .any(|r| r.3.is_some());

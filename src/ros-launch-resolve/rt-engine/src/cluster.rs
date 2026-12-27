@@ -551,6 +551,10 @@ pub const RELEASED_ROUNDS: usize = 64;
 /// `transit`: holistic analysis (Tindell and Clark, 1994). Its own `arrival`
 /// is not read.
 ///
+/// `best` must be a lower bound on each task's response, which the caller
+/// vouches for: one too high shrinks a jitter and leaves a bound too low. 0
+/// is always safe, and play_launch's `check` passes 0.
+///
 /// The jitters depend on the bounds and the bounds on the jitters, so they
 /// are found together: from none, round by round, never less than the round
 /// before, until nothing changes. Where they still grow after
@@ -669,13 +673,11 @@ pub fn global_fp_released_weakened(
                     Cut::NoOwnJitter => own.map(|_| 0),
                     _ => own,
                 };
-                // The spread of the producer's response times is the
-                // standard term. No test shows it needed here: a thread
-                // below the producer meets what delays the producer, which
-                // its own `W_i` counts; a thread above it is part of the
-                // analysed spread, so with `R + J <= T` for the consumer two
-                // of its releases stay further apart than that thread's
-                // window. That is not a proof, so the term stays (#134).
+                // The spread of the producer's response times is needed: the
+                // consumer's jitter is in its own limit, `R + J <= T`, as well
+                // as in what it does to others. Without it a consumer whose
+                // runs can start closer than its response is bounded too low
+                // (the exhaustive check's 2-CPU shape, #415 review).
                 let found = own.and_then(|own| match bounds[p].outcome {
                     Outcome::Bounded(worst) => Ok(own
                         .saturating_add(match cut {
@@ -919,11 +921,6 @@ pub fn global_edf(
 mod tests {
     use super::*;
 
-    /// #134: sections no thread preempts, on two CPUs, worked by hand. `hi`
-    /// alone: `r = 2 + (2 * 1 + 0) / 2 = 3`. `k`: at `r = 3`, one release of
-    /// `hi`, so the sections give `2 * 1 + 1 * 1 * 1 = 3` and `hi` its cap of 1:
-    /// `r = 3 + 4 / 2 = 5`; at `r = 5`, again one release, `hi` does 2:
-    /// `5 = 3 + (3 + 2) / 2`. Without them both are their cost alone.
     fn released(name: &str, priority: i32, cost: Ns, period: Ns) -> Task {
         Task {
             name: name.into(),
@@ -1041,6 +1038,11 @@ mod tests {
         assert_eq!(a(None), 9);
     }
 
+    /// #134: sections no thread preempts, on two CPUs, worked by hand. `hi`
+    /// alone: `r = 2 + (2 * 1 + 0) / 2 = 3`. `k`: at `r = 3`, one release of
+    /// `hi`, so the sections give `2 * 1 + 1 * 1 * 1 = 3` and `hi` its cap of 1:
+    /// `r = 3 + 4 / 2 = 5`; at `r = 5`, again one release, `hi` does 2:
+    /// `5 = 3 + (3 + 2) / 2`. Without them both are their cost alone.
     #[test]
     fn sections_no_thread_preempts_count_m_as_it_waits_and_m_minus_1_per_preemption() {
         let task = |name: &str, priority, cost, period| Task {

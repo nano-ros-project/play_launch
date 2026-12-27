@@ -772,15 +772,10 @@ impl<'a> Builder<'a> {
     /// of CPUs, with nothing pinned to a CPU of it and no other set
     /// overlapping it, through `cluster::global_fp`. Anything else, and any
     /// fact the analysis lacks, is named.
-    /// The clusters' verdicts. `cores` and `on_cpus` are the CPUs' own
-    /// threads and their verdicts, before the wake-up latency is added (a
-    /// message's `transit` already holds it): a producer there releases a
-    /// consumer on a cluster with a jitter known before the cluster's
-    /// analysis.
     /// How a callback on a cluster is released by `producer` on one CPU,
     /// whose response time is known before the cluster's analysis (#134):
-    /// as often as `producer`, later by its jitter, the spread of its
-    /// response times and the message's way.
+    /// as often as `producer`, later by its jitter, its whole response time
+    /// and the message's way.
     fn released_from_a_cpu(
         &self,
         producer: &str,
@@ -790,6 +785,21 @@ impl<'a> Builder<'a> {
         on_cpus: &BTreeMap<String, (Option<u32>, Verdict)>,
     ) -> Fact<Arrival> {
         let Some(cb) = core_cb.get(producer) else {
+            // On a cluster, in a thread of several callbacks, which global
+            // analysis does not take as one task.
+            if let Some((_, t)) = self
+                .clustered
+                .borrow()
+                .iter()
+                .find(|(_, t)| t.callbacks.iter().any(|c| c.name == producer))
+                && t.callbacks.len() > 1
+            {
+                return Fact::Missing(format!(
+                    "a response time for {producer}, which releases {consumer}: its thread {} \
+                     has several callbacks, and global analysis treats a thread as one task",
+                    t.name
+                ));
+            }
             return Fact::Missing(format!(
                 "{producer}, which releases {consumer}, on {consumer}'s cluster or one CPU: \
                  global analysis takes no producer from another cluster yet"
@@ -809,13 +819,13 @@ impl<'a> Builder<'a> {
             Fact::Known(t) => *t,
             Fact::Missing(m) => return Fact::Missing(m.clone()),
         };
-        match on_cpus.get(producer).map(|(_, v)| (&v.outcome, v.best)) {
-            Some((Outcome::Bounded(worst), best)) => Fact::Known(Arrival {
+        // The whole response counts as spread: a best case here would rest
+        // on `min_latency`, which may be a measured minimum and not a lower
+        // bound (#415 review).
+        match on_cpus.get(producer).map(|(_, v)| &v.outcome) {
+            Some(Outcome::Bounded(worst)) => Fact::Known(Arrival {
                 period: a.period,
-                jitter: a
-                    .jitter
-                    .saturating_add(worst.saturating_sub(best))
-                    .saturating_add(way),
+                jitter: a.jitter.saturating_add(*worst).saturating_add(way),
             }),
             _ => Fact::Missing(format!(
                 "a response time for {producer}, which releases {consumer}"
@@ -823,6 +833,11 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// The clusters' verdicts. `cores` and `on_cpus` are the CPUs' own
+    /// threads and their verdicts, before the wake-up latency is added (a
+    /// message's `transit` already holds it): a producer there releases a
+    /// consumer on a cluster with a jitter known before the cluster's
+    /// analysis.
     fn solve_clusters(
         &self,
         pinned: &BTreeSet<u32>,
@@ -968,10 +983,9 @@ impl<'a> Builder<'a> {
                 };
                 own.push((tasks.len(), t, missing));
                 origins.push(origin);
-                best.push(match t.callbacks.as_slice() {
-                    [cb] => cb.best.unwrap_or(0),
-                    _ => 0,
-                });
+                // No best case for a release jitter: `min_latency` may be a
+                // measured minimum, not a lower bound (#415 review).
+                best.push(0);
                 tasks.push(cluster::Task {
                     name: t.name.clone(),
                     priority: t.priority,
