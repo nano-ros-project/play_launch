@@ -284,30 +284,41 @@ play_launch resolve --missing-packages collect -o autoware.yaml \
 - A node whose own `pkg` is not installed is not a lookup and is not
   reported; the model lists it with its `pkg` as always.
 
-When anything is missing, the tree is partial:
+When anything is missing, the tree is partial, and the model says so:
 
-- No model is written, so `up` cannot spawn a partial one.
-- If an earlier run left a model at this run's own output path (the file
-  `-o` names, which this run would have written as the model), that one
-  file is removed: it describes another tree. Nothing else is removed, and
-  with `-o -` (stdout) nothing is removed at all.
-- The report goes to `autoware.unresolved.yaml` (the output's `.yaml`
-  replaced by `.unresolved.yaml`), or to stdout with `-o -`.
+- The model is still written to the output path (`-o`, or stdout with
+  `-o -`), as a **partial model**: `meta.partial: true` and
+  `meta.unresolved_packages`, at schema version 8. It holds what was
+  evaluated; what the missing packages would have added is not in it.
+  Writing it replaces a model an earlier run left at that path, so nothing
+  there describes another tree; no other file is touched.
 - A summary goes to stderr, and the exit status is 1.
+- If what was evaluated does not build into a model (a contract error in
+  it, say), the partial model carries only its `meta`, with the error in
+  `meta.diagnostics`: the missing packages are never lost to it.
+- `up`, `export --model`, `measure` and `contract capture` refuse a partial
+  model, naming each missing package and where it was asked for.
+  `context` reads it, and notes on stderr that it is partial.
+- A reader that predates schema 8 refuses a partial model by its version.
 
 When nothing is missing, the model is written exactly as without the flag,
-and a report left by an earlier run is removed. Without the flag (`error`,
-the default), no report is ever written or removed.
+byte for byte (schema version 7, no new keys).
 
 ```yaml
-version: 1
-partial: true
-unresolved_packages:
-- package: planning_launch
-  referenced_by:
-  - origin: {file: launch/bringup.launch.xml, line: 4}   # SourceOrigin
-    scope: bringup/bringup.launch.xml                     # model scope key
-    skipped: include                                      # or: value
+meta:
+  version: 8
+  # inputs, resolver, ... as in any model
+  partial: true
+  unresolved_packages:
+  - package: planning_launch
+    referenced_by:
+    - origin:                        # SourceOrigin
+        file: launch/bringup.launch.xml
+        line: 4
+      scope: bringup/bringup.launch.xml   # model scope key
+      skipped: include                    # or: value
+structure:
+  # the nodes and scopes that were evaluated
 ```
 
 `origin.line` is known for XML only. The flag needs the Rust parser:

@@ -3482,6 +3482,10 @@ fn load_system_model(
         .wrap_err_with(|| format!("reading SystemModel {}", model_path.display()))?;
     let model = ros_launch_manifest_model::SystemModel::from_yaml_str(&yaml)
         .map_err(|e| eyre::eyre!("loading SystemModel {}: {e}", model_path.display()))?;
+    // A partial model (`resolve --missing-packages collect`, #406) left out
+    // what its missing packages would have added; spawning it would run a
+    // system nobody described.
+    ros_launch_resolve::verbs::missing_packages::refuse_partial(&model, model_path, "up")?;
     info!("SystemModel: {}", model_path.display());
     Ok(model)
 }
@@ -3543,6 +3547,26 @@ fn isolation_cost_advice(forked: usize, ncpu: usize, all: bool) -> Option<String
 
 #[cfg(test)]
 mod tests {
+
+    /// #406: `up` refuses a partial model before anything is spawned, naming
+    /// the missing package, where it was asked for and what to do.
+    #[test]
+    fn up_refuses_a_partial_model() {
+        let (_dir, path) = crate::commands::partial_model_file();
+        let err = super::load_system_model(&path).unwrap_err().to_string();
+        assert!(
+            err.starts_with(&format!(
+                "`up` refuses {}: SystemModel is partial",
+                path.display()
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains("  planning_launch (launch/bringup.launch.xml:4)\n"),
+            "{err}"
+        );
+        assert!(err.contains("resolve again"), "{err}");
+    }
 
     #[test]
     fn isolated_with_no_policy_is_pointed_at_the_list() {

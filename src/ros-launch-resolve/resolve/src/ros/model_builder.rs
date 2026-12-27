@@ -169,7 +169,7 @@ fn scope_keys(dump: &LaunchDump) -> BTreeMap<usize, String> {
 
 /// The model scope key (`structure.scopes`) of the file scope enclosing the
 /// dump's scope `scope_id` — what a node in that scope is keyed under
-/// (play_launch #386's unresolved-package report names scopes this way).
+/// (a partial model's `meta.unresolved_packages` names scopes this way, #406).
 pub fn file_scope_key(dump: &LaunchDump, scope_id: usize) -> Option<String> {
     let fid = nearest_file_scope(dump, scope_id)?;
     scope_keys(dump).remove(&fid)
@@ -2622,9 +2622,9 @@ pub fn build_system_model(
             // Register K20: whose `measured:` facts are folded in.
             target: index.measured_target.clone(),
             discovery_allowance_ms: index.discovery_allowance_ms,
-            // rlm #154: a partial resolve is play_launch #386's work; this
-            // producer stops at the first missing package, so a model it
-            // writes is complete.
+            // rlm #154: complete here. A collect-mode resolve that found
+            // missing packages marks the model partial and fills the list
+            // afterwards (`verbs::resolve`, play_launch #406).
             partial: false,
             unresolved_packages: Vec::new(),
         },
