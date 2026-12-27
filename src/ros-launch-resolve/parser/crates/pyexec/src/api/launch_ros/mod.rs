@@ -35,6 +35,22 @@ fn normalize_global_value(value: String) -> String {
     }
 }
 
+/// A `SetParameter` value as the node receives it. `SetParameter` keeps a
+/// plain `str` a string, as a node's `parameters=` does, but `Node` hands
+/// every global parameter to the process as `-p name:=value`, and rcl reads
+/// that text with YAML rules: `SetParameter('x', 'true')` reaches the node as
+/// a boolean. So a string here (a `str`, or a `ParameterValue` evaluating to
+/// one) is typed as YAML, unlike a node's own `str` parameter (#465), which
+/// `Node` writes to a parameter file as a string.
+fn global_value(value: &Bound<'_, PyAny>) -> PyResult<String> {
+    use play_launch_parser::param_value::{unquote, yaml_value};
+    let text = node::Node::extract_param_value(value)?;
+    Ok(match unquote(&text) {
+        Some(s) => yaml_value(&s).unwrap_or(s),
+        None => text,
+    })
+}
+
 /// `SetParameter(name, value)`: appended to `global_params` when executed,
 /// so every node executed AFTER it gets the parameter, until a scoped group
 /// that created the list ends.
@@ -73,7 +89,7 @@ impl SetParameter {
     pub(crate) fn execute(this: &Bound<'_, Self>, py: Python) -> PyResult<()> {
         let me = this.borrow();
         let name = pyobject_to_string(py, &me.name)?;
-        let value = normalize_global_value(node::Node::extract_param_value(me.value.bind(py))?);
+        let value = normalize_global_value(global_value(me.value.bind(py))?);
         with_launch_context(|ctx| ctx.set_global_parameter(name, value));
         Ok(())
     }
@@ -107,9 +123,7 @@ impl SetUseSimTime {
 
 impl SetUseSimTime {
     pub(crate) fn execute(this: &Bound<'_, Self>, py: Python) -> PyResult<()> {
-        let value = normalize_global_value(node::Node::extract_param_value(
-            this.borrow().value.bind(py),
-        )?);
+        let value = normalize_global_value(global_value(this.borrow().value.bind(py))?);
         with_launch_context(|ctx| ctx.set_global_parameter("use_sim_time".to_string(), value));
         Ok(())
     }

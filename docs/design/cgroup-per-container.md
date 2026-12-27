@@ -307,7 +307,8 @@ per container, for pipelines where half-dead is worse than dead.
 play_launch normally starts from a terminal, where this is **unavailable** —
 so the unavailable path is the default one, not the exception. Probe at
 startup by attempting the `mkdir` and the self-move; on failure log ONE line
-naming the wrapper (`systemd-run --user --scope play_launch up …`) and
+naming the wrapper (`systemd-run --user --scope -p Delegate=yes play_launch up …`; without
+`Delegate=yes`, systemd 253 and later stops the whole scope at one OOM kill, #466) and
 continue with today's behaviour. This must never fail a launch.
 
 ## Relation to existing work

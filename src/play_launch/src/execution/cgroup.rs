@@ -152,7 +152,8 @@ impl CgroupTree {
             debug!(
                 "cgroups: no per-container grouping — cannot create a cgroup under {} ({}). \
                  Memory is reported per process and teardown uses the process group, as before. \
-                 To enable it, start play_launch under `systemd-run --user --scope`.",
+                 To enable it, start play_launch under `systemd-run --user --scope -p \
+                 Delegate=yes`.",
                 root.display(),
                 e
             );

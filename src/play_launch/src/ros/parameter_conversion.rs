@@ -206,4 +206,22 @@ mod tests {
         );
         assert_eq!(v.string_array_value, ["mon: map_status", "a, b"]);
     }
+
+    /// #465: a model string holding JSON, or text YAML would read as null,
+    /// a boolean or a number, reaches LoadNode as that string.
+    #[test]
+    fn a_string_holding_json_loads_as_a_string() {
+        for s in [r#"{"a": [1, {"b": 2}]}"#, "~", "null", "yes", "0x10", "5"] {
+            let text = crate::execution::node_cmdline::param_value_to_record_string(
+                &ParamValue::Str(s.into()),
+            );
+            let v = parse_parameter_value(&text).unwrap();
+            assert_eq!(
+                v.type_,
+                rcl_interfaces::msg::ParameterType::PARAMETER_STRING,
+                "{s:?} rendered as {text:?}"
+            );
+            assert_eq!(v.string_value, s, "{text}");
+        }
+    }
 }

@@ -31,6 +31,17 @@ Verdicts, per (node, direction, topic):
                 its own: a node that failed to start, or an endpoint created
                 only on a condition the run did not meet, looks like this
 
+A PARTIAL model (#406: `meta.partial`, from `resolve --missing-packages
+collect`) is graded, with a warning naming the packages in
+`meta.unresolved_packages`. Every edge it does claim was resolved, so a
+CONTRADICTED verdict on one is still a defect and still fails the run. What
+it lacks is the nodes and edges the missing packages would have added: their
+endpoints in the run land under "ungraded" (nodes absent from the model), and
+an edge a skipped include would have given a resolved node reads as
+"missing". The warning says so, and `--json` carries `partial` and
+`unresolved_packages`. (`count_processes.py` refuses instead: a count has no
+part a partial model leaves right.)
+
 Usage:
   scripts/verify_graph.py <run-dir> --model <model.yaml> [--json]
 """
@@ -131,9 +142,43 @@ def node_of(entry, nodes):
     return best if best is not None else entry.rsplit("/", 1)[0]
 
 
+def unresolved_packages(model):
+    """`(package, where it was first asked for)` per
+    `meta.unresolved_packages` entry of a partial model; `None` for a
+    complete one."""
+    meta = (model or {}).get("meta") or {}
+    if not meta.get("partial"):
+        return None
+    out = []
+    for p in meta.get("unresolved_packages") or []:
+        refs = p.get("referenced_by") or []
+        origin = (refs[0].get("origin") or {}) if refs else {}
+        at = origin.get("file") or ""
+        if at and origin.get("line") is not None:
+            at += f":{origin['line']}"
+        out.append((str(p.get("package")), at))
+    return out
+
+
+def partial_warning(path, missing):
+    listed = "".join(
+        f"           {pkg} ({at})\n" if at else f"           {pkg}\n"
+        for pkg, at in missing
+    ) or "           (none listed)\n"
+    return (
+        f"warning: {path} is a PARTIAL model (resolved with --missing-packages\n"
+        "         collect). These packages are not installed:\n"
+        + listed
+        + "         Its edges are graded, but the nodes and edges they would have\n"
+        "         added are not in it: their endpoints count as ungraded, and an\n"
+        "         edge they would have given a resolved node as missing.\n"
+    )
+
+
 def load_model(path):
     with open(path) as f:
         model = yaml.safe_load(f)
+    model = model or {}
     structure = model.get("structure") or {}
     nodes = set((structure.get("nodes") or {}).keys())
     topics = structure.get("topics") or {}
@@ -158,7 +203,7 @@ def load_model(path):
             claimed.add((node_of(entry, nodes), "pub", topic))
         for entry in spec.get("sub") or []:
             claimed.add((node_of(entry, nodes), "sub", topic))
-    return claimed, set(topics), inferred, nodes
+    return claimed, set(topics), inferred, nodes, unresolved_packages(model)
 
 
 def resolve_node(member, fqn, model_nodes):
@@ -224,7 +269,10 @@ def main():
     ep_path = os.path.join(idir, "endpoints.tsv")
     ev_path = os.path.join(idir, "events.jsonl")
 
-    claimed, model_topics, inferred_topics, model_nodes = load_model(args.model)
+    claimed, model_topics, inferred_topics, model_nodes, partial = load_model(args.model)
+    if partial is not None:
+        # stderr, so `--json`'s stdout stays one document.
+        print(partial_warning(args.model, partial), file=sys.stderr)
 
     source = None
     unresolved = 0
@@ -287,6 +335,8 @@ def main():
         "ungraded_nodes": len(ungraded),
         "unresolved_events": unresolved,
         "exercised_by_traffic": exercised,
+        "partial": partial is not None,
+        "unresolved_packages": [pkg for pkg, _ in partial or []],
     }
 
     if args.json:
@@ -348,6 +398,11 @@ def main():
             print(f"  {node}  {direction}  {topic}{mark}")
         if len(items) > 40:
             print(f"  ... and {len(items) - 40} more")
+
+    if partial is not None:
+        print(f"\nPARTIAL model: {len(partial)} package(s) not installed"
+              " (see the warning above); the ungraded and missing counts"
+              " include what they would have resolved.")
 
     return 1 if contradicted else 0
 

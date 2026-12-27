@@ -265,8 +265,14 @@ so started normally, play_launch cannot do any of this and says nothing about
 it. Start it inside a scope of your own and it can:
 
 ```bash
-systemd-run --user --scope play_launch up system_model.yaml
+systemd-run --user --scope -p Delegate=yes play_launch up system_model.yaml
 ```
+
+**Keep `-p Delegate=yes`.** Without it, systemd 253 and later (Ubuntu 24.04) stops
+the whole launch when one process in the scope is killed for lack of memory, so a
+`memory_max_mb` on one node takes every node with it. With it, only the node, or
+the container with `oom_group: true`, is killed. In a service unit, write
+`Delegate=yes` in its `[Service]` section.
 
 You will see one line confirming it:
 
@@ -388,7 +394,8 @@ You get told:
 
 ```
 WARN cgroups.limits: 2 rule(s) configured but NONE were applied — play_launch
-cannot create cgroups here. Start it under `systemd-run --user --scope`.
+cannot create cgroups here. Start it under `systemd-run --user --scope -p
+Delegate=yes` to enable them.
 ```
 
 Configured limits are never dropped silently. If you configured nothing and
@@ -582,6 +589,7 @@ startup:
 composable_node_loading:
   max_concurrent_load_node_spawn: 10   # 0 = unlimited; service path only
   control_socket: true                 # false = always use the LoadNode service
+  intra_process_off: []                # globs: load these with intra-process comms off (#375)
   control_hello_timeout_ms: 10000      # then fall back to LoadNode
   ack_timeout_ms: 5000                 # unacknowledged load -> ask the container
   report_timeout_secs: 45              # silence -> ask the container
@@ -597,7 +605,7 @@ composable_node_loading:
 
 cgroups:
   # Inert unless play_launch can create cgroups — start it under
-  # `systemd-run --user --scope`. First matching rule wins.
+  # `systemd-run --user --scope -p Delegate=yes`. First matching rule wins.
   limits: []
     # - match: ["/perception/**"]   # globs over node FQNs, as in startup.order
     #   memory_high_mb: 4096        # throttle by reclaim; nothing is killed

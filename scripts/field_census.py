@@ -59,6 +59,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import re
@@ -271,6 +272,95 @@ def parse_struct_fields(src: Path) -> list[Field]:
     return fields
 
 
+def rust_code(text: str) -> str:
+    """`text` with what is not product code blanked out (#452): comments,
+    string and char literals, and every item that `#[cfg(test)]` marks (the
+    attribute through the end of the item's braces, or its `;`). Newlines
+    are kept, so a match's line stays its line.
+
+    A read inside a unit test or a comment of a product file is no consuming
+    read: the census ignores test files for that reason, and a test module
+    inside a product file is the same thing.
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+
+    def blank(a: int, b: int) -> None:
+        out.append("".join(ch if ch == "\n" else " " for ch in text[a:b]))
+
+    def literal_end(j: int) -> int:
+        """End of the string, raw string or char literal at `j`, or -1."""
+        m = re.match(r'b?r(#*)"', text[j:])
+        if m and not (j > 0 and (text[j - 1].isalnum() or text[j - 1] == "_")):
+            close = text.find('"' + m.group(1), j + len(m.group(0)))
+            return n if close < 0 else close + 1 + len(m.group(1))
+        if text[j] == '"' or text.startswith('b"', j):
+            k = j + (2 if text[j] == "b" else 1)
+            while k < n and text[k] != '"':
+                k += 2 if text[k] == "\\" else 1
+            return k + 1
+        m = re.match(r"'(?:\\.|\\u\{[0-9a-fA-F]+\}|[^\\'])'", text[j:])
+        return j + len(m.group(0)) if m else -1
+
+    def skip_item(j: int) -> int:
+        """End of the item that starts at `j`: its braces, or its `;`."""
+        depth = 0
+        while j < n:
+            if text.startswith("//", j):
+                k = text.find("\n", j)
+                j = n if k < 0 else k
+                continue
+            if text.startswith("/*", j):
+                k = text.find("*/", j + 2)
+                j = n if k < 0 else k + 2
+                continue
+            end = literal_end(j) if text[j] in "\"'br" else -1
+            if end > j:
+                j = end
+                continue
+            c = text[j]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return j + 1
+            elif c == ";" and depth == 0:
+                return j + 1
+            j += 1
+        return n
+
+    while i < n:
+        if text.startswith("#[cfg(test)]", i):
+            j = skip_item(i + len("#[cfg(test)]"))
+            blank(i, j)
+            i = j
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            blank(i, j)
+            i = j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            blank(i, j)
+            i = j
+        elif text[i] in "\"'br" and (j := literal_end(i)) > i:
+            blank(i, j)
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+@functools.cache
+def product_code(path: str) -> str:
+    """[`rust_code`] of a file, read once however many fields it is
+    searched for."""
+    return rust_code(Path(path).read_text(errors="replace"))
+
+
 def read_sites(name: str, roots: list[Root]) -> list[str]:
     """Every `.<field>` mention across the given trees, as display paths.
 
@@ -309,9 +399,16 @@ def read_sites(name: str, roots: list[Root]) -> list[str]:
             print("grep not found", file=sys.stderr)
             raise
         base = str(root.base) + "/"
+        code = re.compile(pattern)
         for line in res.stdout.splitlines():
             if not line:
                 continue
+            # grep found the text; a read is one in product code (#452).
+            try:
+                if not code.search(product_code(line)):
+                    continue
+            except OSError:
+                pass
             if line.startswith(base):
                 line = root.display + line[len(base) :]
             out.append(line)
@@ -389,9 +486,7 @@ def cargo_checkout(rev: str) -> Path | None:
     HEAD rather than trusted from the directory name.
     """
     cargo_home = Path(os.environ.get("CARGO_HOME") or Path.home() / ".cargo")
-    for candidate in sorted(
-        (cargo_home / "git/checkouts").glob(f"ros-contract-*/{rev[:7]}")
-    ):
+    for candidate in sorted((cargo_home / "git/checkouts").glob(f"ros-contract-*/{rev[:7]}")):
         if not (candidate / ".cargo-ok").exists():
             continue
         head = git(candidate, "rev-parse", "HEAD")
@@ -486,10 +581,37 @@ def path_arg(value: str) -> Path:
     return (REPO / value).resolve()
 
 
+def self_test() -> int:
+    """`rust_code` keeps product code and blanks the rest (#452): each read
+    below is in a comment, a literal or a `#[cfg(test)]` item, except
+    `live`, `after_char` and `tail`."""
+    text = (
+        "fn a(x: &X) -> u32 { x.live } // x.comment\n"
+        "/* x.block */\n"
+        'const S: &str = "x.string";\n'
+        'const R: &str = r#"x.raw "quote""#;\n'
+        "let c = '\"'; let d = x.after_char;\n"
+        "#[cfg(test)]\n"
+        'mod tests { fn t(x: &X) { let _ = x.tested; let s = "}"; } }\n'
+        "#[cfg(test)]\n"
+        "use foo::bar as x_cfg_use;\n"
+        "fn b(x: &X) { x.tail }\n"
+    )
+    code = rust_code(text)
+    kept = set(re.findall(r"\.(\w+)", code))
+    want = {"live", "after_char", "tail"}
+    if kept != want or code.count("\n") != text.count("\n"):
+        print(f"field-census self-test: kept {sorted(kept)}, want {sorted(want)}", file=sys.stderr)
+        return 1
+    print("field-census self-test: ok")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
+    ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--all", action="store_true", help="report every field")
     ap.add_argument(
@@ -516,6 +638,8 @@ def main() -> int:
     # argparse applies `type` to a STRING default too, so the env-var defaults
     # above arrive as resolved paths, and an unset one stays `None`.
     args = ap.parse_args()
+    if args.self_test:
+        return self_test()
 
     manifest_repo = locate_manifest_repo(args.manifest_repo)
     sources = manifest_sources(manifest_repo)

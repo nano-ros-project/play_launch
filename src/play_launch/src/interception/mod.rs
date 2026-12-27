@@ -275,11 +275,21 @@ pub fn so_not_found() -> String {
 /// Try to find `libplay_launch_interception.so`; `PLAY_LAUNCH_INTERCEPTION_SO`
 /// names it. Search order: [`crate::util::preload_library::find`].
 pub fn find_interception_so() -> Option<PathBuf> {
-    crate::util::preload_library::find(
+    let found = crate::util::preload_library::find(
         "PLAY_LAUNCH_INTERCEPTION_SO",
         "libplay_launch_interception.so",
         "play_launch_interception",
-    )
+    );
+    // #450: which interceptor a run loads, and when it was built, so a stale
+    // one shows in the run's log.
+    if let Some(path) = &found {
+        let built = std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
+            .unwrap_or_else(|_| "unknown".into());
+        debug!("interception: {} (built {built})", path.display());
+    }
+    found
 }
 
 // ---------------------------------------------------------------------------

@@ -36,6 +36,7 @@ pub mod discovery;
 pub mod graph;
 pub mod host;
 pub mod host_watch;
+pub mod intra_process;
 pub mod logs;
 pub mod params;
 pub mod premises;
@@ -929,6 +930,8 @@ pub const CONDITION_KINDS: &[&str] = &[
     "failed",
     "fd_growth",
     "foreign_node",
+    "intra_process_off",
+    "intra_process_still_on",
     "large_udp_message",
     "log_flood",
     "memory_growth",
@@ -1052,6 +1055,9 @@ pub struct HealthInputs {
     pub known_nodes: Vec<glob::Pattern>,
     /// `health.ignore` (#271).
     pub ignore: Vec<Ignore>,
+    /// #375: the composables loaded with intra-process comms off, set once
+    /// the spawn decides them (after this task starts).
+    pub intra_process_off: Arc<std::sync::OnceLock<Vec<String>>>,
     pub shutdown: watch::Receiver<bool>,
 }
 
@@ -1070,6 +1076,7 @@ pub async fn run_health_task(inputs: HealthInputs) {
         real_time_nodes,
         known_nodes,
         ignore,
+        intra_process_off,
         mut shutdown,
     } = inputs;
     let mut ignored_logged: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1170,6 +1177,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
             .map(|r| self_cost::usage(r, readings.back().unwrap()));
 
         let mut conditions = run_conds.clone();
+        if let Some(off) = intra_process_off.get() {
+            conditions.extend(intra_process::off_conditions(off));
+        }
         ticks += 1;
         if ticks.is_multiple_of(sched_audit::AUDIT_PERIOD.as_secs()) {
             let findings = sched_audit::sweep();
@@ -1431,6 +1441,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
         if let Some(rx) = entities.as_ref() {
             let snap = rx.borrow().clone();
             conditions.extend(entity_conditions(&snap));
+            if let Some(off) = intra_process_off.get() {
+                conditions.extend(intra_process::still_on_conditions(off, &snap.rows));
+            }
             conditions.extend(host::large_message_conditions(
                 &snap.rows,
                 host_facts.as_ref(),

@@ -18,9 +18,18 @@ import yaml
 
 
 class ModelLoader(yaml.SafeLoader):
-    """The model is written by serde_yaml (YAML 1.2): `1e-6` is a float there."""
+    """The model is written by serde_yaml (YAML 1.2): `1e-6` is a float there,
+    and only `true`/`false` are booleans (serde writes the string `yes` bare)."""
 
 
+ModelLoader.yaml_implicit_resolvers = {
+    first: [(tag, rx) for tag, rx in resolvers if tag != 'tag:yaml.org,2002:bool']
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+ModelLoader.add_implicit_resolver(
+    'tag:yaml.org,2002:bool',
+    re.compile(r'^(?:true|True|TRUE|false|False|FALSE)$'),
+    list('tTfF'))
 ModelLoader.add_implicit_resolver(
     'tag:yaml.org,2002:float',
     re.compile(r'^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)$'),
@@ -115,10 +124,19 @@ def node_matches(key, name, fqn):
     return False
 
 
+class ParamFileLoader(yaml.SafeLoader):
+    """launch_ros writes an evaluated array as a tuple (`!!python/tuple`),
+    which rcl reads as a sequence."""
+
+
+ParamFileLoader.add_constructor(
+    'tag:yaml.org,2002:python/tuple', lambda loader, node: loader.construct_sequence(node))
+
+
 def params_from_yaml_text(text, name, fqn):
     out = {}
     try:
-        data = yaml.safe_load(text) or {}
+        data = yaml.load(text, Loader=ParamFileLoader) or {}
     except Exception as e:  # noqa
         return {'__unparseable__': str(e)}
     for key, body in data.items():
@@ -249,9 +267,10 @@ def model_entities(path):
         for k, v in (n.get('params') or {}).items():
             if v is None:
                 continue
-            # The model types scalars itself; a Str stays a string at spawn
-            # unless it is a list's flow text (the model has no array type).
-            if isinstance(v, str) and not (v.startswith('[') and v.endswith(']')):
+            # The model types scalars itself, and a list is a sequence
+            # (schema 2, #0067): a Str stays a string at spawn whatever its
+            # text, `[a, b]` and `{"a": 1}` included (#465).
+            if isinstance(v, str):
                 params[k] = v
             else:
                 params[k] = runtime_typed(v)

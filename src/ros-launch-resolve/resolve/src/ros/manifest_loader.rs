@@ -8029,7 +8029,7 @@ fn collect_externals(index: &mut ManifestIndex) {
 /// The 1-based line of a dotted contract key in `src`, or of its nearest
 /// ancestor the span index knows (phase 83).
 pub(crate) fn contract_line(src: &str, key: &str) -> Option<usize> {
-    let spans = ros_launch_manifest_types::SpanIndex::build(src);
+    let spans = super::value_rules::spans_of(src);
     let mut k = key.to_string();
     loop {
         if let Some(r) = spans.get(&k) {

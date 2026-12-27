@@ -250,11 +250,11 @@ pub fn premises(
              preemption, and no kernel section that no thread preempts is longer than stated",
             Backing::Assumed,
             format!(
-                "{free} real-time nodes may run on several CPUs. Linux sends a woken thread to \
-                 the CPU running the least urgent work and waits for that CPU's next preemption \
-                 point; a CPU a finished thread frees can first start less urgent work, which \
-                 can enter a new section while a more urgent thread waits (#407). The sections \
-                 are the platform file's `kernel_blocking` and `interrupts_off_max`"
+                "{free} real-time nodes may run on several CPUs, and no bound is given for them. \
+                 Linux does not always do this: it was seen to leave a waiting thread behind a \
+                 more urgent one beside a free CPU, for as long as that one ran (#407). Give each \
+                 node one CPU. The sections are the platform file's `kernel_blocking` and \
+                 `interrupts_off_max`"
             ),
         ));
     }
