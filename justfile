@@ -1781,6 +1781,7 @@ check-field-census:
         fi
         export PLAY_LAUNCH_FIELD_CENSUS_NANO_ROS="$dir"
     fi
+    ./scripts/field_census.py --self-test
     ./scripts/field_census.py --check
 
 # RFC-0060 layer-2 isolation gate: prove ros-launch-resolve still builds and
