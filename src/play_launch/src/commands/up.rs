@@ -393,7 +393,8 @@ pub(crate) async fn play(
     if !cgroup_limits.is_empty() && cgroups.is_none() {
         warn!(
             "cgroups.limits: {} rule(s) configured but NONE were applied — play_launch cannot \
-             create cgroups here. Start it under `systemd-run --user --scope` to enable them.",
+             create cgroups here. Start it under `systemd-run --user --scope -p Delegate=yes` to \
+             enable them.",
             cgroup_limits.len()
         );
     }
