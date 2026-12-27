@@ -94,6 +94,33 @@ pub struct JobRecord {
     /// asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub w: Option<u32>,
+    /// Of `w`, the CPU nanoseconds after the executor's wait returned: picking
+    /// the callback and taking it (#234). The rest of `w`, from the entry of
+    /// the wait to its return, belongs to the tail of the job before it. Only
+    /// on a callback that carries `w`; absent in a run recorded before it.
+    /// [`PICK_SATURATED`] when it was too long for the event to carry: then
+    /// it was at least [`PICK_CARRIED_MAX_NS`], and how much more is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p: Option<u32>,
+}
+
+/// `JobRecord::p` of a pick longer than a `JobEnd` event can carry.
+pub const PICK_SATURATED: u32 = u32::MAX;
+/// The longest pick a `JobEnd` event carries: 16 bits of 100 ns.
+pub const PICK_CARRIED_MAX_NS: u32 = 0xFFFF * 100;
+
+/// The pick of a `JobEnd` event (#234): the high 16 bits of `stamp_sec`, in
+/// 100 ns units, on a callback that followed a wait. The interceptor
+/// saturates a longer one at 0xFFFF, which reads as [`PICK_SATURATED`], never
+/// as a number.
+pub fn pick_of(event: &super::InterceptionEvent) -> Option<u32> {
+    if event.stamp_nanosec == 0 {
+        return None;
+    }
+    Some(match event.stamp_sec as u32 >> 16 {
+        0xFFFF => PICK_SATURATED,
+        units => units * 100,
+    })
 }
 
 /// Which side of the wire an event is.
@@ -1099,6 +1126,31 @@ pub fn observe_hazards(run: &Run, hazards: &[HazardSpec]) -> Vec<HazardObservati
 mod tests {
     use super::*;
 
+    /// #234: a pick the event could not carry reads as saturated, never as
+    /// a small number; one with no wait before it has none.
+    #[test]
+    fn a_saturated_pick_is_marked_not_wrapped() {
+        let event = |high: u32, w: u32| super::super::InterceptionEvent {
+            kind: super::super::EventKind::JobEnd,
+            _pad: [MESSAGE_TRIGGER, 0, 0],
+            topic_hash: 0,
+            stamp_sec: (3 | high << 16) as i32,
+            stamp_nanosec: w,
+            handle: 0,
+            monotonic_ns: 0,
+            cpu_ns: 0,
+            tid: 1,
+            payload_bytes: 0,
+        };
+        assert_eq!(pick_of(&event(58, 40_000)), Some(5_800));
+        assert_eq!(
+            pick_of(&event(0xFFFE, 9_000_000)),
+            Some(PICK_CARRIED_MAX_NS - 100)
+        );
+        assert_eq!(pick_of(&event(0xFFFF, 9_000_000)), Some(PICK_SATURATED));
+        assert_eq!(pick_of(&event(58, 0)), None);
+    }
+
     fn ev(n: &str, d: Dir, h: u64, stamp: u32, t: u64, c: u64, tid: u32) -> RunEvent {
         RunEvent {
             n: n.to_string(),
@@ -1248,6 +1300,7 @@ mod tests {
             tid,
             l: None,
             w: None,
+            p: None,
         }
     }
 

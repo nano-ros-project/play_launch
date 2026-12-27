@@ -1,0 +1,1 @@
+- **Added:** `play_launch measure` says how much of each budget is the tail a callback leaves, at the boundary ros-contract's format 4 states: from the callback's end to the next return of the executor's wait, plus the extra wake-up rclcpp's executor makes after each callback on Humble (#234).

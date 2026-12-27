@@ -112,6 +112,7 @@ impl PathJoinSubstitution {
 /// ```python
 /// from launch.substitutions import FindPackageShare
 /// pkg_path = FindPackageShare('package_name')
+/// pkg_path = FindPackageShare(package='package_name')
 /// # or
 /// pkg_path = FindPackageShare(LaunchConfiguration('pkg_name'))
 /// ```
@@ -125,9 +126,14 @@ pub struct FindPackageShare {
 
 #[pymethods]
 impl FindPackageShare {
+    /// `launch_ros`'s name for it is `package`: `FindPackageShare(package=…)`
+    /// is the keyword form real launch files use, and it was a `TypeError`
+    /// while this was spelled `package_name`.
     #[new]
-    fn new(package_name: Py<PyAny>) -> Self {
-        Self { package_name }
+    fn new(package: Py<PyAny>) -> Self {
+        Self {
+            package_name: package,
+        }
     }
 
     fn __str__(&self, py: Python) -> PyResult<String> {
@@ -385,7 +391,7 @@ impl AnonName {
 /// Python equivalent:
 /// ```python
 /// from launch_ros.substitutions import ExecutableInPackage
-/// exec_path = ExecutableInPackage(package='my_pkg', executable='my_node')
+/// exec_path = ExecutableInPackage(executable='my_node', package='my_pkg')
 /// ```
 ///
 /// Finds the full path to an executable within a ROS package
@@ -398,11 +404,14 @@ pub struct ExecutableInPackage {
 
 #[pymethods]
 impl ExecutableInPackage {
+    /// `launch_ros`'s order is `(executable, package)`; this had them the
+    /// other way round, so `ExecutableInPackage('talker', 'demo_nodes_cpp')`
+    /// looked for a package named `talker`.
     #[new]
-    #[pyo3(signature = (package, executable, **_kwargs))]
+    #[pyo3(signature = (executable, package, **_kwargs))]
     fn new(
-        package: Py<PyAny>,
         executable: Py<PyAny>,
+        package: Py<PyAny>,
         _kwargs: Option<&Bound<'_, pyo3::types::PyDict>>,
     ) -> Self {
         Self {

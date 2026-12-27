@@ -331,6 +331,9 @@ overrides:
     # its own work up to its publish, plus the largest work its executor had from the
     # start of a wait (91 us, before the subscription to /perception/objects), plus the largest it had after a callback's
     # publish (112 us, after the subscription to /perception/objects). Each is the largest seen in this run, not a bound.
+    # Of each callback's share, the tail, from its end to the next return of the wait
+    # (#234): 135 us, the largest work after a callback (112 us) plus the largest before
+    # a wait returned (23 us, before the subscription to /perception/objects). The budget below holds it.
     budget: 3243us   # measured as run: 3237us
 
 # Not measured — these carry real cost, it just wasn't observable:
@@ -350,7 +353,10 @@ before pasting:
   figure as the run had it is printed beside it, and the line under `cost` says where
   the callback was seen. A timer's own work is its whole job, so for a timer the work
   after it is counted twice; a process none of whose callbacks published gets the
-  figure as run. `response` is wall clock from the take to the
+  figure as run. The comment above `budget` also says how much of it is the tail each
+  callback leaves: from the callback's end to the next return of the executor's wait,
+  plus, where the executor wakes up once more after its callbacks (rclcpp's on Humble),
+  the largest such wake-up. A platform file cannot state the tail apart yet. `response` is wall clock from the take to the
   publish, so it holds preemption and DDS wakeup, and nothing after the publish. Seeing 3 ms of cost against 40 ms of response is
   normal on a loaded machine, and declaring the 40 would waste eight times the
   bandwidth the node actually needs.
@@ -2073,6 +2079,17 @@ each node it found:
 A callback the contract states and the node does not have is a warning there.
 Timers are told apart by their period, so two timers of one node with the same
 period share the more urgent rank.
+
+**On Humble, rclcpp's executor wakes up twice for each callback.** At the end of
+every callback it triggers its own interrupt guard condition, so its next wait
+returns at once with nothing to run, rebuilds its wait set and waits again. A node
+fed at 100 Hz waited 1303 times in 8 s for 658 callbacks (ltrace: 672 triggers of the
+executor's guard), under Fast DDS and Cyclone DDS alike, and in rclcpp's own
+`component_container` too. Each such wake-up costs CPU time on the node's thread
+right after its callback, 12 to 22 us on one host. Jazzy's executor no longer
+triggers it. play_launch's container never does, which is one more reason to run
+real-time composables in it on Humble. `callbacks.json` counts these wake-ups
+(`no callback`), and `play_launch measure` gives their rate.
 
 `realtime: { executor: stock }` in the `--config` file gives rclcpp's executor
 back. Give `check` and `resolve` the same `--config`, so that they calculate for the

@@ -39,6 +39,12 @@ pub fn expected_nodes() -> Option<Vec<String>> {
     Some(nodes)
 }
 
+/// The real-time nodes and the figures their callbacks are judged against;
+/// `None` when none are (interception off, or no real-time node).
+pub fn expected_figures() -> Option<&'static HashMap<String, Figures>> {
+    EXPECTED.get()
+}
+
 pub fn latest() -> Vec<CallbackUse> {
     ROWS.lock().unwrap().clone()
 }
@@ -271,7 +277,9 @@ impl JobBook {
             *runs += 1;
             *most = n.max(*most);
         }
-        if e.stamp_sec > 0 {
+        // The low 16 bits: times the thread gave up the CPU (the high 16 are
+        // the pick, #234).
+        if e.stamp_sec as u32 & 0xFFFF > 0 {
             t.blocked += 1;
             t.blocked_longest = t.blocked_longest.max((elapsed, e.cpu_ns));
         }
@@ -575,6 +583,8 @@ mod tests {
         let mut b = JobBook::default();
         b.add(0, &job(7, 1, 4_000, 4_000, 0, 0), &[5_000]);
         b.add(0, &job(7, 1, 6_000, 90_000, 2, 0), &[5_000]);
+        // #234: a pick in the high 16 bits is no giving up of the CPU.
+        b.add(0, &job(7, 1, 1_000, 1_000, 5 << 16, 0), &[5_000]);
         // Not real-time, and a timer whose node is unknown.
         b.add(0, &job(8, 1, 1, 1, 0, 0), &[]);
         b.add(0, &job(9, 2, 1, 1, 0, 0), &[]);
@@ -596,7 +606,7 @@ mod tests {
         );
         assert_eq!(
             (rows[0].runs, rows[0].over_budget, rows[0].blocked),
-            (2, 1, Some(1))
+            (3, 1, Some(1))
         );
         assert_eq!(
             (rows[0].cpu_max_us, rows[0].blocked_longest_us),

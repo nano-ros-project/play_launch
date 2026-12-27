@@ -705,6 +705,7 @@ impl EventLog {
                     tid: event.tid,
                     l: (event._pad[2] == 1).then_some(event.payload_bytes),
                     w: Some(event.stamp_nanosec),
+                    p: measure::pick_of(event),
                 }));
                 return;
             }

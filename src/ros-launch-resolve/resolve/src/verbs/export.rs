@@ -99,7 +99,12 @@ pub async fn export(inputs: ExportInputs) -> Result<ExportReport> {
             }
             let text = std::fs::read_to_string(path)
                 .wrap_err_with(|| format!("reading {}", path.display()))?;
-            (SystemModel::from_yaml_str(&text)?, None)
+            let model = SystemModel::from_yaml_str(&text)?;
+            // A partial model left parts of the tree out: a launch file
+            // exported from it would run a system that is not the one
+            // described (#406).
+            super::missing_packages::refuse_partial(&model, path, "export --model")?;
+            (model, None)
         }
         None => {
             let pkg = inputs
