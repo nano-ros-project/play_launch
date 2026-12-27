@@ -1564,6 +1564,51 @@ mod tests {
         assert!(compared >= 20 && refused >= 20);
     }
 
+    /// A chain is ranked only through the paths of its modes (rlm v0.3.72,
+    /// play_launch #255). `contract_chain_modes`'s `s.ext2_auto` starts at
+    /// gate2's external command, which only `fwd_external`
+    /// (`gate_mode: EXTERNAL`) takes, so in AUTO it has no route. Before the
+    /// model carried `in_mode`, the ranking read it over every mode and
+    /// raised `fwd_external` and the operator's tick into the chain's band,
+    /// although neither runs in the mode the chain is judged in. Both must
+    /// rank as non-chain work, and no item may name the chain.
+    #[test]
+    fn a_chain_raises_no_priority_outside_its_modes() {
+        let launch = contract_fixture_launches()
+            .into_iter()
+            .find(|l| l.to_string_lossy().contains("contract_chain_modes"))
+            .expect("the fixture walk reaches contract_chain_modes");
+        let name = fixture_name(&launch);
+        let dump = dump_of(&launch);
+        let index = index_of(&dump, &name);
+        let (input, _) = derived(&name, &dump, &index, &budgets_of(&launch));
+        let plan = chain_aware_rank(&input);
+        assert!(
+            plan.items
+                .iter()
+                .all(|i| i.coarse_group.as_deref() != Some("s.ext2_auto")),
+            "an out-of-mode chain ranked something: {plan:#?}"
+        );
+        for (node, path) in [("/s/gate2", "fwd_external"), ("/s/op", "tick")] {
+            let item = plan
+                .items
+                .iter()
+                .find(|i| i.node == node && i.path == path)
+                .unwrap_or_else(|| panic!("{node} {path} is ranked: {plan:#?}"));
+            assert!(
+                item.coarse_group.is_none() && item.provenance.contains("non-chain"),
+                "{node} {path} ranks as non-chain work: {item:#?}"
+            );
+        }
+        // The in-mode chains still rank through gate2's AUTO path.
+        assert!(
+            plan.items
+                .iter()
+                .any(|i| i.node == "/s/gate2" && i.path == "fwd_auto" && i.coarse_group.is_some()),
+            "the AUTO chain still ranks gate2's fwd_auto: {plan:#?}"
+        );
+    }
+
     /// The permanent form of W2's parity gate (Gates 1 of the phase): the
     /// plan the one derivation makes of every contract fixture launch, from
     /// its own contract and platform file, is the committed one, byte for
