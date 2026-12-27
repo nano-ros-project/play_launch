@@ -15,6 +15,11 @@ pub fn handle_context(args: &ContextArgs) -> Result<()> {
         .wrap_err_with(|| format!("reading SystemModel {}", path.display()))?;
     let model = SystemModel::from_yaml_str(&yaml)
         .map_err(|e| eyre::eyre!("loading SystemModel {}: {e}", path.display()))?;
+    // A partial model (#406) is read on purpose: showing what WAS resolved
+    // is how one finds where the missing packages are needed. It says so.
+    if let Some(note) = partial_note(&model) {
+        eprint!("{note}");
+    }
 
     if args.tree {
         print_tree(&model);
@@ -27,6 +32,18 @@ pub fn handle_context(args: &ContextArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The stderr note for a partial model: what is missing, and that the tree
+/// shown stops where those packages were needed. `None` for a complete one.
+fn partial_note(model: &SystemModel) -> Option<String> {
+    model.meta.partial.then(|| {
+        format!(
+            "note: this SystemModel is PARTIAL (resolved with --missing-packages collect); \
+             what these packages would have added is not shown, and `up` refuses it.\n{}",
+            ros_launch_resolve::verbs::missing_packages::summary(&model.meta.unresolved_packages)
+        )
+    })
 }
 
 /// The namespace of a node, derived from its FQN (the part before the final
@@ -398,5 +415,37 @@ fn print_cmd(cmd: &[String]) {
         for c in cmd {
             println!("  - {c}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #406: `context` reads a partial model on purpose (what WAS resolved
+    /// is how one finds where a missing package is needed) and says it is
+    /// partial, naming what is missing.
+    #[test]
+    fn context_reads_a_partial_model_and_says_so() {
+        let (_dir, path) = crate::commands::partial_model_file();
+        handle_context(&ContextArgs {
+            model: path.display().to_string(),
+            tree: true,
+            node: None,
+            launch: None,
+            all: false,
+        })
+        .unwrap();
+        let model = SystemModel::from_yaml_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let note = partial_note(&model).unwrap();
+        assert!(
+            note.contains("PARTIAL") && note.contains("`up` refuses it"),
+            "{note}"
+        );
+        assert!(
+            note.contains("  planning_launch (launch/bringup.launch.xml:4)\n"),
+            "{note}"
+        );
+        assert_eq!(partial_note(&SystemModel::default()), None);
     }
 }

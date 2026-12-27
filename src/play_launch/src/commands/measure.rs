@@ -301,7 +301,13 @@ fn render_hazards(specs: &[HazardSpec], observed: &[HazardObservation]) -> Strin
 fn read_model(path: &Path) -> eyre::Result<SystemModel> {
     let text =
         std::fs::read_to_string(path).wrap_err_with(|| format!("reading {}", path.display()))?;
-    SystemModel::from_yaml_str(&text).wrap_err_with(|| format!("parsing {}", path.display()))
+    let model = SystemModel::from_yaml_str(&text)
+        .wrap_err_with(|| format!("parsing {}", path.display()))?;
+    // No run is made from a partial model (`up` refuses it, #406), and the
+    // bounds `measure` proposes are for the declared paths of a complete
+    // one: a partial model's would be missing what it left out.
+    ros_launch_resolve::verbs::missing_packages::refuse_partial(&model, path, "measure")?;
+    Ok(model)
 }
 
 /// `calls.json` beside `events.jsonl` (phase 95): under the run directory,
@@ -1584,6 +1590,18 @@ mod tests {
         assert_eq!(tail_of(Some(&old), None), "");
     }
     use crate::interception::measure::{Dist, PathStats};
+
+    /// #406: no run is made from a partial model, and the bounds `measure`
+    /// proposes would miss what it left out.
+    #[test]
+    fn measure_refuses_a_partial_model() {
+        let (_dir, path) = crate::commands::partial_model_file();
+        let err = format!("{:#}", read_model(&path).unwrap_err());
+        assert!(
+            err.contains("`measure` refuses") && err.contains("planning_launch"),
+            "{err}"
+        );
+    }
 
     /// Register K33: a subscriber's age is timed from its stamp's first
     /// publish in the run, on the monotonic clock: the stamp born at 1.000 s
