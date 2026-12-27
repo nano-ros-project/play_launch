@@ -1527,9 +1527,20 @@ pub(crate) async fn play(
             // Only the real-time processes pay for reading their callbacks.
             if !interception_consumers.is_empty() {
                 use crate::interception::jobs;
+                // #433: each callback against the figure the analysis
+                // charges it, from the model's `execution.path_exec_ms`.
+                let figures = |fqn: &str| {
+                    ros_launch_resolve::ros::callback_figures::of_node(
+                        &system_model,
+                        &system_model.execution.path_exec_ms,
+                        fqn,
+                        plan.budget_ns(fqn),
+                        plan.for_fqn(fqn).is_some_and(|t| t.reservation.is_some()),
+                    )
+                };
                 let mut expected: std::collections::HashMap<_, _> = plan
                     .real_time_nodes()
-                    .map(|(fqn, _)| (fqn.to_string(), plan.budget_ns(fqn)))
+                    .map(|(fqn, _)| (fqn.to_string(), figures(fqn)))
                     .collect();
                 // A real-time container's thread runs its composables, each
                 // with an execution time of its own.
@@ -1544,7 +1555,7 @@ pub(crate) async fn play(
                                 .is_some_and(|f| composable_processes.own_process(f))
                         })
                         .filter_map(|l| l.model_fqn.clone())
-                        .map(|fqn| (fqn.clone(), plan.budget_ns(&fqn)))
+                        .map(|fqn| (fqn.clone(), figures(&fqn)))
                         .collect();
                     expected.extend(inside);
                 }

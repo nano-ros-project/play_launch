@@ -105,13 +105,20 @@ pub fn callback_conditions(rows: &[CallbackUse]) -> Vec<Condition> {
                 Severity::Warning,
                 "a real-time callback ran longer than its stated execution time",
                 format!(
-                    "{}: {} of {} runs used more CPU time than stated ({:.0} us, the longest of its `budget` and `budgets`), at most \
-                     {:.0} us with the executor's work before them",
+                    "{}: {} of {} runs used more CPU time than stated ({:.0} us, {}), at most \
+                     {:.0} us with the executor's work before them{}",
                     r.callback,
                     r.over_budget,
                     r.runs,
                     r.budget_us.unwrap_or_default(),
-                    r.cost_max_us
+                    r.budget_from.as_deref().unwrap_or("the node's"),
+                    r.cost_max_us,
+                    if r.budget_exact {
+                        ""
+                    } else {
+                        ". This figure is larger than one the response-time analysis charges \
+                         a callback it may stand for, so a smaller overrun is not seen"
+                    }
                 ),
             ));
         }

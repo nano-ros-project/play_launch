@@ -239,3 +239,119 @@ pub fn of_node(
         has_other,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// /n takes /cmd in two paths (brake 3.256 ms, stop 0.137 ms), has a
+    /// timer path (watch 0.137 ms) and serves /reset.
+    const MODEL: &str = "meta:
+  version: 7
+structure:
+  topics:
+    /cmd: { type: t, sub: [/n/cmd] }
+    /log: { type: t, sub: [/n/log] }
+  services:
+    /reset: { type: s, server: [/n/reset] }
+contracts:
+  node_paths:
+    /n/brake: { input: [/n/cmd], output: [] }
+    /n/stop: { input: [/n/cmd], output: [] }
+    /n/watch: { output: [], trigger: { kind: timer, value: { rate_hz: 100.0 } } }
+execution:
+  path_exec_ms: { /n/brake: 3.256, /n/stop: 0.137, /n/watch: 0.137 }
+";
+
+    fn model(text: &str) -> SystemModel {
+        SystemModel::from_yaml_str(text).unwrap()
+    }
+
+    fn of(m: &SystemModel, reserved: bool) -> NodeFigures {
+        of_node(
+            m,
+            &m.execution.path_exec_ms,
+            "/n",
+            Some(3_256_000),
+            reserved,
+        )
+    }
+
+    /// A message callback is judged against the most of the paths it runs,
+    /// which is what the analysis charges it; a timer against its path.
+    #[test]
+    fn a_callback_is_judged_against_what_the_analysis_charges_it() {
+        let f = of(&model(MODEL), false);
+        let cmd = f.of_callback("message on /cmd").unwrap();
+        assert_eq!((cmd.ns, cmd.exact), (3_256_000, true));
+        assert_eq!(cmd.from, "the most of paths `brake`, `stop`");
+        let timer = f.of_callback("timer").unwrap();
+        assert_eq!((timer.ns, timer.exact), (137_000, true));
+        assert_eq!(timer.from, "path `watch`");
+    }
+
+    /// A request, and a message no path takes, have the node's longest; with
+    /// two figures that is not the node's own `budget`, so it is named and
+    /// the node is not judged exactly.
+    #[test]
+    fn a_callback_no_path_names_has_the_longest_and_is_not_exact() {
+        let f = of(&model(MODEL), false);
+        for callback in ["request on /reset", "message on /log", "response from /x"] {
+            let o = f.of_callback(callback).unwrap();
+            assert_eq!((o.ns, o.exact), (3_256_000, false), "{callback}");
+            assert_eq!(o.from, "the node's longest of 2 figures");
+        }
+        assert!(f.has_other);
+        assert!(!f.exact());
+        // Without /reset and /log, every callback the model names is exact.
+        let alone = MODEL
+            .replace("    /log: { type: t, sub: [/n/log] }\n", "")
+            .replace(
+                "  services:\n    /reset: { type: s, server: [/n/reset] }\n",
+                "",
+            );
+        let f = of(&model(&alone), false);
+        assert!(!f.has_other);
+        assert!(f.exact());
+    }
+
+    /// Timers a run cannot tell apart, with different figures, are judged
+    /// against the most of them, which is not exact.
+    #[test]
+    fn timers_with_different_figures_are_not_exact() {
+        let two = MODEL
+            .replace(
+                "    /n/watch:",
+                "    /n/beat: { output: [], trigger: { kind: timer, value: { rate_hz: 10.0 } } }\n    /n/watch:",
+            )
+            .replace("/n/watch: 0.137 }", "/n/watch: 0.137, /n/beat: 2.0 }");
+        let f = of(&model(&two), false);
+        let timer = f.of_callback("timer").unwrap();
+        assert_eq!((timer.ns, timer.exact), (2_000_000, false));
+        assert!(
+            timer.from.contains("does not tell the node's timers apart"),
+            "{}",
+            timer.from
+        );
+    }
+
+    /// A reservation keeps the task's `budget` for every callback; a model
+    /// with no figure for a path (before ros-contract v0.3.72) judges every
+    /// callback against the node's longest, and says so.
+    #[test]
+    fn a_reservation_and_an_older_model_judge_by_the_node() {
+        let f = of(&model(MODEL), true);
+        assert!(f.topics.is_empty() && f.timer.is_none());
+        let o = f.of_callback("message on /cmd").unwrap();
+        assert_eq!(
+            (o.ns, o.exact, &o.from[..]),
+            (3_256_000, true, "the node's reservation")
+        );
+        let old = model(MODEL);
+        let f = of_node(&old, &BTreeMap::new(), "/n", Some(3_256_000), false);
+        let o = f.of_callback("timer").unwrap();
+        assert_eq!((o.ns, o.exact), (3_256_000, false));
+        assert!(o.from.contains("the model states none"), "{}", o.from);
+        assert!(!f.exact());
+    }
+}

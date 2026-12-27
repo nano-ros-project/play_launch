@@ -1588,6 +1588,138 @@ fn a_real_time_callback_that_blocks_or_overruns_is_reported() {
     let _ = proc.try_wait();
 }
 
+/// #433: each callback is judged against its own path's execution time. The
+/// node's timer path `watch` states 1 ms and takes 3; its message path
+/// `brake` states 8 ms. Judged against the node's longest (8 ms), as before,
+/// the timer's overrun went unseen. With one figure for the node (`budget:
+/// 8ms`), nothing is reported.
+#[test]
+fn a_callback_is_judged_against_its_own_paths_execution_time() {
+    let env = fixtures::install_env();
+    let run = |cost: &str| -> (String, Vec<serde_json::Value>) {
+        let work = tempfile::TempDir::new().unwrap();
+        let script = work.path().join("w.py");
+        std::fs::write(
+            &script,
+            "import time, rclpy\nfrom std_msgs.msg import String\nrclpy.init()\n\
+             n = rclpy.create_node('w')\n\
+             def burn(s):\n    end = time.thread_time() + s\n    \
+             while time.thread_time() < end: pass\n\
+             beat = n.create_publisher(String, 'beat', 10)\n\
+             out = n.create_publisher(String, 'out', 10)\n\
+             def tick():\n    burn(0.003)\n    beat.publish(String())\n\
+             def take(m):\n    burn(0.001)\n    out.publish(String())\n\
+             n.create_subscription(String, 'cmd', take, 10)\n\
+             n.create_timer(0.1, tick)\nrclpy.spin(n)\n",
+        )
+        .unwrap();
+        // The sender of /cmd, not real-time.
+        let sender = work.path().join("p.py");
+        std::fs::write(
+            &sender,
+            "import rclpy\nfrom std_msgs.msg import String\nrclpy.init()\n\
+             n = rclpy.create_node('p')\ncmd = n.create_publisher(String, 'cmd', 10)\n\
+             n.create_timer(0.1, lambda: cmd.publish(String()))\nrclpy.spin(n)\n",
+        )
+        .unwrap();
+        let launch = work.path().join("bringup.launch.xml");
+        std::fs::write(
+            &launch,
+            format!(
+                "<launch><node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"w\" \
+                 launch-prefix=\"python3 {}\"/><node pkg=\"demo_nodes_cpp\" exec=\"talker\" \
+                 name=\"p\" launch-prefix=\"python3 {}\"/></launch>",
+                script.display(),
+                sender.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            work.path().join("bringup.contract.yaml"),
+            "nodes:\n  w:\n    pub: { beat: {}, out: {} }\n    sub: { cmd: {} }\n    paths:\n      \
+             watch: { trigger: { timer: { rate: 10Hz } }, output: [beat], max_latency: 100ms }\n      \
+             brake: { trigger: { input: [cmd] }, output: [out], max_latency: 100ms }\n  \
+             p:\n    pub: { cmd: {} }\n\
+             topics:\n  \
+             cmd: { type: std_msgs/msg/String, pub: [p/cmd], sub: [w/cmd] }\n  \
+             beat: { type: std_msgs/msg/String, pub: [w/beat] }\n  \
+             out: { type: std_msgs/msg/String, pub: [w/out] }\n",
+        )
+        .unwrap();
+        let sched = work.path().join("bringup.system.posix.yaml");
+        std::fs::write(
+            &sched,
+            format!(
+                "target: posix\npriority_assignment: manual\noverrides:\n  \
+                 w: {{ sched_class: SCHED_FIFO, priority: 20, core: {}, {cost} }}\n",
+                first_cpu()
+            ),
+        )
+        .unwrap();
+        let mut cmd = fixtures::play_launch_cmd(&env);
+        cmd.current_dir(work.path())
+            .args(["launch", "--disable-web-ui", "--sched-apply", "warn"])
+            .args(["--interception", "on", "--sched"])
+            .env(
+                "PLAY_LAUNCH_INTERCEPTION_SO",
+                fixtures::repo_root().join(
+                    "src/play_launch_interception/target/release/libplay_launch_interception.so",
+                ),
+            )
+            .arg(&sched)
+            .arg(&launch)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(work.path().join("err")).unwrap());
+        let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+        let log = work.path().join("play_log/latest");
+        let table = log.join("interception/callbacks.json");
+        // Twenty timer runs, then the table at the end of the run.
+        std::thread::sleep(Duration::from_secs(8));
+        // SAFETY: signals the play_launch this test started.
+        unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
+        let start = std::time::Instant::now();
+        while !table.exists() {
+            assert!(
+                start.elapsed().as_secs() < 30,
+                "callbacks.json never written: {}", std::fs::read_to_string(work.path().join("err")).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let _ = proc.try_wait();
+        (
+            std::fs::read_to_string(log.join("health.jsonl")).unwrap_or_default(),
+            serde_json::from_str(&std::fs::read_to_string(&table).unwrap()).unwrap(),
+        )
+    };
+    let row = |rows: &[serde_json::Value], callback: &str| {
+        rows.iter()
+            .find(|r| r["node"] == "/w" && r["callback"] == callback)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {callback} of /w in {rows:#?}"))
+    };
+
+    let (journal, rows) = run("budgets: { watch: 1ms, brake: 8ms }");
+    let timer = row(&rows, "timer");
+    assert_eq!(timer["budget_us"], 1000.0, "{timer:#}");
+    assert_eq!(timer["budget_from"], "path `watch`", "{timer:#}");
+    assert_eq!(timer["budget_exact"], true, "{timer:#}");
+    assert!(timer["over_budget"].as_u64().unwrap() > 0, "{timer:#}");
+    let take = row(&rows, "message on /cmd");
+    assert_eq!(take["budget_us"], 8000.0, "{take:#}");
+    assert_eq!(take["over_budget"], 0, "{take:#}");
+    assert!(journal.contains("rt_budget_exceeded:/w"), "{journal}");
+
+    // The negative control: one figure for the node.
+    let (journal, rows) = run("budget: 8ms");
+    let timer = row(&rows, "timer");
+    assert_eq!(
+        (timer["budget_us"].as_f64(), timer["over_budget"].as_u64()),
+        (Some(8000.0), Some(0))
+    );
+    assert!(!journal.contains("rt_budget_exceeded:/w"), "{journal}");
+}
+
 /// #393: a real-time callback that publishes twice in a run on a topic another
 /// real-time node reads is reported by name. One that publishes once is not, nor
 /// one that publishes twice where nothing real-time reads.

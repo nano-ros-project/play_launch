@@ -4191,6 +4191,64 @@ topics:
         assert!(quick.unwrap_err().contains("overrides./n.budget"));
     }
 
+    /// #433: the plan, and so the model, carries each path's execution time
+    /// (`execution.path_exec_ms`): its own `budgets` entry, else the node's
+    /// `budget`. A path of a node with neither has none.
+    #[test]
+    fn each_paths_execution_time_reaches_the_model() {
+        let launch = r#"<launch><node pkg="p" exec="n" name="n"/><node pkg="p" exec="m" name="m"/></launch>"#;
+        let contract = r#"
+nodes:
+  n:
+    pub: { x: {}, y: {} }
+    paths:
+      quick: { trigger: { timer: { rate: 20Hz } }, output: [x], max_latency: 20ms }
+      slow: { trigger: { timer: { rate: 10Hz } }, output: [y], max_latency: 20ms }
+  m:
+    pub: { z: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 10Hz } }, output: [z], max_latency: 20ms }
+topics:
+  x: { type: std_msgs/msg/Header, pub: [n/x] }
+  y: { type: std_msgs/msg/Header, pub: [n/y] }
+  z: { type: std_msgs/msg/Header, pub: [m/z] }
+"#;
+        let plan = "target: posix\npriority_assignment: manual\n\
+             resources: { rt_priority_band: { min: 10, max: 40 } }\noverrides:\n  \
+             n: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms, budgets: { quick: 2ms } }\n  \
+             m: { sched_class: SCHED_FIFO, priority: 10, core: 2 }\n";
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let launch = at("bringup.launch.xml", launch);
+        at("bringup.contract.yaml", contract);
+        let platform = at("bringup.system.posix.yaml", plan);
+        let record = crate::verbs::parse_launch_file(&launch, Default::default()).unwrap();
+        let dump: LaunchDump =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        let index = crate::ros::manifest_loader::load_manifests(
+            &dump,
+            &crate::ros::manifest_loader::ContractSources {
+                target: Default::default(),
+                overlays: Vec::new(),
+                provider: true,
+                lock: Default::default(),
+                composable_processes: Default::default(),
+                supervision: None,
+                realization: None,
+            },
+        )
+        .unwrap();
+        let derived = sched_loader::check_sched(&dump, Some(&index), &platform, "posix").unwrap();
+        assert_eq!(
+            derived.path_exec_ms,
+            [("/n/quick".to_string(), 2.0), ("/n/slow".to_string(), 8.0)].into()
+        );
+    }
+
     /// A typing error in a path's name would leave its cost unused.
     #[test]
     #[should_panic(expected = "states `budgets.detct` for /detect")]

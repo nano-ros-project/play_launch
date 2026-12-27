@@ -14,14 +14,19 @@ use std::{
 pub const ENV: &str = "PLAY_LAUNCH_INTERCEPTION_JOBS";
 pub const FILE_NAME: &str = "callbacks.json";
 
-/// The run's real-time nodes, each with its stated `budget` in ns.
-static EXPECTED: OnceLock<HashMap<String, Option<u64>>> = OnceLock::new();
+/// The run's real-time nodes, each with the figures its callbacks are judged
+/// against (#433).
+static EXPECTED: OnceLock<HashMap<String, Figures>> = OnceLock::new();
+
+/// What a node's callbacks are judged against: the figure the response-time
+/// analysis charges each, where the model can say (`ros::callback_figures`).
+pub type Figures = ros_launch_resolve::ros::callback_figures::NodeFigures;
 /// The topics that release a callback of one of them (#393).
 static RELEASING: OnceLock<HashSet<String>> = OnceLock::new();
 /// The last second's totals, for the Health page.
 static ROWS: Mutex<Vec<CallbackUse>> = Mutex::new(Vec::new());
 
-pub fn expect(nodes: HashMap<String, Option<u64>>, releasing: HashSet<String>) {
+pub fn expect(nodes: HashMap<String, Figures>, releasing: HashSet<String>) {
     let _ = EXPECTED.set(nodes);
     let _ = RELEASING.set(releasing);
 }
@@ -87,6 +92,14 @@ pub struct CallbackUse {
     /// start of its wait: what `budget_us` is to hold (#280).
     pub cost_max_us: f64,
     pub budget_us: Option<f64>,
+    /// Where `budget_us` comes from: a path's execution time, the most of
+    /// several, or the node's (#433).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_from: Option<String>,
+    /// Whether `budget_us` is what the response-time analysis charges this
+    /// callback. Where not, a run over the analysis's figure but under this
+    /// one is not seen.
+    pub budget_exact: bool,
     /// Runs whose cost was more than `budget_us`: CPU time, so a wait on the
     /// executor's lock is no part of it.
     pub over_budget: u64,
@@ -140,7 +153,9 @@ struct Totals {
     cpu_max: u64,
     cost_max: u64,
     elapsed_max: u64,
-    over_budget: u64,
+    /// Runs whose cost was more than each of the node's figures, by figure
+    /// (ns): which one is this callback's is decided when it is named.
+    over: BTreeMap<u64, u64>,
     blocked: u64,
     blocked_longest: (u64, u64),
     /// By topic hash: runs that sent several messages, and the most in one.
@@ -175,17 +190,17 @@ pub(super) struct Entity {
 /// The real-time node a callback belongs to. A process with one node is known
 /// by its model key, whatever the node calls itself; in a container the node
 /// that created the entity decides, and a timer's is not known.
-fn node_of(
-    expected: &HashMap<String, Option<u64>>,
+fn node_of<'a>(
+    expected: &'a HashMap<String, Figures>,
     member: &str,
     owner: Option<&String>,
-) -> Option<(String, Option<u64>)> {
+) -> Option<(String, &'a Figures)> {
     if let Some(o) = owner
         && let Some(b) = expected.get(o)
     {
-        return Some((o.clone(), *b));
+        return Some((o.clone(), b));
     }
-    expected.get(member).map(|b| (member.to_string(), *b))
+    expected.get(member).map(|b| (member.to_string(), b))
 }
 
 /// The name of a topic that releases a real-time callback.
@@ -203,11 +218,12 @@ impl JobBook {
         node: Option<&String>,
         e: &InterceptionEvent,
     ) {
-        let budget = EXPECTED
+        let figures: Vec<u64> = EXPECTED
             .get()
             .and_then(|x| node_of(x, member, node))
-            .and_then(|n| n.1);
-        self.add(ring, e, budget);
+            .map(|n| n.1.all_ns().into_iter().collect())
+            .unwrap_or_default();
+        self.add(ring, e, &figures);
     }
 
     /// A thread of `ring` published a message.
@@ -228,7 +244,7 @@ impl JobBook {
         t.cpu_max = t.cpu_max.max(e.cpu_ns);
     }
 
-    fn add(&mut self, ring: usize, e: &InterceptionEvent, budget: Option<u64>) {
+    fn add(&mut self, ring: usize, e: &InterceptionEvent, figures: &[u64]) {
         let elapsed = e.topic_hash;
         let start = e.monotonic_ns.saturating_sub(elapsed);
         let mut each: BTreeMap<u64, u32> = BTreeMap::new();
@@ -247,7 +263,9 @@ impl JobBook {
         t.elapsed_max = t.elapsed_max.max(elapsed);
         let cost = e.cpu_ns + u64::from(e.stamp_nanosec);
         t.cost_max = t.cost_max.max(cost);
-        t.over_budget += u64::from(budget.is_some_and(|b| cost > b));
+        for &f in figures {
+            *t.over.entry(f).or_default() += u64::from(cost > f);
+        }
         for (topic, n) in each.into_iter().filter(|(_, n)| *n > 1) {
             let (runs, most) = t.several.entry(topic).or_default();
             *runs += 1;
@@ -264,7 +282,7 @@ impl JobBook {
 
     fn rows(
         &self,
-        expected: &HashMap<String, Option<u64>>,
+        expected: &HashMap<String, Figures>,
         entity: &dyn Fn(usize, u64) -> Entity,
         releasing: &dyn Fn(u64) -> Option<String>,
     ) -> Vec<CallbackUse> {
@@ -274,13 +292,20 @@ impl JobBook {
             .iter()
             .filter_map(|(&(ring, id, trigger), t)| {
                 let e = entity(ring, id);
-                let (node, budget) = node_of(expected, &e.member, e.node.as_ref())?;
+                let (node, figures) = node_of(expected, &e.member, e.node.as_ref())?;
                 let name = e.name.as_deref().unwrap_or("(unknown)");
                 let callback = match Trigger::from_byte(trigger)? {
                     Trigger::Message => format!("message on {name}"),
                     Trigger::Timer => "timer".into(),
                     Trigger::Request => format!("request on {name}"),
                     Trigger::Response => format!("response from {name}"),
+                };
+                // A message or call whose name is not known is judged as one
+                // no path names; a timer has no name.
+                let figure = if e.name.is_some() || callback == "timer" {
+                    figures.of_callback(&callback)
+                } else {
+                    figures.other.as_ref()
                 };
                 // Wall time in a process with several executor threads holds
                 // the wait on the executor's lock (play_launch #202).
@@ -293,8 +318,10 @@ impl JobBook {
                     cpu_max_us: us(t.cpu_max),
                     elapsed_max_us: own.then(|| us(t.elapsed_max)),
                     cost_max_us: us(t.cost_max),
-                    budget_us: budget.map(us),
-                    over_budget: t.over_budget,
+                    budget_us: figure.map(|f| us(f.ns)),
+                    budget_from: figure.map(|f| f.from.clone()),
+                    budget_exact: figure.is_some_and(|f| f.exact),
+                    over_budget: figure.and_then(|f| t.over.get(&f.ns)).copied().unwrap_or(0),
                     sent_several: t
                         .several
                         .iter()
@@ -375,6 +402,19 @@ impl JobBook {
 mod tests {
     use super::*;
     use crate::interception::EventKind;
+    use ros_launch_resolve::ros::callback_figures::Figure;
+
+    /// A node with one figure, `ns`, for every callback.
+    fn one(ns: u64) -> Figures {
+        Figures {
+            other: Some(Figure {
+                ns,
+                from: "the node's `budget`".into(),
+                exact: true,
+            }),
+            ..Default::default()
+        }
+    }
 
     fn job(
         id: u64,
@@ -402,7 +442,7 @@ mod tests {
     /// by topic, and only on topics that release a real-time callback.
     #[test]
     fn several_messages_in_one_run_are_counted() {
-        let expected = HashMap::from([("/n".to_string(), None)]);
+        let expected = HashMap::from([("/n".to_string(), Figures::default())]);
         let entity = |_: usize, _: u64| Entity {
             member: "/n".into(),
             ..Default::default()
@@ -423,27 +463,27 @@ mod tests {
         // Before the thread's first callback, as a node starts.
         b.published(0, &sent(1, 5, 10));
         b.published(0, &sent(1, 5, 20));
-        b.add(0, &ends(100, 50), None);
+        b.add(0, &ends(100, 50), &[]);
         // Between callbacks, then one message on each of two topics.
         b.published(0, &sent(1, 5, 110));
         b.published(0, &sent(1, 5, 160));
         b.published(0, &sent(1, 6, 170));
-        b.add(0, &ends(200, 50), None);
+        b.add(0, &ends(200, 50), &[]);
         assert_eq!(b.rows(&expected, &entity, &topics)[0].sent_several, []);
         // Another thread's message is not this callback's.
         b.published(0, &sent(1, 5, 260));
         b.published(0, &sent(2, 5, 265));
-        b.add(0, &ends(300, 50), None);
+        b.add(0, &ends(300, 50), &[]);
         assert_eq!(b.rows(&expected, &entity, &topics)[0].sent_several, []);
         // Three, then two, and a topic nothing real-time reads.
         for at in [360, 370, 380] {
             b.published(0, &sent(1, 5, at));
             b.published(0, &sent(1, 99, at));
         }
-        b.add(0, &ends(400, 50), None);
+        b.add(0, &ends(400, 50), &[]);
         b.published(0, &sent(1, 5, 460));
         b.published(0, &sent(1, 5, 470));
-        b.add(0, &ends(500, 50), None);
+        b.add(0, &ends(500, 50), &[]);
         let rows = b.rows(&expected, &entity, &topics);
         assert_eq!(rows[0].runs, 5);
         assert_eq!(
@@ -456,9 +496,68 @@ mod tests {
         );
     }
 
+    /// #433: each callback is judged against its own figure. The watchdog's
+    /// timer (0.137 ms) overruns at 0.5 ms; the same 0.5 ms is within the
+    /// brake's message callback (3.256 ms). Judged against the node's
+    /// longest, as before, neither would be reported.
+    #[test]
+    fn each_callback_is_judged_against_its_own_figure() {
+        let figure = |ns, from: &str, exact| Figure {
+            ns,
+            from: from.into(),
+            exact,
+        };
+        let brake = Figures {
+            timer: Some(figure(137_000, "path `emergency_stop`", true)),
+            topics: [("/cmd".to_string(), figure(3_256_000, "path `brake`", true))].into(),
+            other: Some(figure(3_256_000, "the node's longest of 2 figures", false)),
+            has_other: false,
+        };
+        let figures: Vec<u64> = brake.all_ns().into_iter().collect();
+        let expected = HashMap::from([("/brake".to_string(), brake)]);
+        let entity = |_: usize, id: u64| Entity {
+            member: "/brake".into(),
+            name: match id {
+                1 => Some("/cmd".into()),
+                3 => Some("/reset".into()),
+                _ => None,
+            },
+            ..Default::default()
+        };
+        let mut b = JobBook::default();
+        for id_trigger in [(1, 1), (2, 2), (3, 3)] {
+            b.add(
+                0,
+                &job(id_trigger.0, id_trigger.1, 500_000, 500_000, 0, 0),
+                &figures,
+            );
+        }
+        let rows = b.rows(&expected, &entity, &|_| None);
+        let of = |c: &str| rows.iter().find(|r| r.callback == c).unwrap();
+        let timer = of("timer");
+        assert_eq!((timer.budget_us, timer.over_budget), (Some(137.0), 1));
+        assert_eq!(timer.budget_from.as_deref(), Some("path `emergency_stop`"));
+        assert!(timer.budget_exact);
+        let cmd = of("message on /cmd");
+        assert_eq!(
+            (cmd.budget_us, cmd.over_budget, cmd.budget_exact),
+            (Some(3256.0), 0, true)
+        );
+        // A request no path names: the node's longest, which is named as
+        // not what the analysis charges.
+        let reset = of("request on /reset");
+        assert_eq!(
+            (reset.budget_us, reset.over_budget, reset.budget_exact),
+            (Some(3256.0), 0, false)
+        );
+    }
+
     #[test]
     fn only_a_real_time_nodes_callbacks_are_listed_under_its_name() {
-        let expected = HashMap::from([("/c/a".to_string(), Some(5_000)), ("/n".into(), None)]);
+        let expected = HashMap::from([
+            ("/c/a".to_string(), one(5_000)),
+            ("/n".into(), Figures::default()),
+        ]);
         let entity = |ring: usize, id: u64| Entity {
             member: ["/c", "/n"][ring].into(),
             node: match id {
@@ -470,13 +569,13 @@ mod tests {
             order: Default::default(),
         };
         let mut b = JobBook::default();
-        b.add(0, &job(7, 1, 4_000, 4_000, 0, 0), Some(5_000));
-        b.add(0, &job(7, 1, 6_000, 90_000, 2, 0), Some(5_000));
+        b.add(0, &job(7, 1, 4_000, 4_000, 0, 0), &[5_000]);
+        b.add(0, &job(7, 1, 6_000, 90_000, 2, 0), &[5_000]);
         // Not real-time, and a timer whose node is unknown.
-        b.add(0, &job(8, 1, 1, 1, 0, 0), None);
-        b.add(0, &job(9, 2, 1, 1, 0, 0), None);
+        b.add(0, &job(8, 1, 1, 1, 0, 0), &[]);
+        b.add(0, &job(9, 2, 1, 1, 0, 0), &[]);
         // A plain node: its timer is its own; several threads.
-        b.add(1, &job(9, 2, 1_000, 2_000, 1, 1), None);
+        b.add(1, &job(9, 2, 1_000, 2_000, 1, 1), &[]);
         // #280: a wake-up with no callback is listed under its process, and
         // is no run of any callback.
         for cpu in [3_000, 9_000] {

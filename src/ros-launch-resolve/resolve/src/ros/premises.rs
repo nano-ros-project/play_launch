@@ -373,6 +373,35 @@ mod tests {
         assert_eq!(eager(&plan), None, "pinned");
     }
 
+    /// #433: a node with several figures is monitored where a run judges
+    /// each of its callbacks against what the analysis charges it, and
+    /// assumed, by name, where it does not.
+    #[test]
+    fn several_figures_are_monitored_only_where_each_callback_has_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("p.yaml");
+        std::fs::write(
+            &file,
+            "target: posix\npriority_assignment: manual\noverrides:\n  \
+             a: { budget: 8ms, budgets: { quick: 2ms } }\n",
+        )
+        .unwrap();
+        let costs = Costs::of(&ros_launch_manifest_sched::parse_platform_file(&file).unwrap());
+        let plan = derived("posix", &[("/a", "SCHED_FIFO")]);
+        let backing = |exact: bool| {
+            let p = premises(&plan, &costs, &BTreeSet::new(), &|_| false, &|_| exact);
+            let p = p
+                .into_iter()
+                .find(|p| p.claim.contains("longer than its stated execution time"))
+                .unwrap();
+            (p.backing, p.by)
+        };
+        assert_eq!(backing(true).0, Backing::Monitored);
+        let (assumed, by) = backing(false);
+        assert_eq!(assumed, Backing::Assumed);
+        assert!(by.contains("largest of several figures"), "{by}");
+    }
+
     #[test]
     fn only_a_reservation_enforces_the_cpus_and_a_missing_budget_is_counted() {
         let isolation = |plan: &DerivedSchedPlan| {
