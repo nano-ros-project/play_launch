@@ -705,10 +705,7 @@ impl EventLog {
                     tid: event.tid,
                     l: (event._pad[2] == 1).then_some(event.payload_bytes),
                     w: Some(event.stamp_nanosec),
-                    // #234: of `w`, the part after the wait returned, in
-                    // 100 ns units from the interceptor.
-                    p: (event.stamp_nanosec > 0)
-                        .then(|| (event.stamp_sec as u32 >> 16).saturating_mul(100)),
+                    p: measure::pick_of(event),
                 }));
                 return;
             }

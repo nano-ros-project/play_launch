@@ -428,6 +428,21 @@ mod tests {
         }
     }
 
+    /// #234: a pick longer than 16 bits of 100 ns saturates; it never wraps
+    /// to a small number, and the count of times the thread gave up the CPU
+    /// keeps its own bits.
+    #[test]
+    fn a_long_pick_saturates() {
+        let now = Reading::now();
+        let mut open = timer(now, None);
+        open.pick_ns = 1_000_000_000;
+        let e = job_event(&open, &now, false);
+        assert_eq!(e.stamp_sec as u32 >> 16, 0xFFFF);
+        assert_eq!(e.stamp_sec as u32 & 0xFFFF, 0);
+        open.pick_ns = 6_553_400;
+        assert_eq!(job_event(&open, &now, false).stamp_sec as u32 >> 16, 0xFFFE);
+    }
+
     #[test]
     fn a_ticks_lateness_is_told_from_an_unknown_one() {
         let now = Reading::now();
