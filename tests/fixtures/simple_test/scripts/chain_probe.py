@@ -100,7 +100,11 @@ def main():
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        # SIGINT has already shut the context down (rclpy's signal handler);
+        # a second shutdown raises, and that traceback read as the failure in
+        # #330, which was discovery.
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == "__main__":

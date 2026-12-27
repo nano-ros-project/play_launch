@@ -42,9 +42,9 @@ pub fn domain_lock_dir() -> PathBuf {
 /// Each id is claimed with an exclusive `flock` on
 /// `<id>.lock` in [`domain_lock_dir`], shared by every checkout, held until this
 /// process exits — the kernel drops it then, crash or not, so nothing goes
-/// stale. Ids range over the valid DDS domains 1..=232 (FastDDS's port
-/// formula overflows u16 above 232); the search starts at a pid-derived
-/// offset so concurrent processes rarely contend for the same file.
+/// stale. Ids range over [`safe_domains`]: those whose ports lie below the
+/// kernel's ephemeral range; the search starts at a pid-derived offset so
+/// concurrent processes rarely contend for the same file.
 ///
 /// It used to be `(pid * 7 + counter) % 232 + 1` with no claim at all. With
 /// ~16 tests running at once that puts two on one domain about 40% of the
@@ -57,16 +57,16 @@ pub fn domain_lock_dir() -> PathBuf {
 /// against a stale `ros2-daemon` left on that domain by an earlier run.
 pub fn next_domain_id() -> u32 {
     use std::os::fd::AsRawFd;
-    const DOMAINS: u32 = 232;
+    let domains = safe_domains();
     static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
 
     let dir = domain_lock_dir();
     let _ = std::fs::create_dir_all(&dir);
     let pid = std::process::id();
     let seq = CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let start = pid.wrapping_mul(7).wrapping_add(seq) % DOMAINS;
-    for i in 0..DOMAINS {
-        let id = (start + i) % DOMAINS + 1;
+    let start = pid.wrapping_mul(7).wrapping_add(seq) % domains;
+    for i in 0..domains {
+        let id = (start + i) % domains + 1;
         let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -84,6 +84,28 @@ pub fn next_domain_id() -> u32 {
     // Every domain claimed (or the directory unwritable): fall back to the
     // unclaimed spread rather than fail the test.
     start + 1
+}
+
+/// How many domains, from 1, a test may take: those whose every port lies
+/// below the kernel's ephemeral range (`net.ipv4.ip_local_port_range`,
+/// 32768 by default), at most 232 (#330).
+///
+/// DDS gives domain `d` the ports from `7400 + 250 d`: the discovery
+/// multicast port, then each participant's unicast ports, up to `7400 +
+/// 250 d + 11 + 2 * 119` for the 120th. Above domain 100 those reach into
+/// the ephemeral range, where the kernel hands any outgoing socket a port.
+/// Under the full suite's load some socket then holds a domain's discovery
+/// port, its participants cannot bind it, and none discovers another: a
+/// test's nodes run and publish, and nothing ever matches (#330, seen on
+/// domains 134 and 171). A socket on port 40900 alone stops a talker and a
+/// listener on domain 134 from ever meeting.
+pub fn safe_domains() -> u32 {
+    let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|t| t.split_whitespace().next()?.parse::<u32>().ok())
+        .unwrap_or(32768);
+    // The highest port of domain d: 7400 + 250 d + 11 + 2 * 119.
+    (low.saturating_sub(7649 + 1) / 250).clamp(1, 232)
 }
 
 /// Repository root (parent of `tests/`).
@@ -1087,4 +1109,32 @@ fn describe_pid(pid: &str) -> String {
         s.push('…');
     }
     s
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+
+    /// #330: every domain a test takes has its ports below the ephemeral
+    /// range, so no outgoing socket can hold its discovery port.
+    #[test]
+    fn a_test_domains_ports_lie_below_the_ephemeral_range() {
+        let low = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .ok()
+            .and_then(|t| t.split_whitespace().next()?.parse::<u32>().ok())
+            .unwrap_or(32768);
+        let n = safe_domains();
+        assert!(7400 + 250 * n + 11 + 2 * 119 < low, "{n}");
+        assert!(
+            7400 + 250 * (n + 1) + 11 + 2 * 119 >= low || n == 232,
+            "{n}"
+        );
+        if low == 32768 {
+            assert_eq!(n, 100);
+        }
+        for _ in 0..5 {
+            let id = next_domain_id();
+            assert!((1..=n).contains(&id), "{id}");
+        }
+    }
 }
