@@ -183,11 +183,11 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 [test-groups.real-time-cpus]
 max-threads = 1
 
-# Its two launches each wait for steady lock holds, up to 60 s each on a
+# Its three launches each wait for steady lock holds, up to 60 s each on a
 # loaded host; the 60 s default would kill it before its own assertion.
 [[profile.default.overrides]]
 filter = "binary(sched_apply) & test(which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded)"
-slow-timeout = { period = "60s", terminate-after = 3 }
+slow-timeout = { period = "60s", terminate-after = 4 }
 test-group = "real-time-cpus"
 
 [[profile.default.overrides]]
