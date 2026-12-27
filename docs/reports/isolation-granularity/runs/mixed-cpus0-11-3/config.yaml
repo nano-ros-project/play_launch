@@ -1,0 +1,6 @@
+container:
+  isolation:
+    default: thread
+    isolate:
+      - '/control/**'
+      - '/planning/scenario_planning/**'

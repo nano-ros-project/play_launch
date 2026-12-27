@@ -1,0 +1,41 @@
+--- a/examples/rt_av_demo/src/rt_av_demo/src/common.hpp
++++ b/examples/rt_av_demo/src/rt_av_demo/src/common.hpp
+@@ -8,6 +8,7 @@
+ 
+ #include <time.h>
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstring>
+@@ -35,9 +36,30 @@
+ /// cannot elide it. Uses steady_clock, so it burns wall-clock time whether or
+ /// not this thread is actually scheduled — meaning a preempted node takes
+ /// LONGER than `ms` to finish, which is precisely the effect under test.
++__attribute__((optimize("O2"), noinline)) inline void fixed_work(long n)
++{
++  register unsigned long x = 88172645463325252UL;
++  for (long i = 0; i < n; i++) {x ^= x << 13; x ^= x >> 7; x ^= x << 17;}
++  __asm__ volatile ("" : : "r" (x));
++}
+ inline void burn_ms(double ms)
+ {
+   if (ms <= 0.0) {return;}
++  {  // scratch, play_launch #471: a fixed amount of work, iterations and no clock
++    const auto spin = fixed_work;
++    static const double per_ms = [&] {  // the fastest of many short stretches of this very loop
++        double best = 1e18;
++        for (int k = 0; k < 400; k++) {
++          const auto a = std::chrono::steady_clock::now();
++          spin(20000);
++          best = std::min(best, std::chrono::duration<double, std::milli>(
++              std::chrono::steady_clock::now() - a).count());
++        }
++        return 20000 / best;
++      }();
++    spin(static_cast<long>(ms * per_ms));
++    return;
++  }
+   volatile double sink = 0.0;
+   if (for_bound()) {
+     const auto used = [] {

@@ -17,10 +17,20 @@
 //! reaction hold, since nothing links a client's give-up to a later
 //! publish.
 //!
+//! An output is linked back to the timeout (`traced`) when it carries the
+//! `header.stamp` of a publish on the chain's input made by the client's
+//! node at or after the last attempt's timeout, the pairing the engine
+//! already judges an event chain's latency on (#187). That link is sound
+//! only where every path of the client's node that publishes the chain's
+//! input is released by the call, or an ordinary publish after the timeout
+//! would read as the reaction ([`link_of`]). The model has no trigger that
+//! says a path is released by the call's timeout (ros-contract #160), so
+//! until it does no link is taken and the note names the path.
+//!
 //! What a run cannot show is left unverified, never passed: a late retry
 //! without the client path's release jitter, a chain reaction with no R or
-//! whose outputs did follow (no output can be linked back to the timeout),
-//! and `{ enters: <mode> }` (no topic carries the mode).
+//! whose outputs did follow with no link to the timeout, and
+//! `{ enters: <mode> }` (no topic carries the mode).
 
 use ros_launch_manifest_check::conformance::{CallReaction, Verdict, call_timeout_verdict};
 
@@ -36,6 +46,12 @@ pub struct OnTimeoutWatch {
     pub route_ms: Option<f64>,
     /// The chain reaction's output topics, whose publishes are its outputs.
     pub outputs: Vec<String>,
+    /// The chain reaction's input topics, a publish on which by the
+    /// client's node after the timeout starts the reaction (#187).
+    pub inputs: Vec<String>,
+    /// Why an output cannot be linked back to the timeout ([`link_of`]);
+    /// `None` where it can.
+    pub unlinked: Option<String>,
     /// ε, ms: the client path's stated release jitter (contract-semantics
     /// K52): a retry is due within `[T_k + backoff, T_k + backoff + ε]`.
     /// `None` where it is not stated, and a late retry is then unverified.
@@ -81,6 +97,90 @@ pub struct Evidence {
     pub route_ms: Option<f64>,
     /// The client path's release jitter, ms.
     pub epsilon_ms: Option<f64>,
+}
+
+/// A path of the client's node, for [`link_of`]: its name, the topics it
+/// publishes, and whether the call releases it.
+pub struct NodePath<'a> {
+    pub name: &'a str,
+    pub output: &'a [String],
+    pub released_by_call: bool,
+}
+
+/// Why no output of a reaction chain can be linked back to the client's
+/// timeout, or `None` when it can (#187): the client's node publishes one
+/// of the chain's `inputs` on some path, and every path of it that does is
+/// released by the call.
+///
+/// No trigger in the model says a path is released by a call's timeout
+/// (ros-contract #160): a path triggered by the client endpoint runs on its
+/// response, which a call that timed out did not get. So today every
+/// caller passes `released_by_call: false`, and this names the path.
+pub fn link_of<'a>(
+    node: &str,
+    inputs: &[String],
+    paths: impl IntoIterator<Item = NodePath<'a>>,
+) -> Option<String> {
+    if inputs.is_empty() {
+        return Some("the reaction chain's input is not in the model".into());
+    }
+    let mut publishing = 0;
+    for p in paths {
+        let Some(topic) = p.output.iter().find(|o| inputs.contains(o)) else {
+            continue;
+        };
+        if !p.released_by_call {
+            return Some(format!(
+                "path '{}' of {node} publishes the chain's input {topic} without being released \
+                 by the call, so a publish after the timeout is not known to be the reaction \
+                 (no trigger states a call's timeout yet, ros-contract #160)",
+                p.name
+            ));
+        }
+        publishing += 1;
+    }
+    (publishing == 0).then(|| {
+        format!(
+            "no path of {node} publishes the chain's input ({})",
+            inputs.join(", ")
+        )
+    })
+}
+
+/// A publish on a topic the reaction link reads: when, the stamp it carried
+/// (packed), and its owning node's hash where known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamped {
+    pub ns: u64,
+    pub stamp: Option<u64>,
+    pub owner: Option<u64>,
+}
+
+/// The outputs linked back to the call's last timeout (#187): those at or
+/// after it carrying the stamp of an input publish by the client's node
+/// (`client`, its hash) at or after it. Nothing where the link is not
+/// sound (`w.unlinked`) or no attempt was sent.
+pub fn traced(
+    w: &OnTimeoutWatch,
+    t: &Track,
+    client: u64,
+    inputs: &[Stamped],
+    outputs: &[Stamped],
+) -> Vec<u64> {
+    let (None, Some(k)) = (&w.unlinked, t.sends.len().checked_sub(1)) else {
+        return Vec::new();
+    };
+    let t_last = t.timeout_ns(w, k);
+    let started: std::collections::HashSet<u64> = inputs
+        .iter()
+        .filter(|i| i.ns >= t_last && i.owner == Some(client))
+        .filter_map(|i| i.stamp)
+        .collect();
+    outputs
+        .iter()
+        .filter(|o| o.ns >= t_last && o.stamp.is_some_and(|s| started.contains(&s)))
+        .map(|o| o.ns)
+        .collect()
 }
 
 impl Track {
@@ -152,20 +252,26 @@ impl Track {
 }
 
 /// Why a call ended unverified, for the note.
-pub fn why_unverified(w: &OnTimeoutWatch, t: &Track) -> &'static str {
+pub fn why_unverified(w: &OnTimeoutWatch, t: &Track) -> String {
     let answered = !t.responses.is_empty();
     match (&w.reaction, answered) {
-        (_, true) => "a late retry cannot be told without the client path's release jitter",
-        (CallReaction::Mode(_), _) => "the mode it enters is carried by no topic",
+        (_, true) => "a late retry cannot be told without the client path's release jitter".into(),
+        (CallReaction::Mode(_), _) => "the mode it enters is carried by no topic".into(),
         (CallReaction::Chain(_), _) if t.sends.len() >= w.attempts as usize => {
             if w.route_ms.is_none() || w.outputs.is_empty() {
-                "its reaction's route, or the chain's outputs, are not in the model"
+                "its reaction's route, or the chain's outputs, are not in the model".into()
+            } else if let Some(why) = &w.unlinked {
+                format!(
+                    "its reaction chain published in time, but no output can be linked back to \
+                     the timeout: {why}"
+                )
             } else {
-                "its reaction chain published in time, but no output can be linked back to \
-                 the timeout"
+                "its reaction chain published in time, but no output carried the stamp of an \
+                 input its client's node published after the timeout"
+                    .into()
             }
         }
-        _ => "a retry's timing cannot be told without the client path's release jitter",
+        _ => "a retry's timing cannot be told without the client path's release jitter".into(),
     }
 }
 
@@ -182,6 +288,65 @@ mod tests {
 
     const MS: u64 = 1_000_000;
 
+    /// #187: the link is taken only where every path of the client's node
+    /// that publishes the chain's input is released by the call.
+    #[test]
+    fn a_link_needs_every_input_publishing_path_released_by_the_call() {
+        let go = vec!["/go".to_string()];
+        let other = vec!["/other".to_string()];
+        let path = |name, output, released_by_call| NodePath {
+            name,
+            output,
+            released_by_call,
+        };
+        assert_eq!(
+            link_of(
+                "/c",
+                &go,
+                [path("give_up", &go, true), path("x", &other, false)]
+            ),
+            None
+        );
+        let why = link_of(
+            "/c",
+            &go,
+            [path("give_up", &go, true), path("tick", &go, false)],
+        )
+        .unwrap();
+        assert!(
+            why.contains("path 'tick' of /c") && why.contains("#160"),
+            "{why}"
+        );
+        assert!(
+            link_of("/c", &go, [path("x", &other, false)])
+                .unwrap()
+                .contains("no path of /c publishes")
+        );
+        assert!(link_of("/c", &[], []).unwrap().contains("not in the model"));
+    }
+
+    /// #187: the outputs linked back to the last timeout, and only those.
+    #[test]
+    fn traced_outputs_carry_an_input_stamp_from_after_the_timeout() {
+        let mut w = watch(1, CallReaction::Chain("stop".into()));
+        let t = Track {
+            sends: vec![100 * MS],
+            seqs: vec![0],
+            responses: Vec::new(),
+        };
+        let at = |ms: u64, stamp: u64, owner: u64| Stamped {
+            ns: ms * MS,
+            stamp: Some(stamp),
+            owner: Some(owner),
+        };
+        // The timeout is at 110 ms; the client's node is 1.
+        let inputs = [at(105, 1, 1), at(112, 2, 1), at(113, 3, 2)];
+        let outputs = [at(115, 1, 0), at(116, 2, 0), at(117, 3, 0), at(118, 9, 0)];
+        assert_eq!(traced(&w, &t, 1, &inputs, &outputs), vec![116 * MS]);
+        w.unlinked = Some("no".into());
+        assert!(traced(&w, &t, 1, &inputs, &outputs).is_empty());
+    }
+
     fn watch(attempts: u32, reaction: CallReaction) -> OnTimeoutWatch {
         OnTimeoutWatch {
             epsilon_ms: None,
@@ -191,6 +356,8 @@ mod tests {
             reaction,
             route_ms: None,
             outputs: Vec::new(),
+            inputs: Vec::new(),
+            unlinked: None,
         }
     }
 

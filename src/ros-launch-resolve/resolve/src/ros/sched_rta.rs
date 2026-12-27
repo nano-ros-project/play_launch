@@ -221,6 +221,10 @@ pub struct PathResponse {
     /// The clients, as `<node>/cli.<endpoint>`, that the bound takes not to
     /// wait for their answer, though no contract says so (#265).
     pub assumes: Vec<String>,
+    /// The real-time nodes whose stated execution times the bound rests on
+    /// (#437, `Builder::depends_on`): those that can run on its CPUs and,
+    /// transitively, the producers whose responses are release jitters there.
+    pub depends_on: BTreeSet<String>,
 }
 
 /// What the certificate says of a bound on a CPU where a message releases a
@@ -365,7 +369,21 @@ struct RunPremise {
     /// process, ns, so a check stating another longest judges it again.
     #[serde(default)]
     largest_ns: Option<u64>,
+    /// `callback_costs` only: each real-time node's own status.
+    #[serde(default)]
+    nodes: Option<BTreeMap<String, RunNode>>,
 }
+
+#[derive(Debug, serde::Deserialize)]
+struct RunNode {
+    status: String,
+    detail: String,
+}
+
+/// The premise a run records for the stated execution times (play_launch
+/// #437): judged node by node, and a bound needs it held for every node it
+/// rests on ([`PathResponse::depends_on`]).
+const COSTS_PREMISE: &str = "callback_costs";
 
 /// The premise a run records for the middleware's locks (play_launch #124).
 const LOCK_PREMISE: &str = "middleware_locks";
@@ -472,6 +490,49 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
+    /// The real-time nodes whose stated execution times a bound of `node`
+    /// rests on (#437): those that can run on a CPU `node` can, and,
+    /// transitively, every node whose response feeds the release of one of
+    /// them (a message's producer: its jitter and response time are a
+    /// consumer's release jitter, #134), with those that share its CPUs.
+    fn depends_on(&self, node: &str) -> BTreeSet<String> {
+        // The CPUs a placement can run on; `None`: any.
+        let cpus = |p: &Placed| -> Option<Vec<u32>> {
+            if p.reserved {
+                return None;
+            }
+            p.cpu.map(|c| vec![c]).or_else(|| p.cluster.clone())
+        };
+        let share = |a: &str, b: &str| -> bool {
+            let (Some(pa), Some(pb)) = (self.placed.get(a), self.placed.get(b)) else {
+                return false;
+            };
+            match (cpus(pa), cpus(pb)) {
+                (Some(x), Some(y)) => x.iter().any(|c| y.contains(c)),
+                _ => true,
+            }
+        };
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        let mut todo = vec![node.to_string()];
+        while let Some(n) = todo.pop() {
+            if !out.insert(n.clone()) {
+                continue;
+            }
+            for m in self.placed.keys() {
+                if !out.contains(*m) && share(&n, m) {
+                    todo.push(m.to_string());
+                }
+            }
+            for e in self.graph.edges.iter().filter(|e| e.to == n) {
+                if self.placed.contains_key(e.from.as_str()) && !out.contains(&e.from) {
+                    todo.push(e.from.clone());
+                }
+            }
+        }
+        out.retain(|n| self.placed.contains_key(n.as_str()));
+        out
+    }
+
     fn new(
         graph: &'a GlobalDataflowGraph,
         index: &'a ManifestIndex,
@@ -834,6 +895,10 @@ impl<'a> Builder<'a> {
     /// overlapping it, through `cluster::global_fp_released`. Anything else, and any
     /// fact the analysis lacks, is named.
     ///
+    /// None of these figures is a bound: Linux can leave a waiting thread behind a
+    /// more urgent one beside a free CPU, and one was measured past its figure
+    /// (#407). So `cluster::NOT_PLACED` is missing for every one.
+    ///
     /// `cores` and `on_cpus` are the CPUs' own
     /// threads and their verdicts, before the wake-up latency is added (a
     /// message's `transit` already holds it): a producer there releases a
@@ -863,7 +928,7 @@ impl<'a> Builder<'a> {
                 .filter(|(s, _)| s == set)
                 .map(|(_, t)| t)
                 .collect();
-            let mut shared = Vec::new();
+            let mut shared = vec![cluster::NOT_PLACED.to_string()];
             if let Some(c) = set.iter().find(|c| pinned.contains(c)) {
                 shared.push(format!(
                     "the CPUs {set:?} to themselves: a thread is pinned to CPU {c}, and global \
@@ -1761,7 +1826,18 @@ impl<'a> Builder<'a> {
             // reservation, so a message waits there first (#263).
             let release_delay = match callbacks.first().map(|c| &c.by) {
                 Some(By::Topic(e)) => match self.hand_over(node) {
-                    Ok(wait) => wait.saturating_add(late),
+                    Ok(wait) => {
+                        // The receiving thread has a fixed priority, free on
+                        // the partition's CPUs: its wait takes the migration
+                        // #407 measured failing.
+                        if matches!(self.host.reservation_cpus(), Fact::Known((m, _)) if m > 1) {
+                            missing.push(format!(
+                                "{} (for the receiving thread of {node}, which hands over {e})",
+                                cluster::NOT_PLACED
+                            ));
+                        }
+                        wait.saturating_add(late)
+                    }
                     Err(why) => {
                         missing.extend(why.into_iter().map(|w| {
                             format!(
@@ -1837,8 +1913,14 @@ impl<'a> Builder<'a> {
                 })
                 .collect(),
         };
+        // On several CPUs the bound takes migration the kernel was not shown to
+        // make (#407).
+        let several = matches!(self.host.reservation_cpus(), Fact::Known((m, _)) if m > 1);
         let mut out = Vec::new();
-        for (v, (names, extra, set_late)) in verdicts.into_iter().zip(of) {
+        for (v, (names, mut extra, set_late)) in verdicts.into_iter().zip(of) {
+            if several {
+                extra.push(cluster::NOT_PLACED_DL.to_string());
+            }
             let outcome = match (v.outcome, extra.is_empty()) {
                 (o, true) => o,
                 (Outcome::Unbounded { mut missing, known }, false) => {
@@ -2459,7 +2541,9 @@ pub(super) fn responses_of(
                         }
                     })
             };
+            let depends_on = builder.depends_on(node);
             out.paths.push(PathResponse {
+                depends_on,
                 callbacks: names,
                 lean: false,
                 message: of_message,
@@ -2664,7 +2748,10 @@ impl Responses {
                     .premises
                     .iter()
                     .filter(|q| {
-                        q.status != "held" && q.premise != RUN_ORDER && q.premise != LOCK_PREMISE
+                        q.status != "held"
+                            && q.premise != RUN_ORDER
+                            && q.premise != LOCK_PREMISE
+                            && q.premise != COSTS_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
@@ -2672,6 +2759,16 @@ impl Responses {
                     .into_iter()
                     .filter(|n| !p.premises.iter().any(|q| q.premise == *n))
                     .collect();
+                // Every bound rests on the stated execution times. Judged by
+                // node below, where the run recorded them by node; else as a
+                // whole.
+                match p.premises.iter().find(|q| q.premise == COSTS_PREMISE) {
+                    None => missing.push(COSTS_PREMISE),
+                    Some(q) if q.nodes.is_none() && q.status != "held" => {
+                        not_held.push(format!("{COSTS_PREMISE} {} ({})", q.status, q.detail))
+                    }
+                    Some(_) => {}
+                }
                 // The bounds rest on a stated longest hold only where one is
                 // stated; then the run's holds must be within it. The run
                 // judged them against what it was given; this check judges
@@ -2717,7 +2814,7 @@ impl Responses {
                 }
             }
         };
-        if let Some(why) = read.ok().filter(|_| self.in_order).and_then(|p| {
+        if let Some(why) = read.as_ref().ok().filter(|_| self.in_order).and_then(|p| {
             let order = p.premises.iter().find(|q| q.premise == RUN_ORDER);
             match order {
                 None => Some("not recorded".to_string()),
@@ -2740,6 +2837,55 @@ impl Responses {
             }
         }
         let Some(why) = why else {
+            // Each bound needs the costs of the nodes it rests on.
+            let Some((window, nodes)) = read.as_ref().ok().and_then(|p| {
+                let q = p.premises.iter().find(|q| q.premise == COSTS_PREMISE)?;
+                Some((
+                    format!(
+                        "the run at {} ({} to {})",
+                        run.display(),
+                        utc(p.run.start_unix_ms),
+                        utc(p.run.end_unix_ms)
+                    ),
+                    q.nodes.as_ref()?,
+                ))
+            }) else {
+                return;
+            };
+            let mut lowered = 0;
+            for p in &mut self.paths {
+                let Kind::Proved { row } = p.kind else {
+                    continue;
+                };
+                let not: Vec<String> = p
+                    .depends_on
+                    .iter()
+                    .filter_map(|n| match nodes.get(n) {
+                        Some(r) if r.status == "held" => None,
+                        Some(r) => Some(format!("{n} {} ({})", r.status, r.detail)),
+                        None => Some(format!("{n} not recorded")),
+                    })
+                    .collect();
+                if !not.is_empty() {
+                    lowered += 1;
+                    p.kind = Kind::Bounded {
+                        row,
+                        why: format!(
+                            "a premise was not shown to hold on {window}: {COSTS_PREMISE} of {}",
+                            not.join(", ")
+                        ),
+                    };
+                }
+            }
+            if lowered > 0
+                && let Some(backed) = &mut self.backed_by
+            {
+                backed.push_str(&format!(
+                    ", except {lowered} bound{} whose nodes' execution times it did not show \
+                     ({COSTS_PREMISE})",
+                    if lowered == 1 { "" } else { "s" }
+                ));
+            }
             return;
         };
         for p in &mut self.paths {
@@ -3309,7 +3455,13 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<BTreeMap<(String, usize)
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
         if let Some(e) = v.get("error") {
-            eyre::bail!("it refused a case: {e}");
+            // A checker built from another ros-contract revision may not know
+            // the format: say which checker, and which tag the cases are for.
+            eyre::bail!(
+                "it refused a case: {e}; the cases are written for ros-contract {}, so build \
+                 rta-check at that tag (`lake build rta-check` in its proofs/ directory)",
+                crate::producer::RLM_TAG
+            );
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
         let task = v["task"].as_u64().unwrap_or(u64::MAX) as usize;
@@ -3752,6 +3904,25 @@ overrides:
             _ => None,
         }
     }
+    /// The figure of a node free on several CPUs, or reserved in a partition of
+    /// several, which is a bound but for the kernel's placement (#407): only
+    /// where that alone is named as missing.
+    fn placed(r: &Responses, node: &str) -> Option<f64> {
+        let p = r.paths.iter().find(|p| p.node == node).unwrap();
+        match &p.outcome {
+            Outcome::Unbounded {
+                missing,
+                known: Some(x),
+            } if !missing.is_empty()
+                && missing
+                    .iter()
+                    .all(|m| m.starts_with(cluster::NOT_PLACED) || m == cluster::NOT_PLACED_DL) =>
+            {
+                Some(*x as f64 / MS)
+            }
+            _ => None,
+        }
+    }
     fn missing<'a>(r: &'a Responses, node: &str) -> Vec<&'a str> {
         let p = r.paths.iter().find(|p| p.node == node).unwrap();
         match &p.outcome {
@@ -3886,16 +4057,31 @@ overrides:
             run(LAUNCH, contract, RESERVED, &host, false)
         };
         let r = on(&stated, 2);
-        assert_eq!(ms(&r, "/lidar"), Some(5.0));
-        // A reservation's bound is a budget, never a proof (#34, mutants).
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
+        // On two CPUs no reservation is bounded: the partition's migration is
+        // not shown (#407). The figure stays, naming that alone.
         for node in ["/lidar", "/detect", "/brake"] {
-            assert_eq!(row(&kind(&r, node)), "R6", "{node}");
-            assert!(matches!(kind(&r, node), Kind::Bounded { .. }), "{node}");
+            assert_eq!(row(&kind(&r, node)), "none", "{node}");
+            assert!(
+                missing(&r, node).contains(&cluster::NOT_PLACED_DL),
+                "{node}"
+            );
+        }
+        // On one CPU nothing migrates, and that is not named (here the
+        // partition is too small for the three, which is).
+        let one = on(&stated, 1);
+        for node in ["/lidar", "/detect", "/brake"] {
+            let m = missing(&one, node);
+            assert!(
+                !m.iter().any(|m| m.starts_with(cluster::NOT_PLACED)),
+                "{node}: {m:?}"
+            );
+            assert!(!m.contains(&cluster::NOT_PLACED_DL), "{node}: {m:?}");
         }
         // A message waits 16.75 ms at most: every reservation twice, 26 ms,
         // and the monitor three times, 7.5 ms, on two CPUs.
-        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
-        assert_eq!(ms(&r, "/brake"), Some(16.75 + 15.0));
+        assert_eq!(placed(&r, "/detect"), Some(16.75 + 12.0));
+        assert_eq!(placed(&r, "/brake"), Some(16.75 + 15.0));
         // What the receiving threads take is part of the wait: 0.1 ms three times
         // in 17.35 ms, on each of the two CPUs.
         let r = with(
@@ -3907,7 +4093,7 @@ overrides:
             ),
             &stated,
         );
-        assert_eq!(ms(&r, "/brake"), Some(17.35 + 15.0));
+        assert_eq!(placed(&r, "/brake"), Some(17.35 + 15.0));
         let threads = "  middleware_threads: { cost: 0us, period: 10ms, source: test }\n";
         assert!(QUIET.contains(threads));
         let r = with("6.8.0-rt", true, QUIET.replace(threads, ""), &stated);
@@ -3939,7 +4125,7 @@ overrides:
         let light = "  interrupts: { cost: 20us, period: 10ms, source: test }\n";
         assert!(QUIET.contains(line));
         let r = with("6.8.0-rt", true, QUIET.replace(line, light), CONTRACT);
-        assert_eq!(ms(&r, "/lidar"), Some(5.0));
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
         // #263: a wake-up up to 34 us late, and a budget up to 34 us late
         // for a run released less than a period after the one before.
         let wake = "kernel_blocking: { longest: 0us, source: test }";
@@ -3950,7 +4136,7 @@ overrides:
             QUIET.replace(wake, &wake.replace("0us", "34us")),
             CONTRACT,
         );
-        assert_eq!(ms(&r, "/lidar"), Some(5.068));
+        assert_eq!(placed(&r, "/lidar"), Some(5.068));
         {
             let r = with(
                 "6.8.0-rt",
@@ -3960,8 +4146,8 @@ overrides:
             );
             // The message's wait grows too, from 16.75 to 16.852 ms, with
             // the receiving thread's wake-up (#34, mutants).
-            assert_eq!(ms(&r, "/detect"), Some(16.852 + 12.0));
-            assert_eq!(ms(&r, "/brake"), Some(16.852 + 15.0));
+            assert_eq!(placed(&r, "/detect"), Some(16.852 + 12.0));
+            assert_eq!(placed(&r, "/brake"), Some(16.852 + 15.0));
         }
         // Stated in the platform file, the plan leaves room for both, and
         // the response time is the node's max_latency.
@@ -3976,7 +4162,7 @@ overrides:
         let host = [hosts::model("6.8.0-rt", true, -1), partition];
         let host: Vec<&str> = host.iter().map(String::as_str).collect();
         let r = run(LAUNCH, CONTRACT, &plan, &host, false);
-        assert_eq!(ms(&r, "/lidar"), Some(5.0));
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
         for (release, preempt, quiet, what) in [
             (
                 "6.8.0-rt",
@@ -4015,7 +4201,7 @@ overrides:
             ),
         ] {
             let r = with(release, preempt, quiet, CONTRACT);
-            assert_eq!(ms(&r, "/lidar"), None, "{what}");
+            assert_eq!(placed(&r, "/lidar"), None, "{what}");
             let m = missing(&r, "/lidar");
             assert!(m.iter().any(|m| m.contains(what)), "{what}: {m:?}");
         }
@@ -4033,7 +4219,7 @@ overrides:
         };
         for setup in ["sleep_setup: 20us, ", ""] {
             let r = sleeps(setup);
-            assert_eq!(ms(&r, "/lidar"), Some(5.0 + 20.0 + 5.0));
+            assert_eq!(placed(&r, "/lidar"), Some(5.0 + 20.0 + 5.0));
             assert!(
                 r.render()
                     .contains("a timer set late inside the reservation 25.00 ms")
@@ -4048,7 +4234,7 @@ overrides:
         );
         // Released by another node's message, with no stream stated.
         let r = on(CONTRACT, 2);
-        assert_eq!(ms(&r, "/lidar"), Some(5.0));
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
         assert!(
             missing(&r, "/brake")
                 .iter()
@@ -4136,8 +4322,10 @@ topics:
         }
 
         // On a set of CPUs of their own: `steer` alone never fills both.
-        near(&with(zero, "cpus: [1, 2]"), "/brake", 4.8);
-        near(&with(stated, "cpus: [1, 2]"), "/brake", 4.82);
+        for (sleep, want) in [(zero, 4.8), (stated, 4.82)] {
+            let got = placed(&with(sleep, "cpus: [1, 2]"), "/brake").unwrap();
+            assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+        }
         let unstated = with("", "cpus: [1, 2]");
         let m = missing(&unstated, "/brake");
         assert!(m.iter().any(|m| m.contains("sleep_setup")), "{m:?}");
@@ -4411,10 +4599,13 @@ topics:
         // Free on two CPUs, each thread runs at once.
         let free = plan("cpus: [2, 3]", "");
         let on_two = |alarm: &str| at(&launch(""), &contract(false), &free, alarm);
-        assert_eq!(ms(&on_two("{ longest: 0us"), "/a"), Some(2.0));
+        assert_eq!(placed(&on_two("{ longest: 0us"), "/a"), Some(2.0));
         let r = on_two("{ longest: 500us");
         // low waits while a and an alarm have both CPUs: 0.5 of its own.
-        assert_eq!([ms(&r, "/a"), ms(&r, "/low")], [Some(2.5), Some(4.5)]);
+        assert_eq!(
+            [placed(&r, "/a"), placed(&r, "/low")],
+            [Some(2.5), Some(4.5)]
+        );
 
         // A reserved node in a process of its own keeps the delay, and pays for its
         // alarm twice: a round in its reservation, a ring beside it.
@@ -4435,9 +4626,9 @@ topics:
             run(&launch(""), &contract(false), &plan, &host, true)
         };
         let r = reserved("{ longest: 0us", ", sleep_setup: 0us");
-        assert_eq!(ms(&r, "/a"), Some(10.0));
+        assert_eq!(placed(&r, "/a"), Some(10.0));
         let r = reserved("{ longest: 0us", ", sleep_setup: 100us");
-        assert_eq!(ms(&r, "/a"), Some(10.0 + 30.0), "its timer can be late");
+        assert_eq!(placed(&r, "/a"), Some(10.0 + 30.0), "its timer can be late");
         let m = reserved("{ longest: 500us", ", sleep_setup: 0us");
         let m = missing(&m, "/a");
         assert!(m[0].contains("at least one run's 2500000 ns"), "{m:?}");
@@ -4784,27 +4975,24 @@ topics:
     /// and gets no bound; a section the kernel keeps a CPU in is counted, and
     /// a callback a message releases is released as its producer is (#134).
     #[test]
-    fn a_thread_free_on_several_cpus_is_bounded_by_global_fixed_priority() {
+    fn a_thread_free_on_several_cpus_has_a_figure_and_no_bound() {
         let cluster = PLAN.replace("core: 2,", "cpus: [2, 3],");
         let r = on_quiet(CONTRACT, &cluster);
         // lidar's timer: 2 ms, alone at the top of two CPUs.
-        assert_eq!(ms(&r, "/lidar"), Some(2.0), "{:?}", missing(&r, "/lidar"));
+        assert_eq!(
+            placed(&r, "/lidar"),
+            Some(2.0),
+            "{:?}",
+            missing(&r, "/lidar")
+        );
         assert_eq!(
             r.paths.iter().find(|p| p.node == "/lidar").unwrap().cpu,
             None
         );
-        // Past its limit, with no list of what the time is made of: the global
-        // analysis has none (#294).
-        let tight = on_quiet(
-            &CONTRACT.replacen("max_latency: 5ms", "max_latency: 1ms", 1),
-            &cluster,
-        );
-        let late: Vec<String> = tight.diagnostics().into_iter().map(|d| d.message).collect();
-        assert!(
-            late.iter()
-                .any(|m| m.contains("/lidar/") && m.ends_with("past its max_latency 1 ms")),
-            "{late:?}"
-        );
+        assert_eq!(ms(&r, "/lidar"), None, "no bound on Linux (#407)");
+        assert!(r.render().contains("#407"), "{}", r.render());
+        // So a time past its limit is no late callback, and no kept limit.
+        assert_eq!(row(&kind(&r, "/lidar")), "none");
         // detect and brake run on a message (#134): released as lidar is,
         // every 20 ms, later by the spread of their producer's response
         // times and the message's 1 ms. brake (priority 25) has only lidar
@@ -4813,9 +5001,14 @@ topics:
         // `0 + 2 + 1`, its response 10, best unknown so 0, and the way):
         // `8 + floor((2 + 3) / 2) = 10`, where both are capped at
         // `10 - 8 + 1 = 3`. The rounds start with no spread and settle there.
-        assert_eq!(ms(&r, "/brake"), Some(3.0), "{:?}", missing(&r, "/brake"));
         assert_eq!(
-            ms(&r, "/detect"),
+            placed(&r, "/brake"),
+            Some(3.0),
+            "{:?}",
+            missing(&r, "/brake")
+        );
+        assert_eq!(
+            placed(&r, "/detect"),
             Some(10.0),
             "{:?}",
             missing(&r, "/detect")
@@ -4826,7 +5019,6 @@ topics:
             r.premises
         );
         assert!(r.render().contains("push and pull"), "{}", r.render());
-        assert_eq!(row(&kind(&r, "/lidar")), "R7");
 
         // brake pinned to CPU 2, inside the others' set: no bound for them,
         // and none for brake, which they may preempt on its CPU.
@@ -4887,7 +5079,7 @@ topics:
                 false,
             );
             assert_eq!(
-                ms(&r, "/lidar"),
+                placed(&r, "/lidar"),
                 Some(want),
                 "{term}: {:?}",
                 missing(&r, "/lidar")
@@ -4964,10 +5156,10 @@ overrides:
             run(boxed, &stated, RESERVED, &host, true)
         };
         let r = at("0us");
-        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
+        assert_eq!(placed(&r, "/detect"), Some(16.75 + 12.0));
         let r = at("500us");
-        assert_eq!(ms(&r, "/detect"), Some(17.0 + 12.0));
-        assert_eq!(ms(&r, "/brake"), Some(17.0 + 15.0));
+        assert_eq!(placed(&r, "/detect"), Some(17.0 + 12.0));
+        assert_eq!(placed(&r, "/brake"), Some(17.0 + 15.0));
         assert!(
             missing(&r, "/lidar")
                 .iter()
@@ -5037,7 +5229,7 @@ overrides:
         }
         let r = at(-1, &with_watch(10), &watch);
         named(&r, "/brake", "how much CPU time /watch takes");
-        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
+        assert_eq!(placed(&r, "/detect"), Some(16.75 + 12.0));
     }
 
     /// #34 (mutants): a bound equal to its limit is within it; one unit of
@@ -5122,6 +5314,37 @@ overrides:
         assert_eq!(kinds(&r).len(), 3, "{:?}", kinds(&r));
     }
 
+    /// #437: a bound rests on the execution times of the nodes that can run
+    /// on its CPUs and, transitively, of every producer whose response is a
+    /// release jitter there. lidar alone on CPU 1 releases detect, free on
+    /// CPUs 2 and 3, which releases brake alone on CPU 4. lidar's bound
+    /// rests on nothing it does not release into; brake's on both producers.
+    #[test]
+    fn a_bound_rests_on_the_producers_that_release_into_it() {
+        let plan = PLAN
+            .replace("priority: 30, core: 2,", "priority: 30, core: 1,")
+            .replace("priority: 20, core: 2,", "priority: 20, cpus: [2, 3],")
+            .replace("priority: 25, core: 2,", "priority: 25, core: 4,");
+        let r = on_quiet(CONTRACT, &plan);
+        let of = |node: &str| {
+            let p = r.paths.iter().find(|p| p.node == node).unwrap();
+            p.depends_on.iter().map(String::as_str).collect::<Vec<_>>()
+        };
+        assert_eq!(of("/lidar"), ["/lidar"]);
+        assert_eq!(
+            of("/detect"),
+            ["/detect", "/lidar"],
+            "the cluster's producer on CPU 1"
+        );
+        assert_eq!(
+            of("/brake"),
+            ["/brake", "/detect", "/lidar"],
+            "per CPU, transitively"
+        );
+        // One that releases nothing into the cluster: brake, a consumer of it.
+        assert!(!of("/detect").contains(&"/brake"));
+    }
+
     /// #134: a producer pinned to one CPU releases a consumer on a cluster
     /// with a jitter known before the cluster's analysis; a callback that
     /// several topics release is refused by name.
@@ -5138,9 +5361,19 @@ overrides:
         let r = on_quiet(CONTRACT, &plan);
         assert_eq!(ms(&r, "/lidar"), Some(2.0), "{:?}", missing(&r, "/lidar"));
         // brake alone above detect's thread on two CPUs: its own 3 ms.
-        assert_eq!(ms(&r, "/brake"), Some(3.0), "{:?}", missing(&r, "/brake"));
+        assert_eq!(
+            placed(&r, "/brake"),
+            Some(3.0),
+            "{:?}",
+            missing(&r, "/brake")
+        );
         // detect: 8 + floor(min(W_brake, 1) / 2) = 8.
-        assert_eq!(ms(&r, "/detect"), Some(8.0), "{:?}", missing(&r, "/detect"));
+        assert_eq!(
+            placed(&r, "/detect"),
+            Some(8.0),
+            "{:?}",
+            missing(&r, "/detect")
+        );
 
         // detect released by /scan, which lidar and brake both publish: once
         // for each message from each, no one arrival.
@@ -5772,9 +6005,20 @@ topics:
         };
         // The quiet host states a longest hold of 0 us: a run that held no
         // lock past it.
-        let held_locks =
-            r#",{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}"#;
-        let write = |suspension: &str, last: &str| write_with(suspension, last, held_locks);
+        // #437: and whose callbacks ran within their execution times.
+        let costs = |lidar: &str, detect: &str, brake: &str| {
+            format!(
+                r#",{{"premise":"callback_costs","status":"held","detail":"d","nodes":{{
+                "/lidar":{{"status":"{lidar}","detail":"timer: 3 of 20 runs over"}},
+                "/detect":{{"status":"{detect}","detail":"d"}},
+                "/brake":{{"status":"{brake}","detail":"message on /obstacles: 2 of 20 runs over"}}}}}}"#
+            )
+        };
+        let held_costs = costs("held", "held", "held");
+        let held_locks = format!(
+            r#",{{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}}{held_costs}"#
+        );
+        let write = |suspension: &str, last: &str| write_with(suspension, last, &held_locks);
 
         // No premises.json: lowered.
         let mut r = proved();
@@ -5835,13 +6079,17 @@ topics:
                 k => panic!("{says}: {k:?}"),
             }
         };
-        lowered("", "middleware_locks not recorded");
+        lowered(&held_costs, "middleware_locks not recorded");
         lowered(
-            r#",{"premise":"middleware_locks","status":"unknown","detail":"interception.locks is off"}"#,
+            &format!(
+                r#",{{"premise":"middleware_locks","status":"unknown","detail":"interception.locks is off"}}{held_costs}"#
+            ),
             "middleware_locks unknown (interception.locks is off)",
         );
         lowered(
-            r#",{"premise":"middleware_locks","status":"held","detail":"/lidar","largest_ns":2500}"#,
+            &format!(
+                r#",{{"premise":"middleware_locks","status":"held","detail":"/lidar","largest_ns":2500}}{held_costs}"#
+            ),
             "held 2.5 us, past the stated 0.0 us",
         );
         // Judged against this check's statement, not the run's: a hold the
@@ -5851,10 +6099,79 @@ topics:
         write_with(
             "held",
             "single_publish",
-            r#",{"premise":"middleware_locks","status":"failed","detail":"/lidar","largest_ns":2500}"#,
+            &format!(
+                r#",{{"premise":"middleware_locks","status":"failed","detail":"/lidar","largest_ns":2500}}{held_costs}"#
+            ),
         );
         r.against_run(run.path());
         assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
+
+        // #437: every bound rests on the stated execution times. A run that
+        // recorded none backs no bound.
+        let locks0 =
+            r#",{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}"#;
+        lowered(locks0, "callback_costs not recorded");
+        // One by node: /brake's callback overran on CPU 3, and /lidar's
+        // bound on CPU 2 does not rest on it: it stays proved.
+        write_with(
+            "held",
+            "single_publish",
+            &format!("{locks0}{}", costs("held", "held", "failed")),
+        );
+        let mut r = proved();
+        r.against_run(run.path());
+        assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
+        // /lidar's own overran: its bound is lowered, naming it.
+        write_with(
+            "held",
+            "single_publish",
+            &format!("{locks0}{}", costs("failed", "held", "held")),
+        );
+        let mut r = proved();
+        r.against_run(run.path());
+        match kind(&r, "/lidar") {
+            Kind::Bounded { why, .. } => assert!(
+                why.contains("callback_costs of /lidar failed (timer: 3 of 20 runs over)"),
+                "{why}"
+            ),
+            k => panic!("{k:?}"),
+        }
+        let backed = r.backed_by.as_deref().unwrap();
+        assert!(
+            backed.contains("except 1 bound whose nodes' execution times it did not show"),
+            "{backed}"
+        );
+        // An unknown node lowers the same way; a held one does not.
+        write_with(
+            "held",
+            "single_publish",
+            &format!("{locks0}{}", costs("unknown", "held", "held")),
+        );
+        let mut r = proved();
+        r.against_run(run.path());
+        match kind(&r, "/lidar") {
+            Kind::Bounded { why, .. } => assert!(why.contains("/lidar unknown"), "{why}"),
+            k => panic!("{k:?}"),
+        }
+        // Interception off: the premise as a whole, unknown, lowers every one.
+        write_with(
+            "held",
+            "single_publish",
+            &format!(
+                r#"{locks0},{{"premise":"callback_costs","status":"unknown","detail":"interception is off"}}"#
+            ),
+        );
+        let mut r = proved();
+        r.against_run(run.path());
+        match kind(&r, "/lidar") {
+            Kind::Bounded { why, .. } => {
+                assert!(
+                    why.contains("callback_costs unknown (interception is off)"),
+                    "{why}"
+                )
+            }
+            k => panic!("{k:?}"),
+        }
     }
 
     /// #359: where a figure counts runs in the order their messages were sent, a
@@ -5869,6 +6186,13 @@ topics:
             // The quiet host states a longest hold of 0 us (#124).
             all.push(
                 r#"{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}"#
+                    .to_string(),
+            );
+            // #437: every node's callbacks within their execution times.
+            all.push(
+                r#"{"premise":"callback_costs","status":"held","detail":"d","nodes":{
+                "/lidar":{"status":"held","detail":"d"},"/detect":{"status":"held","detail":"d"},
+                "/brake":{"status":"held","detail":"d"}}}"#
                     .to_string(),
             );
             all.extend((!order.is_empty()).then(|| {

@@ -58,6 +58,16 @@ diffed.
 
 Accepts either a directory containing `memwatch.csv` or the CSV itself.
 
+## `isolation_arms.py --out <dir> [--isolate <glob>]... -- <launch args>`
+
+Phase 65 W3 (#49): runs one launch under three container arms (every
+composable a thread, every one a process, and a mix isolating `--isolate`'s
+globs), on all CPUs and under `taskset -c 0-11`, and writes one JSON line per
+run to `<dir>/results.jsonl`: processes, DDS participants, time and CPU to
+startup complete, CPU over the 60 s after, and memwatch's peaks. A run starts
+only below `--max-load`. `--summary` prints the table
+`docs/reports/isolation-granularity/` shows.
+
 ## Putting it together
 
 ```sh

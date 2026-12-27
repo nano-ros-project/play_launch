@@ -499,7 +499,11 @@ pub extern "C" fn play_launch_py_abi_version() -> u32 {
     // Serde-defaulted, so a v17 object would report no package a `.launch.py`
     // located and did not find, and a `--missing-packages collect` resolve
     // would call a tree complete that is not.
-    18
+    //
+    // 19: an unresolved-package reference carries `detail` (play_launch
+    // #434): where a failed `Command` placed the lookup it failed on (xacro's
+    // macro and file). Serde-defaulted, so a v18 object would drop it.
+    19
 }
 
 #[cfg(test)]
@@ -891,7 +895,7 @@ mod tests {
     /// launch tree that silently resolves to nothing.
     #[test]
     fn the_abi_version_moved_with_the_contract() {
-        assert_eq!(play_launch_py_abi_version(), 18);
+        assert_eq!(play_launch_py_abi_version(), 19);
     }
 
     /// `exec_file` on the old entry point is refused by name, not answered

@@ -1596,7 +1596,7 @@ fn a_real_time_callback_that_blocks_or_overruns_is_reported() {
 #[test]
 fn a_callback_is_judged_against_its_own_paths_execution_time() {
     let env = fixtures::install_env();
-    let run = |cost: &str| -> (String, Vec<serde_json::Value>) {
+    let run = |cost: &str| -> (String, Vec<serde_json::Value>, serde_json::Value) {
         let work = tempfile::TempDir::new().unwrap();
         let script = work.path().join("w.py");
         std::fs::write(
@@ -1688,9 +1688,20 @@ fn a_callback_is_judged_against_its_own_paths_execution_time() {
         }
         std::thread::sleep(Duration::from_millis(200));
         let _ = proc.try_wait();
+        // #437: the run's premise, node by node.
+        let premises: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(log.join("premises.json")).unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        let costs = premises["premises"]
+            .as_array()
+            .and_then(|a| a.iter().find(|q| q["premise"] == "callback_costs"))
+            .cloned()
+            .unwrap_or_default();
         (
             std::fs::read_to_string(log.join("health.jsonl")).unwrap_or_default(),
             serde_json::from_str(&std::fs::read_to_string(&table).unwrap()).unwrap(),
+            costs,
         )
     };
     let row = |rows: &[serde_json::Value], callback: &str| {
@@ -1700,7 +1711,9 @@ fn a_callback_is_judged_against_its_own_paths_execution_time() {
             .unwrap_or_else(|| panic!("no {callback} of /w in {rows:#?}"))
     };
 
-    let (journal, rows) = run("budgets: { watch: 1ms, brake: 8ms }");
+    let (journal, rows, costs) = run("budgets: { watch: 1ms, brake: 8ms }");
+    assert_eq!(costs["status"], "failed", "{costs:#}");
+    assert_eq!(costs["nodes"]["/w"]["status"], "failed", "{costs:#}");
     let timer = row(&rows, "timer");
     assert_eq!(timer["budget_us"], 1000.0, "{timer:#}");
     assert_eq!(timer["budget_from"], "path `watch`", "{timer:#}");
@@ -1712,7 +1725,8 @@ fn a_callback_is_judged_against_its_own_paths_execution_time() {
     assert!(journal.contains("rt_budget_exceeded:/w"), "{journal}");
 
     // The negative control: one figure for the node.
-    let (journal, rows) = run("budget: 8ms");
+    let (journal, rows, costs) = run("budget: 8ms");
+    assert_eq!(costs["nodes"]["/w"]["status"], "held", "{costs:#}");
     let timer = row(&rows, "timer");
     assert_eq!(
         (timer["budget_us"].as_f64(), timer["over_budget"].as_u64()),
@@ -2048,8 +2062,42 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
             .sum();
         assert_eq!(Some(sum), fast["holds"].as_u64(), "{fast:#}");
     }
-    // The run's own detector of a graph change counted as steady.
-    assert_eq!(locks["steady_suspects"], 0, "{locks:#}");
+    // The run's own detector of a graph change counted as steady. Under load
+    // a node can record the guest's endpoints more than a second after
+    // play_launch's graph event, and those holds are filed as steady (#463,
+    // seen at `GraphCache::add_reader` and `add_writer`). Until graph-change
+    // work is classified by its site (#473), a suspect is allowed only at a
+    // site that records a graph change, each named.
+    let suspects: Vec<String> = processes
+        .iter()
+        .flat_map(|p| p["locks"].as_array().cloned().unwrap_or_default())
+        .filter(|l| l["suspect"] == true)
+        .map(|l| {
+            l["phases"]["steady"]["site"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        locks["steady_suspects"].as_u64(),
+        Some(suspects.len() as u64),
+        "{locks:#}"
+    );
+    for site in &suspects {
+        let records = site
+            .split_once("rmw_dds_common::GraphCache::")
+            .is_some_and(|(_, f)| {
+                ["add_", "remove_", "update_", "associate_", "dissociate_"]
+                    .iter()
+                    .any(|c| f.starts_with(c))
+            });
+        assert!(
+            records,
+            "a steady suspect at {site}, no graph-change site: {locks:#}"
+        );
+        eprintln!("steady suspect (#473): {site}");
+    }
     let _ = proc.try_wait();
 }
 
@@ -2243,6 +2291,17 @@ fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
     // 200 Hz and an ordinary subscriber on its CPU, so the publisher finds
     // the subscriber holding its shared-memory port's lock often enough to
     // see it within a run. Each such wait is on a lower holder.
+    let images = std::process::Command::new("ros2")
+        .envs(&env)
+        .args(["pkg", "prefix", "image_tools"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !images {
+        eprintln!("SKIP: {NAME}: its waits on a lower holder need the image_tools package");
+        return;
+    }
     let s = run(
         "<launch><node pkg=\"image_tools\" exec=\"cam2image\" name=\"talker\">\
          <param name=\"burger_mode\" value=\"true\"/>\

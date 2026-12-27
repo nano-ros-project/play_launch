@@ -122,7 +122,59 @@ fn own_cgroup_path() -> Option<PathBuf> {
     Some(PathBuf::from(CGROUP_ROOT).join(rel.trim_start_matches('/')))
 }
 
+/// The systemd unit a cgroup belongs to, and whether the user's own manager
+/// runs it: the innermost scope or service on the path.
+fn unit_of(cgroup: &Path) -> Option<(String, bool)> {
+    let names: Vec<&str> = cgroup.iter().filter_map(|c| c.to_str()).collect();
+    let at = names
+        .iter()
+        .rposition(|n| n.ends_with(".scope") || n.ends_with(".service"))?;
+    let user = names[..at]
+        .iter()
+        .any(|n| n.starts_with("user@") && n.ends_with(".service"));
+    Some((names[at].to_string(), user))
+}
+
+/// Whether an `OOMPolicy` ends the whole unit at one process's OOM kill.
+/// Empty where systemd is older than 253 and the unit a scope: those are
+/// left alone.
+fn policy_ends_unit(policy: &str) -> bool {
+    matches!(policy.trim(), "stop" | "kill")
+}
+
 impl CgroupTree {
+    /// The unit play_launch runs in, where systemd ends all of it as soon as
+    /// one process in it is killed for lack of memory (#468). Then a node's
+    /// `memory.max` ends the launch. `None` where it does not, or where
+    /// systemd does not say within 2 s.
+    pub fn unit_ended_by_an_oom_kill(&self) -> Option<String> {
+        let (unit, user) = unit_of(&self.root)?;
+        let mut cmd = std::process::Command::new("systemctl");
+        if user {
+            cmd.arg("--user");
+        }
+        let mut child = cmd
+            .args(["show", "--property=OOMPolicy", "--value", "--", &unit])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
+        let start = std::time::Instant::now();
+        while !matches!(child.try_wait(), Ok(Some(_))) {
+            if start.elapsed() > std::time::Duration::from_secs(2) {
+                debug!("cgroups: systemctl did not say what an OOM kill does to {unit}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut policy = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take()?, &mut policy).ok()?;
+        policy_ends_unit(&policy).then_some(unit)
+    }
+
     /// Set up the tree, or report why it is unavailable.
     ///
     /// Returns `None` for every failure. A launch must never fail because
@@ -152,7 +204,8 @@ impl CgroupTree {
             debug!(
                 "cgroups: no per-container grouping — cannot create a cgroup under {} ({}). \
                  Memory is reported per process and teardown uses the process group, as before. \
-                 To enable it, start play_launch under `systemd-run --user --scope`.",
+                 To enable it, start play_launch under `systemd-run --user --scope -p \
+                 Delegate=yes`.",
                 root.display(),
                 e
             );
@@ -565,6 +618,11 @@ impl LimitRules {
         self.rules.len()
     }
 
+    /// Whether any rule can end in an OOM kill.
+    pub fn can_oom_kill(&self) -> bool {
+        self.rules.iter().any(|(_, l)| l.memory_max_bytes.is_some())
+    }
+
     /// Whether any rule asks for CPU control.
     pub fn wants_cpu(&self) -> bool {
         self.rules.iter().any(|(_, l)| l.wants_cpu())
@@ -804,6 +862,45 @@ fn sanitize(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #468: the innermost unit is the one an OOM kill ends, and its own
+    /// manager is the one to ask.
+    #[test]
+    fn the_unit_and_its_manager_are_read_from_the_path() {
+        let unit = |p: &str| unit_of(Path::new(p));
+        let some = |u: &str, user| Some((u.to_string(), user));
+        assert_eq!(
+            unit(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/run-1.scope"
+            ),
+            some("run-1.scope", true)
+        );
+        assert_eq!(
+            unit("/sys/fs/cgroup/system.slice/av.service/nodes"),
+            some("av.service", false)
+        );
+        assert_eq!(
+            unit("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service"),
+            some("user@1000.service", false)
+        );
+        assert_eq!(unit("/sys/fs/cgroup/docker/abc"), None);
+        assert!(policy_ends_unit("stop\n") && policy_ends_unit("kill\n"));
+        assert!(!policy_ends_unit("continue\n") && !policy_ends_unit("\n"));
+    }
+
+    #[test]
+    fn only_a_hard_memory_limit_can_end_in_an_oom_kill() {
+        let rules = |max, high| {
+            LimitRules::compile(&[crate::cli::config::CgroupLimitGroup {
+                match_: vec!["**".into()],
+                memory_max_mb: max,
+                memory_high_mb: high,
+                ..Default::default()
+            }])
+        };
+        assert!(rules(Some(1), None).can_oom_kill());
+        assert!(!rules(None, Some(1)).can_oom_kill());
+    }
 
     /// A namespaced node name must not silently create a nested cgroup — or
     /// worse, escape the tree.

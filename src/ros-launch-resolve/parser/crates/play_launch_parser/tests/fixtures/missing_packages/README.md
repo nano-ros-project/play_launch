@@ -15,3 +15,9 @@ not installed. The tests point `AMENT_PREFIX_PATH` at `prefix/`.
   error is the parser's own whatever is importable.
 - `default_mode_untouched.launch.py`: fails if collect mode's changes to
   `ament_index_python` are still in place in the default mode.
+- `command.launch.xml`, `command.launch.py` (#434): a `$(command …)` /
+  `Command` running `fake_xacro.sh`, which fails as xacro does when a URDF
+  names a package that is not installed (`PackageNotFoundError`), then an
+  include of another missing package, which collect mode must still reach.
+  `command_broken.launch.xml`: the same script failing another way, which
+  stays an error.

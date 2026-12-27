@@ -1,0 +1,6 @@
+<launch>
+  <node pkg="robot_state_publisher" exec="robot_state_publisher" name="robot_state_publisher">
+    <param name="robot_description" value="$(command 'sh $(dirname)/fake_xacro.sh mp_missing_urdf')" type="str"/>
+  </node>
+  <include file="$(find-pkg-share mp_missing_after_command)/launch/after.launch.xml"/>
+</launch>

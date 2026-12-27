@@ -30,6 +30,8 @@ fn user_scope_available() -> bool {
             "--collect",
             "-p",
             "MemorySwapMax=0",
+            "-p",
+            "Delegate=yes",
             "--",
             "sh",
             "-c",
@@ -99,6 +101,11 @@ fn wait_for(what: &str, timeout: Duration, mut check: impl FnMut() -> bool) {
 }
 
 fn start(config_text: &str) -> (fixtures::WorkDir, ManagedProcess, PathBuf) {
+    start_in(config_text, "Delegate=yes")
+}
+
+/// As [`start`], in a scope with this systemd property.
+fn start_in(config_text: &str, property: &str) -> (fixtures::WorkDir, ManagedProcess, PathBuf) {
     let work = fixtures::WorkDir::new("cgroup_leaves");
     let dir = work.path();
     let config = dir.join("config.yaml");
@@ -111,7 +118,8 @@ fn start(config_text: &str) -> (fixtures::WorkDir, ManagedProcess, PathBuf) {
     let mut cmd = Command::new("systemd-run");
     // No swap in the scope: with swap room a 1 MiB limit is met by paging
     // out rather than by an OOM kill, so the result would depend on how full
-    // the host's swap is.
+    // the host's swap is. Delegated, as the guide says: without it systemd 253
+    // and later stops the whole scope at the first OOM kill (#466).
     cmd.args([
         "--user",
         "--scope",
@@ -119,6 +127,8 @@ fn start(config_text: &str) -> (fixtures::WorkDir, ManagedProcess, PathBuf) {
         "--collect",
         "-p",
         "MemorySwapMax=0",
+        "-p",
+        property,
         "--",
     ]);
     cmd.arg(fixtures::play_launch_bin());
@@ -260,4 +270,48 @@ fn an_oom_in_an_isolated_composables_leaf_is_its_alone() {
                     .all(|e| procs(&e.path()).is_empty())
         },
     );
+}
+
+/// #468: in a scope that systemd stops at the first OOM kill, a run with a
+/// `memory_max_mb` says so before it starts anything; in a delegated one it
+/// does not.
+#[test]
+fn a_scope_that_ends_at_an_oom_kill_is_named() {
+    const NAME: &str = "a_scope_that_ends_at_an_oom_kill_is_named";
+    if !user_scope_available() {
+        eprintln!("SKIP: {NAME}: `systemd-run --user --scope` does not work on this host");
+        return;
+    }
+    // Scopes have an OOMPolicy since systemd 253.
+    let has_policy = Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .args(["-p", "OOMPolicy=stop", "--", "true"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_policy {
+        eprintln!("SKIP: {NAME}: this systemd has no OOMPolicy for a scope");
+        return;
+    }
+    // No node reaches this limit.
+    const ROOMY: &str = "\
+cgroups:
+  limits:
+    - match: [\"**\"]
+      memory_max_mb: 1024
+";
+    for (property, named) in [("OOMPolicy=stop", true), ("Delegate=yes", false)] {
+        let (work, _proc, _root) = start_in(ROOMY, property);
+        let log = work.path().join("launcher.log");
+        wait_for("the container to start", Duration::from_secs(20), || {
+            read(&log).contains("Container process started")
+        });
+        let text = read(&log);
+        assert_eq!(
+            text.contains("systemd stops all of run-"),
+            named,
+            "{property}: {text}"
+        );
+    }
 }

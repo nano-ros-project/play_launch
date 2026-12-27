@@ -483,6 +483,29 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
         // bounds for that run, or lower them.
         if let Some(run) = &inputs.against {
             responses.against_run(run);
+            // #280: the budgets stated now against the CPU time the run's
+            // callbacks took.
+            let model = crate::ros::sched_derive::pre_sched_model(&dump, Some(&index));
+            let figures = |node: &str| {
+                let task = derived
+                    .plan
+                    .tasks
+                    .iter()
+                    .find(|t| t.members.iter().any(|m| m == node));
+                crate::ros::callback_figures::of_node(
+                    &model,
+                    &derived.path_exec_ms,
+                    node,
+                    task.and_then(|t| t.budget_us).map(|us| us * 1000),
+                    task.is_some_and(|t| t.sched_class.as_deref() == Some("SCHED_DEADLINE")),
+                )
+            };
+            let (budget_diags, budget_line) =
+                crate::ros::budget_against::check_against(&figures, &costs, run);
+            if let Some(line) = budget_line {
+                crate::say!("Callback budgets in {}: {line}", run.display());
+            }
+            index.merge_diagnostics.extend(budget_diags);
         }
         // The certificate of every proved bound, judged by rlm's Lean
         // checker where one is found.
@@ -560,6 +583,11 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             crate::say!("Links in {}: {sum}", run.display());
         }
         index.merge_diagnostics.extend(link_diags);
+        // #375: what the run backs for a composable it loaded with
+        // intra-process comms off.
+        index
+            .merge_diagnostics
+            .extend(crate::ros::run_transport::transport_differs(run));
         // Issue #0097: how close the run came to each silence bound.
         let (silence_diags, silence_lines) =
             crate::ros::silence_margins::check_against(&index, run, inputs.silence_margin);

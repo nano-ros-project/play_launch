@@ -10,7 +10,7 @@ from ..launch_dump import (
     process_output,
     process_prefix_and_cwd,
 )
-from ..utils import param_to_kv, param_value_to_str
+from ..utils import global_param_value_to_str, param_to_kv
 
 
 def visit_composable_node_container(
@@ -207,7 +207,7 @@ def visit_composable_node_container(
             # multi-camera fusion node then built the topic name "'camera6'/detection/rois"
             # and aborted on InvalidTopicNameError at startup. dump_yaml is what every
             # other parameter path in this dumper already uses.
-            global_params.append((name, param_value_to_str(value)))
+            global_params.append((name, global_param_value_to_str(value)))
 
     # Save container record with all node information
     node_name = container._Node__expanded_node_name

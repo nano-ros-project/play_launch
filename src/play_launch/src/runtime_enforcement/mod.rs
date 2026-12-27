@@ -632,7 +632,11 @@ pub struct RuleEngine {
     /// chain, latest [`CALL_OUTPUTS_KEPT`], for `on-timeout-runtime` (#187).
     /// Keyed by every such topic from the start, so a publish elsewhere
     /// costs one lookup.
-    call_outputs: HashMap<String, std::collections::VecDeque<u64>>,
+    call_outputs: HashMap<String, std::collections::VecDeque<call_timeout::Stamped>>,
+    /// The publishes on each input topic of a reaction chain whose outputs
+    /// can be linked back to the timeout (`OnTimeoutWatch::unlinked` is
+    /// `None`), latest [`CALL_OUTPUTS_KEPT`] (#187).
+    call_inputs: HashMap<String, std::collections::VecDeque<call_timeout::Stamped>>,
     /// The monitor sweep in progress (#148); `None` for an engine driven
     /// directly.
     detection: Option<SweepDetection>,
@@ -678,6 +682,13 @@ impl RuleEngine {
             .cli_on_timeout
             .values()
             .flat_map(|w| w.outputs.iter().cloned())
+            .map(|t| (t, std::collections::VecDeque::new()))
+            .collect();
+        let call_inputs = view
+            .cli_on_timeout
+            .values()
+            .filter(|w| w.unlinked.is_none())
+            .flat_map(|w| w.inputs.iter().cloned())
             .map(|t| (t, std::collections::VecDeque::new()))
             .collect();
         // Precompute topic_hash → FQN map for fast event lookup.
@@ -794,6 +805,7 @@ impl RuleEngine {
             publish_age: publish_age::PublishAgeBook::default(),
             on_timeout: HashMap::new(),
             call_outputs,
+            call_inputs,
             detection: None,
             path_latency,
             path_latency_caps: HashMap::new(),
@@ -1017,12 +1029,24 @@ impl RuleEngine {
         if matches!(event.kind, EventKind::Publish)
             && !self.call_outputs.is_empty()
             && let Some(fqn) = self.topic_hash_to_fqn.get(&event.topic_hash)
-            && let Some(q) = self.call_outputs.get_mut(fqn)
         {
-            if q.len() >= CALL_OUTPUTS_KEPT {
-                q.pop_front();
+            let seen = call_timeout::Stamped {
+                ns: event.monotonic_ns,
+                stamp: (event.stamp_sec != 0 || event.stamp_nanosec != 0)
+                    .then(|| pack_stamp(event.stamp_sec, event.stamp_nanosec)),
+                owner: self
+                    .handle_owner
+                    .get(&(event.topic_hash, event.handle))
+                    .copied(),
+            };
+            for book in [&mut self.call_outputs, &mut self.call_inputs] {
+                if let Some(q) = book.get_mut(fqn) {
+                    if q.len() >= CALL_OUTPUTS_KEPT {
+                        q.pop_front();
+                    }
+                    q.push_back(seen);
+                }
             }
-            q.push_back(event.monotonic_ns);
         }
         if matches!(event.kind, EventKind::FirstSpin) {
             // `topic_hash` is the NODE's hash: no topic state.
@@ -4661,20 +4685,32 @@ impl RuleEngine {
             return;
         }
         let call_outputs = &self.call_outputs;
-        // #187: a chain reaction is judged on its outputs within R.
-        let evidence_of = |w: &call_timeout::OnTimeoutWatch| call_timeout::Evidence {
-            outputs: w
-                .outputs
+        let call_inputs = &self.call_inputs;
+        let gather = |book: &HashMap<String, std::collections::VecDeque<call_timeout::Stamped>>,
+                      topics: &[String]| {
+            topics
                 .iter()
-                .filter_map(|t| call_outputs.get(t))
+                .filter_map(|t| book.get(t))
                 .flatten()
                 .copied()
-                .collect(),
-            route_ms: w.route_ms,
-            // K52 (#346): the window a retry is due in.
-            epsilon_ms: w.epsilon_ms,
-            ..Default::default()
+                .collect::<Vec<_>>()
         };
+        // #187: a chain reaction is judged on its outputs within R, and
+        // holds on those linked back to the timeout.
+        let evidence_of =
+            |w: &call_timeout::OnTimeoutWatch, t: &call_timeout::Track, client_ref: &str| {
+                let outputs = gather(call_outputs, &w.outputs);
+                let client = split_endpoint_ref(client_ref).map(|(n, _)| fnv1a(n.as_bytes()));
+                call_timeout::Evidence {
+                    traced: client.map_or_else(Vec::new, |c| {
+                        call_timeout::traced(w, t, c, &gather(call_inputs, &w.inputs), &outputs)
+                    }),
+                    outputs: outputs.iter().map(|o| o.ns).collect(),
+                    route_ms: w.route_ms,
+                    // K52 (#346): the window a retry is due in.
+                    epsilon_ms: w.epsilon_ms,
+                }
+            };
         let all_read = self.all_read;
         let mut violated = Vec::new();
         let mut unverified = Vec::new();
@@ -4687,8 +4723,8 @@ impl RuleEngine {
                 .get(&key.0)
                 .cloned()
                 .unwrap_or_default();
-            let evidence = evidence_of(w);
             tracks.retain(|t| {
+                let evidence = evidence_of(w, t, client_ref);
                 let (verdict, breach) = t.judge(w, &evidence, now_ns);
                 if verdict == ros_launch_manifest_check::conformance::Verdict::Violated {
                     violated.push((
@@ -4738,7 +4774,7 @@ impl RuleEngine {
                     .iter()
                     .filter_map(|o| self.call_outputs.get(o))
                     .flatten()
-                    .copied()
+                    .map(|o| o.ns)
                     .collect();
                 let next = match t.next_output_after_timeout_ms(&w, &outputs) {
                     Some(ms) => format!("its next output came {ms:.2} ms after the timeout"),
@@ -9141,6 +9177,8 @@ mod tests {
                     reaction,
                     route_ms,
                     outputs: vec!["/stop".into()],
+                    inputs: Vec::new(),
+                    unlinked: Some("no input in this test".into()),
                     epsilon_ms: None,
                 },
             );
@@ -9243,6 +9281,85 @@ mod tests {
                 .any(|(r, c)| r == "on-timeout-unverified" && c == "/c/cli")
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #187: an output that carries the stamp of an input the client's node
+    /// published after the last timeout links the reaction back to it, and
+    /// the call holds. Each way that link could be false leaves the call
+    /// unverified: the input before the timeout, by another node, an
+    /// output carrying another stamp, and a model that cannot tell the
+    /// client's input-publishing paths are released by the call.
+    #[test]
+    fn a_reaction_linked_back_to_the_timeout_holds() {
+        use crate::interception::EventKind::{Publish, ServiceRequestSent as Sent};
+        use ros_launch_manifest_check::conformance::CallReaction;
+        let view = |unlinked: Option<&str>| {
+            let mut view = call_view();
+            view.srv_max_response_ms.clear();
+            view.cli_on_timeout.insert(
+                "/c/cli".into(),
+                call_timeout::OnTimeoutWatch {
+                    timeout_ms: 10.0,
+                    attempts: 2,
+                    backoff_ms: 5.0,
+                    reaction: CallReaction::Chain("stop".into()),
+                    route_ms: Some(30.0),
+                    outputs: vec!["/stop".into()],
+                    inputs: vec!["/go".into()],
+                    unlinked: unlinked.map(str::to_string),
+                    // The retry at 116 is due in [115, 125].
+                    epsilon_ms: Some(10.0),
+                },
+            );
+            for t in ["/stop", "/go"] {
+                view.topics.insert(t.into(), view::TopicView::default());
+            }
+            view
+        };
+        let on = |topic: &[u8], handle: u64, t_ms: u64, stamp: u32| {
+            let mut e = sev(Publish, handle, 0, 0, t_ms);
+            e.topic_hash = fnv1a(topic);
+            (e.stamp_sec, e.stamp_nanosec) = (1, stamp);
+            e
+        };
+        // The last attempt is sent at 116 and times out at 126. Handle 9
+        // publishes `/go` for `/c`, handle 8 for `/other`.
+        let run = |tag: &str, unlinked: Option<&str>, go_at: u64, go_by: u64, stop_stamp: u32| {
+            let (mut re, tmp) = trace_engine(view(unlinked), tag);
+            re.handle_owner.insert((fnv1a(b"/go"), 9), fnv1a(b"/c"));
+            re.handle_owner.insert((fnv1a(b"/go"), 8), fnv1a(b"/other"));
+            re.observe(&sev(Sent, 4, 1, 0, 100));
+            re.observe(&sev(Sent, 4, 2, 0, 116));
+            re.observe(&on(b"/go", go_by, go_at, 7));
+            re.observe(&on(b"/stop", 7, 140, stop_stamp));
+            re.finish(1_000 * 1_000_000);
+            let violated = violations(&mut re, &tmp).contains("on-timeout-runtime");
+            let unverified = re
+                .seen
+                .keys()
+                .any(|(r, c)| r == "on-timeout-unverified" && c == "/c/cli");
+            let _ = std::fs::remove_dir_all(&tmp);
+            (violated, unverified)
+        };
+        assert_eq!(run("k52_linked", None, 130, 9, 7), (false, false), "holds");
+        for (tag, unlinked, go_at, go_by, stop_stamp) in [
+            ("k52_input_early", None, 120, 9, 7),
+            ("k52_input_other", None, 130, 8, 7),
+            ("k52_stamp_other", None, 130, 9, 8),
+            (
+                "k52_unlinkable",
+                Some("path 'tick' of /c publishes /go"),
+                130,
+                9,
+                7,
+            ),
+        ] {
+            assert_eq!(
+                run(tag, unlinked, go_at, go_by, stop_stamp),
+                (false, true),
+                "{tag}: never holds"
+            );
+        }
     }
 
     #[test]
@@ -10532,9 +10649,11 @@ mod tests {
     /// A K52 call trace (rlm `TraceCheck::CallTimeout`) replayed through the
     /// engine's `on-timeout-runtime`: the client's sends and the responses
     /// it takes (each paired with the latest send before it), and the
-    /// reaction chain's output publishes on `/stop`. `None` where the trace
-    /// needs what the engine does not take from a trace: outputs that carry
-    /// provenance (`traced_ms`).
+    /// reaction chain's output publishes on `/stop`. An output the trace
+    /// links back to the timeout (`traced_ms`, #187) is played as the run
+    /// shows one: the client's node `/c` publishes the chain's input `/go`
+    /// at the output's instant, and the output carries that publish's
+    /// stamp. Every other output carries no stamp.
     #[allow(clippy::too_many_arguments)]
     fn call_timeout_played(
         timeout_ms: f64,
@@ -10550,13 +10669,10 @@ mod tests {
         end_ms: u64,
         tag: &str,
         cadence: Option<u64>,
-    ) -> Option<Played> {
+    ) -> Played {
         use crate::interception::EventKind::{
             Publish, ServiceRequestSent as Sent, ServiceResponseTaken as Got,
         };
-        if !traced_ms.is_empty() {
-            return None;
-        }
         let mut view = call_view();
         view.srv_max_response_ms.clear();
         view.cli_on_timeout.insert(
@@ -10568,12 +10684,18 @@ mod tests {
                 reaction: reaction.clone(),
                 route_ms,
                 outputs: vec!["/stop".into()],
+                inputs: vec!["/go".into()],
+                unlinked: None,
                 epsilon_ms,
             },
         );
-        view.topics
-            .insert("/stop".into(), view::TopicView::default());
+        for t in ["/stop", "/go"] {
+            view.topics.insert(t.into(), view::TopicView::default());
+        }
         let (mut re, tmp) = trace_engine(view, tag);
+        // `/c`'s publisher of `/go` is handle 9, as its `EndpointOwner`
+        // would have said at its init.
+        re.handle_owner.insert((fnv1a(b"/go"), 9), fnv1a(b"/c"));
         let mut acts = Vec::new();
         for (k, &t) in sends_ms.iter().enumerate() {
             acts.push((
@@ -10588,8 +10710,17 @@ mod tests {
         for &t in outputs_ms {
             let mut e = sev(Publish, 7, 0, 0, t);
             e.topic_hash = fnv1a(b"/stop");
+            if traced_ms.contains(&t) {
+                // Unique, never 0: `(sec, nsec) = (1, t)`.
+                (e.stamp_sec, e.stamp_nanosec) = (1, t as u32);
+                let mut go = sev(Publish, 9, 0, 0, t);
+                go.topic_hash = fnv1a(b"/go");
+                (go.stamp_sec, go.stamp_nanosec) = (1, t as u32);
+                acts.push((t * 1_000_000, Act::Observe(go)));
+            }
             acts.push((t * 1_000_000, Act::Observe(e)));
         }
+        // Stable: the input before the output it starts.
         acts.sort_by_key(|(at, _)| *at);
         let played = play(
             &mut re,
@@ -10599,7 +10730,7 @@ mod tests {
             cadence,
         );
         let _ = std::fs::remove_dir_all(&tmp);
-        Some(played)
+        played
     }
 
     /// The shared trace table's point 3 (play_launch #32,
@@ -10749,30 +10880,24 @@ mod tests {
                     epsilon_ms,
                     end_ms,
                     ..
-                } => match call_timeout_played(
-                    *timeout_ms,
-                    *attempts,
-                    *backoff_ms,
-                    reaction,
-                    *route_ms,
-                    *epsilon_ms,
-                    sends_ms,
-                    responses_ms,
-                    outputs_ms,
-                    traced_ms,
-                    *end_ms,
-                    &tag,
-                    Some(cadence),
-                ) {
-                    Some(p) => ("on-timeout-runtime", p),
-                    None => {
-                        not_checked.push(format!(
-                            "{} (CallTimeout with traced outputs)",
-                            case.dir.file_name().unwrap_or_default().display()
-                        ));
-                        continue;
-                    }
-                },
+                } => (
+                    "on-timeout-runtime",
+                    call_timeout_played(
+                        *timeout_ms,
+                        *attempts,
+                        *backoff_ms,
+                        reaction,
+                        *route_ms,
+                        *epsilon_ms,
+                        sends_ms,
+                        responses_ms,
+                        outputs_ms,
+                        traced_ms,
+                        *end_ms,
+                        &tag,
+                        Some(cadence),
+                    ),
+                ),
                 other => {
                     let family = format!("{other:?}");
                     not_checked.push(format!(
@@ -10999,6 +11124,8 @@ mod tests {
                         reaction: reaction.clone(),
                         route_ms: *route_ms,
                         outputs: Vec::new(),
+                        inputs: Vec::new(),
+                        unlinked: None,
                         epsilon_ms: *epsilon_ms,
                     };
                     let t = call_timeout::Track {

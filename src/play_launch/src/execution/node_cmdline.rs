@@ -1929,6 +1929,33 @@ mod tests {
         );
     }
 
+    /// #465: a string holding JSON (a `json.dumps` passed as a plain `str`)
+    /// is written to `overrides.yaml` as a string, not as a nested mapping.
+    /// So are strings YAML would read as null, a boolean or a number.
+    #[test]
+    fn a_string_holding_json_is_written_as_a_string() {
+        let json = r#"{"reference": "a", "lidars": [{"name": "a", "topics": ["/x"]}]}"#;
+        for s in [json, " {a: 1}", "~", "null", "yes", "0x10", "true", "5"] {
+            let text = param_value_to_record_string(&model::ParamValue::Str(s.into()));
+            assert_eq!(
+                str_to_yaml(&text),
+                yaml_rust2::Yaml::String(s.into()),
+                "{s:?} rendered as {text:?}"
+            );
+        }
+        let params = HashMap::from([(
+            "graph_json".to_string(),
+            param_value_to_record_string(&model::ParamValue::Str(json.into())),
+        )]);
+        let doc = params_to_yaml(&params);
+        let back: serde_yaml_ng::Value = serde_yaml_ng::from_str(&doc).unwrap();
+        assert_eq!(
+            back["/**"]["ros__parameters"]["graph_json"],
+            serde_yaml_ng::Value::String(json.into()),
+            "{doc}"
+        );
+    }
+
     /// #0068: a quoted list element holding `, ` or `: ` is one string
     /// element, not two elements or a mapping.
     #[test]

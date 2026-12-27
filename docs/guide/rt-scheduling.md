@@ -331,6 +331,9 @@ overrides:
     # its own work up to its publish, plus the largest work its executor had from the
     # start of a wait (91 us, before the subscription to /perception/objects), plus the largest it had after a callback's
     # publish (112 us, after the subscription to /perception/objects). Each is the largest seen in this run, not a bound.
+    # Of each callback's share, the tail, from its end to the next return of the wait
+    # (#234): 135 us, the largest work after a callback (112 us) plus the largest before
+    # a wait returned (23 us, before the subscription to /perception/objects). The budget below holds it.
     budget: 3243us   # measured as run: 3237us
 
 # Not measured — these carry real cost, it just wasn't observable:
@@ -350,7 +353,10 @@ before pasting:
   figure as the run had it is printed beside it, and the line under `cost` says where
   the callback was seen. A timer's own work is its whole job, so for a timer the work
   after it is counted twice; a process none of whose callbacks published gets the
-  figure as run. `response` is wall clock from the take to the
+  figure as run. The comment above `budget` also says how much of it is the tail each
+  callback leaves: from the callback's end to the next return of the executor's wait,
+  plus, where the executor wakes up once more after its callbacks (rclcpp's on Humble),
+  the largest such wake-up. A platform file cannot state the tail apart yet. `response` is wall clock from the take to the
   publish, so it holds preemption and DDS wakeup, and nothing after the publish. Seeing 3 ms of cost against 40 ms of response is
   normal on a loaded machine, and declaring the 40 would waste eight times the
   bandwidth the node actually needs.
@@ -1910,13 +1916,15 @@ that rests on this says so: `assumes that no callback waits for the answer of
 kernel can hold a CPU for as long as it likes. The time the known facts give is
 still worth reading there.
 
-**Several CPUs.** Nodes whose plan gives them one set of several CPUs
-(`cpus: [2, 3]`) are analysed together by global fixed priority. A node there
-needs one periodic callback, and the set must hold no node pinned to one of its
-CPUs, overlap no other set, and carry no host term above the nodes or lock in
-the middleware; otherwise it says which. The bound assumes the kernel moves a
-waiting thread to any CPU of the set running a lower priority (Linux's push and
-pull), which the table prints.
+**Several CPUs.** A node whose plan gives it several CPUs (`cpus: [2, 3]`) is
+NOT BOUNDED. The analysis for such nodes, global fixed priority, assumes that a
+waiting thread moves to another CPU of its set as soon as one is free. Linux does
+not always do that. On a PREEMPT_RT 6.8.1 kernel a thread was seen to wait behind a
+more urgent one beside a free CPU, for as long as that one ran, and to end after the
+time the analysis gave (#407). The table still prints that time as `over ... ms`.
+**Give each real-time node one CPU of its own set (`core: 2`)** to get a bound, or let
+`priority_assignment: response_time` choose the CPUs: it places every node on one.
+(Until 2026-12-28 `check` gave a bound here, which was not safe.)
 
 What is not analysed, and says so: a node with `concurrency:` or a container
 with several threads. A service
@@ -1950,12 +1958,29 @@ executor was seen doing before a callback and after one, in any position of a wa
 - **A bound counts the last callback's share too,** though the callback has ended by
   then. So it is longer than it must be, by up to those 0.07 to 0.15 ms, until the
   certificates state that work apart (#234).
-- **A budget you write by hand** has to hold the work as well, and nothing checks that. So
-  does one measured before version 0.47: measure it again. `measure` says so when a
-  recording is too old to have it.
+- **A budget you write by hand** has to hold the work as well. So does one measured
+  before version 0.47: measure it again. `measure` says so when a recording is too old
+  to have it.
 
 With interception on, a run compares each callback, with the executor's work before it,
-against the budget (`rt_budget_exceeded`).
+against the budget it was given (`rt_budget_exceeded`). Before the next run, `check`
+compares the budgets the platform file states now with what a recorded run's callbacks
+took:
+
+```console
+$ play_launch check bringup.launch.xml --sched bringup.system.posix.yaml \
+    --against play_log/latest
+Callback budgets in play_log/latest: 2 callback(s) judged against a stated budget, 1 over it, 0 with no budget stated
+  warning[budget-below-measured]: /w/guard: the message on /w/a callback is budgeted 4000 us of CPU time, and in play_log/latest a run of it took up to 5200 us ...
+```
+
+Each callback is judged against the figure the analysis charges it, as the run-time
+check (`rt_budget_exceeded`) judges it: a subscription's, the most of the paths its topic
+starts; a service's, or one no path takes, the node's `budget`. The run does not record a
+timer's period, so a timer callback is judged against the largest budget of the node's
+timer paths, and where those differ the warning says the match is not exact: the run then
+took more than any budget that could be the callback's. The figures are the run's, on the
+host and in the container it ran in.
 
 Taken as given, and printed below the table: callbacks do not block, a node has
 one executor thread, publishes once per run, and has no callback the contract

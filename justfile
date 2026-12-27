@@ -197,6 +197,9 @@ build-rust:
     source /opt/ros/{{ros_distro}}/setup.bash
     colcon build {{colcon_flags}} --packages-select play_launch --base-paths src
     just build-pyexec
+    # #450: the interceptor is play_launch's other half; left as the last
+    # branch built it, tests load that branch's. A no-op build takes ~1 s.
+    just build-interception
 
 # Build the parser's Python half (0897 W3) and place it beside the binary.
 #
@@ -823,6 +826,9 @@ build-test-fixtures:
 test-all:
     #!/usr/bin/env bash
     set -e
+    # #450: refuse an interceptor older than its sources before any test
+    # loads it.
+    scripts/check_interception_fresh.sh
     echo "=== C++ build check ==="
     source /opt/ros/{{ros_distro}}/setup.bash
     colcon build --packages-select play_launch_msgs play_launch_container --symlink-install --base-paths src --cmake-args -DCMAKE_BUILD_TYPE=Release 2>&1
@@ -993,17 +999,25 @@ test-ir:
 test-lean-rta:
     #!/usr/bin/env bash
     set -e
-    exe="${RTA_CHECK:-${RLM_PROOFS:-$HOME/repos/ros-launch-manifest/proofs}/.lake/build/bin/rta-check}"
+    # The checker of the ros-contract tag the manifests pin, built once in
+    # cargo's checkout of it ($RTA_CHECK or $RLM_PROOFS override).
     mkdir -p tmp
     cases="$PWD/tmp/rta_check_cases.jsonl"
+    if found=$(scripts/pinned_rta_check.sh); then
+        exe=$(sed -n 1p <<<"$found")
+        from=$(sed -n 2p <<<"$found")
+        echo "lean-rta: rta-check from $from"
+    else
+        exe=""
+    fi
     cd src/ros-launch-resolve
-    if [ -x "$exe" ]; then
-        RTA_CHECK="$exe" RTA_CHECK_CASES="$cases" \
+    if [ -n "$exe" ]; then
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         # A plan's own certificates, through `check`'s path.
-        RTA_CHECK="$exe" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank
     else
-        echo "SKIP: lean-rta: no rta-check executable at $exe; cases written to $cases, not checked"
+        echo "SKIP: lean-rta: no rta-check of the pinned ros-contract (see above); cases written to $cases, not checked"
         env -u RTA_CHECK RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         env -u RTA_CHECK -u RLM_PROOFS \
@@ -1775,6 +1789,7 @@ check-field-census:
         fi
         export PLAY_LAUNCH_FIELD_CENSUS_NANO_ROS="$dir"
     fi
+    ./scripts/field_census.py --self-test
     ./scripts/field_census.py --check
 
 # RFC-0060 layer-2 isolation gate: prove ros-launch-resolve still builds and

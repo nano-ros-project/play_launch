@@ -77,12 +77,12 @@ def cpu_ns(pid: int) -> int:
     return total
 
 
-def run(n: int, arm: str, warmup: float, window: float, out: Path) -> float:
+def run(n: int, arm: str, warmup: float, window: float, out: Path, extra: list[str]) -> float:
     out.mkdir(parents=True, exist_ok=True)
     log = open(out / "play_launch.out", "w")
     cmd = [
         str(BIN), "launch", str(LAUNCH), f"n:={n}", "--disable-web-ui",
-        "--log-dir", str(out / "play_log"), *ARMS[arm],
+        "--log-dir", str(out / "play_log"), *ARMS[arm], *extra,
     ]
     p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     try:
@@ -111,6 +111,7 @@ def main() -> int:
     a.add_argument("--window", type=float, default=20)
     a.add_argument("--repeat", type=int, default=2)
     a.add_argument("--out", type=Path, default=ROOT / "tmp/interceptor-overhead")
+    a.add_argument("extra", nargs="*", help="more arguments for play_launch launch, after --")
     args = a.parse_args()
     print(f"process CPU time per callback, us (schedstat, window {args.window:.0f} s);"
           " each arm alternated, repeats shown apart")
@@ -120,7 +121,7 @@ def main() -> int:
         got = {arm: [] for arm in ARMS}
         for r in range(args.repeat):
             for arm in ARMS:
-                got[arm].append(run(n, arm, args.warmup, args.window, args.out / f"n{n}-{arm}-{r}"))
+                got[arm].append(run(n, arm, args.warmup, args.window, args.out / f"n{n}-{arm}-{r}", args.extra))
         mean = {arm: sum(v) / len(v) for arm, v in got.items()}
         cells = [" ".join(f"{x:.2f}" for x in got[arm]) for arm in ARMS]
 

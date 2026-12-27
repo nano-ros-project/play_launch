@@ -632,11 +632,15 @@ impl Node {
     pub(crate) fn extract_param_value(value: &Bound<'_, PyAny>) -> PyResult<String> {
         use pyo3::types::PyBool;
 
-        // A Python string is read with YAML rules once performed, as
-        // `evaluate_parameter_dict` reads it: `'yes'` is a boolean, `'5'` an
-        // integer.
+        // A Python string stays a string, whatever its text (#465).
+        // `normalize_parameter_dict` wraps it in `yaml.dump(value)` before
+        // `evaluate_parameter_dict` reads it back with `yaml.safe_load`, so
+        // `'yes'`, `'5'` and a JSON document `'{"a": 1}'` all come back as
+        // the same `str` (Humble and Jazzy alike). Only a SUBSTITUTION's
+        // result is typed by YAML rules (below). Quoted where the spawner
+        // would otherwise re-type it.
         if let Ok(s) = value.extract::<String>() {
-            return Ok(play_launch_parser::param_value::yaml_value(&s).unwrap_or(s));
+            return Ok(play_launch_parser::param_value::quote_if_ambiguous(&s));
         }
 
         // A `ParameterValue` renders itself, `value_type` and all.
@@ -685,16 +689,22 @@ impl Node {
                     || i.is_instance_of::<pyo3::types::PyInt>()
                     || i.is_instance_of::<pyo3::types::PyFloat>()
             };
-            let has_substitution = items
-                .iter()
-                .any(|i| !is_scalar(i) && !i.is_instance_of::<PyList>());
+            let is_list = |i: &Bound<'_, PyAny>| {
+                i.is_instance_of::<PyList>() || i.is_instance_of::<pyo3::types::PyTuple>()
+            };
+            let has_substitution = items.iter().any(|i| !is_scalar(i) && !is_list(i));
             let only_text = items.iter().all(|i| {
-                i.is_instance_of::<pyo3::types::PyString>()
-                    || (!is_scalar(i) && !i.is_instance_of::<PyList>())
+                i.is_instance_of::<pyo3::types::PyString>() || (!is_scalar(i) && !is_list(i))
             });
             if has_substitution && only_text {
+                // ... which, being a substitution's result, is then read with
+                // YAML rules: `['1', LaunchConfiguration('n')]` with `n:=2`
+                // is the integer 12, and text that reads as a mapping is
+                // refused, as `evaluate_parameter_dict` refuses it.
                 let py = value.py();
-                return pyobject_to_string(py, &PyList::new(py, &items)?.into_any().unbind());
+                let text = pyobject_to_string(py, &PyList::new(py, &items)?.into_any().unbind())?;
+                return play_launch_parser::param_value::yaml_value_strict(&text)
+                    .map_err(pyo3::exceptions::PyTypeError::new_err);
             }
             let has_float = items
                 .iter()
@@ -703,7 +713,10 @@ impl Node {
                 (i.is_instance_of::<pyo3::types::PyInt>() && !i.is_instance_of::<PyBool>())
                     || i.is_instance_of::<pyo3::types::PyFloat>()
             });
+            // Otherwise each element is its own value, and `evaluate_parameter_dict`
+            // wants them all of one type (bool, int, float or str).
             let mut formatted_items = Vec::new();
+            let mut kinds = Vec::new();
             for item in items.iter() {
                 if has_float && all_numeric {
                     let f: f64 = item.extract()?;
@@ -718,17 +731,35 @@ impl Node {
                 // string array in `launch_ros`, whatever the strings say).
                 if let Ok(text) = item.extract::<String>() {
                     formatted_items.push(format!("'{}'", text.replace('\'', "''")));
+                    kinds.push(ElementKind::Str);
                     continue;
                 }
-                let val = Self::extract_param_value(item)?;
-                let is_numeric_or_bool = val.parse::<f64>().is_ok()
-                    || val.parse::<i64>().is_ok()
-                    || matches!(val.as_str(), "true" | "false" | "True" | "False");
-                if is_numeric_or_bool {
+                if is_scalar(item) {
+                    let val = Self::extract_param_value(item)?;
+                    kinds.push(ElementKind::of(&val));
                     formatted_items.push(val);
-                } else {
-                    formatted_items.push(format!("'{}'", val.replace('\'', "''")));
+                    continue;
                 }
+                // A list of substitutions (`[[LaunchConfiguration('x')], ...]`)
+                // is one string, performed and read with YAML rules.
+                let text = pyobject_to_string(item.py(), &item.clone().unbind())?;
+                let val = play_launch_parser::param_value::yaml_value_strict(&text)
+                    .map_err(pyo3::exceptions::PyTypeError::new_err)?;
+                let kind = ElementKind::of(&val);
+                kinds.push(kind);
+                formatted_items.push(match kind {
+                    ElementKind::Str => {
+                        let s = play_launch_parser::param_value::unquote(&val).unwrap_or(val);
+                        format!("'{}'", s.replace('\'', "''"))
+                    }
+                    _ => val,
+                });
+            }
+            if kinds.contains(&ElementKind::Other) || kinds.windows(2).any(|w| w[0] != w[1]) {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "Expected a non-empty sequence, with items of uniform type. Allowed \
+                     sequence item types are bool, int, float, str.",
+                ));
             }
             return Ok(format!("[{}]", formatted_items.join(", ")));
         }
@@ -739,6 +770,34 @@ impl Node {
         let text = pyobject_to_string(py, &obj_py)?;
         play_launch_parser::param_value::yaml_value_strict(&text)
             .map_err(pyo3::exceptions::PyTypeError::new_err)
+    }
+}
+
+/// The type of one rendered list element, for `evaluate_parameter_dict`'s
+/// "items of uniform type" rule.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ElementKind {
+    Bool,
+    Int,
+    Float,
+    Str,
+    /// A list or anything else no array may hold.
+    Other,
+}
+
+impl ElementKind {
+    fn of(rendered: &str) -> Self {
+        if play_launch_parser::param_value::unquote(rendered).is_some() {
+            return Self::Str;
+        }
+        match rendered {
+            "true" | "false" | "True" | "False" => Self::Bool,
+            ".inf" | "-.inf" | ".nan" => Self::Float,
+            s if s.parse::<i64>().is_ok() => Self::Int,
+            s if s.parse::<f64>().is_ok() => Self::Float,
+            s if s.starts_with('[') => Self::Other,
+            _ => Self::Str,
+        }
     }
 }
 

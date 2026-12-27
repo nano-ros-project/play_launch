@@ -1,0 +1,106 @@
+Response of k with a fixed amount of work instead of a loop on the thread's CPU clock (play_launch #407, 2026-12-28).
+Program: shared-cpus-work.c. Host as in shared-cpus.txt. "over the bound of 1300 us" only lists jobs; the calculated
+times are 1850 us (fixed), 2650 (swapped), 1550 (pinned).
+
+==== fixed lengths, three series free and one pinned
+Mon Dec 28 03:15:34 AM CST 2026
+   job 1545 (us after the urgent release): hi0 4 to 1004 on 6, hi1 4 to 2008 on 4, k released 100, on 4 before, ran 2016 to 2264 on 4, then 4; gave up the CPU by itself 0, preempted 0, page faults 0
+   job 6911 (us after the urgent release): hi0 4 to 1004 on 6, hi1 3 to 2007 on 4, k released 100, on 4 before, ran 2015 to 2263 on 4, then 4; gave up the CPU by itself 0, preempted 0, page faults 0
+   k ran longer than 300 us for 200 us of work: 0; its CPU clock was over 30 us behind although it never left the CPU: 6, at most 200.9 us
+fixed section: 6999 jobs of k: response median 1114.8 us, p99 1124.6, p99.9 1132.5, max 2164.3; k started over 100 us after the first end in 2; over the bound of 1300 us: 2
+   most CPU time of one job: hi0 1006.6 us, hi1 2583.9, k 231.4
+   k ran longer than 300 us for 200 us of work: 0; its CPU clock was over 30 us behind although it never left the CPU: 3, at most 201.4 us
+fixed section: 6999 jobs of k: response median 1115.0 us, p99 1124.3, p99.9 1127.4, max 1168.0; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1010.0 us, hi1 2544.0, k 205.5
+   k ran longer than 300 us for 200 us of work: 0; its CPU clock was over 30 us behind although it never left the CPU: 3, at most 202.7 us
+fixed section: 6999 jobs of k: response median 1116.7 us, p99 1126.3, p99.9 1133.5, max 1169.9; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1016.6 us, hi1 2604.7, k 251.3
+   k ran longer than 300 us for 200 us of work: 0; its CPU clock was over 30 us behind although it never left the CPU: 0, at most 0.0 us
+pinned section: 2999 jobs of k: response median 1107.1 us, p99 1108.9, p99.9 1117.0, max 1156.6; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1010.1 us, hi1 2526.3, k 202.5
+
+==== swapped lengths
+Mon Dec 28 03:18:02 AM CST 2026
+   k ran longer than 300 us for 200 us of work: 0; its CPU clock was over 30 us behind although it never left the CPU: 0, at most 0.0 us
+swapped section: 4999 jobs of k: response median 938.4 us, p99 965.5, p99.9 990.8, max 2007.8; k started over 100 us after the first end in 2; over the bound of 2650 us: 0
+   most CPU time of one job: hi0 2575.7 us, hi1 2601.4, k 231.8
+   k ran longer than 300 us for 200 us of work: 0; its CPU clock was over 30 us behind although it never left the CPU: 0, at most 0.0 us
+swapped section: 4999 jobs of k: response median 936.6 us, p99 965.7, p99.9 2009.5, max 2015.0; k started over 100 us after the first end in 30; over the bound of 2650 us: 0
+   most CPU time of one job: hi0 2629.1 us, hi1 2592.5, k 239.6
+
+==== RT_PUSH_IPI on and off in turn, 5 rounds (pull_irqs.c; k still loops on its CPU clock there, so
+==== only "started over 100 us after the first end" counts)
+Mon Dec 28 03:10:58 AM CST 2026
+6.8.1-1069-realtime #70-Ubuntu SMP PREEMPT_RT Fri Dec 11 18:08:26 UTC 2026
+was: RT_PUSH_IPI
+== round 1, RT_PUSH_IPI
+   job 60 (us after the urgent release): hi0 12 to 1014 on 6, hi1 9 to 2030 on 4, k released 100, on 4 before, ran 1022 to 1887 on 6, then 6; gave up the CPU by itself 0, preempted 0, page faults 0
+      interrupts on CPU 4 in this cycle: LOC 8 RES 1 CAL 770
+      interrupts on CPU 6 in this cycle: LOC 6 IWI 1 RES 3 CAL 727
+   job 327 (us after the urgent release): hi0 7 to 1010 on 4, hi1 6 to 2017 on 4, k released 100, on 6 before, ran 2025 to 2245 on 4, then 4; gave up the CPU by itself 0, preempted 0, page faults 0
+      interrupts on CPU 4 in this cycle: LOC 6 RES 5 CAL 441
+      interrupts on CPU 6 in this cycle: LOC 7 RES 2 CAL 374
+   job 781 (us after the urgent release): hi0 9 to 1011 on 4, hi1 6 to 2027 on 6, k released 100, on 6 before, ran 1018 to 1884 on 4, then 4; gave up the CPU by itself 0, preempted 0, page faults 0
+      interrupts on CPU 4 in this cycle: LOC 6 IWI 1 RES 4 CAL 734
+      interrupts on CPU 6 in this cycle: LOC 8 CAL 781
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/15 PMI 0/0/1 IWI 0/0/1 RES 2/14/132 CAL 723/1489/1506
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/12 PMI 0/0/1 IWI 0/0/2 RES 2/24/135 CAL 724/1508/1530
+fixed section: 4499 jobs of k: response median 1116.3 us, p99 1125.6, p99.9 1204.3, max 2145.3; k started over 100 us after the first end in 1; over the bound of 1300 us: 3
+   most CPU time of one job: hi0 1003.4 us, hi1 2031.4, k 206.4
+== round 1, NO_RT_PUSH_IPI
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/9/138 CAL 661/1422/1445
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/14/165 CAL 660/1441/1456
+fixed section: 4499 jobs of k: response median 1113.3 us, p99 1116.4, p99.9 1119.5, max 1158.2; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1005.9 us, hi1 2015.2, k 202.5
+== round 2, RT_PUSH_IPI
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/10/135 CAL 659/1425/1443
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 2/21/158 CAL 664/1444/1466
+fixed section: 4499 jobs of k: response median 1116.1 us, p99 1125.2, p99.9 1128.6, max 1156.0; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1003.2 us, hi1 2015.0, k 205.1
+== round 2, NO_RT_PUSH_IPI
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/9/183 CAL 666/1430/1470
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/10/123 CAL 664/1448/1462
+fixed section: 4499 jobs of k: response median 1113.4 us, p99 1115.9, p99.9 1119.5, max 1153.1; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1005.7 us, hi1 2016.9, k 202.2
+== round 3, RT_PUSH_IPI
+   job 1331 (us after the urgent release): hi0 11 to 1013 on 4, hi1 8 to 2027 on 6, k released 100, on 6 before, ran 1021 to 1910 on 4, then 4; gave up the CPU by itself 0, preempted 0, page faults 0
+      interrupts on CPU 4 in this cycle: LOC 6 IWI 1 RES 3 CAL 736
+      interrupts on CPU 6 in this cycle: LOC 8 RES 1 CAL 776
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/0/2 RES 2/6/17 CAL 724/1493/1513
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/0/2 RES 2/24/111 CAL 724/1511/1525 TLB 0/0/1
+fixed section: 4499 jobs of k: response median 1116.2 us, p99 1125.7, p99.9 1128.1, max 1810.1; k started over 100 us after the first end in 0; over the bound of 1300 us: 1
+   most CPU time of one job: hi0 1003.6 us, hi1 2013.7, k 205.8
+== round 3, NO_RT_PUSH_IPI
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/3 RES 1/7/171 CAL 681/1443/1463
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/11 PMI 0/0/1 IWI 0/1/2 RES 2/19/176 CAL 679/1464/1478
+fixed section: 4499 jobs of k: response median 1113.4 us, p99 1116.0, p99.9 1118.6, max 1151.5; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1002.3 us, hi1 2015.6, k 201.9
+== round 4, RT_PUSH_IPI
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 8/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/7/138 CAL 654/1411/1431
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/14/139 CAL 655/1432/1446
+fixed section: 4499 jobs of k: response median 1116.0 us, p99 1125.1, p99.9 1131.8, max 1185.5; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1003.5 us, hi1 2014.5, k 205.1
+== round 4, NO_RT_PUSH_IPI
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/7/31 CAL 670/1428/1451
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/20/144 CAL 668/1448/1463 TLB 0/0/1
+fixed section: 4499 jobs of k: response median 1113.4 us, p99 1116.1, p99.9 1118.7, max 1155.8; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1002.3 us, hi1 2016.0, k 202.0
+== round 5, RT_PUSH_IPI
+   job 257 (us after the urgent release): hi0 3 to 1005 on 4, hi1 3 to 2008 on 6, k released 100, on 6 before, ran 2014 to 2233 on 6, then 6; gave up the CPU by itself 0, preempted 0, page faults 0
+      interrupts on CPU 4 in this cycle: LOC 7 CAL 633
+      interrupts on CPU 6 in this cycle: LOC 8 CAL 725
+   job 432 (us after the urgent release): hi0 9 to 1011 on 6, hi1 6 to 2065 on 4, k released 100, on 4 before, ran 1024 to 1467 on 6, then 6; gave up the CPU by itself 0, preempted 0, page faults 0
+      interrupts on CPU 4 in this cycle: LOC 8 CAL 916
+      interrupts on CPU 6 in this cycle: LOC 7 IWI 1 RES 3 CAL 703
+   job 3549 (us after the urgent release): hi0 10 to 1012 on 6, hi1 7 to 2068 on 4, k released 100, on 4 before, ran 1020 to 1458 on 6, then 6; gave up the CPU by itself 0, preempted 0, page faults 0
+      interrupts on CPU 4 in this cycle: LOC 8 CAL 908
+      interrupts on CPU 6 in this cycle: LOC 6 IWI 1 RES 3 CAL 692
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 8/8/9 PMI 0/0/1 IWI 0/1/2 RES 1/6/135 CAL 711/1478/1496
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/9 PMI 0/0/1 IWI 0/1/2 RES 2/13/32 CAL 712/1498/1518 TLB 0/0/2
+fixed section: 4499 jobs of k: response median 1116.0 us, p99 1125.2, p99.9 1129.1, max 2133.2; k started over 100 us after the first end in 1; over the bound of 1300 us: 3
+   most CPU time of one job: hi0 1006.1 us, hi1 2015.5, k 205.4
+== round 5, NO_RT_PUSH_IPI
+   all cycles, CPU 4, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/10 PMI 0/0/1 IWI 0/0/2 RES 1/6/141 CAL 681/1445/1469 MCP 0/0/1
+   all cycles, CPU 6, median/p99/max a cycle: NMI 0/0/1 LOC 7/8/10 PMI 0/0/1 IWI 0/0/2 RES 1/12/32 CAL 676/1462/1493 MCP 0/0/1
+fixed section: 4499 jobs of k: response median 1113.6 us, p99 1115.8, p99.9 1117.9, max 1155.1; k started over 100 us after the first end in 0; over the bound of 1300 us: 0
+   most CPU time of one job: hi0 1001.1 us, hi1 2013.8, k 201.8

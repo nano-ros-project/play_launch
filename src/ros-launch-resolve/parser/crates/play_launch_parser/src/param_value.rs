@@ -16,12 +16,21 @@
 //! [`unquote`]).
 
 /// Whether text would be re-typed as something other than this string by a
-/// consumer that types by shape (the model builder, the spawner).
+/// consumer that types by shape (the model builder, the spawner), or by a
+/// YAML reader (`overrides.yaml`, `-p name:=value`, a `LoadNode` request).
+///
+/// A flow mapping is one (#465): the spawner reads `{...}` as a mapping, so a
+/// `str` parameter holding JSON reached the node as nested parameters. So is
+/// any plain scalar PyYAML resolves to a non-string (`~`, `null`, `yes`,
+/// `0x10`, `.inf`): quoting it costs nothing, and keeps the text a string
+/// whichever YAML rules read it.
 pub fn is_ambiguous(s: &str) -> bool {
     s.is_empty()
         || matches!(s, "true" | "True" | "false" | "False")
         || s.parse::<f64>().is_ok()
-        || s.starts_with(['\'', '['])
+        || s.starts_with('\'')
+        || s.trim_start().starts_with(['[', '{'])
+        || !matches!(resolve_plain(s), Scalar::Str(_))
 }
 
 /// A string parameter value as text that stays a string through re-typing:
@@ -435,7 +444,23 @@ mod tests {
 
     #[test]
     fn quoting_round_trips() {
-        for s in ["5", "", "true", "it's", "'x'", "[1]", "plain"] {
+        for s in [
+            "5",
+            "",
+            "true",
+            "it's",
+            "'x'",
+            "[1]",
+            "plain",
+            "{\"a\": [1, {\"b\": 2}]}",
+            " {a: 1}",
+            "~",
+            "null",
+            "yes",
+            "0x10",
+            ".inf",
+        ] {
+            assert!(is_ambiguous(s) || s == "it's" || s == "plain", "{s:?}");
             let q = quote_if_ambiguous(s);
             assert_eq!(unquote(&q).unwrap_or(q.clone()), s, "{q}");
         }
@@ -450,7 +475,8 @@ mod tests {
     #[test]
     fn a_type_skips_yaml() {
         assert_eq!(evaluate("1.0", Some("str")).unwrap(), "'1.0'");
-        assert_eq!(evaluate("yes", Some("str")).unwrap(), "yes");
+        assert_eq!(evaluate("yes", Some("str")).unwrap(), "'yes'");
+        assert_eq!(evaluate("{a: 1}", Some("str")).unwrap(), "'{a: 1}'");
         assert_eq!(evaluate("1", Some("bool")).unwrap(), "True");
         assert_eq!(evaluate("3", Some("float")).unwrap(), "3.0");
     }
