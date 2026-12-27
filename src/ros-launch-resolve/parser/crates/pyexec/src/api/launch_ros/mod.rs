@@ -252,13 +252,25 @@ impl SetRemap {
 pub struct SetROSLogDir {
     #[allow(dead_code)] // Keep for future use
     log_dir: Py<PyAny>,
+    #[pyo3(get)]
+    condition: Option<Py<PyAny>>,
 }
 
 #[pymethods]
 impl SetROSLogDir {
+    /// `launch_ros` names the parameter `new_log_dir`, and passes the rest to
+    /// `Action` (`condition=`).
     #[new]
-    fn new(log_dir: Py<PyAny>) -> Self {
-        Self { log_dir }
+    #[pyo3(signature = (new_log_dir, *, condition=None, **_kwargs))]
+    fn new(
+        new_log_dir: Py<PyAny>,
+        condition: Option<Py<PyAny>>,
+        _kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> Self {
+        Self {
+            log_dir: new_log_dir,
+            condition,
+        }
     }
 
     fn __repr__(&self) -> String {

@@ -193,6 +193,14 @@ the traverser as they are reached (`play_launch_parser::exchange`).
 - `launch.frontend`: `Parser` (for XML includes from Python)
 - `launch.utilities`: `perform_substitutions`, `normalize_to_list_of_substitutions`
 
+Each mock takes the call its upstream class takes: the same parameter names,
+the same positional order and the same defaults (Humble, plus what Jazzy
+added), so `FindPackageShare(package='x')` and
+`ExecutableInPackage(executable='e', package='p')` work as they do in
+`ros2 launch`. `tests/upstream_signatures.rs` in the parser crate builds every
+mock from upstream's keywords and, with ROS 2 installed, checks that table
+against the real `launch` and `launch_ros` (#444).
+
 ### Scoping
 
 - An include of a `.launch.py` is not scoped: the file runs in the includer's

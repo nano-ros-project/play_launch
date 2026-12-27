@@ -26,9 +26,10 @@ pub struct NotSubstitution {
 
 #[pymethods]
 impl NotSubstitution {
+    /// `launch`'s parameter is `value`.
     #[new]
-    fn new(condition: Py<PyAny>) -> Self {
-        Self { condition }
+    fn new(value: Py<PyAny>) -> Self {
+        Self { condition: value }
     }
 
     fn __str__(&self, py: Python) -> PyResult<String> {
@@ -225,12 +226,20 @@ pub struct IfElseSubstitution {
 
 #[pymethods]
 impl IfElseSubstitution {
+    /// `launch` defaults both branches to `''`.
     #[new]
-    fn new(condition: Py<PyAny>, if_value: Py<PyAny>, else_value: Py<PyAny>) -> Self {
+    #[pyo3(signature = (condition, if_value=None, else_value=None))]
+    fn new(
+        py: Python<'_>,
+        condition: Py<PyAny>,
+        if_value: Option<Py<PyAny>>,
+        else_value: Option<Py<PyAny>>,
+    ) -> Self {
+        let empty = || pyo3::types::PyString::new(py, "").into_any().unbind();
         Self {
             condition,
-            if_value,
-            else_value,
+            if_value: if_value.unwrap_or_else(empty),
+            else_value: else_value.unwrap_or_else(empty),
         }
     }
 

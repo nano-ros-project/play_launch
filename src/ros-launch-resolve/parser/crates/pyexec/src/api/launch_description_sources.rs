@@ -131,8 +131,16 @@ pub struct FrontendLaunchDescriptionSource {
 
 #[pymethods]
 impl FrontendLaunchDescriptionSource {
+    /// `method` and `parser` are `launch`'s; the walk picks the frontend
+    /// from the file's extension, so neither is read.
     #[new]
-    fn new(launch_file_path: Py<PyAny>) -> Self {
+    #[pyo3(signature = (launch_file_path, *, method=None, parser=None))]
+    fn new(
+        launch_file_path: Py<PyAny>,
+        method: Option<Py<PyAny>>,
+        parser: Option<Py<PyAny>>,
+    ) -> Self {
+        let _ = (method, parser);
         Self { launch_file_path }
     }
 
