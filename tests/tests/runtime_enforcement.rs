@@ -1428,8 +1428,9 @@ fn run_call_timeout(
 /// the route the static walk charged it (`OnTimeoutContract::route_ms`).
 /// The server never answers, so every call times out, and nothing publishes
 /// the `sys.horn` chain's output: `on-timeout-runtime` reports the reaction
-/// violated. A pass is not reachable on a run (nothing links a client's
-/// give-up to a later publish), so this test checks the violation only.
+/// violated. A pass needs an output linked back to the timeout, which
+/// needs a trigger the call's timeout releases (ros-contract #160), so this
+/// test checks the violation only.
 #[test]
 fn a_timeout_reaction_that_never_comes_is_reported_on_a_real_run() {
     let (out, violations) = run_call_timeout("{ reaction: sys.horn }", &[], |_, v| {
@@ -1454,7 +1455,9 @@ fn a_timeout_reaction_that_never_comes_is_reported_on_a_real_run() {
 /// The other side of the test above: with the reaction's output published
 /// (`horn:=true`, every 1 ms), each timeout has an output within R, so no
 /// violation is reported; and since nothing links the output to the
-/// timeout, the reaction is unverified, logged once, never passed. Before
+/// timeout (#187: its outputs carry no stamp of an input the client's node
+/// published after it), the reaction is unverified, logged once, never
+/// passed. Before
 /// #187's fix the client's chain was looked up by its bare name in a model
 /// that keys chains by scope, found no outputs, and reported every reaction
 /// violated whatever was published.
