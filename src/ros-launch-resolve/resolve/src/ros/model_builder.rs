@@ -2516,6 +2516,9 @@ pub fn build_system_model(
     let mut execution = model::Execution::default();
     if let Some(s) = sched {
         execution.tasks = synthesize_tasks(s.derived);
+        // ros-contract #153: each path's execution time, so a run judges
+        // each callback against its own (play_launch #433).
+        execution.path_exec_ms = s.derived.path_exec_ms.clone();
         for t in &s.derived.plan.tasks {
             if t.name == DEFAULT_TASK {
                 continue;
