@@ -119,6 +119,10 @@ impl NodeFigures {
     }
 }
 
+/// A subscription's paths, and the most of their figures with whether they
+/// are one.
+type Subscription<'a> = (Vec<&'a str>, Option<(u64, bool)>);
+
 fn node_of(key: &str) -> Option<&str> {
     key.rsplit_once('/').map(|(n, _)| n)
 }
@@ -267,7 +271,7 @@ pub fn of_node(
             .collect();
         // Each subscription's callback: the most of the paths it runs, or
         // the node's own `budget` where it runs none.
-        let mut each: Vec<(Vec<&str>, Option<(u64, bool)>)> = Vec::new();
+        let mut each: Vec<Subscription> = Vec::new();
         for ep in &eps {
             let of: Vec<&str> = paths
                 .iter()
