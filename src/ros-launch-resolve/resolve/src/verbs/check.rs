@@ -467,6 +467,17 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
         // bounds for that run, or lower them.
         if let Some(run) = &inputs.against {
             responses.against_run(run);
+            // #280: the budgets stated now against the CPU time the run's
+            // callbacks took.
+            let (budget_diags, budget_line) = crate::ros::budget_against::check_against(
+                &crate::ros::sched_derive::pre_sched_model(&dump, Some(&index)),
+                &costs,
+                run,
+            );
+            if let Some(line) = budget_line {
+                crate::say!("Callback budgets in {}: {line}", run.display());
+            }
+            index.merge_diagnostics.extend(budget_diags);
         }
         // The certificate of every proved bound, judged by rlm's Lean
         // checker where one is found.

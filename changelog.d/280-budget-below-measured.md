@@ -1,0 +1,1 @@
+- **Added:** `check --against <run>` compares each `budget` the platform file states with the CPU time the run's real-time callbacks took, including the executor's work before each one (`interception/callbacks.json`). A callback that took more than every budget that could be its own is a `budget-below-measured` warning naming both figures (#280).

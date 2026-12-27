@@ -1933,12 +1933,27 @@ the executor's longest work from there to the next callback.
 - **A bound counts the last callback's share too,** though the callback has ended by
   then. So it is longer than it must be, by up to those 0.07 to 0.15 ms, until the
   certificates state that work apart (#234).
-- **A budget you write by hand** has to hold the work as well, and nothing checks that. So
-  does one measured before version 0.47: measure it again. `measure` says so when a
-  recording is too old to have it.
+- **A budget you write by hand** has to hold the work as well. So does one measured
+  before version 0.47: measure it again. `measure` says so when a recording is too old
+  to have it.
 
 With interception on, a run compares each callback, with the executor's work before it,
-against the budget (`rt_budget_exceeded`).
+against the budget it was given (`rt_budget_exceeded`). Before the next run, `check`
+compares the budgets the platform file states now with what a recorded run's callbacks
+took:
+
+```console
+$ play_launch check bringup.launch.xml --sched bringup.system.posix.yaml \
+    --against play_log/latest
+Callback budgets in play_log/latest: 2 callback(s) judged against a stated budget, 1 over it, 0 with no budget stated
+  warning[budget-below-measured]: /w/guard: the message on /w/a callback is budgeted 4000 us of CPU time, and in play_log/latest a run of it took up to 5200 us ...
+```
+
+A subscription callback is judged against the budget of the paths its topic starts. The
+run does not record a timer's period, so a timer callback is judged against the largest
+budget of the node's timer paths, and a service callback against the node's largest:
+where the match is not exact, the warning comes only when no budget that could be its own
+covers the run. The figures are the run's, on the host and in the container it ran in.
 
 Taken as given, and printed below the table: callbacks do not block, a node has
 one executor thread, publishes once per run, and has no callback the contract
