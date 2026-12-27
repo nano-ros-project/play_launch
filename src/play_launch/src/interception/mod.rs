@@ -300,10 +300,13 @@ pub fn setup_child_interception(
     let (shm_fd, event_fd) =
         spsc_shm::create::<InterceptionEvent>(config.ring_capacity).wrap_err("spsc_shm::create")?;
 
-    // Clear FD_CLOEXEC so fds survive exec
+    // Close-on-exec here, so no other process play_launch spawns inherits
+    // this ring (#423): the child it is for clears the flag on its own pair
+    // between fork and exec (`node_cmdline::PreExec`, from the variables
+    // below), and a container on its composables' (`CHILD_RINGS_ENV`).
     unsafe {
-        libc::fcntl(shm_fd, libc::F_SETFD, 0);
-        libc::fcntl(event_fd, libc::F_SETFD, 0);
+        libc::fcntl(shm_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(event_fd, libc::F_SETFD, libc::FD_CLOEXEC);
     }
 
     // Create consumer (parent side) — mmap the shared memory
@@ -383,6 +386,32 @@ pub fn setup_child_interception(
 /// path, which starts the composable with this ring in place of its own.
 pub const RING_ARG: &str = "play_launch.interception_ring";
 pub const MEMBER_ARG: &str = "play_launch.interception_member";
+
+/// A container's composables' rings, `"<shm_fd>,<event_fd>"` separated by
+/// `;` (#423): the container inherits them, and its fork path lets each
+/// composable keep only its own across `exec`.
+pub const CHILD_RINGS_ENV: &str = "PLAY_LAUNCH_INTERCEPTION_CHILD_RINGS";
+
+/// The fds of the rings named in a process's environment: its own, and a
+/// container's composables'. These are the fds it inherits (#423).
+pub fn ring_fds(env: &HashMap<String, String>) -> Vec<i32> {
+    let mut fds: Vec<i32> = [
+        "PLAY_LAUNCH_INTERCEPTION_SHM_FD",
+        "PLAY_LAUNCH_INTERCEPTION_EVENT_FD",
+    ]
+    .iter()
+    .filter_map(|k| env.get(*k)?.parse().ok())
+    .collect();
+    if let Some(rings) = env.get(CHILD_RINGS_ENV) {
+        fds.extend(
+            rings
+                .split([';', ','])
+                .filter_map(|f| f.trim().parse::<i32>().ok()),
+        );
+    }
+    fds.retain(|fd| *fd >= 0);
+    fds
+}
 
 /// A ring for a composable that runs in a process of its own, forked by its
 /// container (#421). An SPSC ring takes one writer, so the composable cannot
@@ -1529,6 +1558,24 @@ fn insert_meta(value: &mut serde_json::Value, total_dropped: u64) {
             "_events_dropped_total_best_effort".to_string(),
             serde_json::Value::from(total_dropped),
         );
+    }
+}
+
+#[cfg(test)]
+mod ring_fd_tests {
+    use super::*;
+
+    /// #423: the fds a process keeps across exec are the rings its
+    /// environment names, its own and a container's composables'.
+    #[test]
+    fn a_process_keeps_the_rings_its_environment_names() {
+        let mut env = HashMap::new();
+        assert!(ring_fds(&env).is_empty());
+        env.insert("PLAY_LAUNCH_INTERCEPTION_SHM_FD".into(), "7".into());
+        env.insert("PLAY_LAUNCH_INTERCEPTION_EVENT_FD".into(), "8".into());
+        assert_eq!(ring_fds(&env), [7, 8]);
+        env.insert(CHILD_RINGS_ENV.into(), "21,22;23,24".into());
+        assert_eq!(ring_fds(&env), [7, 8, 21, 22, 23, 24]);
     }
 }
 

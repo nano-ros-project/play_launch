@@ -1003,7 +1003,7 @@ impl NodeCommandLine {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            let hook = PreExec::new(pgid, cgroup);
+            let hook = PreExec::new(pgid, cgroup, crate::interception::ring_fds(&self.env));
             unsafe {
                 command.pre_exec(move || hook.run());
             }
@@ -1126,15 +1126,21 @@ pub enum PreExecStep {
     /// Phase 64, containers only: clear `FD_CLOEXEC` on the control-channel
     /// fd so the container inherits it (`process_lifecycle.rs`).
     InheritControlFd,
+    /// #423: clear `FD_CLOEXEC` on this process's interception rings (its
+    /// own, and a container's composables'), which every other process
+    /// spawned does not inherit. A failure leaves the process unmonitored,
+    /// never unstarted.
+    InheritRingFd,
 }
 
 impl PreExecStep {
-    pub const ALL: [PreExecStep; 5] = [
+    pub const ALL: [PreExecStep; 6] = [
         PreExecStep::SetPgid,
         PreExecStep::SetPdeathsig,
         PreExecStep::JoinCgroup,
         PreExecStep::BiasOomScore,
         PreExecStep::InheritControlFd,
+        PreExecStep::InheritRingFd,
     ];
 
     /// Whether a failure ends the spawn. The other two report and continue.
@@ -1154,6 +1160,7 @@ impl PreExecStep {
             PreExecStep::JoinCgroup => (b"joining cgroup ", b""),
             PreExecStep::BiasOomScore => (b"writing oom_score_adj ", b""),
             PreExecStep::InheritControlFd => (b"clearing FD_CLOEXEC on control fd ", b""),
+            PreExecStep::InheritRingFd => (b"clearing FD_CLOEXEC on interception fd ", b""),
         }
     }
 }
@@ -1227,11 +1234,18 @@ struct PreExec {
     cgroup: Option<super::cgroup::CgroupHandle>,
     oom_adj: i32,
     oom_text: Ascii,
+    /// The interception fds this process keeps across `exec` (#423), with
+    /// their text, rendered here.
+    rings: Vec<(i32, Ascii)>,
 }
 
 #[cfg(unix)]
 impl PreExec {
-    fn new(pgid: Option<i32>, cgroup: Option<super::cgroup::CgroupHandle>) -> Self {
+    fn new(
+        pgid: Option<i32>,
+        cgroup: Option<super::cgroup::CgroupHandle>,
+        rings: Vec<i32>,
+    ) -> Self {
         let pgid = pgid.unwrap_or(0);
         let oom_adj = oom_score_adj();
         PreExec {
@@ -1240,6 +1254,7 @@ impl PreExec {
             cgroup,
             oom_adj,
             oom_text: ascii_i32(oom_adj),
+            rings: rings.into_iter().map(|fd| (fd, ascii_i32(fd))).collect(),
         }
     }
 
@@ -1272,6 +1287,13 @@ impl PreExec {
                 &self.oom_text.0[..self.oom_text.1],
                 errno,
             );
+        }
+
+        for (fd, text) in &self.rings {
+            // SAFETY: one `fcntl` on an fd number; async-signal-safe.
+            if unsafe { libc::fcntl(*fd, libc::F_SETFD, 0) } < 0 {
+                report(PreExecStep::InheritRingFd, &text.0[..text.1], last_errno());
+            }
         }
         Ok(())
     }
@@ -2496,12 +2518,14 @@ mod tests {
                 "{step:?} shares its phrasing with another step"
             );
         }
-        assert_eq!(PreExecStep::ALL.len(), 5);
+        assert_eq!(PreExecStep::ALL.len(), 6);
         assert!(PreExecStep::SetPgid.is_fatal());
         assert!(PreExecStep::SetPdeathsig.is_fatal());
         assert!(PreExecStep::InheritControlFd.is_fatal());
         assert!(!PreExecStep::JoinCgroup.is_fatal());
         assert!(!PreExecStep::BiasOomScore.is_fatal());
+        // A ring it cannot keep leaves a process unmonitored, not unstarted.
+        assert!(!PreExecStep::InheritRingFd.is_fatal());
     }
 
     /// The parent-side half: what the child wrote is read back from the
