@@ -21,6 +21,7 @@
 //! Everything here is pure: events and path declarations in, statistics out.
 //! Reading files and rendering YAML live in `commands/measure.rs`.
 
+use super::executor_work::ExecutorWork;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -825,33 +826,81 @@ pub fn by_callback<'a>(results: &[&'a PathResult]) -> Vec<Vec<(&'a PathResult, &
 }
 
 /// One node's budget in microseconds: the longest of each callback with the
-/// executor's work before it, summed over the node's callbacks. The two maxima
-/// need not have come together; they could.
+/// executor's work around it ([`callback_figures`]), summed over the node's
+/// callbacks. The maxima need not have come together; they could.
 ///
 /// A reservation is for the node's thread, and whether two callbacks run within
 /// one period is not knowable from a trace, so this sums them.
 /// [`path_budgets_us`] has each one's own.
-pub fn node_budget_us(results: &[&PathResult]) -> Option<u64> {
-    let total: u64 = by_callback(results).iter().map(|g| callback_ns(g)).sum();
+pub fn node_budget_us(results: &[&PathResult], work: Option<&ExecutorWork>) -> Option<u64> {
+    let total: u64 = by_callback(results)
+        .iter()
+        .map(|g| callback_figures(g, work).budget_ns)
+        .sum();
     (total > 0).then_some(total.div_ceil(1_000))
 }
 
-/// The longest of one callback with the executor's work before it.
-fn callback_ns(paths: &[(&PathResult, &PathStats)]) -> u64 {
-    let cost = |s: &PathStats| s.cost.max + s.between.as_ref().map_or(0, |b| b.max);
-    paths.iter().map(|(_, s)| cost(s)).max().unwrap_or(0)
+/// The same sum as the run saw it: each callback's longest job with the
+/// executor's work before it, in the positions the run saw it in.
+pub fn node_as_run_us(results: &[&PathResult], work: Option<&ExecutorWork>) -> Option<u64> {
+    let total: u64 = by_callback(results)
+        .iter()
+        .map(|g| callback_figures(g, work).as_run_ns)
+        .sum();
+    (total > 0).then_some(total.div_ceil(1_000))
+}
+
+/// One callback's figures, in ns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallbackFigures {
+    /// What `measure` prints as the budget.
+    pub budget_ns: u64,
+    /// The longest job plus the executor's work before it, as the run had
+    /// them.
+    pub as_run_ns: u64,
+    /// `budget_ns` was built from the parts (#280): the callback's own work,
+    /// the process's largest wait work and its largest work after a callback.
+    pub from_parts: bool,
+}
+
+/// One callback's figures. In a run that recorded the executor's work by
+/// position, the budget does not depend on where in a wake-up the callback
+/// ran: its own work up to its publish (a timer's: its whole job), plus the
+/// largest work any callback of its process had from the start of a wait,
+/// plus the largest any had after its publish. Each is the largest SEEN.
+/// Elsewhere it is the run's own figure.
+pub fn callback_figures(
+    paths: &[(&PathResult, &PathStats)],
+    work: Option<&ExecutorWork>,
+) -> CallbackFigures {
+    let as_run = |s: &PathStats| s.cost.max + s.between.as_ref().map_or(0, |b| b.max);
+    let parts = |s: &PathStats| {
+        let w = work?;
+        let core = s.until_publish.as_ref().map_or(s.cost.max, |u| u.max);
+        Some(core + w.wait.as_ref()?.ns + w.after.as_ref()?.ns)
+    };
+    let as_run_ns = paths.iter().map(|(_, s)| as_run(s)).max().unwrap_or(0);
+    let built = paths.iter().filter_map(|(_, s)| parts(s)).max();
+    CallbackFigures {
+        budget_ns: built.map_or(as_run_ns, |b| b.max(as_run_ns)),
+        as_run_ns,
+        from_parts: built.is_some(),
+    }
 }
 
 /// `(path, microseconds)` for each measured path of a node with several
 /// callbacks: its own callback's, the same for all paths of one. Empty where
 /// the node has one callback, which its `budget` states.
-pub fn path_budgets_us<'a>(results: &[&'a PathResult]) -> Vec<(&'a str, u64)> {
+pub fn path_budgets_us<'a>(
+    results: &[&'a PathResult],
+    work: Option<&ExecutorWork>,
+) -> Vec<(&'a str, u64)> {
     let callbacks = by_callback(results);
     if callbacks.len() < 2 {
         return Vec::new();
     }
     let each = callbacks.iter().flat_map(|g| {
-        let us = callback_ns(g).div_ceil(1_000).max(1);
+        let us = callback_figures(g, work).budget_ns.div_ceil(1_000).max(1);
         g.iter().map(move |(r, _)| (r.name.as_str(), us))
     });
     each.collect()
@@ -1490,7 +1539,58 @@ mod tests {
         };
         let a = mk("a", 3_000_000);
         let b = mk("b", 4_500_000);
-        assert_eq!(node_budget_us(&[&a, &b]), Some(7_500));
+        assert_eq!(node_budget_us(&[&a, &b], None), Some(7_500));
+    }
+
+    /// #280: the budget is built from the parts, so it holds in every position
+    /// of a wake-up, and the as-run figure stays beside it. 70 us up to the
+    /// publish, a 100 us job with 40 us of wait work before it as run; the
+    /// process's largest wait work 90 us and largest work after a publish
+    /// 50 us: 70 + 90 + 50 = 210 us, against 140 us as run.
+    #[test]
+    fn a_budget_from_the_parts_does_not_depend_on_position() {
+        use super::super::executor_work::{ExecutorWork, Largest};
+        let d = |max| Dist {
+            min: 0,
+            p50: max,
+            p99: max,
+            max,
+        };
+        let r = PathResult {
+            key: "/n/a".into(),
+            node: "/n".into(),
+            name: "a".into(),
+            outcome: Outcome::Measured(PathStats {
+                samples: 1,
+                responses: 1,
+                cost: d(100_000),
+                response: d(100_000),
+                cross_thread_rejected: 0,
+                impossible_rejected: 0,
+                timer_published: None,
+                until_publish: Some(d(70_000)),
+                between: Some(d(40_000)),
+                callback: None,
+            }),
+        };
+        let largest = |ns| Largest {
+            ns,
+            from: "x".into(),
+        };
+        let work = ExecutorWork {
+            wait: Some(largest(90_000)),
+            after: Some(largest(50_000)),
+            ..Default::default()
+        };
+        assert_eq!(node_budget_us(&[&r], Some(&work)), Some(210));
+        assert_eq!(node_as_run_us(&[&r], Some(&work)), Some(140));
+        // Without the work after a publish, nothing is built from parts.
+        let none = ExecutorWork {
+            after: None,
+            ..work
+        };
+        assert_eq!(node_budget_us(&[&r], Some(&none)), Some(140));
+        assert_eq!(node_budget_us(&[&r], None), Some(140));
     }
 
     #[test]
@@ -1501,7 +1601,7 @@ mod tests {
             name: "a".into(),
             outcome: Outcome::NotMeasured(NotMeasured::NotObserved),
         };
-        assert_eq!(node_budget_us(&[&r]), None);
+        assert_eq!(node_budget_us(&[&r], None), None);
     }
 
     #[test]
@@ -1533,7 +1633,7 @@ mod tests {
                 callback: None,
             }),
         };
-        assert_eq!(node_budget_us(&[&r]), Some(8_001));
+        assert_eq!(node_budget_us(&[&r], None), Some(8_001));
     }
 
     #[test]
@@ -1766,7 +1866,7 @@ mod tests {
             (s.cost.max, s.between.as_ref().unwrap().max),
             (2_000_000, 60_000)
         );
-        assert_eq!(node_budget_us(&[r]), Some(2_060));
+        assert_eq!(node_budget_us(&[r], None), Some(2_060));
         assert_eq!(callbacks_of(&run, "/n"), 2);
         // #344: of the whole executor, not of this path's callbacks alone.
         assert_eq!(longest_wait_work(&run, "/n"), Some(90_000));
@@ -1800,11 +1900,11 @@ mod tests {
         let budget = |text: &str, specs: &[PathSpec]| {
             let results = measure(&parse_run(text), specs);
             let all: Vec<&PathResult> = results.iter().collect();
-            let each = path_budgets_us(&all)
+            let each = path_budgets_us(&all, None)
                 .into_iter()
                 .map(|(_, us)| us)
                 .collect();
-            (by_callback(&all).len(), node_budget_us(&all), each)
+            (by_callback(&all).len(), node_budget_us(&all, None), each)
         };
         let one = names.to_string() + &hear(1, 5, 1_000_000, 4, 3);
         let both = [spec("p", "/a", "/out"), spec("q", "/a", "/out")];
