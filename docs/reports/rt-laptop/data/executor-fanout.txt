@@ -1,0 +1,24 @@
+What an executor costs per callback as its wait set grows (play_launch #280). 2026-12-27, host 118
+(AMD Ryzen Threadripper 7960X 24-Cores, 6.8.0-138-generic, governor powersave,
+not PREEMPT_RT, not tuned, no isolcpus). Humble, Fast DDS. CPU time is thread CPU time, which this kernel
+measures as well as an RT one; the figures are to be confirmed on the laptop.
+
+tests/fixtures/rt_workspace/launch/fanout.launch.xml: one container (rclcpp's single-threaded executor,
+SCHED_FIFO 20 from fanout.system.posix.yaml) holding fanout_component with n subscriptions to /fan/burst,
+callbacks that only count; sensor_node publishes on it at 100 Hz. 30 s a run, the first fifth left out.
+Produced by executor-fanout.py (in this directory). Times in us.
+
+- w: from the entry of rcl_wait to the first take (going to sleep, waking, finding it). Only the first
+  callback of a wake-up carries it.
+- followed by another: a callback's job when the next callback of the same wake-up comes after it: the
+  callback and the executor's search for the next one.
+- last: the job of a wake-up's last callback, which runs to the next rcl_wait: the callback, the search
+  that finds nothing, and rebuilding the wait set.
+- never first / never last: subscriptions whose callback was never seen in that position, so a cost
+  measured for them holds no w, or no rebuild.
+- no callback: wake-ups that ran none (callbacks.json), which no callback's cost holds.
+
+n | callbacks | wake-ups | callbacks per wake-up p50 max | wait to first take (w) p50 p99 max us | callback followed by another: p50 p99 max us | last callback (to next rcl_wait): p50 p99 max us | whole wake-up per callback p50 us | subscriptions never seen first, never last | wake-ups with no callback: count, mean, max us
+1 | 2363 | 2363 | 1 1 | 44.8 54.6 74.4 | - | 34.9 53.2 60.4 | 79.9 | 0/1, 0/1 | 2956, 11.9, 34.8
+10 | 23870 | 3310 | 9 10 | 49.6 68.1 484.1 | 8.0 37.9 61.1 | 12.3 30.7 40.6 | 17.9 | 7/10, 6/10 | 2956, 14.8, 41.4
+50 | 119350 | 4745 | 25 50 | 34.2 100.9 605.9 | 3.4 11.6 55.9 | 6.5 16.9 26.5 | 7.7 | 26/50, 41/50 | 2954, 21.8, 58.4

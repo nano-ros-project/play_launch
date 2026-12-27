@@ -30,7 +30,15 @@ rclcpp_components_register_node(filter_component
   EXECUTABLE filter_component_node
 )
 
-install(TARGETS filter_component
+# fanout_component - composable with N subscriptions to one topic (#280)
+add_library(fanout_component SHARED src/fanout_component.cpp)
+ament_target_dependencies(fanout_component rclcpp rclcpp_components std_msgs)
+rclcpp_components_register_node(fanout_component
+  PLUGIN "rt_demo::FanoutComponent"
+  EXECUTABLE fanout_component_node
+)
+
+install(TARGETS filter_component fanout_component
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin

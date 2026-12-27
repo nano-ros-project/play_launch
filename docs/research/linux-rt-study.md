@@ -281,6 +281,33 @@ executor, start-up included. To show that the count works, a rclpy node was made
 every 50 ms: 388 such wake-ups in 20 s, for 104 us of CPU time on average and 228 us at
 most. So one costs about as much as a callback that does nothing.
 
+### Callbacks one message makes ready together
+
+One message can make several callbacks ready at once, and the executor then runs them back
+to back. The interceptor charges by position: the first carries the work from the start of
+the wait, each one carries the search for the next, and the last carries rebuilding the
+wait set. A container holding one node with n subscriptions to one topic, fed at 100 Hz,
+callbacks that only count (2026-12-27, host 118: not PREEMPT_RT, untuned, `powersave`;
+rclcpp's executor at `SCHED_FIFO` 20; 30 s a run;
+[output](../reports/rt-laptop/data/executor-fanout.txt), fixture
+`tests/fixtures/rt_workspace/launch/fanout.launch.xml`):
+
+| n | callbacks per wake-up, p50/max | wait to the first, p50/p99/max us | followed by another | last, to the next wait | never first | never last | wake-ups with none: count, mean, max us |
+|---|---|---|---|---|---|---|---|
+| 1 | 1/1 | 45/55/74 | - | 35/53/60 | 0 of 1 | 0 of 1 | 2956, 11.9, 35 |
+| 10 | 9/10 | 50/68/484 | 8/38/61 | 12/31/41 | 7 of 10 | 6 of 10 | 2956, 14.8, 41 |
+| 50 | 25/50 | 34/101/606 | 3.4/12/56 | 6.5/17/27 | 26 of 50 | 41 of 50 | 2954, 21.8, 58 |
+
+- **Most callbacks were never seen in one of the positions.** With 50, 26 never came first
+  and 41 never came last, so a cost measured for them held no wait and no rebuild, though
+  they can take either place in another run. Since then `play_launch measure` builds a
+  budget from parts that hold in every position, and says where each callback was seen.
+- **The search for the next callback did not grow with n** here; the wait's tail did.
+- **A wake-up with no callback came with nearly every message,** at every n, and its CPU
+  time grew with n (mean 12 to 22 us). No budget holds it.
+- The figures for one subscription are higher than for ten, which the governor likely
+  explains. To be repeated on the laptop.
+
 ### How late a timer starts
 
 An executor that waits through `rcl_wait` reads the clock, and then sleeps for the time
