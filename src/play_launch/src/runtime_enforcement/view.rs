@@ -593,8 +593,21 @@ pub fn level_deadlines(m: &model::SystemModel, h: &model::HazardContract) -> Vec
 /// name or the one key ending in `/<name>`. Several scopes with a chain of
 /// that name give no answer (empty), never another scope's outputs (#187).
 pub fn chain_outputs(contracts: &model::Contracts, chain: &str) -> Vec<String> {
+    chain_named(contracts, chain).map_or_else(Vec::new, |p| p.output.clone())
+}
+
+/// The input topics of the event chain `chain`, found as [`chain_outputs`]
+/// finds its outputs.
+pub fn chain_inputs(contracts: &model::Contracts, chain: &str) -> Vec<String> {
+    chain_named(contracts, chain).map_or_else(Vec::new, |p| p.input.clone())
+}
+
+fn chain_named<'a>(
+    contracts: &'a model::Contracts,
+    chain: &str,
+) -> Option<&'a model::PathContract> {
     if let Some(p) = contracts.event_chains.get(chain) {
-        return p.output.clone();
+        return Some(p);
     }
     let suffix = format!("/{chain}");
     let mut found = contracts
@@ -602,8 +615,8 @@ pub fn chain_outputs(contracts: &model::Contracts, chain: &str) -> Vec<String> {
         .iter()
         .filter(|(k, _)| k.ends_with(&suffix));
     match (found.next(), found.next()) {
-        (Some((_, p)), None) => p.output.clone(),
-        _ => Vec::new(),
+        (Some((_, p)), None) => Some(p),
+        _ => None,
     }
 }
 
@@ -801,6 +814,8 @@ impl ContractView {
                                     // The manifest path has no walk's route.
                                     route_ms: None,
                                     outputs: Vec::new(),
+                                    inputs: Vec::new(),
+                                    unlinked: Some("the reaction chain is not in the model".into()),
                                     epsilon_ms: super::call_timeout::client_release_jitter_ms(
                                         node.paths
                                             .values()
@@ -1159,6 +1174,29 @@ impl ContractView {
                         CallReaction::Chain(_) if outputs.is_empty() => None,
                         _ => o.route_ms,
                     };
+                    // #187: what links an output back to the timeout.
+                    let inputs = match &reaction {
+                        CallReaction::Chain(c) => chain_inputs(&m.contracts, c),
+                        _ => Vec::new(),
+                    };
+                    let node = ep_ref.rsplit_once('/').map_or("", |(n, _)| n);
+                    let unlinked = super::call_timeout::link_of(
+                        node,
+                        &inputs,
+                        m.contracts
+                            .node_paths
+                            .iter()
+                            .filter_map(|(k, p)| {
+                                let (n, name) = k.rsplit_once('/')?;
+                                (n == node).then_some((name, p))
+                            })
+                            .map(|(name, p)| super::call_timeout::NodePath {
+                                name,
+                                output: &p.output,
+                                // ros-contract #160: no trigger states it yet.
+                                released_by_call: false,
+                            }),
+                    );
                     view.cli_on_timeout.insert(
                         ep_ref.clone(),
                         super::call_timeout::OnTimeoutWatch {
@@ -1168,6 +1206,8 @@ impl ContractView {
                             reaction,
                             route_ms,
                             outputs,
+                            inputs,
+                            unlinked,
                             epsilon_ms: super::call_timeout::client_release_jitter_ms(
                                 m.contracts
                                     .node_paths
@@ -1736,6 +1776,50 @@ mod tests {
         assert_eq!(chain_outputs(&c, "sys.horn"), Vec::<String>::new());
         c.event_chains.insert("sys.horn".into(), chain("/bare"));
         assert_eq!(chain_outputs(&c, "sys.horn"), vec!["/bare".to_string()]);
+    }
+
+    /// #187: a reaction chain's input comes from the model, and the link
+    /// back to the timeout is refused naming the client node's path that
+    /// publishes it, since no trigger says the call releases it yet
+    /// (ros-contract #160).
+    #[test]
+    fn a_reaction_link_names_the_path_that_publishes_its_input() {
+        let mut m = ros_launch_manifest_model::SystemModel::default();
+        m.contracts.cli_endpoints.insert(
+            "/c/lookup".into(),
+            model::CliContract {
+                timeout_ms: Some(10.0),
+                on_timeout: Some(model::OnTimeoutContract {
+                    attempts: Some(1),
+                    reaction: Some("sys.stop".into()),
+                    route_ms: Some(30.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        m.contracts.event_chains.insert(
+            "a.launch.xml/sys.stop".into(),
+            ros_launch_manifest_model::PathContract {
+                input: vec!["/go".into()],
+                output: vec!["/stop".into()],
+                ..Default::default()
+            },
+        );
+        m.contracts.node_paths.insert(
+            "/c/give_up".into(),
+            ros_launch_manifest_model::PathContract {
+                output: vec!["/go".into()],
+                ..Default::default()
+            },
+        );
+        let w = &ContractView::from_model(&m).cli_on_timeout["/c/lookup"];
+        assert_eq!(w.inputs, vec!["/go".to_string()]);
+        let why = w.unlinked.as_deref().unwrap();
+        assert!(
+            why.contains("path 'give_up' of /c") && why.contains("#160"),
+            "{why}"
+        );
     }
 
     /// K52 (#346): a client's ε is the release jitter its sending timer
