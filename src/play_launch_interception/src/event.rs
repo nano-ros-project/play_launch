@@ -236,8 +236,10 @@ pub enum EventKind {
     LockUser = 39,
     /// A thread's name (`/proc/self/task/<tid>/comm`), once: `stamp_nanosec`
     /// = its serial, `tid` = its id, `cpu_ns` = the process's pid namespace
-    /// (its inode; 0 unread), the name's bytes in `topic_hash` then
-    /// `handle`, NUL padded.
+    /// (its inode; 0 unread), `monotonic_ns` = when it was seen alive, the
+    /// name's bytes in `topic_hash` then `handle`, NUL padded. With
+    /// `_pad[0] == 1` instead its end, once: `monotonic_ns` = when it was
+    /// last seen alive.
     ThreadName = 40,
     /// A lock that lies in a shared mapping, as "dev:inode+0xoffset path",
     /// whose part before the space names it the same in every process that

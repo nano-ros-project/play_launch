@@ -1929,15 +1929,13 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
 #[test]
 fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
     let env = fixtures::install_env();
-    let run = |listener: &str| -> serde_json::Value {
+    const DEMO_PAIR: &str = "<launch><node pkg=\"demo_nodes_cpp\" exec=\"talker\" \
+                             name=\"talker\"/><node pkg=\"demo_nodes_cpp\" exec=\"listener\" \
+                             name=\"listener\"/></launch>";
+    let run = |nodes: &str, listener: &str| -> serde_json::Value {
         let work = tempfile::TempDir::new().unwrap();
         let launch = work.path().join("pair.launch.xml");
-        std::fs::write(
-            &launch,
-            "<launch><node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"talker\"/>\
-             <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"listener\"/></launch>",
-        )
-        .unwrap();
+        std::fs::write(&launch, nodes).unwrap();
         let sched = work.path().join("pair.system.posix.yaml");
         std::fs::write(
             &sched,
@@ -2053,13 +2051,22 @@ fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
         for class in ["on_lower", "on_equal_or_higher", "holder_unknown"] {
             assert!(w[class]["waits_run"].is_u64(), "{class}: {w:#}");
         }
+        eprintln!(
+            "real_time_waits: {}",
+            serde_json::json!({
+                "on_lower": w["on_lower"]["waits_run"],
+                "on_equal_or_higher": w["on_equal_or_higher"]["waits_run"],
+                "holder_unknown": w["holder_unknown"]["waits_run"],
+                "why": w["holder_unknown_why"],
+            })
+        );
         s
     };
 
     // The listener ordinary: the talker's threads are all at priority 20 (the
     // sweep gives each thread of a real-time process the same), so what it
     // shares with a lower thread is in shared memory, with the listener's.
-    let s = run("");
+    let s = run(DEMO_PAIR, "");
     assert!(s["in_shared_memory"].as_u64().unwrap() >= 1, "{s:#}");
     assert_eq!(s["shared_with_lower"], s["in_shared_memory"], "{s:#}");
     for l in s["locks"].as_array().unwrap() {
@@ -2080,11 +2087,44 @@ fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
 
     // The negative control: both at priority 20. The same shared-memory locks
     // are used, by threads of one priority, so none is shared with a lower one.
-    let s = run(&format!(
-        "  listener: {{ sched_class: SCHED_FIFO, priority: 20, core: {} }}\n",
-        first_cpu()
-    ));
+    let s = run(
+        DEMO_PAIR,
+        &format!(
+            "  listener: {{ sched_class: SCHED_FIFO, priority: 20, core: {} }}\n",
+            first_cpu()
+        ),
+    );
     assert_eq!(s["shared_with_lower"], 0, "{s:#}");
+
+    // Option 4, the holder at each wait: a real-time publisher of images at
+    // 200 Hz and an ordinary subscriber on its CPU, so the publisher finds
+    // the subscriber holding its shared-memory port's lock often enough to
+    // see it within a run. Each such wait is on a lower holder.
+    let s = run(
+        "<launch><node pkg=\"image_tools\" exec=\"cam2image\" name=\"talker\">\
+         <param name=\"burger_mode\" value=\"true\"/>\
+         <param name=\"frequency\" value=\"200.0\"/></node>\
+         <node pkg=\"image_tools\" exec=\"showimage\" name=\"listener\">\
+         <param name=\"show_image\" value=\"false\"/></node></launch>",
+        &format!(
+            "  listener: {{ sched_class: SCHED_OTHER, core: {} }}\n",
+            first_cpu()
+        ),
+    );
+    let w = &s["real_time_waits"];
+    assert!(w["on_lower"]["waits_run"].as_u64().unwrap() > 0, "{w:#}");
+    let row = &w["longest_on_lower"][0];
+    assert!(
+        row["waiter"]["member"].as_str().unwrap().contains("talker"),
+        "{row:#}"
+    );
+    assert!(
+        row["holder"]["member"]
+            .as_str()
+            .unwrap()
+            .contains("listener"),
+        "{row:#}"
+    );
 }
 
 /// Two real-time nodes take both CPUs play_launch may use for 80 ms of every

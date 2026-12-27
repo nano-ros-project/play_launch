@@ -182,8 +182,9 @@ struct Reported {
     at_ns: u64,
     /// Holds and waits already reported per (lock, generation, thread).
     user_holds: HashMap<(u64, u32, u32), (u64, u64)>,
-    /// Threads (by serial) whose name was sent.
-    named: HashSet<u32>,
+    /// Threads (by serial) whose name was sent: their id, when they were last
+    /// seen alive, and whether their end was sent.
+    named: HashMap<u32, (i32, u64, bool)>,
     /// Each thread's policy as last read while it lived.
     sched: HashMap<u32, (u8, u8, i8)>,
     /// Locks (with their generation) whose mapping was looked up.
@@ -217,7 +218,7 @@ pub(crate) fn enable(sink: &Sink) {
         sites: HashSet::new(),
         at_ns: monotonic_ns(),
         user_holds: HashMap::new(),
-        named: HashSet::new(),
+        named: HashMap::new(),
         sched: HashMap::new(),
         mapped: HashSet::new(),
         users_lost: None,
@@ -280,22 +281,7 @@ fn flush() {
         }
         // Read after the table, so no hold in it ended later.
         now = monotonic_ns();
-        let ms = (now - since).div_ceil(1_000_000).min(u32::MAX as u64) as u32;
-        for e in events.iter_mut().filter(|e| {
-            matches!(
-                e.kind,
-                EventKind::LockHolds
-                    | EventKind::LockUser
-                    | EventKind::LockWait
-                    | EventKind::LockHolder
-            ) && (e.kind != EventKind::LockHolds || e._pad[2] != 2)
-        }) {
-            e.monotonic_ns = now;
-            // A `LockHolder` carries the waiter's id there instead.
-            if e.kind != EventKind::LockHolder {
-                e.payload_bytes = ms;
-            }
-        }
+        stamp(&mut events, now, since);
         reported.at_ns = now;
     }
     // SAFETY: reads a counter.
@@ -384,6 +370,29 @@ fn demangled(symbol: &CStr) -> String {
     symbol.to_string_lossy().into_owned()
 }
 
+/// Dates the holds and waits read in a round: when the round ended, and in
+/// `payload_bytes` how long it spanned (in ms). A `LockHolds` with
+/// `_pad[2] == 2` is a counter, not dated; a `LockUser`'s or `LockWait`'s
+/// `_pad[2]` is its thread's nice value, so the test is on the kind too.
+fn stamp(events: &mut [InterceptionEvent], now: u64, since: u64) {
+    let ms = (now - since).div_ceil(1_000_000).min(u32::MAX as u64) as u32;
+    for e in events.iter_mut().filter(|e| {
+        matches!(
+            e.kind,
+            EventKind::LockHolds
+                | EventKind::LockUser
+                | EventKind::LockWait
+                | EventKind::LockHolder
+        ) && (e.kind != EventKind::LockHolds || e._pad[2] != 2)
+    }) {
+        e.monotonic_ns = now;
+        // A `LockHolder` carries the waiter's id there instead.
+        if e.kind != EventKind::LockHolder {
+            e.payload_bytes = ms;
+        }
+    }
+}
+
 /// One event per (lock, generation, thread) held, and one per such waited
 /// for, since the last call; a thread's name the first time; the mapping of a
 /// lock in shared memory; and the holds the table had no room for.
@@ -416,9 +425,10 @@ fn users(t: Users, reported: &mut Reported, events: &mut Vec<InterceptionEvent>)
             if let Some(p) = policy_of(tid) {
                 reported.sched.insert(row.serial, p);
             }
-            if !reported.named.contains(&row.serial) {
-                reported.named.insert(row.serial);
-                events.push(name_event(row.serial, tid));
+            if let std::collections::hash_map::Entry::Vacant(v) = reported.named.entry(row.serial) {
+                let at = monotonic_ns();
+                v.insert((tid, at, false));
+                events.push(name_event(row.serial, tid, at));
             }
         }
         let (policy, priority, nice) = reported
@@ -465,6 +475,7 @@ fn users(t: Users, reported: &mut Reported, events: &mut Vec<InterceptionEvent>)
     }
     if let Some(h) = t.holders {
         holders(h, &t, reported, events);
+        lifetimes(&t, reported, events);
     }
     // SAFETY: reads two counters.
     let now = unsafe { ((t.lost)(), (t.generations)()) };
@@ -561,7 +572,41 @@ fn policy_of(tid: i32) -> Option<(u8, u8, i8)> {
     }
 }
 
-fn name_event(serial: u32, tid: i32) -> InterceptionEvent {
+/// For each named thread, whether it still lives; a thread's end is sent
+/// once, dated when it was last seen alive. With the time its name was sent,
+/// it bounds when a thread id meant this thread: a holder read by id is taken
+/// for a thread only while it was known to live (#124 B).
+fn lifetimes(t: &Users, reported: &mut Reported, events: &mut Vec<InterceptionEvent>) {
+    for (serial, (tid, alive_at, ended)) in reported.named.iter_mut() {
+        if *ended {
+            continue;
+        }
+        let (mut id, mut alive) = (0, 0);
+        // SAFETY: plain out-parameters.
+        if unsafe { (t.thread)(*serial, &mut id, &mut alive) } == 0 {
+            continue;
+        }
+        if alive != 0 && id == *tid {
+            *alive_at = monotonic_ns();
+            continue;
+        }
+        *ended = true;
+        events.push(InterceptionEvent {
+            kind: EventKind::ThreadName,
+            _pad: [1, 0, 0],
+            topic_hash: 0,
+            handle: 0,
+            cpu_ns: 0,
+            stamp_sec: 0,
+            stamp_nanosec: *serial,
+            monotonic_ns: *alive_at,
+            tid: *tid as u32,
+            payload_bytes: 0,
+        });
+    }
+}
+
+fn name_event(serial: u32, tid: i32, at: u64) -> InterceptionEvent {
     let name = std::fs::read(format!("/proc/self/task/{tid}/comm")).unwrap_or_default();
     let mut buf = [0u8; 16];
     let name = name.strip_suffix(b"\n").unwrap_or(&name);
@@ -575,7 +620,7 @@ fn name_event(serial: u32, tid: i32) -> InterceptionEvent {
         cpu_ns: pid_namespace(),
         stamp_sec: 0,
         stamp_nanosec: serial,
-        monotonic_ns: 0,
+        monotonic_ns: at,
         tid: tid as u32,
         payload_bytes: 0,
     }
@@ -663,6 +708,46 @@ fn hold_event(row: &Row, holds: u64, off: u64) -> InterceptionEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread at nice 2 has `_pad[2] == 2` on its holds and waits, which a
+    /// counter event also has: its holds are dated all the same.
+    #[test]
+    fn a_hold_at_nice_two_is_dated() {
+        let ev = |kind, pad2| InterceptionEvent {
+            kind,
+            _pad: [0, 0, pad2],
+            topic_hash: 0,
+            handle: 0,
+            cpu_ns: 0,
+            stamp_sec: 0,
+            stamp_nanosec: 0,
+            monotonic_ns: 0,
+            tid: 7,
+            payload_bytes: 0,
+        };
+        let mut events = vec![
+            ev(EventKind::LockUser, 2),
+            ev(EventKind::LockWait, 2),
+            ev(EventKind::LockHolder, 2),
+            ev(EventKind::LockHolds, 2),
+            ev(EventKind::LockHolds, 0),
+        ];
+        stamp(&mut events, 3_000_000_000, 1_000_000_000);
+        let dated: Vec<_> = events
+            .iter()
+            .map(|e| (e.monotonic_ns, e.payload_bytes))
+            .collect();
+        assert_eq!(
+            dated,
+            [
+                (3_000_000_000, 2000),
+                (3_000_000_000, 2000),
+                (3_000_000_000, 0),
+                (0, 0),
+                (3_000_000_000, 2000)
+            ]
+        );
+    }
 
     #[test]
     fn a_lock_in_a_shared_mapping_is_named_by_its_object_and_offset() {

@@ -266,12 +266,9 @@ static void thread_ended(void *serial) {
 // A child of fork(2) is a new thread with its parent's thread-locals.
 static void forget_serial(void) { my_serial = 0; }
 
-static int owner_self_test(void);
-
 __attribute__((constructor)) static void pl_locks_init(void) {
     pthread_atfork(0, 0, forget_serial);
     if (pthread_key_create(&exit_key, thread_ended) == 0) atomic_store(&exit_key_ok, 1);
-    atomic_store(&owner_readable, owner_self_test());
 }
 
 // This thread's serial, given at its first hold; 0 when the table is full.
@@ -660,12 +657,14 @@ int pthread_rwlock_destroy(pthread_rwlock_t *l) {
 
 // Whether glibc keeps a lock's holder where `WAITED` reads it, on this glibc:
 // a mutex of every kind the middleware uses (normal, recursive,
-// error-checking, adaptive; private and process-shared; with priority
-// inheritance too) holds this thread's id in `__owner` while it is locked
-// and 0 once it is not, and a read-write lock its writer's in
-// `__cur_writer`. Any difference and no holder is read: a holder reads
-// unknown, never a guess (#124 B, option 4).
-static int owner_self_test(void) {
+// error-checking, adaptive; private and process-shared; robust or not; with
+// priority inheritance or not) holds the locking thread's id in `__owner`
+// while it is locked and 0 once it is not, and a read-write lock its
+// writer's in `__cur_writer`. Run on a thread of its own, whose id is not the
+// process id, so a layout that kept the process id would fail. Any
+// difference and no holder is read: a holder reads unknown, never a guess
+// (#124 B, option 4).
+static int owner_layout_ok(void) {
     mutex_fn lock = REAL(r_lock, "pthread_mutex_lock");
     mutex_fn unlock = REAL(r_unlock, "pthread_mutex_unlock");
     mutex_init_fn init = REAL(r_mutex_init, "pthread_mutex_init");
@@ -677,27 +676,29 @@ static int owner_self_test(void) {
     if (!lock || !unlock || !init || !destroy || !rw_init || !wrlock || !rw_unlock || !rw_destroy)
         return 0;
     const int me = (int)syscall(SYS_gettid);
+    if (me == getpid()) return 0;
     const int types[] = {PTHREAD_MUTEX_NORMAL, PTHREAD_MUTEX_RECURSIVE, PTHREAD_MUTEX_ERRORCHECK,
                          PTHREAD_MUTEX_ADAPTIVE_NP};
     int ok = 1;
     for (int t = 0; t < 4 && ok; t++)
-        for (int shared = 0; shared < 2 && ok; shared++)
-            for (int inherit = 0; inherit < 2 && ok; inherit++) {
-                pthread_mutexattr_t a;
-                pthread_mutex_t m;
-                if (pthread_mutexattr_init(&a) != 0) return 0;
-                pthread_mutexattr_settype(&a, types[t]);
-                if (shared) pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED);
-                if (inherit) pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
-                if (init(&m, &a) != 0) {
-                    pthread_mutexattr_destroy(&a);
-                    return 0;
-                }
+        for (int v = 0; v < 8 && ok; v++) {
+            const int shared = v & 1, inherit = v & 2, robust = v & 4;
+            pthread_mutexattr_t a;
+            pthread_mutex_t m;
+            if (pthread_mutexattr_init(&a) != 0) return 0;
+            pthread_mutexattr_settype(&a, types[t]);
+            if (shared) pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED);
+            if (inherit) pthread_mutexattr_setprotocol(&a, PTHREAD_PRIO_INHERIT);
+            if (robust) pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST);
+            if (init(&m, &a) != 0) {
                 pthread_mutexattr_destroy(&a);
-                ok = m.__data.__owner == 0 && lock(&m) == 0 && m.__data.__owner == me &&
-                     unlock(&m) == 0 && m.__data.__owner == 0;
-                destroy(&m);
+                return 0;
             }
+            pthread_mutexattr_destroy(&a);
+            ok = m.__data.__owner == 0 && lock(&m) == 0 && m.__data.__owner == me &&
+                 unlock(&m) == 0 && m.__data.__owner == 0;
+            destroy(&m);
+        }
     {
         pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
         ok = ok && lock(&m) == 0 && m.__data.__owner == me && unlock(&m) == 0 &&
@@ -714,9 +715,43 @@ static int owner_self_test(void) {
     return ok;
 }
 
+static void *owner_layout_thread(void *out) {
+    *(int *)out = owner_layout_ok();
+    return 0;
+}
+
+// Runs the self-test on a thread of its own, once, when measuring is first
+// switched on (not in a constructor: a thread started there can wait on the
+// loader's lock).
+static void owner_self_test(void) {
+    static _Atomic int done;
+    int z = 0;
+    if (!atomic_compare_exchange_strong(&done, &z, 1)) return;
+    // Resolved here, so the test's thread calls no `dlsym`, which takes the
+    // loader's lock this thread may hold.
+    int ok = REAL(r_lock, "pthread_mutex_lock") && REAL(r_unlock, "pthread_mutex_unlock") &&
+             REAL(r_mutex_init, "pthread_mutex_init") &&
+             REAL(r_mutex_destroy, "pthread_mutex_destroy") &&
+             REAL(r_rw_init, "pthread_rwlock_init") && REAL(r_wrlock, "pthread_rwlock_wrlock") &&
+             REAL(r_rwunlock, "pthread_rwlock_unlock") &&
+             REAL(r_rw_destroy, "pthread_rwlock_destroy");
+    pthread_t t;
+    if (ok && pthread_create(&t, 0, owner_layout_thread, &ok) == 0)
+        pthread_join(t, 0);
+    else
+        ok = 0;
+    atomic_store(&owner_readable, ok);
+}
+
 // ---- for the Rust side ----
 
-void pl_locks_enable(int mode) { atomic_store(&on, mode); }
+void pl_locks_enable(int mode) {
+    if (mode) owner_self_test();
+    atomic_store(&on, mode);
+}
+
+// For tests: what the self-test would have found.
+void pl_locks_set_owner_readable(int ok) { atomic_store(&owner_readable, ok); }
 
 struct pl_lock_row {
     uint64_t lock;
