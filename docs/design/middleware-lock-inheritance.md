@@ -1,7 +1,120 @@
 # Priority inheritance for the middleware's mutexes (#124, part B)
 
-Status: **design of record, once merged** (reviewed on PR #413). Nothing
-here is implemented.
+Status: **on hold; the process-private shim is not to be built.** Merged
+as the design of record (PR #413). Step 1's measurement (PR #416) then found
+that on Autoware every middleware lock a real-time thread shares with a
+lower-priority thread is in Fast DDS's shared memory: process-shared, which
+section 2 deliberately never shadows. So the shim as designed would remove
+none of them. Section 0 lays out the options for those locks; none is
+decided or implemented.
+
+## 0. The shared-memory locks (after step 1)
+
+What step 1 measured (Autoware planning simulator, 150 s, all 48 processes,
+four nodes at `SCHED_FIFO` 40 to 60, a loaded host without PREEMPT_RT;
+PR #416):
+
+- **Shared locks.** 196 middleware locks were held both by a real-time thread
+  and by a lower one: co-use, not contention. All 196 are Fast DDS port
+  mutexes in `/dev/shm/fastrtps_port*`, and none is inside one process. The
+  latter follows from the apply sweep, which gives a real-time process's
+  threads one priority.
+- **Waits.** A real-time thread waited for 31 of them in the steady state,
+  for at most 1.72 ms (`mrm_handler`). Lower threads held them for at most
+  2.84 ms.
+- **What the waits do not show.** Who held a lock during a wait is not
+  recorded, so these waits bound what inheritance could shorten; they do not
+  show that it would.
+
+The mechanism was measured before (`docs/research/linux-rt-study.md`,
+section 6):
+
+- **One CPU.** A sender wakes a more urgent receiver while it holds the
+  port's inner lock, so the receiver waits for it about once per message.
+- **A CPU of its own does not protect.** A best-effort sender, preempted on
+  its busy CPU while it held the receiver's port lock, held off a real-time
+  node that had a CPU of its own for up to 27 ms.
+
+The options:
+
+1. **Inheritance at initialization.** Fast DDS takes these mutexes from its
+   bundled Boost.Interprocess (`interprocess_mutex`), whose attributes
+   (`mutexattr_wrapper` in `pthread_helpers.hpp`) set only
+   `PTHREAD_PROCESS_SHARED` and, for a recursive mutex, the type. Neither
+   Fast DDS nor Boost has a setting for the protocol. A preloaded
+   `pthread_mutex_init` wrapper, the hook step 1 already has, can add
+   `PTHREAD_PRIO_INHERIT` to a copy of the attributes whenever they are
+   process-shared.
+   - **Why it reaches every process.** glibc keeps the protocol in the
+     mutex itself (`__kind`), so every process that maps the segment then
+     locks it with priority inheritance, whether it loads the wrapper or
+     not.
+   - **No shadow.** Unlike section 2's shim, nothing is shadowed: there is
+     no table, and no address can disagree between processes. Mutual
+     exclusion is the kernel's.
+   - **The catch.** The protocol is fixed by whichever process initializes
+     a segment. Each participant creates its own port, so every process
+     that receives must load the wrapper. Under play_launch that is
+     possible for every node and container. A process started elsewhere
+     (`ros2` commands, an rviz launched by hand) keeps plain mutexes on its
+     own port.
+   - **Coverage is countable.** Each wait can read the mutex's kind and
+     count the waits on a mutex without inheritance.
+   - **Cost.** Uncontended, a priority-inheriting mutex is one atomic
+     operation, as now. Contended, it goes through the kernel's
+     `rt_mutex`, a few microseconds more.
+   - **Risks.**
+     - A wrapper in every process.
+     - A mutex whose owner died, with no robust attribute, still blocks
+       until Fast DDS's own timeouts, exactly as today.
+     - Mixing this with section 2's private shim is not needed.
+   - **What it gives the analysis.** A real-time waiter is then blocked at
+     most once per lower holder. That bound depends on the holders'
+     critical sections, which step 1 measures and the analysis would state
+     (section 4, `protocol: inherit`).
+2. **No shared memory for real-time processes**
+   (`FASTDDS_BUILTIN_TRANSPORTS=UDPv4` in every node's environment; data
+   sharing is not used: none of the 196 is a `fast_datasharing` lock).
+   - **What it removes.** All the shared locks, as measured.
+   - **Cost, measured** with one sender and one receiver: about 5 us of
+     latency for a 1 KB message, and about a fifth more latency and CPU
+     time for a 1 MB one.
+   - **Not measured:** several receivers of one large message, where shared
+     memory helps most, and the cost on Autoware as a whole.
+   - **Already in place.** It needs no code: `check` and `launch` already
+     warn (`shm-priority-inversion`) and the guide already advises it.
+3. **Placement.** #245's search keeps real-time nodes of different
+   priorities that exchange messages off one CPU. That bounds the
+   one-CPU case: the more urgent receiver no longer preempts its sender.
+   It bounds nothing for a lower holder on a CPU with other work, which is
+   the 27 ms case and the Autoware one: the holder is preempted by threads
+   play_launch does not place. No placement of the real-time nodes alone
+   gives a bound.
+4. **The holder at each wait.** At a contended lock, the measuring library
+   can read the owner's thread id from the mutex (`__data.__owner`, set by
+   glibc for every kind; one read per wait, none for an uncontended lock),
+   and report each wait with its holder's process, thread, policy and
+   priority.
+   - **What it adds.** It turns step 1's co-use into contention seen:
+     whether real-time threads wait for lower ones, and for how long.
+   - **A caveat.** The owner can change between the read and the wakeup; it
+     is the holder that made the thread wait.
+   - **Needed for any go/no-go**, and for option 1's acceptance (after it,
+     a real-time wait on a lower holder should be bounded by that holder's
+     hold).
+
+**Recommendation: 4, then 1 as an opt-in, with 2 kept as the default
+advice.**
+- **4 first.** It is small (one read on the contended path, a field in the
+  existing events), and it tells whether real-time threads wait for lower
+  ones at all on a given system.
+- **Then 1.** It is the only option that bounds the shared-memory wait
+  while keeping shared memory. It is small next to section 2's shim (one
+  wrapper, no shadow table, no self-test of layouts beyond reading the
+  attributes), and its acceptance is measurable with 4.
+- **2 stays the answer** for a system that can afford UDP, and costs
+  nothing to keep.
+- **3 is not a fix.** It is already in place for the one case it covers.
 
 This is step 2 of the design study in #124. Step 1 measures how long the
 middleware holds its locks (`interception.locks`, `locks.json`). Part A
