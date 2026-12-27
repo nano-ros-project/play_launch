@@ -560,6 +560,11 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             crate::say!("Links in {}: {sum}", run.display());
         }
         index.merge_diagnostics.extend(link_diags);
+        // #375: what the run backs for a composable it loaded with
+        // intra-process comms off.
+        index
+            .merge_diagnostics
+            .extend(crate::ros::run_transport::transport_differs(run));
         // Issue #0097: how close the run came to each silence bound.
         let (silence_diags, silence_lines) =
             crate::ros::silence_margins::check_against(&index, run, inputs.silence_margin);

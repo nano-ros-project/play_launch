@@ -764,6 +764,23 @@ pub struct ComposableNodeLoadingSettings {
     #[serde(default = "default_control_socket")]
     pub control_socket: bool,
 
+    /// #375: globs over composable FQNs whose launch file turns on rclcpp's
+    /// intra-process comms, loaded with them OFF. Empty (the default):
+    /// nothing changes, and a contract never adds one.
+    ///
+    /// On Humble an intra-process hand-over reaches no hook with the
+    /// message, so its `header.stamp` is never read and a chain starting at
+    /// such an input cannot be judged for latency. With the setting, each
+    /// subscriber gets a copy through the middleware instead, through
+    /// `rcl_publish`/`rcl_take`, where it is read. That is a different
+    /// system: copies cost CPU, memory bandwidth and latency a pointer did
+    /// not. The run says so (`play_launch.log`, `run_info.json`, Health),
+    /// and so do `measure` and `check --against` for figures taken from it.
+    /// Under `isolated` the setting changes nothing: there each composable
+    /// is a process of its own and the transport finds no peer.
+    #[serde(default)]
+    pub intra_process_off: Vec<String>,
+
     /// Phase 64 W2: how long a `load` frame may go unacknowledged before the
     /// supervisor ASKS the container about it (milliseconds).
     ///
@@ -870,6 +887,7 @@ impl Default for ComposableNodeLoadingSettings {
             loading_event_timeout_secs: default_loading_event_timeout_secs(),
             post_service_ready_warmup_ms: default_post_service_ready_warmup_ms(),
             control_socket: default_control_socket(),
+            intra_process_off: Vec::new(),
             control_hello_timeout_ms: default_control_hello_timeout_ms(),
             ack_timeout_ms: default_load_ack_timeout_ms(),
             report_timeout_secs: default_report_timeout_secs(),

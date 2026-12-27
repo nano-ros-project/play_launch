@@ -425,6 +425,44 @@ own sample identity instead, the writer's GID and publication sequence
 number, which Fast DDS and Zenoh give a take and Cyclone DDS does not
 (#329, #349).
 
+**An intra-process delivery carries no stamp on Humble.** Composables that
+share a container's process (`observable`, the default, and `stock`) and
+load with `use_intra_process_comms: true` hand messages over through
+rclcpp's intra-process transport, around `rcl_publish`/`rcl_take`. Their
+deliveries are still seen, through rclcpp's tracepoints, but no hook gets
+the message, so a latency over them, `lossless`, and a chain starting at
+such an input stay unverified.
+
+To judge them, you can turn the transport off for named composables:
+
+```yaml
+composable_node_loading:
+  intra_process_off: ["/sensing/lidar/*"]   # globs over composable FQNs; [] by default
+```
+
+Each matched composable whose launch file turns the comms on is loaded with
+them off, so its messages go through rcl and are judged like any other.
+**This trades fidelity for observability: the run is no longer the system
+the launch file describes.** Each subscriber gets its own copy through the
+middleware where it got a pointer, which costs CPU, memory bandwidth and
+latency. For a multi-megabyte point cloud that cost is real, so a latency
+judged this way is the latency of the copied transport. The run says so:
+
+- `play_launch.log` names each composable, and `run_info.json` lists them
+  (`intra_process_off`);
+- the Health page has an info issue `intra_process_off` for each, and a
+  warning `intra_process_still_on` for a subscription that still takes over
+  the intra-process transport, because the node turns it on in its own code,
+  which a load option does not reach;
+- `play_launch measure` notes that its figures for them are not the
+  production figures, and `check --against` reports
+  `against-transport-differs` for each, since a bound the run backs holds
+  for the copied transport.
+
+The setting is never implied by a contract. Under `isolated` it changes
+nothing, since each composable is a process of its own and the transport
+finds no peer. A glob that matches no such composable is a warning.
+
 **When a publisher is expected to send.** `max_outage` accrues only while
 the current mode's contract has a path publishing the topic active (ros-contract
 contract-semantics 4.3). The model does not yet say which mode's paths are

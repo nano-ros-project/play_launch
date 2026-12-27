@@ -5,6 +5,7 @@ pub mod cpu_watch;
 pub mod cpuset;
 pub mod e2e;
 pub mod host_model;
+pub mod intra_process_off;
 pub mod isolation;
 pub mod lifecycle_autostart;
 pub mod memory_lock;
