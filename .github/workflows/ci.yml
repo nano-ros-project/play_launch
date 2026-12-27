@@ -10,6 +10,11 @@ on:
 # progress: only the newest commit can merge, and the old run held runners
 # for nothing. A push to main is its own group (its run id), so nothing on
 # main is ever cancelled.
+# A push to main runs only `unit` and `jazzy` (2026-12-27, CI minutes): main requires a
+# branch to be up to date and green before it merges, and a squash keeps its
+# tree, so the merged commit was already tested whole. What a push to main
+# still does is keep the sccache entries that pull requests restore from main
+# fresh, which those two builds do for both images.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -21,6 +26,7 @@ jobs:
   # strips the environment too, which is what makes it useful locally; here
   # there is nothing to strip.
   layer2-isolation:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-22.04
     steps:
     - name: Checkout code
@@ -121,6 +127,7 @@ jobs:
         just test-parity
 
   integration:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-22.04
     container:
       # Built by builder-image.yml, which pushes under the repository's owner.
@@ -166,6 +173,7 @@ jobs:
         just test-suites integration count:${{ matrix.shard }}/3
 
   check:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-22.04
     # `issues: read` lets check-guarantees confirm each issue a ledger cell
     # cites is still open (#286), so a PR that closes one it still cites fails
@@ -280,6 +288,7 @@ jobs:
   # the checker need neither. ros-contract is checked out at the commit or tag
   # tests/Cargo.toml pins, so the checker is the one the crates come from.
   lean-rta:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-22.04
     steps:
     - name: Checkout code
@@ -527,7 +536,7 @@ jobs:
         test "$answer" = '"Ready"'
 
   gate:
-    if: always()
+    if: always() && github.event_name == 'pull_request'
     needs: [layer2-isolation, unit, integration, check, jazzy, lean-rta, bpf-load]
     runs-on: ubuntu-latest
     steps:
