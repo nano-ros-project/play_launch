@@ -1209,6 +1209,38 @@ pub(crate) async fn play(
                         &runtime_config.interception,
                     ) {
                         Ok((consumer, args)) => {
+                            // #423: its container inherits this ring and lets
+                            // the composable keep it; nothing else does.
+                            let keys: Vec<&str> = container_contexts
+                                .iter()
+                                .filter_map(|c| c.node_context.model_fqn.as_deref())
+                                .collect();
+                            let container = crate::execution::isolation::resolve_container(
+                                &keys,
+                                &load.record.target_container_name,
+                            )
+                            .map(str::to_string);
+                            let Some(ctx) = container.and_then(|key| {
+                                container_contexts.iter_mut().find(|c| {
+                                    c.node_context.model_fqn.as_deref() == Some(key.as_str())
+                                })
+                            }) else {
+                                warn!(
+                                    "Interception: no container found for composable {fqn}; \
+                                     its process runs unmonitored"
+                                );
+                                continue;
+                            };
+                            let ring = format!("{},{}", consumer.shm_fd, consumer.event_fd);
+                            ctx.node_context
+                                .cmdline
+                                .env
+                                .entry(crate::interception::CHILD_RINGS_ENV.to_string())
+                                .and_modify(|v| {
+                                    v.push(';');
+                                    v.push_str(&ring);
+                                })
+                                .or_insert(ring);
                             load.record.extra_args.extend(args);
                             interception_consumers.push(consumer);
                         }

@@ -1,0 +1,1 @@
+- **Fixed:** each process play_launch starts now holds only the interception rings it writes into (#423). Every ring used to be inherited by every process spawned after it was created, about two fds per ring in the run per process.
