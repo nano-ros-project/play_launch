@@ -2053,6 +2053,17 @@ A callback the contract states and the node does not have is a warning there.
 Timers are told apart by their period, so two timers of one node with the same
 period share the more urgent rank.
 
+**On Humble, rclcpp's executor wakes up twice for each callback.** At the end of
+every callback it triggers its own interrupt guard condition, so its next wait
+returns at once with nothing to run, rebuilds its wait set and waits again. A node
+fed at 100 Hz waited 1303 times in 8 s for 658 callbacks (ltrace: 672 triggers of the
+executor's guard), under Fast DDS and Cyclone DDS alike, and in rclcpp's own
+`component_container` too. Each such wake-up costs CPU time on the node's thread
+right after its callback, 12 to 22 us on one host. Jazzy's executor no longer
+triggers it. play_launch's container never does, which is one more reason to run
+real-time composables in it on Humble. `callbacks.json` counts these wake-ups
+(`no callback`), and `play_launch measure` gives their rate.
+
 `realtime: { executor: stock }` in the `--config` file gives rclcpp's executor
 back. Give `check` and `resolve` the same `--config`, so that they calculate for the
 executor that runs.

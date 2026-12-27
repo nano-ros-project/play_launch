@@ -307,6 +307,14 @@ rclcpp's executor at `SCHED_FIFO` 20; 30 s a run;
   time grew with n (mean 12 to 22 us). No budget holds it.
 - The figures for one subscription are higher than for ten, which the governor likely
   explains. To be repeated on the laptop.
+- **What causes them** (#234): on Humble, rclcpp's executor triggers its own interrupt
+  guard condition at the end of every callback (`Executor::execute_any_executable`), so
+  its next wait returns at once with nothing to take. ltrace of one node with one
+  subscription at 100 Hz, 8 s: 658 `rcl_take`, 672 `rcl_trigger_guard_condition` on the
+  executor's guard, 1303 `rcl_wait`, one that slept and one that did not for each
+  callback. The same under Cyclone DDS, and in rclcpp's `component_container`. It is
+  tied to the callbacks run, not to the messages that arrive. Jazzy's executor has no
+  such trigger, and play_launch's ranked executor triggers its guard only when it starts.
 
 ### How late a timer starts
 
