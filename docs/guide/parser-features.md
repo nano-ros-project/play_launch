@@ -201,6 +201,29 @@ added), so `FindPackageShare(package='x')` and
 mock from upstream's keywords and, with ROS 2 installed, checks that table
 against the real `launch` and `launch_ros` (#444).
 
+### Parameter values
+
+`Node(parameters=[{...}])` and `ComposableNode(parameters=[{...}])` values are
+typed as `launch_ros`'s `normalize_parameters` and `evaluate_parameters` type
+them (Humble and Jazzy alike):
+
+- A plain `str` stays a string, whatever its text: `'{"a": 1}'` (a
+  `json.dumps`), `'[a, b]'`, `'true'`, `'5'`, `'~'` (#465). So does
+  `ParameterValue('...')` with no `value_type` or `value_type=str`; with another
+  `value_type` it is refused, as stock refuses it.
+- A substitution (`LaunchConfiguration`, `Command`, ...), or a list mixing
+  strings and substitutions (one string), is performed and then read with
+  `yaml.safe_load`: `'true'` is a boolean, `'[a, b]'` a string array, and a
+  mapping or a null is refused.
+- `bool`, `int` and `float` keep their type; a list of them is an array (ints
+  and floats together are floats); a list of `str` is a string array.
+- A list whose elements are not all one type (`['a', 1]`) is refused.
+- A nested dict is flattened into dotted names.
+
+A `SetParameter` value reaches the node as `-p name:=value`, which rcl reads
+with YAML rules, so there a `str` is typed: `SetParameter('x', 'true')` is a
+boolean, as under `ros2 launch`.
+
 ### Scoping
 
 - An include of a `.launch.py` is not scoped: the file runs in the includer's
