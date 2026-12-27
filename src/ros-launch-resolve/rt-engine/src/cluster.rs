@@ -168,6 +168,15 @@ pub const GLOBAL_FP_PREMISE: &str = "Linux places SCHED_FIFO threads on the CPUs
      keeps a CPU in is longer than stated; its push and pull balancing only approximates that \
      (#407)";
 
+/// Why no figure of [`global_fp`] is a bound on Linux today (#407). Measured on
+/// 6.8.1 with PREEMPT_RT: a thread stayed queued behind a more urgent one while
+/// another CPU of its set was free, for as long as that one ran, and answered
+/// later than its bound. A caller that reports bounds for Linux names this as
+/// missing.
+pub const NOT_PLACED: &str = "that Linux moves a waiting thread to a CPU of its set as soon as one \
+     is free: it can leave the thread behind a more urgent one for as long as that one runs \
+     (#407). A node with one CPU of its own set does not need this";
+
 /// What every bound of [`global_edf`] rests on.
 pub const GLOBAL_EDF_PREMISE: &str = "the kernel schedules SCHED_DEADLINE threads of a root domain \
      by earliest deadline across its CPUs, each throttled to its runtime per period";
