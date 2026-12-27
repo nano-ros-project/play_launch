@@ -5,18 +5,21 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  # The merge queue tests each batch on top of main before it lands.
+  merge_group:
 
 # A pull request's newer push (or an `update-branch`) cancels its run in
 # progress: only the newest commit can merge, and the old run held runners
 # for nothing. A push to main is its own group (its run id), so nothing on
 # main is ever cancelled.
-# A push to main runs only `unit` and `jazzy` (2026-12-27, CI minutes): main requires a
-# branch to be up to date and green before it merges, and a squash keeps its
-# tree, so the merged commit was already tested whole. What a push to main
-# still does is keep the sccache entries that pull requests restore from main
-# fresh, which those two builds do for both images.
+# A push to main runs only `unit` and `jazzy` (2026-12-27, CI minutes): every
+# change reaches main through the merge queue, which ran the full gate on the
+# exact commit that lands (`merge_group`). What a push to main still does is
+# keep fresh the sccache entries that pull requests restore from main.
+# A merge-queue group is its own concurrency group and is never cancelled here;
+# the queue itself cancels a group it drops.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'merge_group' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -26,7 +29,7 @@ jobs:
   # strips the environment too, which is what makes it useful locally; here
   # there is nothing to strip.
   layer2-isolation:
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     runs-on: ubuntu-22.04
     steps:
     - name: Checkout code
@@ -127,7 +130,7 @@ jobs:
         just test-parity
 
   integration:
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     runs-on: ubuntu-22.04
     container:
       # Built by builder-image.yml, which pushes under the repository's owner.
@@ -173,7 +176,7 @@ jobs:
         just test-suites integration count:${{ matrix.shard }}/3
 
   check:
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     runs-on: ubuntu-22.04
     # `issues: read` lets check-guarantees confirm each issue a ledger cell
     # cites is still open (#286), so a PR that closes one it still cites fails
@@ -288,7 +291,7 @@ jobs:
   # the checker need neither. ros-contract is checked out at the commit or tag
   # tests/Cargo.toml pins, so the checker is the one the crates come from.
   lean-rta:
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     runs-on: ubuntu-22.04
     steps:
     - name: Checkout code
@@ -536,7 +539,7 @@ jobs:
         test "$answer" = '"Ready"'
 
   gate:
-    if: always() && github.event_name == 'pull_request'
+    if: always() && github.event_name != 'push'
     needs: [layer2-isolation, unit, integration, check, jazzy, lean-rta, bpf-load]
     runs-on: ubuntu-latest
     steps:
