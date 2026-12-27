@@ -177,6 +177,16 @@ pub const NOT_PLACED: &str = "that Linux moves a waiting thread to a CPU of its 
      is free: it can leave the thread behind a more urgent one for as long as that one runs \
      (#407). A node with one CPU of its own set does not need this";
 
+/// Why no figure of [`global_edf`] on several CPUs is a bound on Linux today:
+/// it takes the same as [`NOT_PLACED`], that a waiting reservation moves to a
+/// free CPU of the partition at once, which `SCHED_DEADLINE` does by the same
+/// push and pull as fixed priority, and #407 measured failing there. Lifted
+/// only by a measurement of `SCHED_DEADLINE`'s own migration.
+pub const NOT_PLACED_DL: &str = "that Linux moves a waiting reservation to a free CPU of the \
+     partition as soon as one is free: SCHED_DEADLINE migrates by the same push and pull that \
+     left a fixed-priority thread behind a more urgent one beside a free CPU (#407), and its \
+     own has not been measured. A partition of one CPU does not need this";
+
 /// What every bound of [`global_edf`] rests on.
 pub const GLOBAL_EDF_PREMISE: &str = "the kernel schedules SCHED_DEADLINE threads of a root domain \
      by earliest deadline across its CPUs, each throttled to its runtime per period";
