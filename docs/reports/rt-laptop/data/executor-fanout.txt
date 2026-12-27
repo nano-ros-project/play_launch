@@ -19,5 +19,7 @@ Produced by executor-fanout.py (in this directory). Times in us.
 - no callback: wake-ups that ran none (callbacks.json), which no callback's cost holds.
 
 10 | 23870 | 3310 | 9 10 | 49.6 68.1 484.1 | 8.0 37.9 61.1 | 12.3 30.7 40.6 | 17.9 | 7/10, 6/10 | 2956, 14.8, 41.4
+n | callbacks | wake-ups | callbacks per wake-up p50 max | wait to first take (w) p50 p99 max us | callback followed by another: p50 p99 max us | last callback (to next rcl_wait): p50 p99 max us | whole wake-up per callback p50 us | subscriptions never seen first, never last | wake-ups with no callback: count, mean, max us
+1 | 2363 | 2363 | 1 1 | 44.8 54.6 74.4 | - | 34.9 53.2 60.4 | 79.9 | 0/1, 0/1 | 2956, 11.9, 34.8
+10 | 23870 | 3310 | 9 10 | 49.6 68.1 484.1 | 8.0 37.9 61.1 | 12.3 30.7 40.6 | 17.9 | 7/10, 6/10 | 2956, 14.8, 41.4
 50 | 119350 | 4745 | 25 50 | 34.2 100.9 605.9 | 3.4 11.6 55.9 | 6.5 16.9 26.5 | 7.7 | 26/50, 41/50 | 2954, 21.8, 58.4
-
