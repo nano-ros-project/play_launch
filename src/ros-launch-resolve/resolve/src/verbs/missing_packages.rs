@@ -34,6 +34,14 @@
 //! `skipped` is `include` (a subtree was not evaluated) or `value` (a
 //! placeholder was left in a value).
 //!
+//! A package a `$(command …)` failed on (xacro's `PackageNotFoundError`,
+//! #434) is a `value` reference on the element that ran the command. What
+//! the command said about where it looked the package up (xacro's macro,
+//! file and include chain) has no field in the contract's reference, so it
+//! goes to `meta.diagnostics` ([`detail_diagnostics`]):
+//! `missing-package: <pkg> not found by a command substitution at
+//! <file>:<line> (<xacro's lines>)`.
+//!
 //! Until #406 the list went to a sidecar, `<stem>.unresolved.yaml`, and no
 //! model was written; the sidecar is retired.
 
@@ -87,6 +95,37 @@ pub fn unresolved_packages(
         }
     }
     packages
+}
+
+/// The `meta.diagnostics` lines for references that say more than their
+/// file and line (#434): a `$(command …)` that failed on a package it looked
+/// up, with where the command placed the lookup (xacro's macro, file and
+/// include chain). The contract's [`PackageReference`] has no field for it,
+/// so it rides in a diagnostic, one per distinct reference, in resolve order.
+pub fn detail_diagnostics(
+    refs: &[UnresolvedPackageRef],
+    input_base: Option<&Path>,
+    fallback_file: &Path,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in refs {
+        let Some(detail) = &r.detail else {
+            continue;
+        };
+        let file = r.file.as_deref().map(Path::new).unwrap_or(fallback_file);
+        let mut at = ros_launch_manifest_model::input_path_string(file, input_base);
+        if let Some(line) = r.line {
+            at.push_str(&format!(":{line}"));
+        }
+        let line = format!(
+            "missing-package: {} not found by a command substitution at {at} ({detail})",
+            r.package
+        );
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// One line per package: its name, where it was first asked for, and how
@@ -348,6 +387,76 @@ mod tests {
             .to_string();
         assert!(
             err.contains("Package 'mp_missing_nested' not found"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// #434: a `$(command …)` that fails as xacro does on a package it cannot
+    /// find. Collect mode records the package, with the command's location
+    /// of it in a diagnostic, and goes on to the include after it.
+    #[test]
+    fn a_package_a_command_cannot_find_is_in_the_partial_model() {
+        let _g = crate::verbs::tests::AmentGuard::set(&fixtures().join("prefix"));
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("system_model.yaml");
+        let err = resolve::run(inputs("command.launch.xml", &out, MissingPackages::Collect))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("partial"), "{err}");
+        let text = std::fs::read_to_string(&out).unwrap();
+        let model = SystemModel::from_yaml_str(&text).unwrap();
+        assert!(model.meta.partial, "{text}");
+        assert_eq!(
+            model.meta.unresolved_packages,
+            vec![
+                package(
+                    "mp_missing_urdf",
+                    reference(
+                        "command.launch.xml",
+                        2,
+                        "command.launch.xml",
+                        ModelSkipped::Value
+                    ),
+                ),
+                package(
+                    "mp_missing_after_command",
+                    reference(
+                        "command.launch.xml",
+                        5,
+                        "command.launch.xml",
+                        ModelSkipped::Include
+                    ),
+                ),
+            ],
+            "{text}"
+        );
+        let diag = "missing-package: mp_missing_urdf not found by a command substitution at \
+                    command.launch.xml:2 (when instantiating macro: sensor_kit_macro \
+                    (/ws/share/kit_description/urdf/sensor_kit.xacro); in file: \
+                    /ws/share/kit_description/urdf/sensors.xacro; included from: \
+                    /ws/share/vehicle_description/urdf/vehicle.xacro)";
+        assert!(
+            model.meta.diagnostics.iter().any(|d| d == diag),
+            "{:#?}",
+            model.meta.diagnostics
+        );
+        // The node is in the model, its description a placeholder.
+        assert!(
+            model.structure.nodes.contains_key("/robot_state_publisher"),
+            "{text}"
+        );
+
+        // The default mode fails at the command, as `ros2 launch` would,
+        // and writes nothing.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("system_model.yaml");
+        let err = resolve::run(inputs("command.launch.xml", &out, MissingPackages::Error))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("executed command failed")
+                && err.contains("package 'mp_missing_urdf' not found"),
             "{err}"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);

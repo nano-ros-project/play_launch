@@ -197,7 +197,9 @@ impl std::error::Error for LoadError {}
 /// 18: the context state carries `collect_missing_packages`, and what crosses
 /// back carries `unresolved_packages` (play_launch #386). A v17 object
 /// reports none, so a collect-mode resolve would call a partial tree complete.
-const ABI_VERSION: u32 = 18;
+/// 19: an unresolved-package reference carries `detail` (play_launch #434),
+/// where a failed `Command` placed the lookup. A v18 object reports none.
+const ABI_VERSION: u32 = 19;
 
 type SetLoggerFn =
     unsafe extern "C" fn(extern "C" fn(u32, *const std::ffi::c_char, *const std::ffi::c_char), u32);

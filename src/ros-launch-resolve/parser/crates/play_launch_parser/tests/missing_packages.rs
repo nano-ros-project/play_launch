@@ -302,3 +302,104 @@ fn the_default_mode_leaves_ament_index_python_as_collect_mode_found_it() {
     let path = setup().join("default_mode_untouched.launch.py");
     parse_launch_file(&path, HashMap::new()).unwrap_or_else(|e| panic!("{e}"));
 }
+
+/// #434: the `detail` a `fake_xacro.sh` failure leaves, as xacro words it.
+const FAKE_XACRO_DETAIL: &str = "when instantiating macro: sensor_kit_macro \
+     (/ws/share/kit_description/urdf/sensor_kit.xacro); \
+     in file: /ws/share/kit_description/urdf/sensors.xacro; \
+     included from: /ws/share/vehicle_description/urdf/vehicle.xacro";
+
+#[test]
+fn a_package_xacro_cannot_find_is_recorded_and_the_resolve_goes_on() {
+    let record = collect("command.launch.xml");
+    // Both: the one the command failed on, and the one after it.
+    assert_eq!(
+        packages(&record),
+        ["mp_missing_after_command", "mp_missing_urdf"],
+        "{:#?}",
+        record.unresolved_packages
+    );
+    let urdf = refs_to(&record, "mp_missing_urdf");
+    assert_eq!(urdf.len(), 1, "{urdf:#?}");
+    let r = urdf[0];
+    assert_eq!(r.skipped, Skipped::Value);
+    assert_eq!(file_name(r), "command.launch.xml");
+    // The `<node>` whose parameter runs the command.
+    assert_eq!(r.line, Some(2));
+    assert_eq!(scope_file(&record, r), "command.launch.xml");
+    assert_eq!(r.detail.as_deref(), Some(FAKE_XACRO_DETAIL));
+    // The node is there, its description a placeholder.
+    let rsp = record
+        .node
+        .iter()
+        .find(|n| n.name.as_deref() == Some("robot_state_publisher"))
+        .expect("robot_state_publisher");
+    let json = serde_json::to_string(rsp).unwrap();
+    assert!(
+        json.contains(&format!("{PLACEHOLDER_ROOT}/mp_missing_urdf")),
+        "{json}"
+    );
+    // The include after it was reached.
+    let after = refs_to(&record, "mp_missing_after_command");
+    assert_eq!(after.len(), 1, "{after:#?}");
+    assert_eq!(after[0].skipped, Skipped::Include);
+    assert_eq!(after[0].line, Some(5));
+    assert_eq!(after[0].detail, None);
+}
+
+#[test]
+fn a_command_failing_for_another_reason_still_fails_in_collect_mode() {
+    let path = setup().join("command_broken.launch.xml");
+    let err = parse_launch_file_with_options(
+        &path,
+        HashMap::new(),
+        ParseOptions {
+            missing_packages: MissingPackages::Collect,
+            ..ParseOptions::default()
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("executed command failed") && err.contains("No such file or directory"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_default_mode_still_fails_at_a_package_xacro_cannot_find() {
+    let path = setup().join("command.launch.xml");
+    let err = parse_launch_file(&path, HashMap::new())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("executed command failed")
+            && err.contains("package 'mp_missing_urdf' not found"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_python_frontends_command_collects_too() {
+    let _guard = python_test_guard();
+    let record = collect("command.launch.py");
+    assert_eq!(
+        packages(&record),
+        ["mp_missing_py_after_command", "mp_missing_py_urdf"],
+        "{:#?}",
+        record.unresolved_packages
+    );
+    let urdf = refs_to(&record, "mp_missing_py_urdf");
+    assert_eq!(urdf.len(), 1, "{urdf:#?}");
+    assert_eq!(urdf[0].skipped, Skipped::Value);
+    assert_eq!(file_name(urdf[0]), "command.launch.py");
+    assert_eq!(urdf[0].detail.as_deref(), Some(FAKE_XACRO_DETAIL));
+    // The include after it was reached.
+    assert_eq!(
+        refs_to(&record, "mp_missing_py_after_command")[0].skipped,
+        Skipped::Include
+    );
+    // And the default mode still fails. (At the include: the node's
+    // parameters are performed after the walk reaches it.)
+    parse_launch_file(&setup().join("command.launch.py"), HashMap::new()).unwrap_err();
+}
