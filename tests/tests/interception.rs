@@ -2766,6 +2766,31 @@ fn an_isolated_composable_writes_into_a_ring_of_its_own() {
     };
     // Some messages on its own ring before the run ends.
     std::thread::sleep(Duration::from_secs(3));
+    // #423: each process holds only the rings it writes into: a composable
+    // its own, the container its own and its composables' (which it hands
+    // on). One memfd per ring.
+    let rings_held = |pid: u32| {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| {
+                        std::fs::read_link(e.path())
+                            .is_ok_and(|l| l.to_string_lossy().contains("memfd:spsc_shm"))
+                    })
+                    .count()
+            })
+            .unwrap_or(usize::MAX)
+    };
+    let pid_of = |fqn: &str| {
+        found
+            .iter()
+            .find(|(_, _, f)| f == fqn)
+            .map(|(_, p, _)| *p)
+            .unwrap_or_else(|| panic!("no row for {fqn}: {found:?}"))
+    };
+    assert_eq!(rings_held(pid_of("/fast_talker")), 1, "{found:?}");
+    assert_eq!(rings_held(pid_of("/slow_node")), 1, "{found:?}");
+    assert_eq!(rings_held(pid_of("/mixed_container")), 3, "{found:?}");
     assert!(
         proc.terminate(SHUTDOWN_GRACE).is_some(),
         "play_launch did not exit within {}s of SIGTERM",
@@ -2817,4 +2842,56 @@ fn an_isolated_composable_writes_into_a_ring_of_its_own() {
             .any(|r| r["messages"].as_u64().unwrap_or(0) > 0),
         "{chatter:#?}"
     );
+}
+
+/// #423: a node holds its own interception ring and no other. Every ring is
+/// close-on-exec in play_launch, and a child clears the flag only on its own
+/// pair; the rings used to be inherited by every process spawned after them.
+#[test]
+fn a_node_holds_only_its_own_ring() {
+    let held: std::sync::Mutex<Vec<(String, usize)>> = Default::default();
+    run_launch_until(
+        "launch/pure_nodes.launch.xml",
+        "interception:\n  enabled: true\n  stats: true\n",
+        Duration::from_secs(1),
+        |log| {
+            let text = std::fs::read_to_string(log.join("interception/node_identity.tsv"))
+                .unwrap_or_default();
+            let rows: Vec<(String, u32)> = text
+                .lines()
+                .filter_map(|l| {
+                    let mut f = l.split('\t');
+                    Some((f.next()?.to_string(), f.next()?.parse().ok()?))
+                })
+                .collect();
+            let mut out = Vec::new();
+            for (member, pid) in &rows {
+                let n = std::fs::read_dir(format!("/proc/{pid}/fd"))
+                    .map(|d| {
+                        d.flatten()
+                            .filter(|e| {
+                                std::fs::read_link(e.path())
+                                    .is_ok_and(|l| l.to_string_lossy().contains("memfd:spsc_shm"))
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                out.push((member.clone(), n));
+            }
+            out.sort();
+            out.dedup();
+            let both = ["/pure_test/talker", "/pure_test/listener"]
+                .iter()
+                .all(|m| out.iter().any(|(o, _)| o == m));
+            if both {
+                *held.lock().unwrap() = out;
+            }
+            both
+        },
+    );
+    let held = held.into_inner().unwrap();
+    assert_eq!(held.len(), 2, "{held:?}");
+    for (member, n) in &held {
+        assert_eq!(*n, 1, "{member} holds {n} rings: {held:?}");
+    }
 }
