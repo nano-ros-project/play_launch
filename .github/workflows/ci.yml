@@ -86,6 +86,15 @@ jobs:
         source install/setup.bash
         just test-suites unit
 
+    # The container's C++ tests (#414): the control-channel codec and the
+    # ranked executor, on Humble. Nothing in CI ran them before, so a test that
+    # failed on Humble was seen only by whoever ran `just test-all`.
+    - name: Container C++ tests
+      if: ${{ !cancelled() }}
+      run: |
+        source /opt/ros/$ROS_DISTRO/setup.bash
+        just test-cpp
+
     # What DDS left in /dev/shm, whatever the tests did: Docker's default
     # /dev/shm is 64 MB, Fast DDS puts a segment and port files there per
     # participant, and a full /dev/shm breaks shared-memory delivery while
@@ -367,6 +376,15 @@ jobs:
         source /opt/ros/$ROS_DISTRO/setup.bash
         source install/setup.bash
         just test-suites unit
+
+    # The container's C++ tests (#414): the control-channel codec and the
+    # ranked executor, on Jazzy. Nothing in CI ran them before, so a test that
+    # failed on Humble was seen only by whoever ran `just test-all`.
+    - name: Container C++ tests
+      if: ${{ !cancelled() }}
+      run: |
+        source /opt/ros/$ROS_DISTRO/setup.bash
+        just test-cpp
 
     # Both CRC builds, as `just check` runs them: the frame format is a
     # contract with the safety island.
