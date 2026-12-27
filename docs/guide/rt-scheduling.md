@@ -1966,11 +1966,13 @@ Callback budgets in play_log/latest: 2 callback(s) judged against a stated budge
   warning[budget-below-measured]: /w/guard: the message on /w/a callback is budgeted 4000 us of CPU time, and in play_log/latest a run of it took up to 5200 us ...
 ```
 
-A subscription callback is judged against the budget of the paths its topic starts. The
-run does not record a timer's period, so a timer callback is judged against the largest
-budget of the node's timer paths, and a service callback against the node's largest:
-where the match is not exact, the warning comes only when no budget that could be its own
-covers the run. The figures are the run's, on the host and in the container it ran in.
+Each callback is judged against the figure the analysis charges it, as the run-time
+check (`rt_budget_exceeded`) judges it: a subscription's, the most of the paths its topic
+starts; a service's, or one no path takes, the node's `budget`. The run does not record a
+timer's period, so a timer callback is judged against the largest budget of the node's
+timer paths, and where those differ the warning says the match is not exact: the run then
+took more than any budget that could be the callback's. The figures are the run's, on the
+host and in the container it ran in.
 
 Taken as given, and printed below the table: callbacks do not block, a node has
 one executor thread, publishes once per run, and has no callback the contract

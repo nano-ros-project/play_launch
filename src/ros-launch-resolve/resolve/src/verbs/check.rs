@@ -485,11 +485,23 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             responses.against_run(run);
             // #280: the budgets stated now against the CPU time the run's
             // callbacks took.
-            let (budget_diags, budget_line) = crate::ros::budget_against::check_against(
-                &crate::ros::sched_derive::pre_sched_model(&dump, Some(&index)),
-                &costs,
-                run,
-            );
+            let model = crate::ros::sched_derive::pre_sched_model(&dump, Some(&index));
+            let figures = |node: &str| {
+                let task = derived
+                    .plan
+                    .tasks
+                    .iter()
+                    .find(|t| t.members.iter().any(|m| m == node));
+                crate::ros::callback_figures::of_node(
+                    &model,
+                    &derived.path_exec_ms,
+                    node,
+                    task.and_then(|t| t.budget_us).map(|us| us * 1000),
+                    task.is_some_and(|t| t.sched_class.as_deref() == Some("SCHED_DEADLINE")),
+                )
+            };
+            let (budget_diags, budget_line) =
+                crate::ros::budget_against::check_against(&figures, &costs, run);
             if let Some(line) = budget_line {
                 crate::say!("Callback budgets in {}: {line}", run.display());
             }

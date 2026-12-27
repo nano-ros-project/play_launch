@@ -2019,18 +2019,6 @@ mod run_by_rank_tests {
 }
 
 #[cfg(test)]
-impl Costs {
-    /// For a test: `path` of `node` states a budget of its own.
-    pub(crate) fn with_path(mut self, node: &str, path: &str, us: u64) -> Self {
-        self.paths
-            .entry(node.to_string())
-            .or_default()
-            .insert(path.to_string(), us);
-        self
-    }
-}
-
-#[cfg(test)]
 impl From<BTreeMap<String, u64>> for Costs {
     fn from(budgets: BTreeMap<String, u64>) -> Self {
         Self {
