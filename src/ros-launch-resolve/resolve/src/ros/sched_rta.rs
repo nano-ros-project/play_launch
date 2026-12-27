@@ -772,7 +772,84 @@ impl<'a> Builder<'a> {
     /// of CPUs, with nothing pinned to a CPU of it and no other set
     /// overlapping it, through `cluster::global_fp`. Anything else, and any
     /// fact the analysis lacks, is named.
-    fn solve_clusters(&self, pinned: &BTreeSet<u32>) -> Vec<(String, Verdict)> {
+    /// How a callback on a cluster is released by `producer` on one CPU,
+    /// whose response time is known before the cluster's analysis (#134):
+    /// as often as `producer`, later by its jitter, its whole response time
+    /// and the message's way.
+    fn released_from_a_cpu(
+        &self,
+        producer: &str,
+        consumer: &str,
+        transit: &Fact<Ns>,
+        core_cb: &BTreeMap<&str, &Callback>,
+        on_cpus: &BTreeMap<String, (Option<u32>, Verdict)>,
+    ) -> Fact<Arrival> {
+        let Some(cb) = core_cb.get(producer) else {
+            // On a cluster, in a thread of several callbacks, which global
+            // analysis does not take as one task.
+            if let Some((_, t)) = self
+                .clustered
+                .borrow()
+                .iter()
+                .find(|(_, t)| t.callbacks.iter().any(|c| c.name == producer))
+                && t.callbacks.len() > 1
+            {
+                return Fact::Missing(format!(
+                    "a response time for {producer}, which releases {consumer}: its thread {} \
+                     has several callbacks, and global analysis treats a thread as one task",
+                    t.name
+                ));
+            }
+            return Fact::Missing(format!(
+                "{producer}, which releases {consumer}, on {consumer}'s cluster or one CPU: \
+                 global analysis takes no producer from another cluster yet"
+            ));
+        };
+        let a = match cb.releases.as_slice() {
+            [Release::Every(Fact::Known(a))] => *a,
+            [Release::Every(Fact::Missing(m))] => return Fact::Missing(m.clone()),
+            _ => {
+                return Fact::Missing(format!(
+                    "how often {producer} is released, which releases {consumer}: on one CPU \
+                     and released by a message, it gives global analysis no arrival yet"
+                ));
+            }
+        };
+        let way = match transit {
+            Fact::Known(t) => *t,
+            Fact::Missing(m) => return Fact::Missing(m.clone()),
+        };
+        // The whole response counts as spread: a best case here would rest
+        // on `min_latency`, which may be a measured minimum and not a lower
+        // bound (#415 review).
+        match on_cpus.get(producer).map(|(_, v)| &v.outcome) {
+            Some(Outcome::Bounded(worst)) => Fact::Known(Arrival {
+                period: a.period,
+                jitter: a.jitter.saturating_add(*worst).saturating_add(way),
+            }),
+            _ => Fact::Missing(format!(
+                "a response time for {producer}, which releases {consumer}"
+            )),
+        }
+    }
+
+    /// The clusters' verdicts. `cores` and `on_cpus` are the CPUs' own
+    /// threads and their verdicts, before the wake-up latency is added (a
+    /// message's `transit` already holds it): a producer there releases a
+    /// consumer on a cluster with a jitter known before the cluster's
+    /// analysis.
+    fn solve_clusters(
+        &self,
+        pinned: &BTreeSet<u32>,
+        cores: &[Core],
+        on_cpus: &BTreeMap<String, (Option<u32>, Verdict)>,
+    ) -> Vec<(String, Verdict)> {
+        let core_cb: BTreeMap<&str, &Callback> = cores
+            .iter()
+            .flat_map(|c| &c.threads)
+            .flat_map(|t| &t.callbacks)
+            .map(|c| (c.name.as_str(), c))
+            .collect();
         let clustered = self.clustered.borrow();
         let mut sets: Vec<&Vec<u32>> = clustered.iter().map(|(s, _)| s).collect();
         sets.sort();
@@ -849,16 +926,49 @@ impl<'a> Builder<'a> {
                 }
             }
             let mut own: Vec<(usize, &Thread, Vec<String>)> = Vec::new();
+            // A thread's task is at its place among the threads.
+            let place: BTreeMap<&str, usize> = threads
+                .iter()
+                .enumerate()
+                .filter_map(|(k, t)| match t.callbacks.as_slice() {
+                    [cb] => Some((cb.name.as_str(), k)),
+                    _ => None,
+                })
+                .collect();
+            let mut origins = Vec::new();
+            let mut best = Vec::new();
             for t in &threads {
+                let mut origin = cluster::Origin::Own;
                 let mut missing = t.missing.clone();
                 let (cost, arrival) = match t.callbacks.as_slice() {
                     [cb] => (
                         cb.cost.clone(),
                         match cb.releases.as_slice() {
                             [Release::Every(a)] => a.clone(),
+                            // Released by one message (#134).
+                            [
+                                Release::After {
+                                    callback: p,
+                                    transit,
+                                },
+                            ] => {
+                                if let Some(&k) = place.get(p.as_str()) {
+                                    origin = cluster::Origin::After {
+                                        producer: k,
+                                        transit: transit.clone(),
+                                    };
+                                    // Not read.
+                                    Fact::Missing(String::new())
+                                } else {
+                                    self.released_from_a_cpu(
+                                        p, &cb.name, transit, &core_cb, on_cpus,
+                                    )
+                                }
+                            }
                             _ => Fact::Missing(format!(
-                                "a period for {}: global analysis takes a callback released \
-                                 at a stated rate, not by another's message",
+                                "one way {} is released: one released by several topics \
+                                 runs once for each message on each, and global analysis \
+                                 takes one arrival for a thread",
                                 cb.name
                             )),
                         },
@@ -872,6 +982,10 @@ impl<'a> Builder<'a> {
                     }
                 };
                 own.push((tasks.len(), t, missing));
+                origins.push(origin);
+                // No best case for a release jitter: `min_latency` may be a
+                // measured minimum, not a lower bound (#415 review).
+                best.push(0);
                 tasks.push(cluster::Task {
                     name: t.name.clone(),
                     priority: t.priority,
@@ -895,6 +1009,8 @@ impl<'a> Builder<'a> {
                     // Named with the timer's own cost.
                     Fact::Missing(_) => continue,
                 };
+                origins.push(cluster::Origin::Own);
+                best.push(0);
                 tasks.push(cluster::Task {
                     name: l.name.clone(),
                     priority: *priority,
@@ -903,7 +1019,7 @@ impl<'a> Builder<'a> {
                     section: None,
                 });
             }
-            let verdicts = cluster::global_fp_with_sections(m, &tasks, sections);
+            let verdicts = cluster::global_fp_released(m, &tasks, &origins, &best, sections);
             for (k, t, mut missing) in own {
                 missing.extend(shared.iter().cloned());
                 missing.retain(|m| !m.is_empty());
@@ -2055,7 +2171,7 @@ impl<'a> Builder<'a> {
         }
         let pinned: BTreeSet<u32> = cpus.iter().flatten().copied().collect();
         out.extend(
-            self.solve_clusters(&pinned)
+            self.solve_clusters(&pinned, cores, &out)
                 .into_iter()
                 .map(|(name, v)| (name, (None, v))),
         );
@@ -4344,8 +4460,8 @@ topics:
     /// #98: nodes whose plan gives several CPUs are a cluster, analysed by
     /// global fixed priority, with its premise printed; one that shares a CPU
     /// of the set with a pinned thread, or a lock in the middleware, is named
-    /// and gets no bound; a section the kernel keeps a CPU in is counted
-    /// (#134).
+    /// and gets no bound; a section the kernel keeps a CPU in is counted, and
+    /// a callback a message releases is released as its producer is (#134).
     #[test]
     fn a_thread_free_on_several_cpus_is_bounded_by_global_fixed_priority() {
         let cluster = PLAN.replace("core: 2,", "cpus: [2, 3],");
@@ -4368,14 +4484,21 @@ topics:
                 .any(|m| m.contains("/lidar/") && m.ends_with("past its max_latency 1 ms")),
             "{late:?}"
         );
-        // detect and brake run on a message: no period for global analysis.
-        for node in ["/detect", "/brake"] {
-            assert!(
-                missing(&r, node).iter().any(|m| m.contains("a period for")),
-                "{node}: {:?}",
-                missing(&r, node)
-            );
-        }
+        // detect and brake run on a message (#134): released as lidar is,
+        // every 20 ms, later by the spread of their producer's response
+        // times and the message's 1 ms. brake (priority 25) has only lidar
+        // above it: `3 + floor(min(2, 1) / 2) = 3`. detect has lidar and
+        // brake, whose jitter is `3 + 10 + 1 = 14` (detect's own jitter
+        // `0 + 2 + 1`, its response 10, best unknown so 0, and the way):
+        // `8 + floor((2 + 3) / 2) = 10`, where both are capped at
+        // `10 - 8 + 1 = 3`. The rounds start with no spread and settle there.
+        assert_eq!(ms(&r, "/brake"), Some(3.0), "{:?}", missing(&r, "/brake"));
+        assert_eq!(
+            ms(&r, "/detect"),
+            Some(10.0),
+            "{:?}",
+            missing(&r, "/detect")
+        );
         assert!(
             r.premises.contains(cluster::GLOBAL_FP_PREMISE),
             "{:?}",
@@ -4449,6 +4572,52 @@ topics:
                 missing(&r, "/lidar")
             );
         }
+    }
+
+    /// #134: a producer pinned to one CPU releases a consumer on a cluster
+    /// with a jitter known before the cluster's analysis; a callback that
+    /// several topics release is refused by name.
+    #[test]
+    fn a_cluster_takes_a_message_from_a_pinned_producer_and_refuses_fan_in() {
+        // lidar alone on CPU 1: 2 ms, best unknown. detect and brake on
+        // CPUs 2 and 3. detect is released every 20 ms with jitter
+        // `0 + 2 + 1 = 3` and has brake above it, whose jitter is detect's
+        // plus its spread and the way.
+        let plan = PLAN
+            .replace("priority: 30, core: 2,", "priority: 30, core: 1,")
+            .replace("priority: 20, core: 2,", "priority: 20, cpus: [2, 3],")
+            .replace("priority: 25, core: 2,", "priority: 25, cpus: [2, 3],");
+        let r = on_quiet(CONTRACT, &plan);
+        assert_eq!(ms(&r, "/lidar"), Some(2.0), "{:?}", missing(&r, "/lidar"));
+        // brake alone above detect's thread on two CPUs: its own 3 ms.
+        assert_eq!(ms(&r, "/brake"), Some(3.0), "{:?}", missing(&r, "/brake"));
+        // detect: 8 + floor(min(W_brake, 1) / 2) = 8.
+        assert_eq!(ms(&r, "/detect"), Some(8.0), "{:?}", missing(&r, "/detect"));
+
+        // detect released by /scan, which lidar and brake both publish: once
+        // for each message from each, no one arrival.
+        let fan_in = CONTRACT
+            .replace(
+                "event_chains:\n  stop: { trigger: { input: [/scan] }, output: [/cmd], max_latency: 60ms }\n",
+                "",
+            )
+            .replace(
+                "pub: [lidar/scan], sub: [detect/scan] }",
+                "pub: [lidar/scan, brake/cmd], sub: [detect/scan] }",
+            )
+            .replace(
+                "  /cmd: { type: std_msgs/msg/Header, pub: [brake/cmd] }\n",
+                "",
+            );
+        let cluster = PLAN.replace("core: 2,", "cpus: [2, 3],");
+        let r = on_quiet(&fan_in, &cluster);
+        assert!(
+            missing(&r, "/detect")
+                .iter()
+                .any(|m| m.contains("released by several")),
+            "{:?}",
+            missing(&r, "/detect")
+        );
     }
 
     fn kind(r: &Responses, node: &str) -> Kind {
