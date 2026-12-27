@@ -150,7 +150,8 @@ pub enum EventKind {
     /// `_pad[1]` = its encoding, `cpu_ns` = the value's bits.
     FieldValue = 29,
     /// One callback ended (`jobs`): `handle` = what started it, `_pad[0]` =
-    /// `jobs::Trigger`, `_pad[1]` = 1 with a multi-threaded executor,
+    /// `jobs::Trigger`, `_pad[1]` = bit 0 with a multi-threaded executor,
+    /// bit 1 when its CPU time may be too low (#471),
     /// `topic_hash` = elapsed ns, `cpu_ns` = CPU ns, `stamp_sec` = times its
     /// thread left the CPU by itself, `stamp_nanosec` = times preempted,
     /// `_pad[2]` = 1 when `payload_bytes` is a timer tick's lateness in us.
@@ -716,6 +717,7 @@ impl EventLog {
                     l: (event._pad[2] == 1).then_some(event.payload_bytes),
                     w: Some(event.stamp_nanosec),
                     p: measure::pick_of(event),
+                    x: event._pad[1] & 2 != 0,
                 }));
                 return;
             }

@@ -102,6 +102,10 @@ pub struct JobRecord {
     /// it was at least [`PICK_CARRIED_MAX_NS`], and how much more is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p: Option<u32>,
+    /// The thread left the CPU during it, so under PREEMPT_RT `c` may be too low
+    /// by up to a kernel tick (#471). Absent in a run recorded before it was asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub x: bool,
 }
 
 /// `JobRecord::p` of a pick longer than a `JobEnd` event can carry.
@@ -236,6 +240,9 @@ pub struct PathStats {
     /// take to the publish alone, which `cost` was before. `None` for a timer
     /// path, and for an input path whose `cost` is still that.
     pub until_publish: Option<Dist>,
+    /// Of the callbacks in `cost`, those during which the thread left the CPU:
+    /// their CPU time may be too low (#471).
+    pub may_be_low: usize,
     /// The one callback the path runs in, when the run shows exactly one: its
     /// process, what starts it, and its timer or subscription. `None` when it
     /// shows several or none.
@@ -500,6 +507,7 @@ fn measure_one(run: &Run, spec: &PathSpec, by_name: &HashMap<&str, u64>) -> Outc
     let callbacks = message_callbacks(run, spec, &in_hashes);
     let between = between(callbacks.iter().copied());
     let callback = only_callback(callbacks.iter().copied());
+    let may_be_low = callbacks.iter().filter(|j| j.x).count();
     let mut whole: Vec<u64> = callbacks
         .into_iter()
         .filter(|j| j.c <= j.e + CLOCK_SKEW_TOLERANCE_NS)
@@ -521,6 +529,7 @@ fn measure_one(run: &Run, spec: &PathSpec, by_name: &HashMap<&str, u64>) -> Outc
         impossible_rejected: impossible,
         timer_published: None,
         until_publish: recorded.then_some(until_publish),
+        may_be_low,
         between,
         callback,
     })
@@ -807,6 +816,7 @@ fn measure_timer(run: &Run, spec: &PathSpec, by_name: &HashMap<&str, u64>) -> Ou
         impossible_rejected: impossible,
         timer_published: Some(published),
         until_publish: None,
+        may_be_low: callbacks.iter().filter(|(j, _)| j.x).count(),
         between: between(callbacks.iter().map(|(j, _)| *j)),
         callback: only_callback(callbacks.iter().map(|(j, _)| *j)),
     })
@@ -1301,6 +1311,7 @@ mod tests {
             l: None,
             w: None,
             p: None,
+            x: false,
         }
     }
 
@@ -1586,6 +1597,7 @@ mod tests {
                 impossible_rejected: 0,
                 timer_published: None,
                 until_publish: None,
+                may_be_low: 0,
                 between: None,
                 callback: None,
             }),
@@ -1622,6 +1634,7 @@ mod tests {
                 impossible_rejected: 0,
                 timer_published: None,
                 until_publish: Some(d(70_000)),
+                may_be_low: 0,
                 between: Some(d(40_000)),
                 callback: None,
             }),
@@ -1682,6 +1695,7 @@ mod tests {
                 impossible_rejected: 0,
                 timer_published: None,
                 until_publish: None,
+                may_be_low: 0,
                 between: None,
                 callback: None,
             }),

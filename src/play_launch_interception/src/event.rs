@@ -174,8 +174,9 @@ pub enum EventKind {
     FieldValue = 29,
     /// One callback ended (`crate::jobs`). Field overload: `handle` = the rcl
     /// id of the subscription, timer, service or client that started it,
-    /// `_pad[0]` = `jobs::Trigger`, `_pad[1]` = 1 when several threads wait on
-    /// one wait set, `monotonic_ns` = its end, `topic_hash` = its elapsed
+    /// `_pad[0]` = `jobs::Trigger`, `_pad[1]` = bit 0 when several threads wait on
+    /// one wait set, bit 1 when the thread left the CPU during it, so its CPU
+    /// time may be too low (#471), `monotonic_ns` = its end, `topic_hash` = its elapsed
     /// time in ns, `cpu_ns` = its CPU time, `stamp_sec` = times the thread
     /// left the CPU by itself, `stamp_nanosec` = times it was preempted.
     /// `_pad[2]` = 1 on a timer's callback whose lateness is known, and then

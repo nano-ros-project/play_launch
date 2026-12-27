@@ -159,7 +159,9 @@ pub fn of_run(run: &Run) -> BTreeMap<String, ExecutorWork> {
                 && p.c >= t.c
                 && p.c - t.c <= j.c
             {
-                let after = j.c - (p.c - t.c);
+                // No more than the time on the wall: where the clock missed time
+                // before the publish, the job's own cost holds it (#471).
+                let after = (j.c - (p.c - t.c)).min(j.t.saturating_sub(p.t));
                 if work.after.as_ref().is_none_or(|l| after > l.ns) {
                     work.after = Some(Largest {
                         ns: after,
@@ -189,6 +191,7 @@ mod tests {
             l: None,
             w: Some(w),
             p,
+            x: false,
         }
     }
 
@@ -219,7 +222,7 @@ mod tests {
         ];
         r.events = vec![
             event(Dir::Take, 1, 1_000, 5_000),
-            event(Dir::Publish, 9, 1_080, 5_070),
+            event(Dir::Publish, 9, 1_070, 5_070),
             event(Dir::Take, 2, 1_100, 5_100),
             event(Dir::Take, 2, 2_000, 6_000),
         ];

@@ -1301,7 +1301,12 @@ one. No privilege is needed. The Health page reports:
 
 - `rt_budget_exceeded`: a callback used more CPU time than the node's `budget`
   in the platform file. A budget on a `SCHED_FIFO` node schedules nothing; it is
-  only compared.
+  only compared. Under PREEMPT_RT the kernel can count up to one tick (1 ms at
+  `CONFIG_HZ=1000`) too little CPU time (#471). A callback that kept the CPU is
+  therefore charged the time on the wall, interrupts included. One that did not
+  can be over its budget unseen: `interception/callbacks.json` counts those that may
+  have been (`may_be_over`), and `measure` says in how many callbacks its figure may
+  be too low.
 - `rt_callback_blocked`: a callback gave up the CPU, for a sleep, a lock, a file
   or a device. This is information: the middleware's own locks count too.
 - `rt_sent_several`: a callback published more than one message in a run on a topic

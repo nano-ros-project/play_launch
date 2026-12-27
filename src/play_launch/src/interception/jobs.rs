@@ -109,6 +109,12 @@ pub struct CallbackUse {
     /// Runs whose cost was more than `budget_us`: CPU time, so a wait on the
     /// executor's lock is no part of it.
     pub over_budget: u64,
+    /// Runs not in `over_budget` that may belong there (#471): the thread left
+    /// the CPU during them, where under PREEMPT_RT its CPU time can be too low
+    /// by up to a kernel tick, and their elapsed time was more than
+    /// `budget_us`. Every other run was within it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub may_be_over: u64,
     /// Runs in which the thread gave up the CPU by itself; `None` when the
     /// node's executor has several threads, where that cannot be told.
     pub blocked: Option<u64>,
@@ -162,6 +168,8 @@ struct Totals {
     /// Runs whose cost was more than each of the node's figures, by figure
     /// (ns): which one is this callback's is decided when it is named.
     over: BTreeMap<u64, u64>,
+    /// As `over`: runs that may have been over the figure ([`CallbackUse::may_be_over`]).
+    unsure: BTreeMap<u64, u64>,
     blocked: u64,
     blocked_longest: (u64, u64),
     /// By topic hash: runs that sent several messages, and the most in one.
@@ -271,6 +279,8 @@ impl JobBook {
         t.cost_max = t.cost_max.max(cost);
         for &f in figures {
             *t.over.entry(f).or_default() += u64::from(cost > f);
+            let unsure = e._pad[1] & 2 != 0 && elapsed + u64::from(e.stamp_nanosec) > f;
+            *t.unsure.entry(f).or_default() += u64::from(cost <= f && unsure);
         }
         for (topic, n) in each.into_iter().filter(|(_, n)| *n > 1) {
             let (runs, most) = t.several.entry(topic).or_default();
@@ -283,7 +293,7 @@ impl JobBook {
             t.blocked += 1;
             t.blocked_longest = t.blocked_longest.max((elapsed, e.cpu_ns));
         }
-        if e._pad[1] != 0 {
+        if e._pad[1] & 1 != 0 {
             self.shared.insert(ring);
         }
     }
@@ -333,7 +343,6 @@ impl JobBook {
                         .and_then(|f| t.over.get(&f.ns))
                         .copied()
                         .unwrap_or(0),
-                    budget_from: figure.map(|f| f.from),
                     sent_several: t
                         .several
                         .iter()
@@ -347,6 +356,12 @@ impl JobBook {
                     order_unjudged: e.order.unjudged,
                     order_forgotten: e.order.forgotten,
                     order_lost: e.order.lost,
+                    may_be_over: figure
+                        .as_ref()
+                        .and_then(|f| t.unsure.get(&f.ns))
+                        .copied()
+                        .unwrap_or(0),
+                    budget_from: figure.map(|f| f.from),
                     blocked: own.then_some(t.blocked),
                     blocked_longest_us: own.then(|| us(t.blocked_longest.0)),
                     blocked_longest_cpu_us: own.then(|| us(t.blocked_longest.1)),
@@ -448,6 +463,31 @@ mod tests {
             tid: 1,
             payload_bytes: 0,
         }
+    }
+
+    /// #471: a run in which the thread left the CPU may have been over its
+    /// budget only where its elapsed time was. It does not make the process a
+    /// multi-threaded one.
+    #[test]
+    fn a_run_that_may_have_been_over_its_budget_is_counted() {
+        let mut book = JobBook::default();
+        // Elapsed over the budget with no switch, then with one; under it; and
+        // over it by the CPU time itself.
+        for (cpu, elapsed, flags) in [(200, 300, 0), (200, 300, 2), (200, 249, 2), (260, 300, 2)] {
+            book.add(0, &job(7, 2, cpu, elapsed, 0, flags), &[250]);
+        }
+        let entity = |_: usize, _: u64| Entity {
+            member: "/n".into(),
+            ..Default::default()
+        };
+        let rows = book.rows(
+            &HashMap::from([("/n".to_string(), one(250))]),
+            &entity,
+            &|_| None,
+        );
+        let r = &rows[0];
+        assert_eq!((r.runs, r.over_budget, r.may_be_over), (4, 1, 1));
+        assert!(rows[0].blocked.is_some());
     }
 
     /// #393: messages count for the run they were published in, by thread and

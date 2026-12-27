@@ -1365,6 +1365,7 @@ fn render(
                     }
                 });
                 body.push_str(&positions(s, work));
+                body.push_str(&may_be_low(s, events_path));
                 body.push_str(&format!(
                     "    #   response min {} p50 {} p99 {} max {} ms (cost + preemption + wakeup)\n",
                     ms(s.response.min),
@@ -1469,6 +1470,31 @@ fn render(
         out.push_str("\n# Nothing was measurable in this run, so there is no fragment to paste.\n");
     }
     out
+}
+
+/// What the figure of a path cannot show under PREEMPT_RT (#471): the CPU time
+/// of a callback whose thread left the CPU may be too low.
+fn may_be_low(s: &measure::PathStats, events_path: &Path) -> String {
+    let rt = events_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|d| std::fs::read_to_string(d.join("host_model.json")).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|h| Some(h["host"]["facts"]["preempt_rt"]["value"].as_str()? == "1"));
+    if s.may_be_low == 0 || rt == Some(false) {
+        return String::new();
+    }
+    let kernel = if rt.is_none() {
+        "on a PREEMPT_RT kernel, "
+    } else {
+        ""
+    };
+    format!(
+        "    #   in {} of them the thread left the CPU: {kernel}their CPU time may be too low, by \
+         up to one kernel tick\n    #   for each time a real-time thread preempts the kernel's \
+         timer thread (ktimers). No margin is added\n",
+        s.may_be_low
+    )
 }
 
 fn explain(why: &NotMeasured) -> String {
@@ -1949,10 +1975,35 @@ mod tests {
                 impossible_rejected: 0,
                 timer_published: None,
                 until_publish: None,
+                may_be_low: 0,
                 between: None,
                 callback: None,
             }),
         }
+    }
+
+    /// #471: said where the clock can miss time, and nowhere else.
+    #[test]
+    fn a_figure_that_may_be_too_low_says_so() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let events = dir.path().join("interception/events.jsonl");
+        let host = |rt: &str| {
+            let text = format!(r#"{{"host":{{"facts":{{"preempt_rt":{{"value":"{rt}"}}}}}}}}"#);
+            std::fs::write(dir.path().join("host_model.json"), text).unwrap();
+        };
+        let Outcome::Measured(mut s) = measured("/n", "p", 1_000_000).outcome else {
+            unreachable!()
+        };
+        assert_eq!(may_be_low(&s, &events), "");
+        s.may_be_low = 4;
+        assert!(may_be_low(&s, &events).contains("on a PREEMPT_RT kernel, "));
+        host("1");
+        let text = may_be_low(&s, &events);
+        assert!(text.contains("in 4 of them") && text.contains("No margin is added"));
+        assert!(!text.contains("on a PREEMPT_RT kernel, "), "{text}");
+        assert!(text.lines().all(|l| l.starts_with("    #")), "{text}");
+        host("0");
+        assert_eq!(may_be_low(&s, &events), "");
     }
 
     fn render_of(results: &[PathResult]) -> String {
@@ -2001,6 +2052,7 @@ mod tests {
                 l: None,
                 w: Some(20_000),
                 p: None,
+                x: false,
             }],
             ..Run::default()
         };

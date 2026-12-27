@@ -19,6 +19,14 @@
 //! the job it is in stays open; before, it ended a timer's job at its first
 //! poll, and the job's cost and every publish after the poll were lost to it.
 //!
+//! **The thread's CPU clock can miss time the thread ran** (play_launch #471).
+//! Under PREEMPT_RT a real-time thread can preempt the kernel's timer thread
+//! inside a soft interrupt; the kernel books that time as interrupt time and
+//! takes it off the clock of whoever runs next, up to a tick. So a stretch in
+//! which the thread never left the CPU is charged the time on the wall when that
+//! is more ([`spent`]): it holds the interrupts too, and is never too low. For
+//! a stretch in which it did, nothing can tell, and the event says so.
+//!
 //! When several threads wait on one wait set (a multi-threaded executor), a
 //! thread that finished its callback blocks on the executor's lock before the
 //! next boundary. That is not the callback's, so such a process is marked.
@@ -55,20 +63,45 @@ struct Reading {
     cpu_ns: u64,
     /// Times the thread left the CPU by itself.
     gave_up: i64,
+    /// Times it was preempted.
+    preempted: i64,
+}
+
+/// The CPU time from one reading of this thread to a later one, and whether it
+/// may be too low (#471): the thread left the CPU in between. `now` reads the
+/// counters again, only when the clocks differ: a reading takes them before
+/// its clocks, so a switch between the two is in the time on the wall and not
+/// in its counters.
+fn spent(from: &Reading, to: &Reading, now: impl FnOnce() -> (i64, i64)) -> (u64, bool) {
+    let cpu = to.cpu_ns.saturating_sub(from.cpu_ns);
+    let wall = to.mono_ns.saturating_sub(from.mono_ns);
+    let before = (from.gave_up, from.preempted);
+    if before != (to.gave_up, to.preempted) || (wall > cpu && before != now()) {
+        (cpu, true)
+    } else {
+        (cpu.max(wall), false)
+    }
+}
+
+/// Times this thread left the CPU: by itself, and preempted.
+fn switches() -> (i64, i64) {
+    // SAFETY: getrusage fills the struct it is given.
+    let used = unsafe {
+        let mut u: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_THREAD, &mut u);
+        u
+    };
+    (used.ru_nvcsw as i64, used.ru_nivcsw as i64)
 }
 
 impl Reading {
     fn now() -> Self {
-        // SAFETY: getrusage fills the struct it is given.
-        let used = unsafe {
-            let mut u: libc::rusage = std::mem::zeroed();
-            libc::getrusage(libc::RUSAGE_THREAD, &mut u);
-            u
-        };
+        let (gave_up, preempted) = switches();
         Self {
             mono_ns: monotonic_ns(),
             cpu_ns: thread_cpu_ns(),
-            gave_up: used.ru_nvcsw as i64,
+            gave_up,
+            preempted,
         }
     }
 }
@@ -111,8 +144,8 @@ thread_local! {
     static LAST_WAIT_SET: Cell<usize> = const { Cell::new(0) };
     /// The thread's CPU time when it last went to wait, until a callback starts.
     static WAITED_FROM: Cell<Option<u64>> = const { Cell::new(None) };
-    /// The thread's CPU time when its last wait returned (#234).
-    static WAIT_RETURNED: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The thread's counters when its last wait returned (#234).
+    static WAIT_RETURNED: Cell<Option<Reading>> = const { Cell::new(None) };
     /// A fingerprint of the handles this thread's last wait set held, so a
     /// wait whose set is unchanged takes no lock.
     static LAST_WAITED: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
@@ -161,11 +194,16 @@ fn before(
     close(sink, &now);
     let waited_from = WAITED_FROM.with(|w| w.take());
     let returned = WAIT_RETURNED.with(|w| w.take());
+    let pick_ns = waited_from
+        .and(returned)
+        .map_or(0, |r| spent(&r, &now, switches).0);
     let open = Open {
-        between_ns: waited_from.map_or(0, |w| now.cpu_ns.saturating_sub(w)),
-        pick_ns: waited_from
-            .and(returned)
-            .map_or(0, |r| now.cpu_ns.saturating_sub(r)),
+        // Up to the wait's return the thread slept, so that part is as its
+        // clock says.
+        between_ns: waited_from.map_or(0, |w| {
+            returned.map_or(now.cpu_ns, |r| r.cpu_ns).saturating_sub(w) + pick_ns
+        }),
+        pick_ns,
         trigger,
         id: id as u64,
         start: now,
@@ -229,7 +267,7 @@ pub(crate) unsafe fn before_wait(wait_set: *const c_void) {
 /// the callback's (#234).
 pub(crate) fn after_wait() {
     if SINK.get().is_some() {
-        WAIT_RETURNED.with(|w| w.set(Some(thread_cpu_ns())));
+        WAIT_RETURNED.with(|w| w.set(Some(Reading::now())));
     }
 }
 
@@ -284,12 +322,13 @@ fn empty_wake(cpu_ns: u64) -> InterceptionEvent {
 
 fn job_event(open: &Open, end: &Reading, shared: bool) -> InterceptionEvent {
     let start = &open.start;
+    let (cpu_ns, may_be_low) = spent(start, end, switches);
     let count = |a: i64, b: i64| (b - a).clamp(0, i32::MAX as i64);
     InterceptionEvent {
         kind: EventKind::JobEnd,
         _pad: [
             open.trigger as u8,
-            shared as u8,
+            shared as u8 | (may_be_low as u8) << 1,
             open.late_ns.is_some() as u8,
         ],
         topic_hash: end.mono_ns.saturating_sub(start.mono_ns),
@@ -300,7 +339,7 @@ fn job_event(open: &Open, end: &Reading, shared: bool) -> InterceptionEvent {
         stamp_nanosec: u32::try_from(open.between_ns).unwrap_or(u32::MAX),
         handle: open.id,
         monotonic_ns: end.mono_ns,
-        cpu_ns: end.cpu_ns.saturating_sub(start.cpu_ns),
+        cpu_ns,
         tid: tid(),
         // Microseconds, rounded up: 32 bits of nanoseconds end at 4.3 s.
         payload_bytes: u32::try_from(open.late_ns.unwrap_or(0).div_ceil(1000)).unwrap_or(u32::MAX),
@@ -441,6 +480,33 @@ mod tests {
         assert_eq!(e.stamp_sec as u32 & 0xFFFF, 0);
         open.pick_ns = 6_553_400;
         assert_eq!(job_event(&open, &now, false).stamp_sec as u32 >> 16, 0xFFFE);
+    }
+
+    /// #471: the clock of a thread that never left the CPU showed 200 us for
+    /// 409 us of work. A stretch with a switch in it cannot be corrected and
+    /// says so.
+    #[test]
+    fn a_stretch_on_the_cpu_costs_no_less_than_the_time_on_the_wall() {
+        let start = Reading {
+            mono_ns: 1_000_000,
+            cpu_ns: 5_000,
+            gave_up: 3,
+            preempted: 1,
+        };
+        let end = |gave_up, preempted| Reading {
+            mono_ns: 1_409_000,
+            cpu_ns: 205_000,
+            gave_up,
+            preempted,
+        };
+        let same = || (3, 1);
+        assert_eq!(spent(&start, &end(3, 1), same), (409_000, false));
+        assert_eq!(spent(&start, &end(3, 2), same), (200_000, true));
+        assert_eq!(spent(&start, &end(4, 1), same), (200_000, true));
+        // Preempted after the counters were read and before the clocks were.
+        assert_eq!(spent(&start, &end(3, 1), || (3, 2)), (200_000, true));
+        let e = job_event(&timer(start, None), &end(3, 2), true);
+        assert_eq!((e.cpu_ns, e._pad[1]), (200_000, 0b11));
     }
 
     #[test]

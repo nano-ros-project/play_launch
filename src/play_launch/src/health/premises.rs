@@ -216,7 +216,8 @@ pub const CALLBACK_COSTS: &str = "callback_costs";
 ///   false), a callback the model names did not run (the node's timer, a
 ///   subscription of a path), no callback of the node ran, or the run lost
 ///   events;
-/// - held: otherwise.
+/// - held: otherwise. The detail then names the runs that may have been over
+///   all the same, which the kernel's clock cannot show (#471).
 ///
 /// `figures` is the real-time nodes and their figures, `None` when the
 /// interceptor reports no callbacks.
@@ -284,16 +285,27 @@ pub fn callback_costs(
         } else if !unknown.is_empty() {
             (Status::Unknown, unknown.join("; "))
         } else {
+            let unsure: u64 = rows.iter().map(|r| r.may_be_over).sum();
             (
                 Status::Held,
                 format!(
-                    "{} callback{} within {}",
+                    "{} callback{} within {}{}",
                     rows.len(),
                     if rows.len() == 1 { "" } else { "s" },
                     if rows.len() == 1 {
                         "its figure"
                     } else {
                         "their figures"
+                    },
+                    if unsure == 0 {
+                        String::new()
+                    } else {
+                        format!(
+                            ", by the thread's CPU clock; {unsure} run{} left the CPU and took \
+                             longer than that on the wall, where a PREEMPT_RT kernel can count \
+                             up to a tick too little",
+                            if unsure == 1 { "" } else { "s" }
+                        )
                     }
                 ),
             )
@@ -1146,6 +1158,17 @@ mod callback_costs_tests {
         );
         assert_eq!(p.status, Status::Held);
         assert_eq!(status(&p, "/a"), Status::Held);
+        // #471: a run the clock cannot vouch for is named.
+        let mut unsure = row("/a", "timer", 0, true);
+        unsure.may_be_over = 2;
+        let p = callback_costs(&[unsure, row("/b", "timer", 0, true)], Some(&figures()));
+        let detail = |n: &str| p.nodes.as_ref().unwrap()[n].detail.clone();
+        assert!(
+            detail("/a").contains("2 runs left the CPU"),
+            "{}",
+            detail("/a")
+        );
+        assert!(!detail("/b").contains("left the CPU"));
     }
 
     /// A callback judged against another figure, a callback the model names
