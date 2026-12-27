@@ -14,7 +14,10 @@
 //! callback, whichever callback they came from, and where each callback was
 //! seen. Everything here is the largest SEEN in one run, not a bound.
 
-use super::measure::{Dir, JobRecord, MESSAGE_TRIGGER, Run, RunEvent, TIMER_TRIGGER};
+use super::measure::{
+    Dir, JobRecord, MESSAGE_TRIGGER, PICK_CARRIED_MAX_NS, PICK_SATURATED, Run, RunEvent,
+    TIMER_TRIGGER,
+};
 use std::collections::{BTreeMap, HashMap};
 
 /// A callback: its process (ring), what starts it, its timer or subscription.
@@ -48,6 +51,14 @@ pub struct ExecutorWork {
     /// From the callbacks of a subscription that published only, since a job
     /// with no publish cannot be split into the callback and what follows.
     pub after: Option<Largest>,
+    /// Of `wait`, split at the return of the wait (#234), in a run that
+    /// recorded it: the most CPU time before the return (going to sleep and
+    /// waking, the tail of the job before), and the most after it (picking
+    /// and taking, the callback's own). A pick too long for the event to
+    /// carry counts as all of its `w` after the return, and as
+    /// `w - PICK_CARRIED_MAX_NS` before it: each the largest it can be.
+    pub before_return: Option<Largest>,
+    pub pick: Option<Largest>,
     pub positions: HashMap<CallbackKey, Positions>,
 }
 
@@ -114,6 +125,27 @@ pub fn of_run(run: &Run) -> BTreeMap<String, ExecutorWork> {
             } else {
                 p.followed += 1;
             }
+            if first && let Some(p) = j.p {
+                let (pick, before) = if p == PICK_SATURATED {
+                    (w, w.saturating_sub(PICK_CARRIED_MAX_NS.into()))
+                } else {
+                    let p = u64::from(p).min(w);
+                    (p, w - p)
+                };
+                let from = || label(run, j, take);
+                if work.pick.as_ref().is_none_or(|l| pick > l.ns) {
+                    work.pick = Some(Largest {
+                        ns: pick,
+                        from: from(),
+                    });
+                }
+                if work.before_return.as_ref().is_none_or(|l| before > l.ns) {
+                    work.before_return = Some(Largest {
+                        ns: before,
+                        from: from(),
+                    });
+                }
+            }
             if first && work.wait.as_ref().is_none_or(|l| w > l.ns) {
                 work.wait = Some(Largest {
                     ns: w,
@@ -145,6 +177,7 @@ mod tests {
     use super::*;
 
     fn job(id: u64, k: u8, end: u64, elapsed: u64, cpu: u64, w: u32) -> JobRecord {
+        let p = (w > 0).then_some(w / 4);
         JobRecord {
             n: "/box".into(),
             id,
@@ -155,7 +188,7 @@ mod tests {
             tid: 7,
             l: None,
             w: Some(w),
-            p: None,
+            p,
         }
     }
 
@@ -227,6 +260,25 @@ mod tests {
                 ns: 30,
                 from: "the subscription to /a".into()
             })
+        );
+    }
+
+    /// #234: `w` split at the wait's return; a saturated pick counts as the
+    /// whole `w` on the callback's side and leaves the least before it.
+    #[test]
+    fn the_wait_is_split_at_its_return() {
+        let w = &of_run(&run())["/box"];
+        // `w` 40 and 70, each a quarter after the return.
+        assert_eq!(w.pick.as_ref().unwrap().ns, 17);
+        assert_eq!(w.before_return.as_ref().unwrap().ns, 53);
+        let mut r = run();
+        r.message_jobs[2].w = Some(9_000_000);
+        r.message_jobs[2].p = Some(PICK_SATURATED);
+        let w = &of_run(&r)["/box"];
+        assert_eq!(w.pick.as_ref().unwrap().ns, 9_000_000);
+        assert_eq!(
+            w.before_return.as_ref().unwrap().ns,
+            9_000_000 - u64::from(PICK_CARRIED_MAX_NS)
         );
     }
 

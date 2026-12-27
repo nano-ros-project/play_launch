@@ -1200,6 +1200,43 @@ fn positions(
     out
 }
 
+/// The tail each callback of the process leaves (#234), at the boundary
+/// ros-contract's format 4 states: from the callback's end to the next return
+/// of its executor's wait, where it is not a return for the executor's own
+/// guard alone. Printed apart from the budget, which holds it, since a
+/// platform file cannot state it yet (ros-contract #158).
+fn tail_of(
+    work: Option<&crate::interception::executor_work::ExecutorWork>,
+    empty_us: Option<f64>,
+) -> String {
+    let Some(w) = work else {
+        return String::new();
+    };
+    let (Some(after), Some(before)) = (&w.after, &w.before_return) else {
+        return String::new();
+    };
+    let empty_ns = empty_us.map_or(0, |us| (us * 1e3).ceil() as u64);
+    let tail = after.ns + before.ns + empty_ns;
+    let mut out = format!(
+        "    # Of each callback's share, the tail, from its end to the next return of the wait\n\
+         \x20   # (#234): {} us, the largest work after a callback ({} us) plus the largest before\n\
+         \x20   # a wait returned ({} us, before {})",
+        tail.div_ceil(1000),
+        after.ns.div_ceil(1000),
+        before.ns.div_ceil(1000),
+        before.from
+    );
+    if empty_ns > 0 {
+        out.push_str(&format!(
+            "\n    # plus the largest wake-up with no callback ({} us): this executor wakes up once\n\
+             \x20   # more after its callbacks (rclcpp's on Humble does)",
+            empty_ns.div_ceil(1000)
+        ));
+    }
+    out.push_str(". The budget below holds it.\n");
+    out
+}
+
 /// How the budget below was built (#280).
 fn from_parts(
     paths: &[&PathResult],
@@ -1256,6 +1293,11 @@ fn render(
     out.push_str(&woken_for_nothing(events_path, run));
     let ranked = run_by_rank(events_path);
     let work = crate::interception::executor_work::of_run(run);
+    // #234: the largest wake-up with no callback, by process, in us.
+    let empty: BTreeMap<String, f64> = woken_rows(events_path)
+        .iter()
+        .filter_map(|r| Some((r["node"].as_str()?.to_string(), r["cost_max_us"].as_f64()?)))
+        .collect();
 
     // Group by node: `overrides` is node-keyed, costs are per path.
     let mut by_node: BTreeMap<&str, Vec<&PathResult>> = BTreeMap::new();
@@ -1369,6 +1411,7 @@ fn render(
         // deprecated name would keep seeding new files with the form the
         // deprecation lint then flags.
         body.push_str(&from_parts(paths, work));
+        body.push_str(&tail_of(work, empty.get(ring).copied()));
         if budget_us == as_run_us {
             body.push_str(&format!("    budget: {budget_us}us\n"));
         } else {
@@ -1515,6 +1558,37 @@ fn header(run: &Run, events_path: &Path, model_path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #234: the tail is the work after a callback, plus the work before the
+    /// wait returned, plus, where the executor wakes up once more after its
+    /// callbacks, the largest such wake-up.
+    #[test]
+    fn the_tail_is_printed_from_its_parts() {
+        use crate::interception::executor_work::{ExecutorWork, Largest};
+        let largest = |ns| Largest {
+            ns,
+            from: "the subscription to /a".into(),
+        };
+        let work = ExecutorWork {
+            after: Some(largest(30_000)),
+            before_return: Some(largest(20_000)),
+            ..Default::default()
+        };
+        let ranked = tail_of(Some(&work), None);
+        assert!(ranked.contains("(#234): 50 us"), "{ranked}");
+        assert!(!ranked.contains("no callback"), "{ranked}");
+        let humble = tail_of(Some(&work), Some(14.2));
+        assert!(humble.contains("(#234): 65 us"), "{humble}");
+        assert!(
+            humble.contains("wake-up with no callback (15 us)"),
+            "{humble}"
+        );
+        let old = ExecutorWork {
+            before_return: None,
+            ..work
+        };
+        assert_eq!(tail_of(Some(&old), None), "");
+    }
     use crate::interception::measure::{Dist, PathStats};
 
     /// #406: no run is made from a partial model, and the bounds `measure`
