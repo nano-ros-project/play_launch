@@ -467,3 +467,125 @@ fn a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused()
         "a bound that leaves the tail out was never refused"
     );
 }
+
+/// #234, format 5: on the message domain above, each callback a message
+/// releases is stated `releases: "unproved"`. The claims on a level more
+/// urgent than all of them must be answered `bounded` where the format-1
+/// case's were; as a control, the same case with every claim kept must
+/// answer each cut claim `unanalysable` (releases). The cut claims, in the
+/// `-given` twin, keep the format-1 answers.
+#[test]
+fn a_claim_above_every_message_is_judged_and_one_beside_a_message_is_not() {
+    use ros_launch_rt_engine::{Arrival, Callback, Core, Dispatch, Fact, Release, Thread};
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut below = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let (mut split, mut control) = (Vec::new(), Vec::new());
+    let (mut above, mut cut) = (0usize, 0usize);
+    for n in 0..1_000 {
+        let thread = |name: &str, priority: u64, cost: u64, release: Release| Thread {
+            name: name.into(),
+            priority: priority as i32,
+            dispatch: Dispatch::AnyOrder,
+            callbacks: vec![Callback {
+                tail: 0,
+                name: name.into(),
+                cost: Fact::Known(cost),
+                best: None,
+                releases: vec![release],
+                rank: 0,
+            }],
+            missing: Vec::new(),
+        };
+        let every = |period, jitter| Release::Every(Fact::Known(Arrival { period, jitter }));
+        let after = |by: &str, transit| Release::After {
+            callback: by.into(),
+            transit: Fact::Known(transit),
+        };
+        let p = 20 + below(80);
+        let core = Core {
+            threads: vec![
+                thread("t", below(5), 1 + below(p / 4), every(p, below(p / 4))),
+                thread("m", below(5), 1 + below(p / 4), after("t", below(6))),
+                thread("u", below(5), 1 + below(p / 4), every(2 * p, 0)),
+            ],
+            ..Default::default()
+        };
+        let found = analyse(std::slice::from_ref(&core));
+        let stated = found.stated(&core);
+        let producer = || Producer {
+            name: "ros-launch-rt-engine".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let premises = Premises {
+            budgeted: false,
+            suspends: false,
+        };
+        let Ok(mut all) = case(
+            &stated,
+            &found.verdicts[0],
+            &format!("rel-{n}"),
+            producer(),
+            premises,
+        ) else {
+            continue;
+        };
+        // Only what format 1 accepts arithmetically: the rest is another test's.
+        all.drop_unstated();
+        if all.claims.is_empty() {
+            continue;
+        }
+        // Task 1 is `m`, the one a message releases.
+        let (proof, given) = all.clone().split_releases(&[1]);
+        assert_eq!(proof.format, 5);
+        above += proof.claims.len();
+        cut += given.as_ref().map_or(0, |g| g.claims.len());
+        split.push(serde_json::to_string(&proof).unwrap());
+        if let Some(g) = given {
+            split.push(serde_json::to_string(&g).unwrap());
+        }
+        // The control: every claim in the format-5 case.
+        let mut full = proof.clone();
+        full.id = format!("rel-{n}-full");
+        full.claims = all.claims.clone();
+        control.push((serde_json::to_string(&full).unwrap(), full));
+    }
+    eprintln!("{above} claims above every message, {cut} cut");
+    assert!(above > 100 && cut > 100, "neither is rare");
+    let Ok(exe) = std::env::var("RTA_CHECK") else {
+        eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable (releases)");
+        return;
+    };
+    let answers = ask(&exe, split.join("\n") + "\n");
+    assert_eq!(answers.len(), above + cut, "one answer per claim");
+    let refused: Vec<_> = answers
+        .iter()
+        .filter(|a| a["answer"] != "bounded")
+        .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    let lines: Vec<String> = control.iter().map(|(l, _)| l.clone()).collect();
+    let answers = ask(&exe, lines.join("\n") + "\n");
+    let (mut judged, mut refused) = (0, 0);
+    let mut i = 0;
+    for (_, full) in &control {
+        let level = |t: usize| full.facts.tasks[t].level;
+        for c in &full.claims {
+            let a = &answers[i];
+            i += 1;
+            if level(c.task) < level(1) {
+                assert_eq!(a["answer"], "bounded", "{a}");
+                judged += 1;
+            } else {
+                assert!(a["answer"].to_string().contains("releases"), "{a}");
+                refused += 1;
+            }
+        }
+    }
+    eprintln!(
+        "lean-rta: releases: {judged} judged above every message, {refused} refused beside one"
+    );
+}

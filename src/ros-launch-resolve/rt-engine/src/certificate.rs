@@ -52,6 +52,10 @@ pub const FORMAT: u32 = 1;
 /// The case format where a callback states a tail (rlm #129).
 pub const FORMAT_TAIL: u32 = 4;
 
+/// The case format where a task's releases are not proved (#234): format 4
+/// with `facts.tasks[m].releases`.
+pub const FORMAT_RELEASES: u32 = 5;
+
 /// One case: one core and the claims to check on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Case {
@@ -117,6 +121,11 @@ pub struct Task {
     pub suspends: bool,
     pub waits: bool,
     pub bursts: bool,
+    /// Format 5: `"unproved"` where nothing proves that the task's releases
+    /// keep its `period` and `jitter` (a callback a message releases); absent
+    /// is proved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub releases: Option<&'static str>,
 }
 
 /// One claim: task `task` responds within `R` of its actual release.
@@ -273,6 +282,7 @@ pub fn case(
             suspends: premises.suspends,
             waits: false,
             bursts: false,
+            releases: None,
         })
         .collect();
     let tail_cost: Option<Vec<TailCost>> = tails.iter().any(|&t| t > 0).then(|| {
@@ -320,6 +330,45 @@ pub fn case(
 }
 
 impl Case {
+    /// Split the case where the tasks `unproved` are released by something
+    /// no proof covers, a message (#234, rlm format 5).
+    ///
+    /// The first case states them `releases: "unproved"` and keeps the claims
+    /// that format 5 judges: those on a level more urgent than every
+    /// unproved task. A task's level is cut when an unproved task is on it
+    /// or on a more urgent one, since the proof takes the releases of every
+    /// task that can delay a claim as given.
+    ///
+    /// The second case, `None` when nothing is cut, keeps the cut claims
+    /// with the releases stated as given, in the format the case had, so
+    /// that the checker still judges their arithmetic. Its answer is not a
+    /// proof, and its id ends in `-given` to say so.
+    pub fn split_releases(mut self, unproved: &[usize]) -> (Case, Option<Case>) {
+        if unproved.is_empty() {
+            return (self, None);
+        }
+        let cut = unproved
+            .iter()
+            .map(|&m| self.facts.tasks[m].level)
+            .min()
+            .expect("not empty");
+        let (kept, given): (Vec<Claim>, Vec<Claim>) = std::mem::take(&mut self.claims)
+            .into_iter()
+            .partition(|c| self.facts.tasks[c.task].level < cut);
+        let twin = (!given.is_empty()).then(|| Case {
+            id: format!("{}-given", self.id),
+            claims: given,
+            ..self.clone()
+        });
+        for &m in unproved {
+            self.facts.tasks[m].releases = Some("unproved");
+        }
+        self.format = FORMAT_RELEASES;
+        self.r_ends.get_or_insert("callback");
+        self.claims = kept;
+        (self, twin)
+    }
+
     /// Drop each claim that the checker's inequalities do not give, and return
     /// the tasks of those dropped.
     ///

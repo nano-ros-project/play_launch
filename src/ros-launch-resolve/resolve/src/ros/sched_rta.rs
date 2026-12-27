@@ -689,7 +689,14 @@ impl<'a> Builder<'a> {
     /// real-time work was found to reach this CPU, and `message` the callback
     /// that a message releases and `core` states by a period and a jitter, and
     /// `late` one whose timer can be set late (#336).
-    fn note_rows(&self, core: &Core, throttled: bool, message: Option<&str>, late: Option<&str>) {
+    fn note_rows(&self, core: &Core, throttled: bool, messages: &[&str], late: Option<&str>) {
+        // The priority of each callback's thread.
+        let priority_of = |name: &str| {
+            core.threads
+                .iter()
+                .find(|t| t.callbacks.iter().any(|c| c.name == name))
+                .map(|t| t.priority)
+        };
         // What the certificate can state (`certificate::case`): callbacks
         // released periodically, of a known cost, one per thread or ordered
         // by rank on a priority of the thread's own.
@@ -725,15 +732,21 @@ impl<'a> Builder<'a> {
                     )),
                 })
         });
-        // ros-contract's theorem takes the releases of every task on the CPU as given,
-        // so one such callback keeps the less and the more urgent ones there
-        // from being proved.
-        let by_message = message.map(|name| {
-            format!(
-                "{name} is released by a message, and no proof shows yet that a run keeps the \
-                 period and jitter this gives it"
-            )
-        });
+        // ros-contract's proof takes as given the releases of every task that
+        // can delay a claim (format 5, #234): a callback a message releases
+        // keeps those of its own priority and of a lower one from being
+        // proved, and a more urgent one is proved over it.
+        let by_message = |t: &Thread| {
+            messages
+                .iter()
+                .find(|m| priority_of(m).is_some_and(|p| p >= t.priority))
+                .map(|name| {
+                    format!(
+                        "{name} is released by a message, and no proof shows yet that a run \
+                         keeps the period and jitter this gives it"
+                    )
+                })
+        };
         let by_timer = late.map(|name| {
             format!(
                 "the timer of {name} can be set late (`sleep_setup`), and no proof shows \
@@ -793,6 +806,7 @@ impl<'a> Builder<'a> {
                     )),
                 )
             } else {
+                let by_message = by_message(t);
                 if unfit.is_none() && by_timer.is_none() && by_message.is_some() {
                     let mut messages = self.messages.borrow_mut();
                     messages.extend(
@@ -801,10 +815,7 @@ impl<'a> Builder<'a> {
                             .map(|c| (c.name.clone(), Message::Claimed)),
                     );
                 }
-                (
-                    row,
-                    unfit.clone().or(by_timer.clone()).or(by_message.clone()),
-                )
+                (row, unfit.clone().or(by_timer.clone()).or(by_message))
             };
             let mut rows = self.rows.borrow_mut();
             for c in &t.callbacks {
@@ -2080,14 +2091,18 @@ impl<'a> Builder<'a> {
                 .flat_map(|t| &t.callbacks)
                 .find(|cb| timed.late.contains_key(&cb.name))
                 .map(|cb| cb.name.as_str());
-            let changed = stated
+            // The callbacks a message releases, which `stated` gave a period
+            // and a jitter.
+            let messages: Vec<&str> = stated
                 .threads
                 .iter()
                 .zip(&core.threads)
                 .flat_map(|(s, t)| s.callbacks.iter().zip(&t.callbacks))
-                .find(|(s, c)| s.releases != c.releases)
-                .map(|(_, c)| c.name.as_str());
-            self.note_rows(&stated, limited.contains(&c), changed, late);
+                .filter(|(s, c)| s.releases != c.releases)
+                .map(|(_, c)| c.name.as_str())
+                .collect();
+            let changed = messages.first().copied();
+            self.note_rows(&stated, limited.contains(&c), &messages, late);
             // A response counted run by run is below the window that a certificate
             // states. A window that is proved is kept.
             let shorter: BTreeSet<&str> = {
@@ -2173,8 +2188,21 @@ impl<'a> Builder<'a> {
                 }
                 case.claims
                     .retain(|c| names.get(c.task).is_none_or(|n| !shorter.contains(&**n)));
-                if !case.claims.is_empty() {
-                    self.cases.borrow_mut().push((case, names));
+                // #234, format 5: a callback a message releases is stated
+                // with unproved releases. A claim above every such one is a
+                // proof; the others go in a twin with the releases given, whose
+                // answer checks their arithmetic only.
+                let unproved: Vec<usize> = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| messages.contains(&n.as_str()))
+                    .map(|(i, _)| i)
+                    .collect();
+                let (case, given) = case.split_releases(&unproved);
+                for case in std::iter::once(case).chain(given) {
+                    if !case.claims.is_empty() {
+                        self.cases.borrow_mut().push((case, names.clone()));
+                    }
                 }
             } else if changed.is_some() {
                 // Several windows of a host term that no one task states.
@@ -5537,7 +5565,9 @@ overrides:
         };
         let mut r = on_quiet(CONTRACT, PLAN);
         r.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
-        assert_eq!(claimed(&r), [true, true]);
+        // lidar, above both messages, is proved; one bound beside them is
+        // claimed in the twin case.
+        assert_eq!(claimed(&r), [true]);
         for p in r
             .paths
             .iter()
@@ -5553,13 +5583,14 @@ overrides:
             r.lean
                 .as_deref()
                 .unwrap()
-                .contains("2 of 2 claims beside a message"),
+                .contains("accepted 1 of 1 claims of the proved bounds, and the arithmetic of 1 of 1 claims beside a message"),
             "{:?}",
             r.lean
         );
         let mut r = on_quiet(CONTRACT, PLAN);
         r.check_with_lean(&Checker::Found(stub_checker(dir.path(), "reject")));
-        assert_eq!(claimed(&r), [false, false]);
+        assert_eq!(claimed(&r), [false]);
+        // lidar's proof and the claim beside a message, each refused.
         assert_eq!(r.lean_rejected.len(), 2, "{:?}", r.lean_rejected);
     }
 
@@ -5661,14 +5692,16 @@ topics:
         );
     }
 
-    /// #234: detect and brake are released by messages, on lidar's CPU. The
-    /// certificate states all three, Lean judges its arithmetic, and no bound
-    /// there reads as proved, lidar's included: the theorem takes the releases
-    /// of every task as given.
+    /// #234: detect and brake are released by messages, on lidar's CPU.
+    /// The certificate states all three, the two with unproved releases
+    /// (format 5). lidar, a timer above both, is proved; detect and brake are
+    /// bounded, and Lean judges their arithmetic in a twin case with the
+    /// releases given.
     #[test]
     fn the_lean_checker_judges_a_cpu_with_messages() {
         let mut r = on_quiet(CONTRACT, PLAN);
-        for node in ["/lidar", "/detect", "/brake"] {
+        assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
+        for node in ["/detect", "/brake"] {
             match kind(&r, node) {
                 Kind::Bounded { row: "R1", why } => {
                     assert!(why.contains("is released by a message"), "{node}: {why}")
@@ -5676,11 +5709,34 @@ topics:
                 k => panic!("{node}: {k:?}"),
             }
         }
-        assert_eq!(r.cases.len(), 1, "{}", r.certificates());
+        assert_eq!(r.cases.len(), 2, "{}", r.certificates());
         assert_eq!(
             r.cases[0].1.len(),
             3,
             "the callbacks; the host's loads follow"
+        );
+        // The proof case states the messages' releases unproved and claims
+        // lidar alone; the twin claims the others with the releases given.
+        let proof = &r.cases[0].0;
+        assert_eq!(proof.format, 5);
+        assert_eq!(
+            proof
+                .facts
+                .tasks
+                .iter()
+                .filter(|t| t.releases == Some("unproved"))
+                .count(),
+            2
+        );
+        assert_eq!(proof.claims.len(), 1);
+        assert!(r.cases[1].0.id.ends_with("-given"));
+        assert!(
+            r.cases[1]
+                .0
+                .facts
+                .tasks
+                .iter()
+                .all(|t| t.releases.is_none())
         );
         assert!(!r.render().contains("accepted the arithmetic"));
         let Some(exe) = real_checker("the_lean_checker_judges_a_cpu_with_messages") else {
@@ -5690,6 +5746,10 @@ topics:
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         assert!(r.paths.iter().any(|p| p.lean));
         for p in &r.paths {
+            if p.node == "/lidar" {
+                assert!(p.lean && matches!(p.kind, Kind::Proved { .. }), "{p:?}");
+                continue;
+            }
             assert_eq!(p.lean, p.message == Some(Message::Claimed), "{p:?}");
             assert!(p.describe().starts_with("bounded, not proved"), "{p:?}");
         }
@@ -5698,7 +5758,7 @@ topics:
 
         // A claim too low is refused here too, and is an error.
         let mut r = on_quiet(CONTRACT, PLAN);
-        for claim in &mut r.cases[0].0.claims {
+        for claim in r.cases.iter_mut().flat_map(|c| &mut c.0.claims) {
             claim.r = 1;
         }
         r.check_with_lean(&Checker::Found(exe));
@@ -5764,10 +5824,21 @@ topics:
         // Not checked here: nothing reads as accepted.
         assert!(!t.contains("accepted its certificate"), "{t}");
 
-        // All three on CPU 2: detect's message keeps lidar from being proved.
+        // All three on CPU 2: lidar is above both messages and proved over
+        // them (format 5, #234).
         let r = on_quiet(CONTRACT, PLAN);
+        assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
+        // brake above lidar: its message keeps lidar from being proved.
+        let above = PLAN.replace(
+            "brake: { sched_class: SCHED_FIFO, priority: 25,",
+            "brake: { sched_class: SCHED_FIFO, priority: 35,",
+        );
+        let r = on_quiet(CONTRACT, &above);
         assert_eq!(row(&kind(&r, "/lidar")), "R1");
-        assert!(matches!(kind(&r, "/lidar"), Kind::Bounded { .. }));
+        match kind(&r, "/lidar") {
+            Kind::Bounded { why, .. } => assert!(why.contains("/brake"), "{why}"),
+            k => panic!("{k:?}"),
+        }
 
         // A second timer at lidar's priority on its CPU: FIFO among equals.
         let timed = CONTRACT
