@@ -176,11 +176,22 @@ impl ParameterValue {
         if native && type_name.is_none() {
             return super::launch_ros::node_value(value);
         }
+        // A plain `str` is a value, not a substitution: `launch`'s
+        // `perform_typed_substitution` keeps it as it is (`'true'` and
+        // `'{"a": 1}'` stay strings, #465), and refuses it outright when
+        // `value_type` names another type.
+        if let Ok(text) = value.cast::<pyo3::types::PyString>().map(|s| s.to_string()) {
+            return match type_name.as_deref() {
+                None | Some("str") => Ok(param_value::quote_if_ambiguous(&text)),
+                Some(t) => Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "value='{text}' is not an instance of <class '{t}'>"
+                ))),
+            };
+        }
         // A substitution is coerced with `can_be_str=False`, so with no type
-        // a YAML error is an error (#0096); a plain string keeps itself.
-        let substituted = !value.is_instance_of::<pyo3::types::PyString>();
+        // a YAML error is an error (#0096).
         match type_name {
-            None if substituted => param_value::yaml_value_strict(&text),
+            None => param_value::yaml_value_strict(&text),
             t => param_value::evaluate(&text, t.as_deref()),
         }
         .map_err(pyo3::exceptions::PyValueError::new_err)

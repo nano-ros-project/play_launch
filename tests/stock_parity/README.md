@@ -63,8 +63,6 @@ These differences are known, and are listed in their cases:
 
 - `launch-prefix` and `cwd` are not carried in the SystemModel (`exec_comp`).
 - `<unset_env>` cannot be represented (`setscope`).
-- `type="str"` on a list-shaped value becomes a list, because the model has
-  no string-vs-array distinction (`params`, `params2`).
 
 `known_divergent/` holds files that Humble rejects and play_launch
 deliberately accepts, for compatibility with existing launch files:
