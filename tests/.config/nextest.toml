@@ -144,6 +144,13 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 
 # Echoes /chatter from outside the isolated container, retrying for up to
 # 45 s after the composables load, which can take up to 60 s.
+# Waits for its container to load two composables and then for a message,
+# under one 100 s bound; the 60 s default killed it under the full suite's
+# load before its own assertion could say which wait it missed.
+[[profile.default.overrides]]
+filter = "binary(container_events) & test(/^test_(observable|isolated)_data_delivery$/)"
+slow-timeout = { period = "60s", terminate-after = 2 }
+
 [[profile.default.overrides]]
 filter = "binary(container_events) & test(test_isolated_external_subscriber)"
 slow-timeout = { period = "60s", terminate-after = 3 }
