@@ -767,11 +767,6 @@ impl<'a> Builder<'a> {
             .and_then(|p| p.cluster.clone())
     }
 
-    /// Threads free on several CPUs, by global fixed priority (#98, ros-contract's
-    /// timing note section 11.2): each cluster of threads that share one set
-    /// of CPUs, with nothing pinned to a CPU of it and no other set
-    /// overlapping it, through `cluster::global_fp`. Anything else, and any
-    /// fact the analysis lacks, is named.
     /// How a callback on a cluster is released by `producer` on one CPU,
     /// whose response time is known before the cluster's analysis (#134):
     /// as often as `producer`, later by its jitter, its whole response time
@@ -833,7 +828,13 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The clusters' verdicts. `cores` and `on_cpus` are the CPUs' own
+    /// Threads free on several CPUs, by global fixed priority (#98, ros-contract's
+    /// timing note section 11.2): each cluster of threads that share one set
+    /// of CPUs, with nothing pinned to a CPU of it and no other set
+    /// overlapping it, through `cluster::global_fp_released`. Anything else, and any
+    /// fact the analysis lacks, is named.
+    ///
+    /// `cores` and `on_cpus` are the CPUs' own
     /// threads and their verdicts, before the wake-up latency is added (a
     /// message's `transit` already holds it): a producer there releases a
     /// consumer on a cluster with a jitter known before the cluster's
@@ -3498,6 +3499,227 @@ overrides:
                 Some(&index),
             )),
         )
+    }
+
+    /// The analysis's own builder for a launch, contract, platform file and
+    /// host, handed to `f`: for tests of what it assembles, below the
+    /// verdicts (#429).
+    fn with_builder<R>(
+        launch: &str,
+        contract: &str,
+        plan: &str,
+        host: &Host,
+        isolated: bool,
+        f: impl FnOnce(&Builder) -> R,
+    ) -> R {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let launch = at("bringup.launch.xml", launch);
+        at("bringup.contract.yaml", contract);
+        let platform = at("bringup.system.posix.yaml", plan);
+        let record = crate::verbs::parse_launch_file(&launch, Default::default()).unwrap();
+        let dump: LaunchDump =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        let index = crate::ros::manifest_loader::load_manifests(
+            &dump,
+            &crate::ros::manifest_loader::ContractSources {
+                target: Default::default(),
+                overlays: Vec::new(),
+                provider: true,
+                lock: Default::default(),
+                composable_processes:
+                    crate::ros::composable_processes::ComposableProcesses::from_mode(isolated),
+                supervision: None,
+                realization: None,
+            },
+        )
+        .unwrap();
+        let derived = sched_loader::check_sched(&dump, Some(&index), &platform, "posix").unwrap();
+        let costs = Costs::of(&ros_launch_manifest_sched::parse_platform_file(&platform).unwrap());
+        let graph = build_global_graph(&index);
+        let costs = costs.punctual(graph.nodes.keys());
+        let containers = Containers::of(&dump, false);
+        let ranks = CallbackRanks::of_model(&super::super::sched_derive::pre_sched_model(
+            &dump,
+            Some(&index),
+        ));
+        let builder = Builder::new(
+            &graph,
+            &index,
+            &derived.plan,
+            &costs,
+            host,
+            &containers,
+            &ranks,
+        );
+        f(&builder)
+    }
+
+    /// #429: a reservation delays what is below it by its runtime in each
+    /// period, as late in one as the kernel allows and early in the next:
+    /// jitter `p - q`, and the release latency on top (a budget can come
+    /// late too). lidar 2 ms of 20, detect 8 of 20, brake 3 of 20, with a
+    /// latency of 34 us.
+    #[test]
+    fn a_reservations_load_has_its_latency_in_its_jitter() {
+        const RESERVED: &str = "target: posix
+priority_assignment: deadline_monotonic
+reservations: required
+resources: { rt_priority_band: { min: 10, max: 40 } }
+overrides:
+  lidar: { budget: 2ms }
+  detect: { budget: 8ms }
+  brake: { budget: 3ms }
+";
+        let stated = CONTRACT
+            .replace(
+                "sub: { scan: { link: local } }",
+                "sub: { scan: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+            )
+            .replace(
+                "sub: { obstacles: { link: local } }",
+                "sub: { obstacles: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+            );
+        let wake = "kernel_blocking: { longest: 0us, source: test }";
+        let partition = format!(
+            "{}  reservation_partition: {{ cpus: 2, source: test }}\n",
+            QUIET.replace(wake, &wake.replace("0us", "34us"))
+        );
+        let host = hosts::host(&[&hosts::model("6.8.0-rt", true, -1), &partition]).unwrap();
+        let loads = with_builder(LAUNCH, &stated, RESERVED, &host, false, |b| {
+            b.reservation_loads()
+                .into_iter()
+                .map(|l| (l.name, l.work))
+                .collect::<Vec<_>>()
+        });
+        let ms = 1_000_000;
+        let work = |q: Ns| {
+            Fact::Known((
+                q * ms,
+                Arrival {
+                    period: 20 * ms,
+                    jitter: (20 - q) * ms + 34_000,
+                },
+            ))
+        };
+        assert_eq!(
+            loads,
+            [
+                ("/brake's reservation".to_string(), work(3)),
+                ("/detect's reservation".to_string(), work(8)),
+                ("/lidar's reservation".to_string(), work(2)),
+            ]
+        );
+    }
+
+    /// #429: a blocking action call is a wait of the node that makes it, and
+    /// of no other; an `async` one is none.
+    #[test]
+    fn a_blocking_action_call_is_its_own_nodes_wait() {
+        let with = |call: &str| {
+            format!(
+                "{CONTRACT}actions:\n  /go:\n    type: nav2_msgs/action/DockRobot\n    \
+                 server: [lidar/go]\n    client: [detect/go]\n    call: {call}\n"
+            )
+        };
+        let host = hosts::host(&quiet().iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let waits = |call: &str| {
+            with_builder(LAUNCH, &with(call), PLAN, &host, false, |b| {
+                ["/lidar", "/detect", "/brake"].map(|n| b.waits(n).len())
+            })
+        };
+        assert_eq!(waits("blocking"), [0, 1, 0]);
+        assert_eq!(waits("async"), [0, 0, 0]);
+    }
+
+    /// #429: a message's transport is read from the edge between its two
+    /// nodes on its topic, not from another edge of either: lidar sends
+    /// /scan to detect on a 1 ms link, and /slow to brake on a 5 ms one.
+    #[test]
+    fn a_transport_is_read_from_its_own_edge() {
+        let contract = CONTRACT
+            .replace(
+                "  local: { max_transport: 1ms }",
+                "  local: { max_transport: 1ms }\n  far: { max_transport: 5ms }",
+            )
+            .replace(
+                "  lidar:\n    pub: { scan: {} }",
+                "  lidar:\n    pub: { scan: {}, slow: {} }",
+            )
+            .replace(
+                "    sub: { obstacles: { link: local } }",
+                "    sub: { obstacles: { link: local }, slow: { link: far } }",
+            )
+            + "  /slow: { type: std_msgs/msg/Header, pub: [lidar/slow], sub: [brake/slow] }\n";
+        let host = hosts::host(&quiet().iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let read = with_builder(LAUNCH, &contract, PLAN, &host, false, |b| {
+            [
+                transport(b.graph, "/lidar", "/detect", Some("/scan")).0,
+                transport(b.graph, "/lidar", "/brake", Some("/slow")).0,
+                transport(b.graph, "/detect", "/brake", Some("/obstacles")).0,
+            ]
+        });
+        assert_eq!(read, [1.0, 5.0, 1.0]);
+    }
+
+    /// #429: a path that publishes once at start-up releases no callback,
+    /// and leaves its node's bound as it is.
+    #[test]
+    fn a_path_triggered_once_releases_nothing() {
+        let contract = CONTRACT.replace(
+            "      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }",
+            "      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }\n      \
+             hello: { trigger: once, output: [scan] }",
+        );
+        let host = hosts::host(&quiet().iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let names = with_builder(LAUNCH, &contract, PLAN, &host, false, |b| {
+            released(b.graph, "/lidar")
+                .into_iter()
+                .map(|c| c.name)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(names, ["sample"]);
+        assert_eq!(ms(&on_quiet(&contract, PLAN), "/lidar"), Some(2.0));
+    }
+
+    /// #429: a composable runs on its container's executor, so a container
+    /// with no schedule of its own takes its class, CPU set and place from
+    /// one of its own composables, never from another container's.
+    #[test]
+    fn a_container_takes_its_schedule_from_its_own_composables() {
+        let launch = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
+    <composable_node pkg="p" plugin="L" name="lidar"/>
+  </node_container>
+  <node_container pkg="rclcpp_components" exec="component_container" name="two" namespace="/">
+    <composable_node pkg="p" plugin="D" name="detect"/>
+  </node_container>
+  <node pkg="p" exec="brake" name="brake"/>
+</launch>"#;
+        let plan = PLAN
+            .replace("priority: 30, core: 2,", "priority: 30, cpus: [2, 3],")
+            .replace("priority: 20, core: 2,", "priority: 20, core: 4,");
+        let host = hosts::host(&quiet().iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        let (one, two) = with_builder(launch, CONTRACT, &plan, &host, false, |b| {
+            let of = |c: &str| {
+                (
+                    b.class_of(c).map(str::to_string),
+                    b.cluster_of(c),
+                    b.place("/lidar").map(|p| p.task.core),
+                    b.place("/detect").map(|p| p.task.core),
+                )
+            };
+            (of("/one"), of("/two"))
+        });
+        assert_eq!(one.0.as_deref(), Some("SCHED_FIFO"));
+        assert_eq!(one.1, Some(vec![2, 3]));
+        assert_eq!(two.1, None);
+        assert_eq!(one.2, Some(None), "lidar: free on [2, 3]");
+        assert_eq!(one.3, Some(Some(4)), "detect: on its container's CPU 4");
     }
 
     fn quiet() -> Vec<String> {
