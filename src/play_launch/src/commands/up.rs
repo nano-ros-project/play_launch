@@ -412,6 +412,17 @@ pub(crate) async fn play(
              phase-66-cgroup-per-container.md (W4) for the root-side drop-in."
         );
     }
+    // #468: a limit meant for one node must not end the launch unannounced.
+    if cgroup_limits.can_oom_kill()
+        && let Some(unit) = cgroups.as_ref().and_then(|t| t.unit_ended_by_an_oom_kill())
+    {
+        warn!(
+            "cgroups.limits: memory_max_mb is configured, and systemd stops all of {unit}, \
+             play_launch and every node with it, as soon as one process in it is killed for \
+             lack of memory. To lose only the node, start play_launch under `systemd-run --user \
+             --scope -p Delegate=yes`, or set `Delegate=yes` in the service."
+        );
+    }
     let cgroup_limits = (!cgroup_limits.is_empty()).then_some(cgroup_limits);
     debug!("Runtime configuration loaded successfully");
 
