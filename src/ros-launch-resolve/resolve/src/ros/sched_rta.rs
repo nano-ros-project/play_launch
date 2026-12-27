@@ -3455,7 +3455,13 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<BTreeMap<(String, usize)
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
         if let Some(e) = v.get("error") {
-            eyre::bail!("it refused a case: {e}");
+            // A checker built from another ros-contract revision may not know
+            // the format: say which checker, and which tag the cases are for.
+            eyre::bail!(
+                "it refused a case: {e}; the cases are written for ros-contract {}, so build \
+                 rta-check at that tag (`lake build rta-check` in its proofs/ directory)",
+                crate::producer::RLM_TAG
+            );
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
         let task = v["task"].as_u64().unwrap_or(u64::MAX) as usize;
