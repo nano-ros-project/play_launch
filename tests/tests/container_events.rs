@@ -716,18 +716,22 @@ fn test_isolated_data_delivery() {
 
     let _proc = ManagedProcess::spawn(&mut cmd).expect("failed to spawn play_launch");
 
+    // One bound for both waits, as in `test_observable_data_delivery`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(100);
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+
     // Wait for both composable nodes to be loaded
     let loaded = wait_for_pattern(
         &output_path,
         &["ComponentEvent LOADED", "LoadSucceeded"],
         2,
-        Duration::from_secs(60),
+        left(),
     );
     assert!(loaded >= 2, "Expected 2 LOADED events, found {loaded}");
 
     // Wait for data delivery: Talker publishes every 1s, Listener logs "I heard:"
     let play_log = work_dir.join("play_log/latest");
-    let result = wait_for_container_log(&play_log, "I heard:", Duration::from_secs(15));
+    let result = wait_for_container_log(&play_log, "I heard:", left());
 
     // Collect diagnostics on failure
     if result.is_none() {
@@ -935,18 +939,24 @@ fn test_observable_data_delivery() {
 
     let _proc = ManagedProcess::spawn(&mut cmd).expect("failed to spawn play_launch");
 
+    // Both waits share one bound, under nextest's 120 s for this test, so a
+    // run slowed by the full suite's load is reported by the assertions here
+    // rather than killed. Unloaded, both are met within about 4 s.
+    let deadline = std::time::Instant::now() + Duration::from_secs(100);
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+
     // Wait for both composable nodes to be loaded
     let loaded = wait_for_pattern(
         &output_path,
         &["ComponentEvent LOADED", "LoadSucceeded"],
         2,
-        Duration::from_secs(60),
+        left(),
     );
     assert!(loaded >= 2, "Expected 2 LOADED events, found {loaded}");
 
     // Wait for data delivery — in observable mode logs go to the container's stderr
     let play_log = work_dir.join("play_log/latest");
-    let result = wait_for_container_log(&play_log, "I heard:", Duration::from_secs(15));
+    let result = wait_for_container_log(&play_log, "I heard:", left());
 
     assert!(
         result.is_some(),
