@@ -1188,6 +1188,8 @@ pub async fn run_health_task(inputs: HealthInputs) {
                     expected.as_deref(),
                     &premises::LockInputs::of_run(),
                 );
+                let mut read = read;
+                read.push(premises::callback_costs(&rows, jobs::expected_figures()));
                 premises::write(&log_dir, started_ms, unix_ms(now), &read);
                 sched_conds.extend(premises::conditions(&read));
             }

@@ -39,6 +39,12 @@ pub fn expected_nodes() -> Option<Vec<String>> {
     Some(nodes)
 }
 
+/// The real-time nodes and the figures their callbacks are judged against;
+/// `None` when none are (interception off, or no real-time node).
+pub fn expected_figures() -> Option<&'static HashMap<String, Figures>> {
+    EXPECTED.get()
+}
+
 pub fn latest() -> Vec<CallbackUse> {
     ROWS.lock().unwrap().clone()
 }
