@@ -1,0 +1,42 @@
+How much CPU time live nodes lose from their clock (play_launch #471, 2026-12-28).
+6.8.1-1069-realtime, Jazzy, Fast DDS, rt_av_demo with --sched-apply strict, everything on ONE CPU (4 or 6).
+plain: as shipped. udp: FASTDDS_BUILTIN_TRANSPORTS=UDPv4. cam: also an ordinary rclpy node sending 1 MB images at
+30 Hz and a subscriber (at least 1,100 images arrived in the first series over shared memory, 300 over UDP). cam-udp: both.
+
+==== 55 s each, the demo as shipped, a scratch interceptor that records how far the CPU clock was behind the wall
+==== in callbacks that kept the CPU (it says nothing about the others)
+plain        /safety/brake_controller   message  runs  2714 kept the CPU  2711  behind >30us    0  median    4.5  p99    6.3  max    14.5 us; may miss time 2714
+plain        /safety/brake_controller   timer    runs  5440 kept the CPU  5440  behind >30us    0  median    0.0  p99    0.0  max     0.9 us; may miss time 5440
+plain        /safety/lidar_driver       timer    runs  2730 kept the CPU    15  behind >30us    0  median    5.7  p99    8.2  max     8.2 us; may miss time 2730
+plain        /safety/obstacle_detector  message  runs  2714 kept the CPU     0  behind >30us    0  median    0.0  p99    0.0  max     0.0 us; may miss time 2714
+plain        /safety/obstacle_detector  timer    runs  8168 kept the CPU  8168  behind >30us    0  median    0.0  p99    0.0  max     1.5 us; may miss time 8165
+udp          /safety/brake_controller   message  runs  2717 kept the CPU  2717  behind >30us    0  median    4.5  p99    6.4  max    13.3 us; may miss time 2717
+udp          /safety/brake_controller   timer    runs  5444 kept the CPU  5444  behind >30us    0  median    0.0  p99    0.0  max     5.2 us; may miss time 5444
+udp          /safety/lidar_driver       timer    runs  2732 kept the CPU     8  behind >30us    0  median    4.8  p99    6.4  max     6.4 us; may miss time 2732
+udp          /safety/obstacle_detector  message  runs  2719 kept the CPU     0  behind >30us    0  median    0.0  p99    0.0  max     0.0 us; may miss time 2719
+udp          /safety/obstacle_detector  timer    runs  8176 kept the CPU  8175  behind >30us    0  median    0.0  p99    0.0  max     0.7 us; may miss time 8176
+cam          /safety/brake_controller   message  runs  2667 kept the CPU  2647  behind >30us    0  median    4.4  p99    6.3  max    11.9 us; may miss time 2667
+cam          /safety/brake_controller   timer    runs  5400 kept the CPU  5400  behind >30us    0  median    0.0  p99    0.0  max     1.9 us; may miss time 5400
+cam          /safety/lidar_driver       timer    runs  2709 kept the CPU    14  behind >30us    0  median    6.0  p99    7.2  max     7.2 us; may miss time 2709
+cam          /safety/obstacle_detector  message  runs  2666 kept the CPU     0  behind >30us    0  median    0.0  p99    0.0  max     0.0 us; may miss time 2666
+cam          /safety/obstacle_detector  timer    runs  8000 kept the CPU  7999  behind >30us    0  median    0.0  p99    1.7  max     4.2 us; may miss time 7948
+cam-udp      /safety/brake_controller   message  runs  2691 kept the CPU  2691  behind >30us    0  median    4.5  p99    5.7  max    10.2 us; may miss time 2691
+cam-udp      /safety/brake_controller   timer    runs  5393 kept the CPU  5393  behind >30us    0  median    0.0  p99    0.0  max     8.1 us; may miss time 5393
+cam-udp      /safety/lidar_driver       timer    runs  2716 kept the CPU    21  behind >30us    0  median    4.6  p99    6.4  max     6.4 us; may miss time 2716
+cam-udp      /safety/obstacle_detector  message  runs  2691 kept the CPU     0  behind >30us    0  median    0.0  p99    0.0  max     0.0 us; may miss time 2691
+cam-udp      /safety/obstacle_detector  timer    runs  8095 kept the CPU  8095  behind >30us    0  median    0.0  p99    0.3  max     5.1 us; may miss time 8095
+
+==== 40 s each, the demo with a fixed amount of work per callback (cpu-clock-live.patch): lost time shows as CPU
+==== time below the median. The first 100 callbacks are left out. us.
+plain    /safety/brake_controller   runs 1853 (kept the CPU 1851) cpu min 3033 p1 3035 median 3043 p99 3060 max 3064 | below the median by >100us: 0, >200us: 0
+plain    /safety/lidar_driver       runs 1875 (kept the CPU 0) cpu min 2034 p1 2036 median 2042 p99 2056 max 2077 | below the median by >100us: 0, >200us: 0
+plain    /safety/obstacle_detector  runs 1856 (kept the CPU 0) cpu min 8020 p1 8047 median 8054 p99 8073 max 8104 | below the median by >100us: 0, >200us: 0
+udp      /safety/brake_controller   runs 1862 (kept the CPU 1862) cpu min 3033 p1 3037 median 3043 p99 3058 max 3069 | below the median by >100us: 0, >200us: 0
+udp      /safety/lidar_driver       runs 1878 (kept the CPU 0) cpu min 2042 p1 2045 median 2056 p99 2070 max 2089 | below the median by >100us: 0, >200us: 0
+udp      /safety/obstacle_detector  runs 1862 (kept the CPU 0) cpu min 7585 p1 8053 median 8060 p99 8105 max 8117 | below the median by >100us: 1, >200us: 1
+cam      /safety/brake_controller   runs 1835 (kept the CPU 1820) cpu min 3033 p1 3038 median 3044 p99 3059 max 3075 | below the median by >100us: 0, >200us: 0
+cam      /safety/lidar_driver       runs 1861 (kept the CPU 0) cpu min 2039 p1 2041 median 2047 p99 2063 max 2094 | below the median by >100us: 0, >200us: 0
+cam      /safety/obstacle_detector  runs 1836 (kept the CPU 0) cpu min 8048 p1 8049 median 8057 p99 8093 max 8151 | below the median by >100us: 0, >200us: 0
+cam-udp  /safety/brake_controller   runs 1841 (kept the CPU 1831) cpu min 3037 p1 3039 median 3046 p99 3061 max 3069 | below the median by >100us: 0, >200us: 0
+cam-udp  /safety/lidar_driver       runs 1864 (kept the CPU 0) cpu min 2044 p1 2048 median 2056 p99 2073 max 2103 | below the median by >100us: 0, >200us: 0
+cam-udp  /safety/obstacle_detector  runs 1841 (kept the CPU 0) cpu min 8017 p1 8053 median 8060 p99 8077 max 8100 | below the median by >100us: 0, >200us: 0
