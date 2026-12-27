@@ -2707,3 +2707,114 @@ interception:
         "{journal}"
     );
 }
+
+/// #421: under `--container-mode isolated` each composable runs in a process
+/// of its own, forked by its container, and writes into a ring of its own,
+/// under its own name. It used to inherit its container's ring: several
+/// writers on one single-writer ring, and every event of the composable
+/// attributed to the container.
+#[test]
+fn an_isolated_composable_writes_into_a_ring_of_its_own() {
+    let env = fixtures::install_env();
+    let launch =
+        fixtures::test_workspace_path("parallel_loading").join("launch/mixed_fast_slow.launch.xml");
+    let work_dir = tempfile::TempDir::new().expect("failed to create work dir");
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work_dir.path());
+    cmd.args([
+        "launch",
+        "--interception",
+        "on",
+        "--disable-web-ui",
+        "--disable-monitoring",
+        "--disable-diagnostics",
+        "--container-mode",
+        "isolated",
+        launch.to_str().unwrap(),
+    ]);
+    cmd.env("PLAY_LAUNCH_INTERCEPTION_SO", interception_so_path());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("failed to spawn play_launch");
+    let play_log = work_dir.path().join("play_log/latest");
+    let identity = play_log.join("interception/node_identity.tsv");
+    // Until both composables have named themselves.
+    let rows = |text: &str| -> Vec<(String, u32, String)> {
+        text.lines()
+            .filter_map(|l| {
+                let mut f = l.split('\t');
+                Some((
+                    f.next()?.to_string(),
+                    f.next()?.parse().ok()?,
+                    f.next()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + POLL_DEADLINE;
+    let found = loop {
+        let r = rows(&std::fs::read_to_string(&identity).unwrap_or_default());
+        let named = |fqn: &str| r.iter().any(|(_, _, f)| f == fqn);
+        if named("/fast_talker") && named("/slow_node") {
+            break r;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the composables never named themselves: {r:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    // Some messages on its own ring before the run ends.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        proc.terminate(SHUTDOWN_GRACE).is_some(),
+        "play_launch did not exit within {}s of SIGTERM",
+        SHUTDOWN_GRACE.as_secs()
+    );
+
+    // Each composable reports under its own key, from a process that is not
+    // the container's.
+    let row = |fqn: &str| {
+        found
+            .iter()
+            .find(|(_, _, f)| f == fqn)
+            .unwrap_or_else(|| panic!("no row for {fqn}: {found:?}"))
+            .clone()
+    };
+    let (talker_member, talker_pid, _) = row("/fast_talker");
+    let (slow_member, slow_pid, _) = row("/slow_node");
+    assert_eq!(talker_member, "/fast_talker", "{found:?}");
+    assert_eq!(slow_member, "/slow_node", "{found:?}");
+    assert_ne!(talker_pid, slow_pid, "{found:?}");
+    assert!(
+        found
+            .iter()
+            .filter(|(m, _, _)| m == "/mixed_container")
+            .all(|(_, pid, _)| *pid != talker_pid && *pid != slow_pid),
+        "{found:?}"
+    );
+
+    // Its traffic is counted on its own ring: the talker's publisher belongs
+    // to its member, and the container has none on /chatter.
+    let stats: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(play_log.join("interception/endpoint_stats.json"))
+            .expect("endpoint_stats.json"),
+    )
+    .unwrap();
+    let chatter: Vec<&serde_json::Value> = stats
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["topic"] == "/chatter" && r["direction"] == "pub")
+        .collect();
+    assert!(!chatter.is_empty(), "no /chatter publisher: {stats:#}");
+    for r in &chatter {
+        assert_eq!(r["member"], "/fast_talker", "{r:#}");
+    }
+    assert!(
+        chatter
+            .iter()
+            .any(|r| r["messages"].as_u64().unwrap_or(0) > 0),
+        "{chatter:#?}"
+    );
+}
