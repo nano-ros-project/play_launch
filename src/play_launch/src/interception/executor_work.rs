@@ -191,7 +191,7 @@ mod tests {
             l: None,
             w: Some(w),
             p,
-            x: false,
+            s: None,
         }
     }
 

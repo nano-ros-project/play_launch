@@ -114,6 +114,22 @@ pub(crate) fn read(root: &Path) -> HostModel {
     file("huge_pages", "sys/kernel/mm/transparent_hugepage/enabled");
     file("cgroup_controllers", "sys/fs/cgroup/cgroup.controllers");
     file("swap", "proc/swaps");
+    let config = format!(
+        "boot/config-{}",
+        get("proc/sys/kernel/osrelease").unwrap_or_default().trim()
+    );
+    // The running kernel's own copy first: it cannot be another build's.
+    let (config, text) = match std::fs::File::open(root.join("proc/config.gz"))
+        .and_then(|f| std::io::read_to_string(flate2::read::GzDecoder::new(f)))
+    {
+        Ok(t) => ("proc/config.gz".to_string(), Ok(t)),
+        Err(_) => {
+            let text = get(&config);
+            (config, text)
+        }
+    };
+    m.facts
+        .insert("irq_time_accounting", irq_time_accounting(&config, text));
     m.facts.insert(
         "locked_memory_limit",
         Fact {
@@ -211,6 +227,28 @@ fn core_types(
     out
 }
 
+/// Whether the kernel was built to take interrupt time off a thread's clock.
+fn irq_time_accounting(path: &str, config: std::io::Result<String>) -> Fact {
+    Fact {
+        value: config.as_ref().ok().map(|c| {
+            let on = c.lines().any(|l| l == "CONFIG_IRQ_TIME_ACCOUNTING=y");
+            if on { "y" } else { "n" }.into()
+        }),
+        unreadable: config.err().map(|e| e.kind().to_string()),
+        from: format!("/{path}"),
+    }
+}
+
+/// The boot option that switches that accounting off, by the kernel's source
+/// (`tsc_setup` in arch/x86/kernel/tsc.c, `irqtime` in kernel/time/sched_clock.c).
+const IRQ_TIME_OFF: Option<&str> = if cfg!(target_arch = "x86_64") {
+    Some("tsc=noirqtime")
+} else if cfg!(target_arch = "aarch64") {
+    Some("irqtime=0")
+} else {
+    None
+};
+
 /// (number, name) of the numbered lines in `/proc/interrupts` with a count.
 fn fired_interrupts(text: &str) -> Vec<(u32, String)> {
     let mut lines = text.lines();
@@ -241,6 +279,30 @@ impl HostModel {
                 .is_some_and(|v| v.contains("PREEMPT_RT"))
     }
 
+    /// Whether a thread's CPU clock can miss time it ran (#471): PREEMPT_RT, and
+    /// interrupt time taken off the clock. What cannot be read counts as on.
+    pub fn cpu_clock_misses_time(&self) -> bool {
+        let off = IRQ_TIME_OFF.is_some_and(|o| {
+            let key = o.split('=').next().unwrap_or(o);
+            self.value("boot_arguments").is_some_and(|b| {
+                // The last one written counts, and what follows `--` is not
+                // the kernel's.
+                b.split_whitespace()
+                    .take_while(|w| *w != "--")
+                    .filter(|w| w.split('=').next() == Some(key))
+                    .last()
+                    == Some(o)
+            })
+        });
+        self.preempt_rt() && !off && self.value("irq_time_accounting") != Some("n")
+    }
+
+    /// Whether some CPU can run a thread with the tick stopped.
+    pub fn tick_can_stop(&self) -> bool {
+        self.value("cpus_nohz_full")
+            .is_some_and(|v| !v.is_empty() && v != "(null)")
+    }
+
     fn swap_on(&self) -> bool {
         self.value("swap").is_some_and(|s| s.lines().count() > 1)
     }
@@ -259,6 +321,19 @@ impl HostModel {
                     "the kernel ({}) is not PREEMPT_RT, so nothing bounds how long it can \
                      delay a real-time thread",
                     self.value("kernel_release").unwrap_or("unknown release")
+                ),
+            );
+        }
+        if self.cpu_clock_misses_time() {
+            add(
+                "CPU clock",
+                format!(
+                    "the kernel can take time a real-time thread ran off its CPU clock, up to a \
+                     tick for each stretch, so whether a callback kept its budget is often not \
+                     known{}",
+                    IRQ_TIME_OFF.map_or(String::new(), |o| format!(
+                        "; the boot option `{o}` stops that (by the kernel's source, not tested)"
+                    ))
                 ),
             );
         }
@@ -414,6 +489,34 @@ mod tests {
         w.iter().map(|w| w.premise).collect()
     }
 
+    /// #471: only what reads as off for sure counts as off.
+    #[test]
+    fn the_cpu_clock_misses_time_unless_the_accounting_is_known_to_be_off() {
+        let misses = |rt: &str, boot: &str, config: Option<&str>| {
+            let mut files = vec![
+                ("sys/kernel/realtime", rt),
+                ("proc/cmdline", boot),
+                ("proc/sys/kernel/osrelease", "6.8-rt\n"),
+            ];
+            files.extend(config.map(|c| ("boot/config-6.8-rt", c)));
+            host(&files).cpu_clock_misses_time()
+        };
+        let off = IRQ_TIME_OFF.unwrap();
+        let key = off.split('=').next().unwrap();
+        assert!(misses("1", "quiet", None));
+        assert!(misses("1", "quiet", Some("CONFIG_IRQ_TIME_ACCOUNTING=y\n")));
+        assert!(!misses("0", "quiet", None));
+        assert!(!misses("1", &format!("quiet {off}"), None));
+        assert!(!misses(
+            "1",
+            "",
+            Some("# CONFIG_IRQ_TIME_ACCOUNTING is not set\n")
+        ));
+        // Overruled by a later one, and not the kernel's.
+        assert!(misses("1", &format!("{off} {key}=1"), None));
+        assert!(misses("1", &format!("quiet -- {off}"), None));
+    }
+
     #[test]
     fn a_tuned_host_has_no_weakness_and_a_stock_one_names_each() {
         let tuned = host(&[
@@ -425,6 +528,10 @@ mod tests {
             ),
             (&format!("{CPU}/cpu1/cpuidle/state0/latency"), "2\n"),
             ("proc/swaps", "Filename Type\n"),
+            (
+                "proc/cmdline",
+                &format!("quiet {}\n", IRQ_TIME_OFF.unwrap()),
+            ),
         ]);
         assert_eq!(tuned.weaknesses(Some(&[1].into()), true), []);
         // Read, and absent: not the same as zero.
@@ -490,6 +597,7 @@ mod tests {
         let rt = ("sys/kernel/realtime", "1\n");
         let intel = host(&[
             rt,
+            ("proc/cmdline", IRQ_TIME_OFF.unwrap()),
             (&format!("{CPU}/online"), "0,2,4-5\n"),
             // An offline sibling: the kernel lists the online CPU alone.
             (&format!("{CPU}/cpu0/topology/thread_siblings_list"), "0\n"),

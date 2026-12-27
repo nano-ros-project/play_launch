@@ -19,13 +19,12 @@
 //! the job it is in stays open; before, it ended a timer's job at its first
 //! poll, and the job's cost and every publish after the poll were lost to it.
 //!
-//! **The thread's CPU clock can miss time the thread ran** (play_launch #471).
-//! Under PREEMPT_RT a real-time thread can preempt the kernel's timer thread
-//! inside a soft interrupt; the kernel books that time as interrupt time and
-//! takes it off the clock of whoever runs next, up to a tick. So a stretch in
-//! which the thread never left the CPU is charged the time on the wall when that
-//! is more ([`spent`]): it holds the interrupts too, and is never too low. For
-//! a stretch in which it did, nothing can tell, and the event says so.
+//! **The thread's CPU clock can miss time the thread ran** (play_launch #471):
+//! under PREEMPT_RT up to a tick for each stretch it spends on the CPU. A
+//! callback whose thread never left the CPU is charged the time on the wall when
+//! that is more ([`spent`]): it holds the interrupts too, and is never too low.
+//! For any other nothing can tell, and the event says in how many stretches it
+//! ran; play_launch makes of it what may be missing (`interception::cpu_gap`).
 //!
 //! When several threads wait on one wait set (a multi-threaded executor), a
 //! thread that finished its callback blocks on the executor's lock before the
@@ -56,6 +55,10 @@ pub(crate) enum Trigger {
     Response = 4,
 }
 
+/// The most stretches on the CPU an event can say; it reads as "this many or
+/// more". Read by play_launch's `interception::cpu_gap`.
+const MANY: u8 = 7;
+
 /// The thread's counters at a boundary.
 #[derive(Clone, Copy)]
 struct Reading {
@@ -67,19 +70,23 @@ struct Reading {
     preempted: i64,
 }
 
-/// The CPU time from one reading of this thread to a later one, and whether it
-/// may be too low (#471): the thread left the CPU in between. `now` reads the
-/// counters again, only when the clocks differ: a reading takes them before
-/// its clocks, so a switch between the two is in the time on the wall and not
-/// in its counters.
-fn spent(from: &Reading, to: &Reading, now: impl FnOnce() -> (i64, i64)) -> (u64, bool) {
+/// The CPU time from one reading of this thread to a later one, and 0, or in
+/// how many stretches it ran when it left the CPU in between ([`MANY`] at
+/// most): then the time may be too low (#471). `now` reads the counters again,
+/// only when the clocks differ: a reading takes them before its clocks, so a
+/// switch between the two is in the time on the wall and not in its counters.
+fn spent(from: &Reading, to: &Reading, now: impl FnOnce() -> (i64, i64)) -> (u64, u8) {
     let cpu = to.cpu_ns.saturating_sub(from.cpu_ns);
     let wall = to.mono_ns.saturating_sub(from.mono_ns);
-    let before = (from.gave_up, from.preempted);
-    if before != (to.gave_up, to.preempted) || (wall > cpu && before != now()) {
-        (cpu, true)
+    let since = |(own, preempted): (i64, i64)| (own - from.gave_up) + (preempted - from.preempted);
+    let mut left = since((to.gave_up, to.preempted));
+    if left == 0 && wall > cpu {
+        left = since(now());
+    }
+    if left == 0 {
+        (cpu.max(wall), 0)
     } else {
-        (cpu.max(wall), false)
+        (cpu, (left + 1).clamp(2, MANY.into()) as u8)
     }
 }
 
@@ -118,6 +125,8 @@ struct Open {
     /// start: the executor's work that no callback's own time holds (#280). 0
     /// when it followed another callback without a wait.
     between_ns: u64,
+    /// In how many stretches `between_ns` was spent, as [`spent`] says.
+    between_stretches: u8,
     /// Of `between_ns`, the part after the wait returned: picking the
     /// callback and taking (play_launch #234). The rest, from the entry of
     /// `rcl_wait` to its return, is the tail of the job before the wait.
@@ -142,8 +151,8 @@ thread_local! {
     /// rcl implements one take by calling another through the hooked symbol.
     static INSIDE: Cell<bool> = const { Cell::new(false) };
     static LAST_WAIT_SET: Cell<usize> = const { Cell::new(0) };
-    /// The thread's CPU time when it last went to wait, until a callback starts.
-    static WAITED_FROM: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The thread's counters when it last went to wait, until a callback starts.
+    static WAITED_FROM: Cell<Option<Reading>> = const { Cell::new(None) };
     /// The thread's counters when its last wait returned (#234).
     static WAIT_RETURNED: Cell<Option<Reading>> = const { Cell::new(None) };
     /// A fingerprint of the handles this thread's last wait set held, so a
@@ -197,12 +206,17 @@ fn before(
     let pick_ns = waited_from
         .and(returned)
         .map_or(0, |r| spent(&r, &now, switches).0);
+    let (between_ns, between_stretches) = waited_from.map_or((0, 0), |w| {
+        let (cpu, stretches) = spent(&w, &now, switches);
+        match returned {
+            // It slept, so up to the wait's return it is as the clock says.
+            Some(r) if stretches > 0 => (r.cpu_ns.saturating_sub(w.cpu_ns) + pick_ns, stretches),
+            _ => (cpu, stretches),
+        }
+    });
     let open = Open {
-        // Up to the wait's return the thread slept, so that part is as its
-        // clock says.
-        between_ns: waited_from.map_or(0, |w| {
-            returned.map_or(now.cpu_ns, |r| r.cpu_ns).saturating_sub(w) + pick_ns
-        }),
+        between_ns,
+        between_stretches,
         pick_ns,
         trigger,
         id: id as u64,
@@ -247,18 +261,15 @@ pub(crate) unsafe fn before_wait(wait_set: *const c_void) {
         }
     }
     let ran = OPEN.with(|o| o.borrow().is_some());
-    let cpu_ns = if ran {
-        let now = Reading::now();
+    let now = Reading::now();
+    if ran {
         close(sink, &now);
-        now.cpu_ns
-    } else {
-        thread_cpu_ns()
-    };
+    }
     // A callback's start takes the last wait's; one still here ended with none.
-    if let Some(from) = WAITED_FROM.with(|w| w.replace(Some(cpu_ns)))
+    if let Some(from) = WAITED_FROM.with(|w| w.replace(Some(now)))
         && !ran
     {
-        let event = empty_wake(cpu_ns.saturating_sub(from));
+        let event = empty_wake(now.cpu_ns.saturating_sub(from.cpu_ns));
         crate::drop_counter::push_or_count(&mut sink.lock(), &event);
     }
 }
@@ -322,13 +333,13 @@ fn empty_wake(cpu_ns: u64) -> InterceptionEvent {
 
 fn job_event(open: &Open, end: &Reading, shared: bool) -> InterceptionEvent {
     let start = &open.start;
-    let (cpu_ns, may_be_low) = spent(start, end, switches);
+    let (cpu_ns, stretches) = spent(start, end, switches);
     let count = |a: i64, b: i64| (b - a).clamp(0, i32::MAX as i64);
     InterceptionEvent {
         kind: EventKind::JobEnd,
         _pad: [
             open.trigger as u8,
-            shared as u8 | (may_be_low as u8) << 1,
+            shared as u8 | stretches << 1 | open.between_stretches << 4,
             open.late_ns.is_some() as u8,
         ],
         topic_hash: end.mono_ns.saturating_sub(start.mono_ns),
@@ -459,12 +470,32 @@ mod tests {
     fn timer(start: Reading, late_ns: Option<u64>) -> Open {
         Open {
             between_ns: 0,
+            between_stretches: 0,
             pick_ns: 0,
             trigger: Trigger::Timer,
             id: 7,
             start,
             late_ns,
         }
+    }
+
+    /// What a callback's three boundaries cost: `cargo test --release job_hook_cost --
+    /// --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn job_hook_cost() {
+        const N: u32 = 200_000;
+        let per = |f: &dyn Fn()| {
+            let t = std::time::Instant::now();
+            (0..N).for_each(|_| f());
+            t.elapsed().as_nanos() as f64 / f64::from(N)
+        };
+        println!(
+            "counters {:.0} ns, a reading {:.0} ns, the thread's clock {:.0} ns",
+            per(&|| _ = std::hint::black_box(switches())),
+            per(&|| _ = std::hint::black_box(Reading::now().mono_ns)),
+            per(&|| _ = std::hint::black_box(thread_cpu_ns()))
+        );
     }
 
     /// #234: a pick longer than 16 bits of 100 ns saturates; it never wraps
@@ -500,13 +531,16 @@ mod tests {
             preempted,
         };
         let same = || (3, 1);
-        assert_eq!(spent(&start, &end(3, 1), same), (409_000, false));
-        assert_eq!(spent(&start, &end(3, 2), same), (200_000, true));
-        assert_eq!(spent(&start, &end(4, 1), same), (200_000, true));
+        assert_eq!(spent(&start, &end(3, 1), same), (409_000, 0));
+        assert_eq!(spent(&start, &end(3, 2), same), (200_000, 2));
+        assert_eq!(spent(&start, &end(5, 2), same), (200_000, 4));
+        assert_eq!(spent(&start, &end(90, 1), same), (200_000, MANY));
         // Preempted after the counters were read and before the clocks were.
-        assert_eq!(spent(&start, &end(3, 1), || (3, 2)), (200_000, true));
-        let e = job_event(&timer(start, None), &end(3, 2), true);
-        assert_eq!((e.cpu_ns, e._pad[1]), (200_000, 0b11));
+        assert_eq!(spent(&start, &end(3, 1), || (3, 2)), (200_000, 2));
+        let mut open = timer(start, None);
+        open.between_stretches = 3;
+        let e = job_event(&open, &end(3, 2), true);
+        assert_eq!((e.cpu_ns, e._pad[1]), (200_000, 0b011_010_1));
     }
 
     #[test]
