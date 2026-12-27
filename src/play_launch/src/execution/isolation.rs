@@ -195,7 +195,7 @@ impl Isolation {
 /// The container a composable's target names, as the spawn's coordinator
 /// resolves it (`find_container`): the exact absolute name, else one whose
 /// name ends with the relative target.
-fn resolve_container<'a>(containers: &[&'a str], target: &str) -> Option<&'a str> {
+pub(crate) fn resolve_container<'a>(containers: &[&'a str], target: &str) -> Option<&'a str> {
     let bare = target.trim_start_matches('/');
     let absolute = format!("/{bare}");
     let suffix = format!("/{bare}");

@@ -200,9 +200,11 @@ pub(super) struct LockBook {
     /// premise counts are those between the two.
     lost_startup: HashMap<usize, u64>,
     lost_counted: HashMap<usize, u64>,
+    /// Which threads held which locks (#124 B).
+    users: super::lock_users::Users,
 }
 
-fn library(lib: u8) -> &'static str {
+pub(super) fn library(lib: u8) -> &'static str {
     match lib {
         1 => "Fast DDS",
         2 => "Cyclone DDS",
@@ -265,6 +267,10 @@ struct ProcessRow {
     locks_not_listed: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     holds_not_counted: Option<u64>,
+    /// Holds and waits whose thread the (lock, thread) table had no room
+    /// for: `sharing` may miss a thread of this process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_holds_not_counted: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -277,6 +283,8 @@ struct File {
     graph_changes: usize,
     /// Locks with `suspect`: above 0, a graph change was counted as steady.
     steady_suspects: usize,
+    /// Which threads held the middleware locks a real-time thread held.
+    sharing: super::lock_users::Sharing,
     processes: Vec<ProcessRow>,
 }
 
@@ -295,7 +303,18 @@ impl LockBook {
                 .add(idx, &buf[..n]);
             return;
         }
+        match e.kind {
+            EventKind::ThreadName => return self.users.name(ring, e),
+            EventKind::LockMapping => return self.users.mapping(ring, e),
+            EventKind::LockUser | EventKind::LockWait | EventKind::LockHolder => {
+                return self.pending.push_back((ring, *e));
+            }
+            _ => {}
+        }
         debug_assert_eq!(e.kind, EventKind::LockHolds);
+        if e._pad[2] == 2 {
+            return self.users.lost(ring, e);
+        }
         if e._pad[2] == 1 {
             *self.lost.entry(ring).or_default() = e.topic_hash;
         }
@@ -327,6 +346,22 @@ impl LockBook {
     }
 
     fn count(&mut self, ring: usize, e: &InterceptionEvent) {
+        if matches!(e.kind, EventKind::LockUser | EventKind::LockWait) {
+            let span = u64::from(e.payload_bytes) * 1_000_000 + e.topic_hash;
+            let phase = self
+                .phases
+                .of(e.monotonic_ns.saturating_sub(span), e.monotonic_ns);
+            return self.users.count(ring, phase, e);
+        }
+        if e.kind == EventKind::LockHolder {
+            // `payload_bytes` is the waiter's id here: the waits ended within
+            // the second read, the longest began its length before.
+            let phase = self.phases.of(
+                e.monotonic_ns.saturating_sub(1_000_000_000 + e.topic_hash),
+                e.monotonic_ns,
+            );
+            return self.users.holder(ring, phase, e);
+        }
         if e._pad[2] == 1 {
             let into = match self.phases.of(e.monotonic_ns, e.monotonic_ns) {
                 Phase::Startup => &mut self.lost_startup,
@@ -418,6 +453,7 @@ impl LockBook {
             startup_completed: self.phases.startup_is_done(),
             graph_changes: self.phases.graph_changes(),
             steady_suspects: self.steady_suspects(),
+            sharing: self.users.sharing(&|r, l| self.lib_of(r, l), member),
             processes,
         }
     }
@@ -487,6 +523,7 @@ impl LockBook {
                 })
                 .collect(),
             holds_not_counted: self.lost.get(&ring).copied(),
+            user_holds_not_counted: self.users.not_counted(ring),
         }
     }
 
@@ -546,6 +583,18 @@ impl LockBook {
     /// Publish `now` for the Health task.
     pub(super) fn publish(&self, member: &dyn Fn(usize) -> String) {
         *LATEST.lock().unwrap() = Some(self.now(member));
+    }
+
+    fn lib_of(&self, ring: usize, lock: u64) -> Option<u8> {
+        self.by_lock.get(&(ring, lock)).map(|l| l.lib)
+    }
+
+    /// For the shutdown log: the middleware locks real-time threads held,
+    /// those of them a lower-priority thread held too, the longest such hold
+    /// and the longest real-time wait for one, in the steady state and graph
+    /// changes, us.
+    pub(super) fn sharing(&self, member: &dyn Fn(usize) -> String) -> super::lock_users::Summary {
+        self.users.summary(&|r, l| self.lib_of(r, l), member)
     }
 
     /// The longest hold for the shutdown log, (us, library): in steady state,

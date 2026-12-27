@@ -54,8 +54,8 @@ struct Job {
 
 #[derive(Clone)]
 struct State {
-    /// The thread among equals to run next, when a branch chose one.
-    prefer: Option<usize>,
+    /// The threads among equals to run next, when a branch chose them.
+    prefer: Vec<usize>,
     now: Ns,
     /// Releases to come: (time, callback).
     coming: Vec<(Ns, usize)>,
@@ -71,13 +71,17 @@ struct Search<'a> {
     end: Ns,
     longest: Vec<Ns>,
     states: u64,
+    /// CPUs, scheduled together by fixed priority: global scheduling (#134).
+    cpus: usize,
 }
 
 impl Search<'_> {
     /// Run from `s` to the end, trying every choice.
     fn run(&mut self, mut s: State) {
         loop {
-            let mut key = vec![s.now, s.prefer.map_or(u64::MAX, |p| p as u64)];
+            let mut key = vec![s.now];
+            key.extend(s.prefer.iter().map(|&p| p as u64));
+            key.push(u64::MAX);
             let mut coming = s.coming.clone();
             coming.sort_unstable();
             key.extend(coming.iter().flat_map(|&(t, c)| [t, c as u64]));
@@ -130,122 +134,174 @@ impl Search<'_> {
                 }
                 return;
             }
-            // The most urgent thread with work. Among equals the one running
-            // goes on; else any of them, each tried.
-            let top = s
-                .ready
-                .iter()
-                .map(|j| self.priority[self.cbs[j.cb].thread])
-                .max()
-                .unwrap();
-            let mut equals: Vec<usize> = s
-                .ready
-                .iter()
-                .map(|j| self.cbs[j.cb].thread)
-                .filter(|&t| self.priority[t] == top)
-                .collect();
-            equals.sort_unstable();
-            equals.dedup();
-            let running = s
-                .ready
-                .iter()
-                .find(|j| j.started && equals.contains(&self.cbs[j.cb].thread))
-                .map(|j| self.cbs[j.cb].thread);
-            let thread = match running {
-                Some(t) => t,
-                None => {
-                    for &other in &equals[1..] {
+            // The most urgent threads with work, one for each CPU. Among
+            // equals at the cut those running go on; else any of them, each
+            // choice tried.
+            let mut with: Vec<usize> = s.ready.iter().map(|j| self.cbs[j.cb].thread).collect();
+            with.sort_unstable();
+            with.dedup();
+            with.sort_by_key(|&t| std::cmp::Reverse(self.priority[t]));
+            let running = |s: &State, t: usize| {
+                s.ready
+                    .iter()
+                    .any(|j| j.started && self.cbs[j.cb].thread == t)
+            };
+            let mut chosen: Vec<usize> = Vec::new();
+            let mut i = 0;
+            while i < with.len() && chosen.len() < self.cpus {
+                let p = self.priority[with[i]];
+                let group: Vec<usize> = with[i..]
+                    .iter()
+                    .take_while(|&&t| self.priority[t] == p)
+                    .copied()
+                    .collect();
+                i += group.len();
+                let room = self.cpus - chosen.len();
+                if group.len() <= room {
+                    chosen.extend(group);
+                    continue;
+                }
+                let (on, off): (Vec<usize>, Vec<usize>) =
+                    group.iter().partition(|&&t| running(&s, t));
+                let (fixed, from) = if on.len() >= room {
+                    (Vec::new(), on)
+                } else {
+                    (on, off)
+                };
+                let k = room - fixed.len();
+                let combos = combinations(&from, k);
+                let preferred = combos
+                    .iter()
+                    .position(|c| c.iter().all(|t| s.prefer.contains(t)))
+                    .unwrap_or(0);
+                for (n, c) in combos.iter().enumerate() {
+                    if n != preferred {
                         let mut t = s.clone();
-                        t.prefer = Some(other);
+                        t.prefer = c.clone();
                         self.run(t);
                     }
-                    s.prefer
-                        .take()
-                        .filter(|p| equals.contains(p))
-                        .unwrap_or(equals[0])
                 }
-            };
-            let at = match s
-                .ready
-                .iter()
-                .position(|j| j.started && self.cbs[j.cb].thread == thread)
-            {
-                Some(i) => i,
-                None => {
-                    let mine: Vec<usize> = (0..s.ready.len())
-                        .filter(|&i| self.cbs[s.ready[i].cb].thread == thread)
-                        .collect();
-                    let options: Vec<usize> = match self.picks {
-                        Picks::AnyOrder => mine,
-                        Picks::FifoPerCallback => {
-                            let mut first: Vec<usize> = Vec::new();
-                            for &i in &mine {
-                                let cb = s.ready[i].cb;
-                                match first.iter().position(|&k| s.ready[k].cb == cb) {
-                                    Some(p) if s.ready[i].released < s.ready[first[p]].released => {
-                                        first[p] = i
+                chosen.extend(fixed);
+                chosen.extend(combos[preferred].iter().copied());
+            }
+            s.prefer.clear();
+            // In each chosen thread, the run it has under way, or one to start.
+            let mut ats = Vec::new();
+            for &thread in &chosen {
+                let at = match s
+                    .ready
+                    .iter()
+                    .position(|j| j.started && self.cbs[j.cb].thread == thread)
+                {
+                    Some(i) => i,
+                    None => {
+                        let mine: Vec<usize> = (0..s.ready.len())
+                            .filter(|&i| self.cbs[s.ready[i].cb].thread == thread)
+                            .collect();
+                        let options: Vec<usize> = match self.picks {
+                            Picks::AnyOrder => mine,
+                            Picks::FifoPerCallback => {
+                                let mut first: Vec<usize> = Vec::new();
+                                for &i in &mine {
+                                    let cb = s.ready[i].cb;
+                                    match first.iter().position(|&k| s.ready[k].cb == cb) {
+                                        Some(p)
+                                            if s.ready[i].released < s.ready[first[p]].released =>
+                                        {
+                                            first[p] = i
+                                        }
+                                        Some(_) => {}
+                                        None => first.push(i),
                                     }
-                                    Some(_) => {}
-                                    None => first.push(i),
                                 }
+                                first
                             }
-                            first
+                        };
+                        if options.len() > 1 {
+                            for &i in &options[1..] {
+                                let mut t = s.clone();
+                                t.ready[i].started = true;
+                                t.prefer = chosen.clone();
+                                self.run(t);
+                            }
                         }
-                    };
-                    if options.len() > 1 {
-                        for &i in &options[1..] {
-                            let mut t = s.clone();
-                            t.ready[i].started = true;
-                            self.run(t);
-                        }
+                        options[0]
                     }
-                    options[0]
-                }
-            };
-            s.ready[at].started = true;
-            // Run one unit.
-            s.ready[at].left -= 1;
+                };
+                s.ready[at].started = true;
+                ats.push(at);
+            }
+            // Run one unit on each CPU.
+            for &at in &ats {
+                s.ready[at].left -= 1;
+            }
             s.now += 1;
-            if s.ready[at].left == 0 {
+            let mut finished: Vec<usize> = ats
+                .iter()
+                .copied()
+                .filter(|&at| s.ready[at].left == 0)
+                .collect();
+            finished.sort_unstable_by(|a, b| b.cmp(a));
+            let mut followers: Vec<(usize, Ns)> = Vec::new();
+            for at in finished {
                 let done = s.ready.swap_remove(at);
                 let l = &mut self.longest[done.cb];
                 *l = (*l).max(s.now - done.released);
-                let followers: Vec<(usize, Ns)> = self
-                    .cbs
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, c)| match c.after {
-                        Some((p, t)) if p == done.cb => Some((k, t)),
-                        _ => None,
-                    })
-                    .collect();
-                if !followers.is_empty() {
-                    // Every message on its way for nothing or its whole
-                    // transit: branch on each. FIFO mode keeps one sender's
-                    // messages in the order sent (DDS, per writer): none
-                    // arrives before one sent ahead of it.
-                    let n = followers.len();
-                    for mask in (0..(1u32 << n)).rev() {
-                        let mut t = s.clone();
-                        for (b, &(k, transit)) in followers.iter().enumerate() {
-                            let way = if mask & (1 << b) != 0 { transit } else { 0 };
-                            let mut at = t.now + way;
-                            if self.picks == Picks::FifoPerCallback {
-                                let ahead = t.coming.iter().filter(|c| c.1 == k).map(|c| c.0).max();
-                                at = at.max(ahead.unwrap_or(0));
-                            }
-                            t.coming.push((at, k));
+                followers.extend(
+                    self.cbs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, c)| match c.after {
+                            Some((p, t)) if p == done.cb => Some((k, t)),
+                            _ => None,
+                        }),
+                );
+            }
+            if !followers.is_empty() {
+                // Every message on its way for nothing or its whole
+                // transit: branch on each. FIFO mode keeps one sender's
+                // messages in the order sent (DDS, per writer): none
+                // arrives before one sent ahead of it.
+                let n = followers.len();
+                for mask in (0..(1u32 << n)).rev() {
+                    let mut t = s.clone();
+                    for (b, &(k, transit)) in followers.iter().enumerate() {
+                        let way = if mask & (1 << b) != 0 { transit } else { 0 };
+                        let mut at = t.now + way;
+                        if self.picks == Picks::FifoPerCallback {
+                            let ahead = t.coming.iter().filter(|c| c.1 == k).map(|c| c.0).max();
+                            at = at.max(ahead.unwrap_or(0));
                         }
-                        if mask == 0 {
-                            s = t;
-                        } else {
-                            self.run(t);
-                        }
+                        t.coming.push((at, k));
+                    }
+                    if mask == 0 {
+                        s = t;
+                    } else {
+                        self.run(t);
                     }
                 }
             }
         }
     }
+}
+
+/// Every way to take `k` of `from`, in order.
+fn combinations(from: &[usize], k: usize) -> Vec<Vec<usize>> {
+    if k == 0 {
+        return vec![Vec::new()];
+    }
+    if from.len() < k {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<usize>> = combinations(&from[1..], k - 1)
+        .into_iter()
+        .map(|mut c| {
+            c.insert(0, from[0]);
+            c
+        })
+        .collect();
+    out.extend(combinations(&from[1..], k));
+    out
 }
 
 /// Every release pattern of the periodic callbacks up to `horizon`: each
@@ -290,6 +346,11 @@ fn patterns(cbs: &[Cb], horizon: Ns) -> Vec<Vec<(Ns, usize)>> {
 
 /// The longest response of each callback over every run of `core`.
 fn longest(core: &Core, picks: Picks, horizon: Ns) -> (Vec<Ns>, u64) {
+    longest_on(core, 1, picks, horizon)
+}
+
+/// [`longest`] with the threads free on `cpus` CPUs.
+fn longest_on(core: &Core, cpus: usize, picks: Picks, horizon: Ns) -> (Vec<Ns>, u64) {
     let names: Vec<&str> = core
         .threads
         .iter()
@@ -330,10 +391,11 @@ fn longest(core: &Core, picks: Picks, horizon: Ns) -> (Vec<Ns>, u64) {
         end: horizon * 3,
         longest: vec![0; cbs.len()],
         states: 0,
+        cpus,
     };
     for coming in patterns(&cbs, horizon) {
         search.run(State {
-            prefer: None,
+            prefer: Vec::new(),
             now: 0,
             coming,
             ready: Vec::new(),
@@ -597,4 +659,236 @@ fn the_run_by_run_figure_needs_its_premise() {
         any.3.is_some(),
         "the run-by-run figure held under any order: its premise is not needed here"
     );
+}
+
+/// The global domain (#134): threads free on 2 CPUs, each with one callback,
+/// in chains of 2 and 3 stages released by messages, beside periodic
+/// threads above and between them.
+fn global_domain() -> Vec<(String, Core)> {
+    let mut out = Vec::new();
+    for (c, t, j) in [(1, 6, 0), (2, 8, 1), (2, 9, 2), (3, 10, 0)] {
+        for (cf, way) in [(1, 0), (2, 1), (1, 2)] {
+            let shapes: Vec<(&str, Vec<Thread>)> = vec![
+                (
+                    "2 stages, follower below, one above both",
+                    vec![
+                        thread("x", 9, vec![cb("x/c", c + 1, vec![every(t + 1, 0)])]),
+                        thread("a", 5, vec![cb("a/c", c, vec![every(t, j)])]),
+                        thread("b", 3, vec![cb("b/c", cf, vec![after("a/c", way)])]),
+                    ],
+                ),
+                (
+                    "2 stages, follower above, one between",
+                    vec![
+                        thread("b", 7, vec![cb("b/c", cf, vec![after("a/c", way)])]),
+                        thread("y", 5, vec![cb("y/c", c, vec![every(t + 1, j)])]),
+                        thread("a", 3, vec![cb("a/c", c, vec![every(t, j)])]),
+                    ],
+                ),
+                (
+                    "3 stages down, one above",
+                    vec![
+                        thread("x", 9, vec![cb("x/c", c, vec![every(t, 0)])]),
+                        thread("a", 7, vec![cb("a/c", c, vec![every(t, j)])]),
+                        thread("b", 5, vec![cb("b/c", cf, vec![after("a/c", way)])]),
+                        thread("d", 3, vec![cb("d/c", cf, vec![after("b/c", way)])]),
+                    ],
+                ),
+                (
+                    "3 stages up and down, one between",
+                    vec![
+                        thread("b", 8, vec![cb("b/c", cf, vec![after("a/c", way)])]),
+                        thread("y", 6, vec![cb("y/c", c, vec![every(t + 2, j)])]),
+                        thread("a", 4, vec![cb("a/c", c, vec![every(t, j)])]),
+                        thread("d", 2, vec![cb("d/c", cf, vec![after("b/c", way)])]),
+                    ],
+                ),
+            ];
+            for (shape, threads) in shapes {
+                out.push((
+                    format!("{shape}, C={c} T={t} J={j}, follower C={cf} way={way}"),
+                    Core {
+                        threads,
+                        loads: vec![],
+                        blocking: vec![],
+                    },
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Bounds from global fixed priority with messages (`global_fp_released`):
+/// one task for each thread.
+fn global_bounds(core: &Core, cpus: u32) -> Vec<Option<Ns>> {
+    global_bounds_cut(core, cpus, ros_launch_rt_engine::cluster::Cut::Nothing)
+}
+
+fn global_bounds_cut(
+    core: &Core,
+    cpus: u32,
+    cut: ros_launch_rt_engine::cluster::Cut,
+) -> Vec<Option<Ns>> {
+    use ros_launch_rt_engine::cluster::{Origin, Task, global_fp_released_weakened};
+    let names: Vec<&str> = core
+        .threads
+        .iter()
+        .map(|t| t.callbacks[0].name.as_str())
+        .collect();
+    let mut tasks = Vec::new();
+    let mut origins = Vec::new();
+    for t in &core.threads {
+        let c = &t.callbacks[0];
+        let (arrival, origin) = match &c.releases[0] {
+            Release::Every(a) => (a.clone(), Origin::Own),
+            Release::After { callback, transit } => (
+                Fact::Missing(String::new()),
+                Origin::After {
+                    producer: names.iter().position(|n| n == callback).unwrap(),
+                    transit: transit.clone(),
+                },
+            ),
+        };
+        tasks.push(Task {
+            name: t.name.clone(),
+            priority: t.priority,
+            cost: c.cost.clone(),
+            arrival,
+            section: None,
+        });
+        origins.push(origin);
+    }
+    let best = vec![0; tasks.len()];
+    global_fp_released_weakened(cpus, &tasks, &origins, &best, 0, cut)
+        .into_iter()
+        .map(|v| match v.outcome {
+            Outcome::Bounded(b) => Some(b),
+            _ => None,
+        })
+        .collect()
+}
+
+/// For each mode on 2 CPUs: (bounds checked, bounds met exactly, worst
+/// overshoot).
+fn check_global(
+    bounds_with: impl Fn(&Core) -> Vec<Option<Ns>>,
+) -> Vec<(Picks, usize, usize, Option<String>)> {
+    let mut out = Vec::new();
+    for picks in [Picks::FifoPerCallback, Picks::AnyOrder] {
+        let (mut checked, mut tight, mut worst) = (0, 0, None::<(Ns, String)>);
+        for (name, core) in global_domain() {
+            let bounds = bounds_with(&core);
+            if bounds.iter().all(Option::is_none) {
+                continue;
+            }
+            let horizon = core
+                .threads
+                .iter()
+                .flat_map(|t| &t.callbacks)
+                .flat_map(|c| &c.releases)
+                .filter_map(|r| match r {
+                    Release::Every(Fact::Known(a)) => Some(a.period),
+                    _ => None,
+                })
+                .max()
+                .unwrap()
+                * 2;
+            let (seen, _) = longest_on(&core, 2, picks, horizon);
+            for (i, (b, s)) in bounds.iter().zip(&seen).enumerate() {
+                let Some(b) = b else { continue };
+                checked += 1;
+                tight += usize::from(s == b);
+                if s > b && worst.as_ref().is_none_or(|(o, _)| s - b > *o) {
+                    worst = Some((s - b, format!("{name}: thread {i} took {s} against {b}")));
+                }
+            }
+        }
+        out.push((picks, checked, tight, worst.map(|w| w.1)));
+    }
+    out
+}
+
+/// #134: no run of a chain on 2 CPUs passes its holistic global bound, in
+/// either pick mode.
+#[test]
+fn no_run_of_a_chain_on_two_cpus_passes_its_global_bound() {
+    for (picks, checked, tight, worst) in check_global(|c| global_bounds(c, 2)) {
+        assert!(worst.is_none(), "{picks:?}: {}", worst.unwrap());
+        assert!(checked > 60, "{picks:?}: only {checked} bounds checked");
+        assert!(tight > 5, "{picks:?}: only {tight} bounds met exactly");
+    }
+}
+
+/// The chain enumeration has power (#134): each part of the jitter cut, and
+/// a bound one unit short, are passed.
+///
+/// - On 1 CPU, `z` takes 14, its bound: `a`, released 12 late, releases `b`
+///   8 before the next on-time one. With the producer's own jitter cut, or
+///   no rounds, `z`'s bound is 11.
+/// - On 2 CPUs (#415 review), `c` above everything runs 7 after `p`, whose
+///   response spreads from 2 to 6 behind `h1` and `h2`. Two runs of `c` can
+///   then start 4 apart, and the second waits: `c` takes 8. With the spread
+///   cut, `c`'s jitter is 0 and its bound 7. With it, `R + J = 7 + 6 > 8`,
+///   and `c` has no bound. The consumer's own jitter is in its own limit.
+#[test]
+fn the_chain_enumeration_notices_a_part_of_the_jitter_cut() {
+    use ros_launch_rt_engine::cluster::Cut;
+    let shapes = [
+        (
+            1,
+            vec![
+                thread("a", 8, vec![cb("a/c", 1, vec![every(20, 12)])]),
+                thread("b", 7, vec![cb("b/c", 3, vec![after("a/c", 0)])]),
+                thread("z", 1, vec![cb("z/c", 6, vec![every(40, 0)])]),
+            ],
+        ),
+        (
+            2,
+            vec![
+                thread("c", 10, vec![cb("c/c", 7, vec![after("p/c", 0)])]),
+                thread("h1", 9, vec![cb("h1/c", 2, vec![every(8, 0)])]),
+                thread("h2", 8, vec![cb("h2/c", 2, vec![every(8, 0)])]),
+                thread("p", 5, vec![cb("p/c", 2, vec![every(8, 0)])]),
+            ],
+        ),
+    ];
+    let seen: Vec<(u32, Core, Vec<Ns>)> = shapes
+        .iter()
+        .map(|(cpus, threads)| {
+            let core = Core {
+                threads: threads.clone(),
+                loads: vec![],
+                blocking: vec![],
+            };
+            let (seen, _) = longest_on(&core, *cpus as usize, Picks::FifoPerCallback, 40);
+            (*cpus, core, seen)
+        })
+        .collect();
+    let passed = |cut| {
+        seen.iter().any(|(cpus, core, seen)| {
+            global_bounds_cut(core, *cpus, cut)
+                .iter()
+                .zip(seen)
+                .any(|(b, s)| b.is_some_and(|b| *s > b))
+        })
+    };
+    assert!(!passed(Cut::Nothing), "a targeted shape passes its bound");
+    assert_eq!(seen[1].2[0], 8, "c's longest run on 2 CPUs");
+    assert_eq!(global_bounds_cut(&seen[1].1, 2, Cut::NoSpread)[0], Some(7));
+    assert_eq!(global_bounds(&seen[1].1, 2)[0], None);
+    for cut in [Cut::NoSpread, Cut::NoOwnJitter, Cut::NoRounds] {
+        let random = check_global(|c| global_bounds_cut(c, 2, cut))
+            .iter()
+            .any(|r| r.3.is_some());
+        assert!(random || passed(cut), "{cut:?}: not noticed");
+    }
+    for (picks, _, _, worst) in check_global(|c| {
+        global_bounds(c, 2)
+            .into_iter()
+            .map(|b| b.map(|b| b.saturating_sub(1)))
+            .collect()
+    }) {
+        assert!(worst.is_some(), "{picks:?}: a bound one short not noticed");
+    }
 }

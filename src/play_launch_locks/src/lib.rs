@@ -19,11 +19,43 @@ pub struct Row {
     pub kind: u8,
 }
 
+/// One (lock, thread) row, as `pl_locks_user_take` fills it.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct UserRow {
+    pub lock: u64,
+    pub holds: u64,
+    pub max_wall: u64,
+    pub waits: u64,
+    pub max_wait: u64,
+    pub generation: u32,
+    pub serial: u32,
+}
+
+/// One (lock, waiter, holder) row, as `pl_locks_holder_take` fills it.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct HolderRow {
+    pub lock: u64,
+    pub waits: u64,
+    pub max_wait: u64,
+    pub generation: u32,
+    pub serial: u32,
+    pub holder: i32,
+}
+
 unsafe extern "C" {
     pub fn pl_locks_enable(mode: libc::c_int);
     pub fn pl_locks_take(i: usize, out: *mut Row) -> libc::c_int;
     pub fn pl_locks_site(site: u32) -> *const libc::c_void;
     pub fn pl_locks_lost() -> u64;
+    pub fn pl_locks_user_take(i: usize, out: *mut UserRow) -> libc::c_int;
+    pub fn pl_locks_users_lost() -> u64;
+    pub fn pl_locks_thread(serial: u32, tid: *mut i32, alive: *mut libc::c_int) -> libc::c_int;
+    pub fn pl_locks_generations() -> u64;
+    pub fn pl_locks_owner_readable() -> libc::c_int;
+    pub fn pl_locks_set_owner_readable(ok: libc::c_int);
+    pub fn pl_locks_holder_take(i: usize, out: *mut HolderRow) -> libc::c_int;
     pub fn pl_real_mutex_lock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
     pub fn pl_real_mutex_unlock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
 }
@@ -170,6 +202,135 @@ mod tests {
             "8 locks past the depth, 8 unlocks"
         );
 
+        // #124 B: each thread's holds of a lock are kept apart, by a serial
+        // that names the thread. This thread and another each hold `shared`;
+        // the rows name both, and the other is not alive once it has ended.
+        let users_of = |at: u64| {
+            let mut out = Vec::new();
+            let (mut i, mut row) = (0, UserRow::default());
+            while unsafe { pl_locks_user_take(i, &mut row) } != 0 {
+                i += 1;
+                if row.lock == at {
+                    out.push(row);
+                }
+            }
+            out.sort_by_key(|r| (r.generation, r.serial));
+            out
+        };
+        let thread = |serial: u32| {
+            let (mut tid, mut alive) = (0, 0);
+            assert_eq!(unsafe { pl_locks_thread(serial, &mut tid, &mut alive) }, 1);
+            (tid, alive != 0)
+        };
+        let mut shared: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        let at = &mut shared as *mut libc::pthread_mutex_t as usize;
+        unsafe {
+            libc::pthread_mutex_lock(&mut shared);
+            libc::pthread_mutex_unlock(&mut shared);
+        }
+        let run_other = move || {
+            std::thread::spawn(move || {
+                let m = at as *mut libc::pthread_mutex_t;
+                for _ in 0..3 {
+                    unsafe {
+                        libc::pthread_mutex_lock(m);
+                        libc::pthread_mutex_unlock(m);
+                    }
+                }
+                unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+            })
+            .join()
+            .unwrap()
+        };
+        let other = run_other();
+        let me = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let users = users_of(at as u64);
+        assert_eq!(users.len(), 2, "{users:?}");
+        let by_tid = |t: i32| users.iter().find(|u| thread(u.serial).0 == t).copied();
+        let (mine, theirs) = (by_tid(me).unwrap(), by_tid(other).unwrap());
+        assert_eq!((mine.holds, theirs.holds), (1, 3));
+        assert!(users.iter().all(|u| u.max_wall > 0), "{users:?}");
+        assert!(thread(mine.serial).1, "this thread is alive");
+        assert!(!thread(theirs.serial).1, "the other has ended");
+        // A second thread is a second serial, whatever its thread id.
+        run_other();
+        let users = users_of(at as u64);
+        assert_eq!(users.len(), 3, "{users:?}");
+        assert_eq!(unsafe { pl_locks_users_lost() }, 0);
+
+        // A wait: this thread holds `shared` while another blocks on it.
+        {
+            unsafe { libc::pthread_mutex_lock(&mut shared) };
+            let w = std::thread::spawn(move || unsafe {
+                libc::pthread_mutex_lock(at as *mut libc::pthread_mutex_t);
+                libc::pthread_mutex_unlock(at as *mut libc::pthread_mutex_t);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            unsafe { libc::pthread_mutex_unlock(&mut shared) };
+            w.join().unwrap();
+        };
+        let waited: Vec<UserRow> = users_of(at as u64)
+            .into_iter()
+            .filter(|u| u.waits > 0)
+            .collect();
+        assert_eq!(waited.len(), 1, "{waited:?}");
+        assert!(waited[0].max_wait >= 15_000_000, "{waited:?}");
+        assert_ne!(thread(waited[0].serial).0, me);
+        // Who it waited for: this thread, read from the lock by glibc's
+        // layout, which the load-time self-test vouched for.
+        assert_eq!(unsafe { pl_locks_owner_readable() }, 1);
+        let mut held_by = Vec::new();
+        let (mut i, mut row) = (0, HolderRow::default());
+        while unsafe { pl_locks_holder_take(i, &mut row) } != 0 {
+            i += 1;
+            if row.lock == at as u64 {
+                held_by.push(row);
+            }
+        }
+        assert_eq!(held_by.len(), 1, "{held_by:?}");
+        assert_eq!(held_by[0].holder, me, "{held_by:?}");
+        assert_eq!(held_by[0].serial, waited[0].serial);
+        assert_eq!(held_by[0].waits, 1);
+        assert!(held_by[0].max_wait >= 15_000_000, "{held_by:?}");
+        // Were glibc's layout not what the self-test expects, no holder is
+        // read: the same wait is kept with holder 0, unknown.
+        unsafe { pl_locks_set_owner_readable(0) };
+        {
+            unsafe { libc::pthread_mutex_lock(&mut shared) };
+            let w = std::thread::spawn(move || unsafe {
+                libc::pthread_mutex_lock(at as *mut libc::pthread_mutex_t);
+                libc::pthread_mutex_unlock(at as *mut libc::pthread_mutex_t);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            unsafe { libc::pthread_mutex_unlock(&mut shared) };
+            w.join().unwrap();
+        }
+        unsafe { pl_locks_set_owner_readable(1) };
+        let mut unknown = Vec::new();
+        let (mut i, mut row) = (0, HolderRow::default());
+        while unsafe { pl_locks_holder_take(i, &mut row) } != 0 {
+            i += 1;
+            if row.lock == at as u64 && row.holder == 0 {
+                unknown.push(row);
+            }
+        }
+        assert_eq!(unknown.len(), 1, "{unknown:?}");
+        assert_eq!(unknown[0].waits, 1);
+
+        // A lock destroyed and initialized again at its address is another
+        // lock: a new generation, not merged with the first.
+        let before = unsafe { pl_locks_generations() };
+        unsafe {
+            libc::pthread_mutex_destroy(&mut shared);
+            libc::pthread_mutex_init(&mut shared, std::ptr::null());
+            libc::pthread_mutex_lock(&mut shared);
+            libc::pthread_mutex_unlock(&mut shared);
+        }
+        assert_eq!(unsafe { pl_locks_generations() }, before + 2);
+        let gens: Vec<u32> = users_of(at as u64).iter().map(|u| u.generation).collect();
+        assert_eq!(gens.first(), Some(&0), "{gens:?}");
+        assert_eq!(gens.last(), Some(&2), "{gens:?}");
+
         // The cost: a lock and unlock pair through the wrappers, measuring,
         // against the same pair forwarded directly.
         let n = 200_000;
@@ -208,5 +369,30 @@ mod tests {
         );
         assert!(wrapped - direct < 500.0, "{wrapped} vs {direct}");
         assert!(off - direct < 100.0, "{off} vs {direct}");
+
+        // Holds with no free (lock, thread) slot are counted, never dropped:
+        // more (lock, thread) pairs than the table has room for, on fewer
+        // locks than the lock table has.
+        unsafe { pl_locks_enable(1 | 2) };
+        let many: Vec<usize> = (0..12_000)
+            .map(|_| Box::into_raw(Box::new(libc::PTHREAD_MUTEX_INITIALIZER)) as usize)
+            .collect();
+        let many = std::sync::Arc::new(many);
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                let many = many.clone();
+                std::thread::spawn(move || {
+                    for &l in many.iter() {
+                        unsafe {
+                            libc::pthread_mutex_lock(l as *mut libc::pthread_mutex_t);
+                            libc::pthread_mutex_unlock(l as *mut libc::pthread_mutex_t);
+                        }
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().for_each(|w| w.join().unwrap());
+        assert!(unsafe { pl_locks_users_lost() } > 0);
+        unsafe { pl_locks_enable(0) };
     }
 }

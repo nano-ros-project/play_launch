@@ -1090,10 +1090,26 @@ fn an_intra_process_subscription_is_judged_on_its_deliveries() {
         "observable",
     );
     fixtures::wait_for_processes(&run.play_log(), 1, Duration::from_secs(15));
-    // The talker publishes once a second: 8 s is past the 3 s bound from
-    // the listener's creation, so a monitor blind to the takes reports an
-    // outage by then.
-    std::thread::sleep(Duration::from_secs(8));
+    // The talker publishes once a second. Run until the listener has heard
+    // six messages: that is past the 3 s bound from the listener's
+    // creation, so a monitor blind to the takes has reported an outage by
+    // then. It used to sleep 8 s, which under the full suite's load could
+    // end before the first message arrived.
+    let heard = |log: &Path| {
+        ["out", "err"]
+            .iter()
+            .map(|f| {
+                std::fs::read_to_string(log.join("node/ipc_container").join(f))
+                    .unwrap_or_default()
+                    .matches("I heard")
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    while heard(&run.play_log()) < 6 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let StrictRun { work_dir, proc } = run;
     drop(proc);
     std::thread::sleep(Duration::from_millis(800));
@@ -1382,8 +1398,11 @@ fn run_call_timeout(
     };
     // The client waits for the server before its first call, and discovery
     // on a loaded host takes as long as it takes: run until the verdict is
-    // in rather than for a fixed time.
-    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    // in rather than for a fixed time. Unloaded, the verdict is in after
+    // about 4 s; the bound only stops a run that never gets there, and sits
+    // under nextest's 120 s for this binary so the caller's assertion, not a
+    // kill, reports it (#419: 40 s was exceeded under the full suite's load).
+    let deadline = std::time::Instant::now() + Duration::from_secs(100);
     while std::time::Instant::now() < deadline {
         let (out, violations) = read();
         if done(&out, &violations) {
@@ -1418,7 +1437,12 @@ fn a_timeout_reaction_that_never_comes_is_reported_on_a_real_run() {
     });
     assert!(
         violations.contains("on-timeout-runtime"),
-        "no on-timeout-runtime violation; violations:\n{violations}\nlog:\n{out}"
+        "no on-timeout-runtime violation ({}); violations:\n{violations}\nlog:\n{out}",
+        if violations.contains("call-timeout") {
+            "a call timed out, so the reaction was never judged"
+        } else {
+            "no call timed out: the client never called, or its calls were not seen"
+        }
     );
     // The message names the reaction, its output and R.
     assert!(

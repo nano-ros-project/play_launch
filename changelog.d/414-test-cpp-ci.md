@@ -1,0 +1,1 @@
+- **Fixed:** `just test-cpp` passes on Humble under load: the ranked executor's simulated-time test now checks that play_launch's timer alarm never rings for such a timer, and applies its CPU limit only where rcl 9.2.1 or later (Jazzy) no longer wakes on it (#414). CI now runs the container's C++ tests on Humble and Jazzy, under `gate`.

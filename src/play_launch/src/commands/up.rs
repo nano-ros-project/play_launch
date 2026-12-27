@@ -1195,6 +1195,61 @@ pub(crate) async fn play(
                         Err(e) => warn!("Interception setup failed for container: {:#}", e),
                     }
                 }
+                // #421: a ring of its own for each composable its container
+                // forks; sharing the container's would make two writers.
+                for load in &mut load_node_contexts {
+                    let Some(fqn) = load.model_fqn.clone() else {
+                        continue;
+                    };
+                    if !composable_processes.own_process(&fqn) {
+                        continue;
+                    }
+                    match crate::interception::setup_composable_ring(
+                        &fqn,
+                        &runtime_config.interception,
+                    ) {
+                        Ok((consumer, args)) => {
+                            // #423: its container inherits this ring and lets
+                            // the composable keep it; nothing else does.
+                            let keys: Vec<&str> = container_contexts
+                                .iter()
+                                .filter_map(|c| c.node_context.model_fqn.as_deref())
+                                .collect();
+                            let container = crate::execution::isolation::resolve_container(
+                                &keys,
+                                &load.record.target_container_name,
+                            )
+                            .map(str::to_string);
+                            let Some(ctx) = container.and_then(|key| {
+                                container_contexts.iter_mut().find(|c| {
+                                    c.node_context.model_fqn.as_deref() == Some(key.as_str())
+                                })
+                            }) else {
+                                warn!(
+                                    "Interception: no container found for composable {fqn}; \
+                                     its process runs unmonitored"
+                                );
+                                continue;
+                            };
+                            let ring = format!("{},{}", consumer.shm_fd, consumer.event_fd);
+                            ctx.node_context
+                                .cmdline
+                                .env
+                                .entry(crate::interception::CHILD_RINGS_ENV.to_string())
+                                .and_modify(|v| {
+                                    v.push(';');
+                                    v.push_str(&ring);
+                                })
+                                .or_insert(ring);
+                            load.record.extra_args.extend(args);
+                            interception_consumers.push(consumer);
+                        }
+                        Err(e) => warn!(
+                            "Interception setup failed for composable {fqn}: {e:#}; its \
+                             process runs unmonitored"
+                        ),
+                    }
+                }
                 debug!(
                     "Interception: {} consumers created",
                     interception_consumers.len()
@@ -1536,8 +1591,9 @@ pub(crate) async fn play(
                     }
                     crate::health::premises::set_stated_lock_longest(stated);
                 }
-                let mark = |env: &mut std::collections::HashMap<String, String>| {
-                    env.insert(jobs::ENV.into(), "1".into());
+                let all = runtime_config.interception.locks_processes
+                    == crate::cli::config::LockProcesses::All;
+                let mark_locks = |env: &mut std::collections::HashMap<String, String>| {
                     if let Some((mode, lib)) = &locks {
                         let lib = lib.display().to_string();
                         let preload = match env.get("LD_PRELOAD") {
@@ -1547,6 +1603,10 @@ pub(crate) async fn play(
                         env.insert("LD_PRELOAD".into(), preload);
                         env.insert(crate::interception::locks::ENV.into(), (*mode).into());
                     }
+                };
+                let mark = |env: &mut std::collections::HashMap<String, String>| {
+                    env.insert(jobs::ENV.into(), "1".into());
+                    mark_locks(env);
                 };
                 // The processes whose holds are measured, by the name the
                 // interception task knows each by (#124: one that never
@@ -1560,6 +1620,8 @@ pub(crate) async fn play(
                             ctx.record.name.as_deref(),
                             ctx.record.exec_name.as_deref(),
                         ));
+                    } else if all {
+                        mark_locks(&mut ctx.cmdline.env);
                     }
                 }
                 for ctx in &mut container_contexts {
@@ -1576,6 +1638,8 @@ pub(crate) async fn play(
                             ctx.node_context.record.name.as_deref(),
                             ctx.node_context.record.exec_name.as_deref(),
                         ));
+                    } else if all {
+                        mark_locks(&mut ctx.node_context.cmdline.env);
                     }
                 }
                 if locks.is_some() {

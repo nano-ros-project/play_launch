@@ -48,6 +48,49 @@ struct Library {
     row: unsafe extern "C" fn(usize, *mut Row) -> libc::c_int,
     site: unsafe extern "C" fn(u32) -> *const libc::c_void,
     lost: unsafe extern "C" fn() -> u64,
+    /// Absent from a library older than the (lock, thread) table.
+    user: Option<Users>,
+}
+
+/// The (lock, thread) table's entry points (#124 B).
+#[derive(Clone, Copy)]
+struct Users {
+    row: unsafe extern "C" fn(usize, *mut UserRow) -> libc::c_int,
+    thread: unsafe extern "C" fn(u32, *mut i32, *mut libc::c_int) -> libc::c_int,
+    lost: unsafe extern "C" fn() -> u64,
+    generations: unsafe extern "C" fn() -> u64,
+    /// Absent from a library older than the holder table.
+    holders: Option<Holders>,
+}
+
+/// Who held a lock each wait was for (#124 B, option 4).
+#[derive(Clone, Copy)]
+struct Holders {
+    row: unsafe extern "C" fn(usize, *mut HolderRow) -> libc::c_int,
+    readable: unsafe extern "C" fn() -> libc::c_int,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct HolderRow {
+    lock: u64,
+    waits: u64,
+    max_wait: u64,
+    generation: u32,
+    serial: u32,
+    holder: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct UserRow {
+    lock: u64,
+    holds: u64,
+    max_wall: u64,
+    waits: u64,
+    max_wait: u64,
+    generation: u32,
+    serial: u32,
 }
 
 static LIBRARY: OnceLock<Library> = OnceLock::new();
@@ -79,6 +122,48 @@ fn find() -> Option<Library> {
                 unsafe extern "C" fn(u32) -> *const libc::c_void,
             >(site),
             lost: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> u64>(lost),
+            user: {
+                let (row, thread, lost, generations) = (
+                    sym(b"pl_locks_user_take\0"),
+                    sym(b"pl_locks_thread\0"),
+                    sym(b"pl_locks_users_lost\0"),
+                    sym(b"pl_locks_generations\0"),
+                );
+                (!row.is_null() && !thread.is_null() && !lost.is_null() && !generations.is_null())
+                    .then(|| Users {
+                        row: std::mem::transmute::<
+                            *mut libc::c_void,
+                            unsafe extern "C" fn(usize, *mut UserRow) -> libc::c_int,
+                        >(row),
+                        thread: std::mem::transmute::<
+                            *mut libc::c_void,
+                            unsafe extern "C" fn(u32, *mut i32, *mut libc::c_int) -> libc::c_int,
+                        >(thread),
+                        lost: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> u64>(
+                            lost,
+                        ),
+                        generations: std::mem::transmute::<
+                            *mut libc::c_void,
+                            unsafe extern "C" fn() -> u64,
+                        >(generations),
+                        holders: {
+                            let (row, readable) = (
+                                sym(b"pl_locks_holder_take\0"),
+                                sym(b"pl_locks_owner_readable\0"),
+                            );
+                            (!row.is_null() && !readable.is_null()).then(|| Holders {
+                                row: std::mem::transmute::<
+                                    *mut libc::c_void,
+                                    unsafe extern "C" fn(usize, *mut HolderRow) -> libc::c_int,
+                                >(row),
+                                readable: std::mem::transmute::<
+                                    *mut libc::c_void,
+                                    unsafe extern "C" fn() -> libc::c_int,
+                                >(readable),
+                            })
+                        },
+                    })
+            },
         })
     }
 }
@@ -95,6 +180,19 @@ struct Reported {
     sites: HashSet<u32>,
     /// When the table was last read.
     at_ns: u64,
+    /// Holds and waits already reported per (lock, generation, thread).
+    user_holds: HashMap<(u64, u32, u32), (u64, u64)>,
+    /// Threads (by serial) whose name was sent: their id, when they were last
+    /// seen alive, and whether their end was sent.
+    named: HashMap<u32, (i32, u64, bool)>,
+    /// Each thread's policy as last read while it lived.
+    sched: HashMap<u32, (u8, u8, i8)>,
+    /// Locks (with their generation) whose mapping was looked up.
+    mapped: HashSet<(u64, u32)>,
+    /// `users_lost` and `generations` as last sent; `None` before the first.
+    users_lost: Option<(u64, u64)>,
+    /// Waits already reported per (lock, generation, waiter, holder).
+    holder_waits: HashMap<(u64, u32, u32, i32), u64>,
 }
 
 /// Called once, when the process's ring opens.
@@ -119,6 +217,12 @@ pub(crate) fn enable(sink: &Sink) {
         holds: HashMap::new(),
         sites: HashSet::new(),
         at_ns: monotonic_ns(),
+        user_holds: HashMap::new(),
+        named: HashMap::new(),
+        sched: HashMap::new(),
+        mapped: HashSet::new(),
+        users_lost: None,
+        holder_waits: HashMap::new(),
     });
     // SAFETY: stores a flag the wrappers read.
     unsafe { (library.enable)(mode) };
@@ -172,13 +276,12 @@ fn flush() {
             }
             events.push(hold_event(&row, holds, off));
         }
+        if let Some(user) = library.user {
+            users(user, reported, &mut events);
+        }
         // Read after the table, so no hold in it ended later.
         now = monotonic_ns();
-        let ms = (now - since).div_ceil(1_000_000).min(u32::MAX as u64) as u32;
-        for e in events.iter_mut().filter(|e| e.kind == EventKind::LockHolds) {
-            e.monotonic_ns = now;
-            e.payload_bytes = ms;
-        }
+        stamp(&mut events, now, since);
         reported.at_ns = now;
     }
     // SAFETY: reads a counter.
@@ -267,6 +370,316 @@ fn demangled(symbol: &CStr) -> String {
     symbol.to_string_lossy().into_owned()
 }
 
+/// Dates the holds and waits read in a round: when the round ended, and in
+/// `payload_bytes` how long it spanned (in ms). A `LockHolds` with
+/// `_pad[2] == 2` is a counter, not dated; a `LockUser`'s or `LockWait`'s
+/// `_pad[2]` is its thread's nice value, so the test is on the kind too.
+fn stamp(events: &mut [InterceptionEvent], now: u64, since: u64) {
+    let ms = (now - since).div_ceil(1_000_000).min(u32::MAX as u64) as u32;
+    for e in events.iter_mut().filter(|e| {
+        matches!(
+            e.kind,
+            EventKind::LockHolds
+                | EventKind::LockUser
+                | EventKind::LockWait
+                | EventKind::LockHolder
+        ) && (e.kind != EventKind::LockHolds || e._pad[2] != 2)
+    }) {
+        e.monotonic_ns = now;
+        // A `LockHolder` carries the waiter's id there instead.
+        if e.kind != EventKind::LockHolder {
+            e.payload_bytes = ms;
+        }
+    }
+}
+
+/// One event per (lock, generation, thread) held, and one per such waited
+/// for, since the last call; a thread's name the first time; the mapping of a
+/// lock in shared memory; and the holds the table had no room for.
+fn users(t: Users, reported: &mut Reported, events: &mut Vec<InterceptionEvent>) {
+    // A living thread's policy is read once a call; one that has ended keeps
+    // what was last read while it lived, or none.
+    let mut read_now: HashSet<u32> = HashSet::new();
+    let mut maps: Option<Vec<Mapping>> = None;
+    let mut i = 0;
+    let mut row = UserRow::default();
+    // SAFETY: `row` is a valid `UserRow` for the C side to fill.
+    while unsafe { (t.row)(i, &mut row) } != 0 {
+        i += 1;
+        if row.lock == 0 || row.serial == 0 {
+            continue;
+        }
+        let key = (row.lock, row.generation, row.serial);
+        let last = reported.user_holds.entry(key).or_insert((0, 0));
+        if *last == (row.holds, row.waits) {
+            continue;
+        }
+        let (holds, waits) = (row.holds - last.0, row.waits - last.1);
+        *last = (row.holds, row.waits);
+        let (mut tid, mut alive) = (0, 0);
+        // SAFETY: plain out-parameters.
+        if unsafe { (t.thread)(row.serial, &mut tid, &mut alive) } == 0 {
+            continue;
+        }
+        if alive != 0 && read_now.insert(row.serial) {
+            if let Some(p) = policy_of(tid) {
+                reported.sched.insert(row.serial, p);
+            }
+            if let std::collections::hash_map::Entry::Vacant(v) = reported.named.entry(row.serial) {
+                let at = monotonic_ns();
+                v.insert((tid, at, false));
+                events.push(name_event(row.serial, tid, at));
+            }
+        }
+        let (policy, priority, nice) = reported
+            .sched
+            .get(&row.serial)
+            .copied()
+            .unwrap_or((0xff, 0, 0));
+        if reported.mapped.insert((row.lock, row.generation)) {
+            let maps = maps.get_or_insert_with(read_maps);
+            if let Some(name) = shared_name(maps, row.lock) {
+                let chunks = name.as_bytes().chunks(TOPIC_NAME_CHUNK_BYTES);
+                let total = chunks.len() as u8;
+                events.extend(chunks.enumerate().map(|(i, chunk)| {
+                    let mut e = InterceptionEvent::name_chunk(
+                        EventKind::LockMapping,
+                        row.lock,
+                        i as u8,
+                        total,
+                        chunk,
+                    );
+                    e.cpu_ns = row.generation.into();
+                    e
+                }));
+            }
+        }
+        let event = |kind, n: u64, longest| InterceptionEvent {
+            kind,
+            _pad: [policy, priority, nice as u8],
+            handle: row.lock,
+            topic_hash: longest,
+            cpu_ns: row.generation.into(),
+            stamp_sec: n.min(i32::MAX as u64) as i32,
+            stamp_nanosec: row.serial,
+            monotonic_ns: 0,
+            tid: tid as u32,
+            payload_bytes: 0,
+        };
+        if holds > 0 {
+            events.push(event(EventKind::LockUser, holds, row.max_wall));
+        }
+        if waits > 0 {
+            events.push(event(EventKind::LockWait, waits, row.max_wait));
+        }
+    }
+    if let Some(h) = t.holders {
+        holders(h, &t, reported, events);
+        lifetimes(&t, reported, events);
+    }
+    // SAFETY: reads two counters.
+    let now = unsafe { ((t.lost)(), (t.generations)()) };
+    // SAFETY: reads a flag.
+    let readable = t.holders.is_some_and(|h| unsafe { (h.readable)() } != 0);
+    if reported.users_lost != Some(now) {
+        reported.users_lost = Some(now);
+        events.push(InterceptionEvent {
+            kind: EventKind::LockHolds,
+            _pad: [0, 0, 2],
+            topic_hash: now.0,
+            cpu_ns: now.1,
+            stamp_sec: readable.into(),
+            stamp_nanosec: 0,
+            handle: 0,
+            monotonic_ns: monotonic_ns(),
+            tid: 0,
+            payload_bytes: 0,
+        });
+    }
+}
+
+/// One event per (lock, generation, waiter, holder) waited for since the last
+/// call, with the waiter's policy (the holder's is its own process's to
+/// report, by its thread id).
+fn holders(h: Holders, t: &Users, reported: &mut Reported, events: &mut Vec<InterceptionEvent>) {
+    let mut i = 0;
+    let mut row = HolderRow::default();
+    // SAFETY: `row` is a valid `HolderRow` for the C side to fill.
+    while unsafe { (h.row)(i, &mut row) } != 0 {
+        i += 1;
+        if row.lock == 0 || row.serial == 0 || row.waits == 0 {
+            continue;
+        }
+        let key = (row.lock, row.generation, row.serial, row.holder);
+        let last = reported.holder_waits.entry(key).or_insert(0);
+        if *last == row.waits {
+            continue;
+        }
+        let waits = row.waits - *last;
+        *last = row.waits;
+        let (mut tid, mut alive) = (0, 0);
+        // SAFETY: plain out-parameters.
+        unsafe { (t.thread)(row.serial, &mut tid, &mut alive) };
+        let (policy, priority, nice) = reported
+            .sched
+            .get(&row.serial)
+            .copied()
+            .unwrap_or((0xff, 0, 0));
+        events.push(InterceptionEvent {
+            kind: EventKind::LockHolder,
+            _pad: [policy, priority, nice as u8],
+            handle: row.lock,
+            topic_hash: row.max_wait,
+            cpu_ns: row.generation.into(),
+            stamp_sec: waits.min(i32::MAX as u64) as i32,
+            stamp_nanosec: row.serial,
+            monotonic_ns: 0,
+            tid: row.holder as u32,
+            payload_bytes: tid as u32,
+        });
+    }
+}
+
+/// This process's pid namespace, the inode `/proc/self/ns/pid` names; 0 when
+/// unreadable. A thread id means one thread only within it.
+fn pid_namespace() -> u64 {
+    std::fs::read_link("/proc/self/ns/pid")
+        .ok()
+        .and_then(|p| {
+            let p = p.to_string_lossy().into_owned();
+            p.strip_prefix("pid:[")?.strip_suffix(']')?.parse().ok()
+        })
+        .unwrap_or(0)
+}
+
+/// A thread's policy, real-time priority and nice value, as the kernel has
+/// them; `None` when it cannot be read.
+fn policy_of(tid: i32) -> Option<(u8, u8, i8)> {
+    // SAFETY: plain system calls on a thread id; `param` is plain data.
+    unsafe {
+        let policy = libc::sched_getscheduler(tid);
+        if policy < 0 {
+            return None;
+        }
+        let mut param: libc::sched_param = std::mem::zeroed();
+        libc::sched_getparam(tid, &mut param);
+        let nice = libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t);
+        Some((
+            (policy & !libc::SCHED_RESET_ON_FORK) as u8,
+            param.sched_priority.clamp(0, 255) as u8,
+            nice.clamp(-20, 19) as i8,
+        ))
+    }
+}
+
+/// For each named thread, whether it still lives; a thread's end is sent
+/// once, dated when it was last seen alive. With the time its name was sent,
+/// it bounds when a thread id meant this thread: a holder read by id is taken
+/// for a thread only while it was known to live (#124 B).
+fn lifetimes(t: &Users, reported: &mut Reported, events: &mut Vec<InterceptionEvent>) {
+    for (serial, (tid, alive_at, ended)) in reported.named.iter_mut() {
+        if *ended {
+            continue;
+        }
+        let (mut id, mut alive) = (0, 0);
+        // SAFETY: plain out-parameters.
+        if unsafe { (t.thread)(*serial, &mut id, &mut alive) } == 0 {
+            continue;
+        }
+        if alive != 0 && id == *tid {
+            *alive_at = monotonic_ns();
+            continue;
+        }
+        *ended = true;
+        events.push(InterceptionEvent {
+            kind: EventKind::ThreadName,
+            _pad: [1, 0, 0],
+            topic_hash: 0,
+            handle: 0,
+            cpu_ns: 0,
+            stamp_sec: 0,
+            stamp_nanosec: *serial,
+            monotonic_ns: *alive_at,
+            tid: *tid as u32,
+            payload_bytes: 0,
+        });
+    }
+}
+
+fn name_event(serial: u32, tid: i32, at: u64) -> InterceptionEvent {
+    let name = std::fs::read(format!("/proc/self/task/{tid}/comm")).unwrap_or_default();
+    let mut buf = [0u8; 16];
+    let name = name.strip_suffix(b"\n").unwrap_or(&name);
+    let n = name.len().min(16);
+    buf[..n].copy_from_slice(&name[..n]);
+    InterceptionEvent {
+        kind: EventKind::ThreadName,
+        _pad: [0; 3],
+        topic_hash: u64::from_ne_bytes(buf[..8].try_into().unwrap()),
+        handle: u64::from_ne_bytes(buf[8..].try_into().unwrap()),
+        cpu_ns: pid_namespace(),
+        stamp_sec: 0,
+        stamp_nanosec: serial,
+        monotonic_ns: at,
+        tid: tid as u32,
+        payload_bytes: 0,
+    }
+}
+
+struct Mapping {
+    start: u64,
+    end: u64,
+    offset: u64,
+    shared: bool,
+    dev: String,
+    inode: u64,
+    path: String,
+}
+
+fn read_maps() -> Vec<Mapping> {
+    let text = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    text.lines().filter_map(parse_mapping).collect()
+}
+
+/// One line of `/proc/<pid>/maps`.
+fn parse_mapping(line: &str) -> Option<Mapping> {
+    let mut f = line.split_ascii_whitespace();
+    let (start, end) = f.next()?.split_once('-')?;
+    let perms = f.next()?;
+    let offset = u64::from_str_radix(f.next()?, 16).ok()?;
+    let dev = f.next()?.to_string();
+    let inode = f.next()?.parse().ok()?;
+    let path = f.collect::<Vec<_>>().join(" ");
+    Some(Mapping {
+        start: u64::from_str_radix(start, 16).ok()?,
+        end: u64::from_str_radix(end, 16).ok()?,
+        offset,
+        shared: perms.as_bytes().get(3) == Some(&b's'),
+        dev,
+        inode,
+        path,
+    })
+}
+
+/// "dev:inode+0xoffset path" of an address in a shared mapping. The device
+/// and inode name the object every process that maps it shares, whatever its
+/// path (a file deleted or created again under the same name is another
+/// inode); a shared anonymous mapping and a memfd have an inode of their own
+/// too, shared by the processes it was handed to. Only the part before the
+/// space joins; the path is for the reader.
+fn shared_name(maps: &[Mapping], address: u64) -> Option<String> {
+    let m = maps.iter().find(|m| (m.start..m.end).contains(&address))?;
+    (m.shared && m.inode != 0).then(|| {
+        format!(
+            "{}:{}+{:#x} {}",
+            m.dev,
+            m.inode,
+            address - m.start + m.offset,
+            m.path
+        )
+    })
+}
+
 fn site_events(site: u32, name: &str, events: &mut Vec<InterceptionEvent>) {
     let chunks = name.as_bytes().chunks(TOPIC_NAME_CHUNK_BYTES);
     let total = chunks.len() as u8;
@@ -289,5 +702,78 @@ fn hold_event(row: &Row, holds: u64, off: u64) -> InterceptionEvent {
         monotonic_ns: 0,
         tid: row.site,
         payload_bytes: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread at nice 2 has `_pad[2] == 2` on its holds and waits, which a
+    /// counter event also has: its holds are dated all the same.
+    #[test]
+    fn a_hold_at_nice_two_is_dated() {
+        let ev = |kind, pad2| InterceptionEvent {
+            kind,
+            _pad: [0, 0, pad2],
+            topic_hash: 0,
+            handle: 0,
+            cpu_ns: 0,
+            stamp_sec: 0,
+            stamp_nanosec: 0,
+            monotonic_ns: 0,
+            tid: 7,
+            payload_bytes: 0,
+        };
+        let mut events = vec![
+            ev(EventKind::LockUser, 2),
+            ev(EventKind::LockWait, 2),
+            ev(EventKind::LockHolder, 2),
+            ev(EventKind::LockHolds, 2),
+            ev(EventKind::LockHolds, 0),
+        ];
+        stamp(&mut events, 3_000_000_000, 1_000_000_000);
+        let dated: Vec<_> = events
+            .iter()
+            .map(|e| (e.monotonic_ns, e.payload_bytes))
+            .collect();
+        assert_eq!(
+            dated,
+            [
+                (3_000_000_000, 2000),
+                (3_000_000_000, 2000),
+                (3_000_000_000, 0),
+                (0, 0),
+                (3_000_000_000, 2000)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lock_in_a_shared_mapping_is_named_by_its_object_and_offset() {
+        let maps: Vec<Mapping> = [
+            "7f0000000000-7f0000010000 rw-s 00002000 00:1a 1234 /dev/shm/fastrtps_port7411",
+            "7f0000010000-7f0000020000 rw-p 00000000 00:00 0",
+            "7f0000020000-7f0000030000 rw-s 00000000 00:01 77 /dev/zero (deleted)",
+            "7f0000030000-7f0000040000 rw-s 00000000 00:1a 1299 /dev/shm/fastrtps_port7411 (deleted)",
+        ]
+        .iter()
+        .filter_map(|l| parse_mapping(l))
+        .collect();
+        assert_eq!(maps.len(), 4);
+        assert_eq!(
+            shared_name(&maps, 0x7f0000000040).as_deref(),
+            Some("00:1a:1234+0x2040 /dev/shm/fastrtps_port7411")
+        );
+        assert_eq!(shared_name(&maps, 0x7f0000010040), None, "private");
+        // Shared anonymous memory has an object of its own.
+        assert_eq!(
+            shared_name(&maps, 0x7f0000020008).as_deref(),
+            Some("00:01:77+0x8 /dev/zero (deleted)")
+        );
+        // A file deleted and made again under one name is two objects.
+        let again = shared_name(&maps, 0x7f0000030040).unwrap();
+        assert!(again.starts_with("00:1a:1299+0x40 "), "{again}");
+        assert_eq!(shared_name(&maps, 0x10), None, "unmapped");
     }
 }

@@ -1706,8 +1706,102 @@ nearest exported symbol, so a function the library does not export carries its
 neighbour's name. Cyclone DDS takes every lock through its own wrappers, so its
 sites read `site_hidden_by: ddsrt_mutex_lock` instead.
 
+**Which threads share a lock, and who waited.** The file's `sharing`
+section is about where priority inheritance could act: a real-time thread
+waiting for a lock that a thread of lower priority holds. It measures two
+things toward that, and neither is that wait itself:
+
+- **Co-use.** The middleware locks a real-time thread held that a thread of
+  lower priority also held, somewhere in the run. Such a lock is one where
+  the wait can happen, not one where it did.
+- **Waits.** For each thread and lock, how often the thread found the lock
+  held, and its longest wait, timed only when the lock was taken (an
+  uncontended lock costs what it did). Who held the lock at that moment is
+  not recorded, so a real-time thread's wait for a shared lock bounds from
+  above what inheritance could shorten there. It does not show that it
+  would.
+
+The section's fields:
+
+| Field | Meaning |
+|---|---|
+| `real_time_threads` | threads under `fifo`, `rr` or `deadline` seen holding a lock |
+| `locks_taken_by_real_time` | middleware locks a real-time thread held |
+| `shared_with_lower` | of them, those a lower thread held too |
+| `in_shared_memory` | of those, the ones in a shared mapping |
+| `waited_for_by_real_time` | of those, the ones a real-time thread waited for in the steady state or a graph change |
+| `shared_memory_locks` | locks in a shared mapping, whoever held them |
+| `longest_lower_hold_us`, `longest_lower_hold_run_us` | the longest hold of a shared lock by a lower thread, in the steady state and graph changes, and over the run |
+| `longest_real_time_wait_us` | the longest wait of a real-time thread for a lock it shares with lower threads, in the steady state and graph changes |
+| `holds_of_unknown_threads` | holds and waits by threads that ended before their policy was read |
+| `holds_not_counted` | holds and waits the table had no room for; above 0, a sharing may be missing |
+| `lock_generations` | inits and destroys of a lock that had been held |
+| `real_time_waits` | each wait of a real-time thread for a middleware lock, by who held the lock: `on_lower`, `on_equal_or_higher` and `holder_unknown` (with `holder_unknown_why`, and `waiter_policy_unknown` for waits of a thread not ranked), each with its waits and longest wait in the steady state and graph changes and over the run, and `longest_on_lower`, the waits on a lower holder with both threads named |
+| `locks` | the shared locks, the most waited-for first (50 at most), each with its `highest` threads, its `lower` ones and the `unknown` ones, and for each thread its process, id, name, policy, priority or nice value, holds, longest hold, waits and longest wait |
+
+**Who held a lock a real-time thread waited for.** When a thread's try to
+take a lock fails, the measuring library reads the holder's thread id from
+the lock before it waits: glibc keeps it there (`__owner` for a mutex,
+`__cur_writer` for a read-write lock's writer). That is a read of glibc's
+layout, so when measuring starts the library checks it on a thread of its
+own (whose id is not the process id): it locks a mutex of every kind the
+middleware uses, and a read-write lock, and looks for that thread's id. If
+it is not found, no holder is read in that process, and its waits count as
+`holder_unknown` (`holder_unreadable_in` names it).
+
+The holder is the thread found holding the lock when the wait began. It
+can let go, and another thread take the lock, before the waiter gets it, so
+`on_lower` says a lower thread held the lock when a real-time thread
+started to wait, not that the whole wait was for it.
+
+A thread id means one living thread only within one pid namespace. So a
+holder is taken for a measured thread only when every process that took the
+lock is in the waiter's namespace, and exactly one thread there that took
+the lock had that id and was seen alive from before the wait to after it
+(otherwise the id could have been reused). Anything else is unknown, with
+the reason in `holder_unknown_why`. One case cannot be seen: a process that
+is not measured, in another namespace, mapping the same shared memory (a
+container sharing `/dev/shm`). Its holders could be taken for a local
+thread with the same id. Measure every process (`locks_processes: all`) and
+keep such processes off the host, or read `on_lower` as an upper bound
+there.
+
+Both threads are ranked by the policy read in the phase of the wait (the
+startup, the steady state, a graph change), as it was at the end of a
+round of about a second. A thread whose policy was not read in that phase
+is not ranked: a waiter is counted in `waiter_policy_unknown`, a holder as
+unknown.
+
+How a lock and a thread are told apart:
+
+- A lock is its address and a generation. Each `pthread_mutex_init` or
+  `destroy` at an address starts a new one, so another lock at a reused
+  address is not merged with the first. A lock with neither (a static
+  initializer, or a `std::mutex`, whose destructor is trivial) keeps one
+  generation for its address.
+- A thread is a serial the library gives it, never reused, so a reused
+  thread id is another thread. Its policy and priority are read once a
+  second while it lives. One that ended before the first reading is
+  `unknown` and counted, never taken for a lower thread.
+- A lock in a shared mapping (Fast DDS's shared-memory transport,
+  `/dev/shm/fastrtps_*`) is one lock in every process that maps it. It is
+  named by the mapped object's device, inode and offset, with the path for
+  reading, so its holders in several processes are listed together and a
+  file made again under the same name is another lock.
+
+Every thread of a real-time process gets that process's priority, so a lock
+inside one process is shared with lower threads only where that process's
+threads differ: none inside a process follows from how play_launch
+schedules, not from the measurement. The other holders of a shared lock are
+often in processes that are not real-time, and they are measured only with
+`interception.locks_processes: all`. That is opt-in: it preloads the
+measuring library into every node and container, at the same cost per lock
+as in a real-time one (below). The default, `real_time`, measures the
+real-time processes only, so the other holders of a shared lock are not
+seen.
+
 `wall` costs about
-35 ns per lock and unlock pair and counts time the holder was preempted;
+40 ns per lock and unlock pair and counts time the holder was preempted;
 `cpu` also reads the holder's CPU time, about 750 ns per pair, and counts the
 holds that spent more than 20 us off the CPU. On a talker and listener under
 `SCHED_FIFO` the longest Fast DDS hold was about 1 ms and the longest rmw

@@ -2707,3 +2707,245 @@ interception:
         "{journal}"
     );
 }
+
+/// #421: under `--container-mode isolated` each composable runs in a process
+/// of its own, forked by its container, and writes into a ring of its own,
+/// under its own name. It used to inherit its container's ring: several
+/// writers on one single-writer ring, and every event of the composable
+/// attributed to the container.
+#[test]
+fn an_isolated_composable_writes_into_a_ring_of_its_own() {
+    let env = fixtures::install_env();
+    let launch =
+        fixtures::test_workspace_path("parallel_loading").join("launch/mixed_fast_slow.launch.xml");
+    let work_dir = tempfile::TempDir::new().expect("failed to create work dir");
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work_dir.path());
+    cmd.args([
+        "launch",
+        "--interception",
+        "on",
+        "--disable-web-ui",
+        "--disable-monitoring",
+        "--disable-diagnostics",
+        "--container-mode",
+        "isolated",
+        launch.to_str().unwrap(),
+    ]);
+    cmd.env("PLAY_LAUNCH_INTERCEPTION_SO", interception_so_path());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("failed to spawn play_launch");
+    let play_log = work_dir.path().join("play_log/latest");
+    let identity = play_log.join("interception/node_identity.tsv");
+    // Until both composables have named themselves.
+    let rows = |text: &str| -> Vec<(String, u32, String)> {
+        text.lines()
+            .filter_map(|l| {
+                let mut f = l.split('\t');
+                Some((
+                    f.next()?.to_string(),
+                    f.next()?.parse().ok()?,
+                    f.next()?.to_string(),
+                ))
+            })
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + POLL_DEADLINE;
+    let found = loop {
+        let r = rows(&std::fs::read_to_string(&identity).unwrap_or_default());
+        let named = |fqn: &str| r.iter().any(|(_, _, f)| f == fqn);
+        if named("/fast_talker") && named("/slow_node") {
+            break r;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the composables never named themselves: {r:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    // Some messages on its own ring before the run ends.
+    std::thread::sleep(Duration::from_secs(3));
+    // #423: each process holds only the rings it writes into: a composable
+    // its own, the container its own and its composables' (which it hands
+    // on). One memfd per ring.
+    let rings_held = |pid: u32| {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| {
+                        std::fs::read_link(e.path())
+                            .is_ok_and(|l| l.to_string_lossy().contains("memfd:spsc_shm"))
+                    })
+                    .count()
+            })
+            .unwrap_or(usize::MAX)
+    };
+    let pid_of = |fqn: &str| {
+        found
+            .iter()
+            .find(|(_, _, f)| f == fqn)
+            .map(|(_, p, _)| *p)
+            .unwrap_or_else(|| panic!("no row for {fqn}: {found:?}"))
+    };
+    assert_eq!(rings_held(pid_of("/fast_talker")), 1, "{found:?}");
+    assert_eq!(rings_held(pid_of("/slow_node")), 1, "{found:?}");
+    assert_eq!(rings_held(pid_of("/mixed_container")), 3, "{found:?}");
+    assert!(
+        proc.terminate(SHUTDOWN_GRACE).is_some(),
+        "play_launch did not exit within {}s of SIGTERM",
+        SHUTDOWN_GRACE.as_secs()
+    );
+
+    // Each composable reports under its own key, from a process that is not
+    // the container's.
+    let row = |fqn: &str| {
+        found
+            .iter()
+            .find(|(_, _, f)| f == fqn)
+            .unwrap_or_else(|| panic!("no row for {fqn}: {found:?}"))
+            .clone()
+    };
+    let (talker_member, talker_pid, _) = row("/fast_talker");
+    let (slow_member, slow_pid, _) = row("/slow_node");
+    assert_eq!(talker_member, "/fast_talker", "{found:?}");
+    assert_eq!(slow_member, "/slow_node", "{found:?}");
+    assert_ne!(talker_pid, slow_pid, "{found:?}");
+    assert!(
+        found
+            .iter()
+            .filter(|(m, _, _)| m == "/mixed_container")
+            .all(|(_, pid, _)| *pid != talker_pid && *pid != slow_pid),
+        "{found:?}"
+    );
+
+    // Its traffic is counted on its own ring: the talker's publisher belongs
+    // to its member, and the container has none on /chatter.
+    let stats: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(play_log.join("interception/endpoint_stats.json"))
+            .expect("endpoint_stats.json"),
+    )
+    .unwrap();
+    let chatter: Vec<&serde_json::Value> = stats
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["topic"] == "/chatter" && r["direction"] == "pub")
+        .collect();
+    assert!(!chatter.is_empty(), "no /chatter publisher: {stats:#}");
+    for r in &chatter {
+        assert_eq!(r["member"], "/fast_talker", "{r:#}");
+    }
+    assert!(
+        chatter
+            .iter()
+            .any(|r| r["messages"].as_u64().unwrap_or(0) > 0),
+        "{chatter:#?}"
+    );
+}
+
+/// #423: a node holds its own interception ring and no other. Every ring is
+/// close-on-exec in play_launch, and a child clears the flag only on its own
+/// pair; the rings used to be inherited by every process spawned after them.
+#[test]
+fn a_node_holds_only_its_own_ring() {
+    let held: std::sync::Mutex<Vec<(String, usize)>> = Default::default();
+    run_launch_until(
+        "launch/pure_nodes.launch.xml",
+        "interception:\n  enabled: true\n  stats: true\n",
+        Duration::from_secs(1),
+        |log| {
+            let text = std::fs::read_to_string(log.join("interception/node_identity.tsv"))
+                .unwrap_or_default();
+            let rows: Vec<(String, u32)> = text
+                .lines()
+                .filter_map(|l| {
+                    let mut f = l.split('\t');
+                    Some((f.next()?.to_string(), f.next()?.parse().ok()?))
+                })
+                .collect();
+            let mut out = Vec::new();
+            for (member, pid) in &rows {
+                let n = std::fs::read_dir(format!("/proc/{pid}/fd"))
+                    .map(|d| {
+                        d.flatten()
+                            .filter(|e| {
+                                std::fs::read_link(e.path())
+                                    .is_ok_and(|l| l.to_string_lossy().contains("memfd:spsc_shm"))
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                out.push((member.clone(), n));
+            }
+            out.sort();
+            out.dedup();
+            let both = ["/pure_test/talker", "/pure_test/listener"]
+                .iter()
+                .all(|m| out.iter().any(|(o, _)| o == m));
+            if both {
+                *held.lock().unwrap() = out;
+            }
+            both
+        },
+    );
+    let held = held.into_inner().unwrap();
+    assert_eq!(held.len(), 2, "{held:?}");
+    for (member, n) in &held {
+        assert_eq!(*n, 1, "{member} holds {n} rings: {held:?}");
+    }
+}
+
+/// #426: the interception task writes its summary files after the run's
+/// shutdown begins. On a loaded host that took longer than the 2 s play_launch
+/// gave its background tasks, the task was dropped, and the run ended with no
+/// `stats_summary.json` (or `calls.json`) and nothing saying why. The task
+/// that writes the run's record is now waited for longer. Here its shutdown
+/// is held 5 s, past the old bound.
+#[test]
+fn a_slow_shutdown_still_writes_the_interception_summaries() {
+    let env = fixtures::install_env();
+    let launch = fixtures::test_workspace_path("simple_test").join("launch/pure_nodes.launch.xml");
+    let work_dir = tempfile::TempDir::new().expect("failed to create work dir");
+    let config_path = write_config(
+        work_dir.path(),
+        "interception:\n  enabled: true\n  stats: true\n",
+    );
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work_dir.path());
+    cmd.args([
+        "launch",
+        "--disable-web-ui",
+        "--disable-monitoring",
+        "--disable-diagnostics",
+        "--container-mode",
+        "stock",
+        "--config",
+        config_path.to_str().unwrap(),
+        launch.to_str().unwrap(),
+    ]);
+    cmd.env("PLAY_LAUNCH_INTERCEPTION_SO", interception_so_path());
+    cmd.env("PLAY_LAUNCH_TEST_INTERCEPTION_FLUSH_DELAY_MS", "5000");
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("failed to spawn play_launch");
+    let play_log = work_dir.path().join("play_log/latest");
+    fixtures::wait_for_processes(&play_log, 2, Duration::from_secs(15));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        proc.terminate(SHUTDOWN_GRACE).is_some(),
+        "play_launch did not exit within {}s of SIGTERM",
+        SHUTDOWN_GRACE.as_secs()
+    );
+    let stats = play_log.join("interception/stats_summary.json");
+    assert!(
+        stats.is_file(),
+        "no stats_summary.json after a 5 s shutdown; play_launch.log:\n{}",
+        std::fs::read_to_string(play_log.join("play_launch.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("write the run's files") || l.contains("Cleanup"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+}

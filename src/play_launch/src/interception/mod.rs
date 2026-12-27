@@ -17,6 +17,7 @@ pub(crate) mod intra;
 pub mod jobs;
 mod latency;
 pub(crate) mod live;
+mod lock_users;
 pub mod locks;
 pub mod monitor;
 mod order;
@@ -182,6 +183,25 @@ pub enum EventKind {
     /// The `IntraEnqueue` at `(stamp_sec << 32) | stamp_nanosec` was the
     /// buffer's own re-trigger, not a message.
     IntraWithdraw = 38,
+    /// One thread's holds of a lock since the last (#124 B): `handle` = the
+    /// lock, `tid` = the thread, `stamp_sec` = holds, `topic_hash` = the
+    /// longest in wall ns, `_pad` = policy (0xff: ended), real-time
+    /// priority; `cpu_ns` = nice as `i64`, `payload_bytes` = ms since the last.
+    LockUser = 39,
+    /// A thread's name: `tid`, and 16 bytes in `topic_hash` then `handle`.
+    ThreadName = 40,
+    /// A chunk of "path+0xoffset" of a lock in a shared file mapping, keyed
+    /// by the lock's address.
+    LockMapping = 41,
+    /// One thread's waits for a lock: the fields of `LockUser`, `stamp_sec` =
+    /// the waits, `topic_hash` = the longest in wall ns.
+    LockWait = 42,
+    /// Who held a lock a thread waited for: `handle` = the lock, `cpu_ns` =
+    /// its generation's low 16 bits, `stamp_nanosec` = the waiter's serial,
+    /// `payload_bytes` = its thread id, `tid` = the holder's id in the
+    /// waiter's pid namespace (0: not read), `stamp_sec` = the waits,
+    /// `topic_hash` = the longest in wall ns, `_pad` = the waiter's policy.
+    LockHolder = 43,
 }
 
 /// Interception event (56 bytes, matches play_launch_interception::event::InterceptionEvent).
@@ -280,10 +300,13 @@ pub fn setup_child_interception(
     let (shm_fd, event_fd) =
         spsc_shm::create::<InterceptionEvent>(config.ring_capacity).wrap_err("spsc_shm::create")?;
 
-    // Clear FD_CLOEXEC so fds survive exec
+    // Close-on-exec here, so no other process play_launch spawns inherits
+    // this ring (#423): the child it is for clears the flag on its own pair
+    // between fork and exec (`node_cmdline::PreExec`, from the variables
+    // below), and a container on its composables' (`CHILD_RINGS_ENV`).
     unsafe {
-        libc::fcntl(shm_fd, libc::F_SETFD, 0);
-        libc::fcntl(event_fd, libc::F_SETFD, 0);
+        libc::fcntl(shm_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(event_fd, libc::F_SETFD, libc::FD_CLOEXEC);
     }
 
     // Create consumer (parent side) — mmap the shared memory
@@ -355,6 +378,62 @@ pub fn setup_child_interception(
         event_fd,
         shm_fd,
     })
+}
+
+/// The extra arguments of an isolated composable's load naming its own ring
+/// (#421): `"<shm_fd>,<event_fd>"` as the container inherits them, and the
+/// name its interceptor reports under. Read by `play_launch_container`'s fork
+/// path, which starts the composable with this ring in place of its own.
+pub const RING_ARG: &str = "play_launch.interception_ring";
+pub const MEMBER_ARG: &str = "play_launch.interception_member";
+
+/// A container's composables' rings, `"<shm_fd>,<event_fd>"` separated by
+/// `;` (#423): the container inherits them, and its fork path lets each
+/// composable keep only its own across `exec`.
+pub const CHILD_RINGS_ENV: &str = "PLAY_LAUNCH_INTERCEPTION_CHILD_RINGS";
+
+/// The fds of the rings named in a process's environment: its own, and a
+/// container's composables'. These are the fds it inherits (#423).
+pub fn ring_fds(env: &HashMap<String, String>) -> Vec<i32> {
+    let mut fds: Vec<i32> = [
+        "PLAY_LAUNCH_INTERCEPTION_SHM_FD",
+        "PLAY_LAUNCH_INTERCEPTION_EVENT_FD",
+    ]
+    .iter()
+    .filter_map(|k| env.get(*k)?.parse().ok())
+    .collect();
+    if let Some(rings) = env.get(CHILD_RINGS_ENV) {
+        fds.extend(
+            rings
+                .split([';', ','])
+                .filter_map(|f| f.trim().parse::<i32>().ok()),
+        );
+    }
+    fds.retain(|fd| *fd >= 0);
+    fds
+}
+
+/// A ring for a composable that runs in a process of its own, forked by its
+/// container (#421). An SPSC ring takes one writer, so the composable cannot
+/// share its container's. The fds are inherited by the container, as every
+/// ring's are; the returned extra arguments tell it which pair is this
+/// composable's. Everything else the interceptor reads, the child inherits
+/// from its container's environment.
+pub fn setup_composable_ring(
+    node_name: &str,
+    config: &InterceptionSettings,
+) -> eyre::Result<(ChildConsumer, [(String, String); 2])> {
+    let mut env = HashMap::new();
+    let consumer =
+        setup_child_interception(node_name, &mut env, Path::new(""), config, None, None)?;
+    let args = [
+        (
+            RING_ARG.to_string(),
+            format!("{},{}", consumer.shm_fd, consumer.event_fd),
+        ),
+        (MEMBER_ARG.to_string(), node_name.to_string()),
+    ];
+    Ok((consumer, args))
 }
 
 // ---------------------------------------------------------------------------
@@ -905,6 +984,15 @@ pub async fn run_interception_task(
         }
     }
 
+    // For tests (#426): a shutdown whose summaries take this long, as they
+    // can on a loaded host, still leaves them written.
+    if let Some(ms) = std::env::var("PLAY_LAUNCH_TEST_INTERCEPTION_FLUSH_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        tokio::time::sleep(tokio::time::Duration::from_millis(ms)).await;
+    }
+
     // The monitor reads what the rings still hold, then closes the queue.
     shared.stop();
     loop {
@@ -1000,6 +1088,25 @@ pub async fn run_interception_task(
                     "Interception: the longest lock hold seen was {steady}, {us:.1} us over the \
                      whole run ({lib}); per lock and phase in interception/{}, the largest \
                      seen, not a bound",
+                    locks::FILE_NAME
+                );
+            }
+            let s = endpoints.locks.sharing(&member_of);
+            if s.taken > 0 {
+                let us = |v: Option<f64>| v.map_or("none".to_string(), |us| format!("{us:.1} us"));
+                info!(
+                    "Interception: real-time threads held {} middleware lock(s); a thread of \
+                     lower priority also held {} of them during the run (co-use, not \
+                     contention). In the steady state the longest hold of one by a lower thread \
+                     was {}, the longest wait for one by a real-time thread {}; {} wait(s) of \
+                     a real-time thread were on a lower-priority holder, the longest {} \
+                     (interception/{}, `sharing`)",
+                    s.taken,
+                    s.shared,
+                    us(s.longest_lower_hold_us),
+                    us(s.longest_wait_us),
+                    s.on_lower,
+                    us(s.on_lower_longest_us),
                     locks::FILE_NAME
                 );
             }
@@ -1218,7 +1325,13 @@ fn process_event(
         EventKind::IntraEnqueue | EventKind::IntraTake | EventKind::IntraWithdraw => {
             // Paired by `EndpointTracker` (`intra.rs`, #364).
         }
-        EventKind::LockHolds | EventKind::LockSite => {
+        EventKind::LockHolds
+        | EventKind::LockSite
+        | EventKind::LockUser
+        | EventKind::ThreadName
+        | EventKind::LockMapping
+        | EventKind::LockWait
+        | EventKind::LockHolder => {
             // Totalled by `locks::LockBook`.
         }
         EventKind::FirstSpin => {
@@ -1454,6 +1567,24 @@ fn insert_meta(value: &mut serde_json::Value, total_dropped: u64) {
             "_events_dropped_total_best_effort".to_string(),
             serde_json::Value::from(total_dropped),
         );
+    }
+}
+
+#[cfg(test)]
+mod ring_fd_tests {
+    use super::*;
+
+    /// #423: the fds a process keeps across exec are the rings its
+    /// environment names, its own and a container's composables'.
+    #[test]
+    fn a_process_keeps_the_rings_its_environment_names() {
+        let mut env = HashMap::new();
+        assert!(ring_fds(&env).is_empty());
+        env.insert("PLAY_LAUNCH_INTERCEPTION_SHM_FD".into(), "7".into());
+        env.insert("PLAY_LAUNCH_INTERCEPTION_EVENT_FD".into(), "8".into());
+        assert_eq!(ring_fds(&env), [7, 8]);
+        env.insert(CHILD_RINGS_ENV.into(), "21,22;23,24".into());
+        assert_eq!(ring_fds(&env), [7, 8, 21, 22, 23, 24]);
     }
 }
 

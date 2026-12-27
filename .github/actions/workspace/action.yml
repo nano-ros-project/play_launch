@@ -47,7 +47,8 @@ runs:
   # (it has demo_nodes_cpp and composition): `lifecycle` for the
   # lifecycle gate (phase 86) and the startup-timeline test
   # (interception.rs), `demo_nodes_py` for e2e_protection.rs and
-  # `action_tutorials_cpp` for graph_endpoints.rs. Without one, the launch
+  # `action_tutorials_cpp` for graph_endpoints.rs, `image_tools` for the
+  # lock-holder arm of sched_apply.rs (a 200 Hz publisher). Without one, the launch
   # fails to resolve, and the test reports what it waited for (no frames,
   # no /api/graph), not the missing package.
   - name: Install the demo packages the tests launch
@@ -55,4 +56,5 @@ runs:
     run: |
       apt-get update
       apt-get install -y --no-install-recommends \
-        ros-$ROS_DISTRO-lifecycle ros-$ROS_DISTRO-demo-nodes-py ros-$ROS_DISTRO-action-tutorials-cpp
+        ros-$ROS_DISTRO-lifecycle ros-$ROS_DISTRO-demo-nodes-py ros-$ROS_DISTRO-action-tutorials-cpp \
+        ros-$ROS_DISTRO-image-tools

@@ -1920,6 +1920,223 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
     let _ = proc.try_wait();
 }
 
+/// #124 B, step 1: which threads hold and wait for which middleware locks, at
+/// which priority, with every process measured (`locks_processes: all`) and
+/// Fast DDS's shared-memory transport on. A talker under SCHED_FIFO and an
+/// ordinary listener share Fast DDS's shared-memory port locks, joined across
+/// the two processes by the mapped object; the same pair at one priority
+/// shares nothing with a lower thread.
+#[test]
+fn which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded() {
+    const NAME: &str = "which_threads_hold_the_locks_a_real_time_thread_holds_is_recorded";
+    // The talker is real-time only where the helper can apply it; without
+    // that, no thread is real-time and nothing can be shared with a lower
+    // one (a CI runner without `just setcap` read 0 real-time threads).
+    if !fixtures::host_can_apply_rt_sched() {
+        eprintln!("SKIP: {NAME}: needs `just setcap`");
+        return;
+    }
+    let env = fixtures::install_env();
+    const DEMO_PAIR: &str = "<launch><node pkg=\"demo_nodes_cpp\" exec=\"talker\" \
+                             name=\"talker\"/><node pkg=\"demo_nodes_cpp\" exec=\"listener\" \
+                             name=\"listener\"/></launch>";
+    let run = |nodes: &str, listener: &str| -> serde_json::Value {
+        let work = tempfile::TempDir::new().unwrap();
+        let launch = work.path().join("pair.launch.xml");
+        std::fs::write(&launch, nodes).unwrap();
+        let sched = work.path().join("pair.system.posix.yaml");
+        std::fs::write(
+            &sched,
+            format!(
+                "target: posix\npriority_assignment: manual\noverrides:\n  \
+                 talker: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu} }}\n{listener}",
+                cpu = first_cpu()
+            ),
+        )
+        .unwrap();
+        let config = work.path().join("config.yaml");
+        std::fs::write(
+            &config,
+            "interception:\n  locks: wall\n  locks_processes: all\n",
+        )
+        .unwrap();
+        let mut cmd = fixtures::play_launch_cmd(&env);
+        cmd.current_dir(work.path())
+            .args(["launch", "--disable-web-ui", "--sched-apply", "warn"])
+            .args(["--interception", "on", "--config"])
+            .arg(&config)
+            .arg("--sched")
+            .arg(&sched)
+            .env(
+                "PLAY_LAUNCH_INTERCEPTION_SO",
+                fixtures::repo_root().join(
+                    "src/play_launch_interception/target/release/libplay_launch_interception.so",
+                ),
+            )
+            .arg(&launch)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Fast DDS's shared-memory transport, which the suite turns off
+        // (`fixtures::play_launch_cmd`), is what this test looks at.
+        cmd.env_remove("FASTRTPS_DEFAULT_PROFILES_FILE");
+        let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+        let log = work.path().join("play_log/latest");
+        // Until the run has counted steady holds of both processes: the
+        // premise says so once startup ended and each reported one.
+        let start = std::time::Instant::now();
+        loop {
+            let steady = std::fs::read_to_string(log.join("premises.json"))
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|p| {
+                    p["premises"]
+                        .as_array()?
+                        .iter()
+                        .find(|q| q["premise"] == "middleware_locks")
+                        .cloned()
+                })
+                .is_some_and(|q| q["largest_ns"].is_u64());
+            if steady {
+                break;
+            }
+            // Unloaded, about 5 s; the bound only ends a run that never
+            // gets there, inside nextest's limit for this test.
+            assert!(
+                start.elapsed().as_secs() < 60,
+                "no steady lock hold was counted"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        // A few steady seconds of the talker publishing once a second.
+        std::thread::sleep(Duration::from_secs(4));
+        // SAFETY: signals the play_launch this test started.
+        unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
+        let file = log.join("interception/locks.json");
+        let start = std::time::Instant::now();
+        while !file.exists() {
+            assert!(start.elapsed().as_secs() < 20, "locks.json never written");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let locks: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let _ = proc.try_wait();
+        assert_eq!(
+            locks["processes"].as_array().unwrap().len(),
+            2,
+            "both processes measured: {locks:#}"
+        );
+        let s = locks["sharing"].clone();
+        eprintln!(
+            "sharing ({listener:?}): {} real-time threads, {} locks taken by them, {} shared \
+             with lower ({} in shared memory), longest lower hold {} us, longest real-time \
+             wait {} us; {} locks in shared memory; {} not counted",
+            s["real_time_threads"],
+            s["locks_taken_by_real_time"],
+            s["shared_with_lower"],
+            s["in_shared_memory"],
+            s["longest_lower_hold_us"],
+            s["longest_real_time_wait_us"],
+            s["shared_memory_locks"],
+            s["holds_not_counted"]
+        );
+        assert!(
+            s["note"]
+                .as_str()
+                .unwrap()
+                .starts_with("Co-use, not contention")
+        );
+        assert!(s["real_time_threads"].as_u64().unwrap() >= 1, "{s:#}");
+        assert!(
+            s["locks_taken_by_real_time"].as_u64().unwrap() >= 1,
+            "{s:#}"
+        );
+        assert!(s["shared_memory_locks"].as_u64().unwrap() >= 1, "{s:#}");
+        assert_eq!(s["holds_not_counted"], 0, "{s:#}");
+        // Option 4: the holder can be read in every process here (glibc's
+        // layout passed the self-test), and each real-time wait is counted
+        // by who held the lock.
+        let w = &s["real_time_waits"];
+        assert!(w["holder_unreadable_in"].is_null(), "{w:#}");
+        for class in ["on_lower", "on_equal_or_higher", "holder_unknown"] {
+            assert!(w[class]["waits_run"].is_u64(), "{class}: {w:#}");
+        }
+        eprintln!(
+            "real_time_waits: {}",
+            serde_json::json!({
+                "on_lower": w["on_lower"]["waits_run"],
+                "on_equal_or_higher": w["on_equal_or_higher"]["waits_run"],
+                "holder_unknown": w["holder_unknown"]["waits_run"],
+                "why": w["holder_unknown_why"],
+            })
+        );
+        s
+    };
+
+    // The listener ordinary: the talker's threads are all at priority 20 (the
+    // sweep gives each thread of a real-time process the same), so what it
+    // shares with a lower thread is in shared memory, with the listener's.
+    let s = run(DEMO_PAIR, "");
+    assert!(s["in_shared_memory"].as_u64().unwrap() >= 1, "{s:#}");
+    assert_eq!(s["shared_with_lower"], s["in_shared_memory"], "{s:#}");
+    for l in s["locks"].as_array().unwrap() {
+        let top = &l["highest"][0];
+        assert_eq!(top["policy"], "fifo", "{l:#}");
+        assert_eq!(top["priority"], 20, "{l:#}");
+        assert!(top["member"].as_str().unwrap().contains("talker"), "{l:#}");
+        let low = &l["lower"][0];
+        assert_ne!(low["policy"], "fifo", "{l:#}");
+        assert!(!low["name"].as_str().unwrap().is_empty(), "{l:#}");
+        assert!(
+            low["member"].as_str().unwrap().contains("listener"),
+            "{l:#}"
+        );
+        assert!(l["in_shared_memory"] == true, "{l:#}");
+        assert!(l["lock"].as_str().unwrap().contains("/dev/shm/"), "{l:#}");
+    }
+
+    // The negative control: both at priority 20. The same shared-memory locks
+    // are used, by threads of one priority, so none is shared with a lower one.
+    let s = run(
+        DEMO_PAIR,
+        &format!(
+            "  listener: {{ sched_class: SCHED_FIFO, priority: 20, core: {} }}\n",
+            first_cpu()
+        ),
+    );
+    assert_eq!(s["shared_with_lower"], 0, "{s:#}");
+
+    // Option 4, the holder at each wait: a real-time publisher of images at
+    // 200 Hz and an ordinary subscriber on its CPU, so the publisher finds
+    // the subscriber holding its shared-memory port's lock often enough to
+    // see it within a run. Each such wait is on a lower holder.
+    let s = run(
+        "<launch><node pkg=\"image_tools\" exec=\"cam2image\" name=\"talker\">\
+         <param name=\"burger_mode\" value=\"true\"/>\
+         <param name=\"frequency\" value=\"200.0\"/></node>\
+         <node pkg=\"image_tools\" exec=\"showimage\" name=\"listener\">\
+         <param name=\"show_image\" value=\"false\"/></node></launch>",
+        &format!(
+            "  listener: {{ sched_class: SCHED_OTHER, core: {} }}\n",
+            first_cpu()
+        ),
+    );
+    let w = &s["real_time_waits"];
+    assert!(w["on_lower"]["waits_run"].as_u64().unwrap() > 0, "{w:#}");
+    let row = &w["longest_on_lower"][0];
+    assert!(
+        row["waiter"]["member"].as_str().unwrap().contains("talker"),
+        "{row:#}"
+    );
+    assert!(
+        row["holder"]["member"]
+            .as_str()
+            .unwrap()
+            .contains("listener"),
+        "{row:#}"
+    );
+}
+
 /// Two real-time nodes take both CPUs play_launch may use for 80 ms of every
 /// 100 ms. The monitor above them still judges on time; as an ordinary thread
 /// it waits for them, and the run says so either way.
