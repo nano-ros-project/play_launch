@@ -505,18 +505,6 @@ pub fn settle_within<T>(
                 (v.callback.clone(), w)
             }))
             .collect();
-        if std::env::var_os("DBG_SETTLE").is_some() {
-            eprintln!(
-                "DBG round {round} left {left:?} arrivals {arrivals:?} o0 {:?} w {:?}",
-                analysis
-                    .verdicts
-                    .iter()
-                    .flatten()
-                    .find(|v| v.callback == "o0")
-                    .map(|v| (&v.outcome, analysis.shorter(v).map(|e| e.end))),
-                windows.get("w0")
-            );
-        }
         stated = stated_of(&cpus, &view);
         last = Some((arrivals, several, left));
     }
