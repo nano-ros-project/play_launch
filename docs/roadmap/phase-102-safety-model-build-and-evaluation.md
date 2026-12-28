@@ -125,10 +125,14 @@ F3 (M3).
 - **Recovery**: `hazard-recovered` says whether the guard came back inside
   the FTTI.
 
-Not yet: a message constant name in a predicate is not judged at run time
-(the model carries the name, not its value), and a hazard's own `when:`
-still detects through its detector's output only. Unit tests cover each
-rule; the running-system checks are E4's (`rt_av_demo`'s `just fault`).
+Not yet, when M2 closed: a message constant name in a predicate was not
+judged at run time, and a hazard's own `when:` detected only through its
+detector's output. Both are done since: the model carries a constant's
+value (rlm v0.3.15, phase 103 D1), and a guard message satisfying the
+hazard's `when` is a `reported` fault at run time (#55). The reaction and
+FTTI of such a fault are not judged at run time yet (#545). Unit tests
+cover each rule; the running-system checks are E4's (`rt_av_demo`'s `just
+fault`).
 
 ### M3, explain, extension, guides (done 2026-11-09)
 

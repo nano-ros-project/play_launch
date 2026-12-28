@@ -1859,3 +1859,125 @@ fn a_lossless_topic_without_a_stamp_on_cyclone_is_unverified() {
     assert!(!log.contains("(late-take)"), "{log}");
     assert!(log.contains("(max-latency-unverified)"), "{log}");
 }
+
+/// #55 M2 (b): a hazard's `when` on its guard is the fault (the `reported`
+/// class), detected from the field the interceptor reads. `vf_sensor`
+/// counts 0..4 on `/vf_level` at 10 Hz; `level_high` (`data >= 3`) is
+/// reported, and says its reaction is not judged at run time yet (#545);
+/// `level_never` (`data >= 100`), on the same guard, never is.
+#[test]
+fn a_guard_message_satisfying_a_hazards_when_is_detected_and_one_that_does_not_is_not() {
+    let env = fixtures::install_env();
+    if env.is_empty() {
+        eprintln!("skip: ROS env not available");
+        return;
+    }
+    let contracts = tempfile::TempDir::new().expect("tempdir");
+    let launch_dir = contracts.path().join("_/launch");
+    std::fs::create_dir_all(&launch_dir).expect("create overlay launch dir");
+    std::fs::write(
+        launch_dir.join("value_fault.contract.yaml"),
+        r#"nodes:
+  vf_sensor:
+    pub:
+      vf_level: {}
+    paths:
+      tick:
+        trigger: { timer: { rate: 10Hz } }
+        output: [vf_level]
+        max_latency: 20ms
+  vf_guard:
+    sub:
+      vf_level:
+        fault_reaction: { on: [reported], reaction: stop }
+    pub:
+      vf_cmd: {}
+    paths:
+      stop:
+        trigger: { input: [vf_level] }
+        output: [vf_cmd]
+        max_latency: 20ms
+        safe_state: { emits: vf_cmd, settle: 10ms }
+
+event_chains:
+  level.stop:
+    trigger: { input: [/vf_level] }
+    output: [/vf_cmd]
+
+topics:
+  /vf_level:
+    type: std_msgs/msg/Int32
+    pub: [vf_sensor/vf_level]
+    sub: [vf_guard/vf_level]
+  /vf_cmd:
+    type: std_msgs/msg/Int32
+    pub: [vf_guard/vf_cmd]
+
+hazards:
+  level_high:
+    monitors: [/vf_level]
+    on: reported
+    when: { field: data, ge: 3 }
+    ftti: 2s
+    reaction: level.stop
+  level_never:
+    monitors: [/vf_level]
+    on: reported
+    when: { field: data, ge: 100 }
+    ftti: 2s
+    reaction: level.stop
+"#,
+    )
+    .expect("write contract");
+    let run = spawn_launch_file(
+        contracts.path(),
+        None,
+        &["--enforce-rules", "warn"],
+        "value_fault.launch.xml",
+        "stock",
+    );
+    fixtures::wait_for_processes(&run.play_log(), 2, Duration::from_secs(15));
+    let violations_path = run.play_log().join("runtime_violations.jsonl");
+    let detected = |v: &serde_json::Value, hazard: &str| {
+        v["rule_id"] == "hazard-detected"
+            && v["message"]
+                .as_str()
+                // The key is scoped: `<launch file>/<hazard>`.
+                .is_some_and(|m| m.contains(&format!("/{hazard}':")))
+    };
+    // A level of 3 comes every half second; poll until one is reported.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < deadline
+        && !read_violations_so_far(&violations_path)
+            .iter()
+            .any(|v| detected(v, "level_high"))
+    {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let StrictRun { work_dir, mut proc } = run;
+    assert!(
+        proc.terminate(Duration::from_secs(30)).is_some(),
+        "play_launch did not exit within 30s of SIGTERM"
+    );
+    let violations = read_violations(
+        &work_dir
+            .path()
+            .join("play_log/latest/runtime_violations.jsonl"),
+    );
+    let high: Vec<&serde_json::Value> = violations
+        .iter()
+        .filter(|v| detected(v, "level_high"))
+        .collect();
+    assert!(
+        !high.is_empty(),
+        "expected hazard-detected for level_high (data >= 3), got: {violations:?}"
+    );
+    let msg = high[0]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("'/vf_level' reported the fault"), "{msg}");
+    assert!(msg.contains("data >= 3"), "{msg}");
+    assert!(msg.contains("play_launch #545"), "{msg}");
+    assert!(
+        !violations.iter().any(|v| detected(v, "level_never")),
+        "level_never (data >= 100) is never satisfied, got: {violations:?}"
+    );
+}

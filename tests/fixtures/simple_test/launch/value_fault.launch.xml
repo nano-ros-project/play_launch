@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<!-- A value fault on a guard topic (play_launch #55, M2 (b)); see the script. -->
+<launch>
+  <executable cmd="python3 $(dirname)/../scripts/value_fault.py sensor" name="vf_sensor" output="screen"/>
+  <executable cmd="python3 $(dirname)/../scripts/value_fault.py guard" name="vf_guard" output="screen"/>
+</launch>

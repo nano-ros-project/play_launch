@@ -371,6 +371,9 @@ pub struct ContractView {
     /// contract asks for them: a stamp re-sent at rate is right for a state
     /// topic (phase 88's `stale_stamp`), so an omitted `on:` does not.
     pub hazard_classes: BTreeMap<String, Vec<model::FaultKind>>,
+    /// #55 M2 (b): hazard key to its `when`, for a hazard whose classes
+    /// include `reported`: a guard message satisfying it is the fault.
+    pub hazard_whens: BTreeMap<String, model::PredicateContract>,
     /// rlm v0.3.18 (#6): per hazard key, the levels it runs that state their
     /// own deadline (`modes.<m>.within`), judged on the first publish on the
     /// level's output after the fault (`level-within`).
@@ -1516,6 +1519,17 @@ impl ContractView {
         }
         for (key, h) in &m.contracts.hazards {
             view.hazard_classes.insert(key.clone(), h.classes());
+            if let Some(when) = &h.when {
+                if h.classes().contains(&model::FaultKind::Reported) {
+                    view.hazard_whens.insert(key.clone(), when.clone());
+                } else {
+                    tracing::warn!(
+                        "hazard '{key}' states a `when`, but its `on:` leaves out `reported`, \
+                         so a guard message satisfying it is not a fault this hazard claims: \
+                         not judged at run time"
+                    );
+                }
+            }
             let guards: Vec<String> = h.monitors.iter().flat_map(|g| g.members.clone()).collect();
             let sinks: Vec<String> = hazard_sinks(&m.contracts, h);
             // rlm v0.3.18 (#6): the levels it runs that state a deadline.
