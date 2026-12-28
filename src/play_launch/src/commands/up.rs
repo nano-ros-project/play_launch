@@ -1505,6 +1505,7 @@ pub(crate) async fn play(
         if common.sched_opts.sched_apply != crate::execution::sched_apply::SchedApplyMode::Off
             && plan.real_time_nodes().next().is_some()
         {
+            schedule_stop_ladder(&plan, sched_helper.as_ref(), &system_model).await;
             use crate::execution::{cpu_watch, host_model, memory_lock::MemoryLock, sched_audit};
             let lock = MemoryLock::new(runtime_config.realtime.lock_memory, &plan);
             match &lock {
@@ -2915,6 +2916,22 @@ pub(crate) async fn play(
         sel.record_end();
     }
 
+    // #482: the ladder logs nothing itself; what it did is said here.
+    if let Some(woke) = crate::execution::stop_ladder::woke_after() {
+        debug!(
+            "The shutdown watchdog woke {} µs after the shutdown began",
+            woke.as_micros()
+        );
+    }
+    let killed = crate::execution::stop_ladder::killed();
+    if killed > 0 {
+        warn!(
+            "{killed} real-time process(es) were still running when the shutdown's last SIGKILL \
+             was due, and were SIGKILLed by the shutdown watchdog: real-time work held up the \
+             ordinary shutdown (#482)"
+        );
+    }
+
     // Phase 38.10: all actors have completed (and with them, every ActorConfig
     // holding a SchedHelper clone). Drop our own clone so the owner task sees
     // the mpsc channel close and shuts the RT helper down gracefully; bound
@@ -2993,6 +3010,43 @@ async fn schedule_monitor(
         && let Err(e) = memory_lock::lock_own_used_pages()
     {
         warn!("play_launch's own memory is not locked, so its monitor can wait for the disk: {e}");
+    }
+}
+
+/// Start the thread that stops the real-time nodes when real-time overload
+/// holds up the ordinary shutdown (#482), and give it a priority above
+/// every real-time node, on the monitor's CPUs.
+async fn schedule_stop_ladder(
+    plan: &crate::execution::sched_plan::SchedPlan,
+    helper: Option<&crate::execution::rt_helper_client::SchedHelper>,
+    model: &ros_launch_manifest_model::SystemModel,
+) {
+    use crate::{execution::stop_ladder, interception::monitor::placement};
+    let after = stop_ladder::deadline_after(model);
+    let Some(tid) = stop_ladder::start(after) else {
+        return;
+    };
+    let mut task = placement(
+        plan.real_time_nodes().map(|(_, t)| t.priority),
+        plan.real_time_cpus().as_ref(),
+        play_launch::sched::own_cpus(),
+    );
+    task.task_name = "stop".into();
+    let applied = match helper {
+        Some(h) => h.apply_own_thread(tid, &task).await,
+        None => play_launch::sched::apply_thread(tid, &task),
+    };
+    match applied {
+        Ok(()) => debug!(
+            "The shutdown watchdog runs at SCHED_FIFO {}; it SIGKILLs a real-time node still \
+             alive {} s after a shutdown begins",
+            task.priority,
+            after.as_secs_f64()
+        ),
+        Err(e) => warn!(
+            "The shutdown watchdog runs on an ordinary thread, so real-time overload on its CPU can \
+             hold up a shutdown: {e}"
+        ),
     }
 }
 

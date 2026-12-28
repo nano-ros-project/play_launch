@@ -3157,3 +3157,70 @@ fn a_lock_held_past_the_stated_longest_fails_the_premise() {
     let (q, _) = run("10s");
     assert_eq!(q["status"], "held", "{q:#}");
 }
+
+/// #482: with a real-time plan, play_launch runs a shutdown watchdog on a thread of
+/// its own at `SCHED_FIFO` above every planned node, so that real-time
+/// overload on its CPU cannot hold up a shutdown, and the thread wakes for the
+/// shutdown at once. The overload itself is not provoked here (it takes a CPU
+/// from the host for the run); the ladder's arithmetic is unit-tested in
+/// `execution::stop_ladder`.
+#[test]
+fn a_real_time_plan_has_a_shutdown_watchdog_above_it() {
+    if !host_has_sched_privilege() {
+        eprintln!("SKIP: a_real_time_plan_has_a_shutdown_watchdog_above_it: no CAP_SYS_NICE");
+        return;
+    }
+    let env = fixtures::install_env();
+    let work = tempfile::TempDir::new().unwrap();
+    let sched = write_sched_toml(work.path());
+    let (mut proc, _stdout, stderr) = spawn_sched_launch(&env, work.path(), &sched, "strict");
+    let pid = proc.id();
+    let log = work.path().join("play_log/latest/play_launch.log");
+    assert!(
+        wait_for_pattern(
+            &log,
+            &["The shutdown watchdog runs at SCHED_FIFO"],
+            1,
+            Duration::from_secs(30)
+        ) >= 1,
+        "no shutdown watchdog: {}",
+        std::fs::read_to_string(&stderr).unwrap_or_default()
+    );
+    // The thread, as the kernel has it: policy 1 (SCHED_FIFO), priority above
+    // the plan's 20.
+    let ladder = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .unwrap()
+        .flatten()
+        .find_map(|t| {
+            let comm = std::fs::read_to_string(t.path().join("comm")).ok()?;
+            (comm.trim() == "pl-stop")
+                .then(|| std::fs::read_to_string(t.path().join("stat")).ok())?
+        })
+        .expect("no pl-stop thread");
+    let fields: Vec<&str> = ladder
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    // After the comm: field 3 is index 0, so rt_priority (40) and policy (41)
+    // are 37 and 38.
+    let (priority, policy): (u32, u32) = (fields[37].parse().unwrap(), fields[38].parse().unwrap());
+    assert_eq!(policy, 1, "{ladder}");
+    assert!(priority > 20, "{ladder}");
+
+    // `terminate` signals the group and waits for play_launch's own exit.
+    let status = proc
+        .terminate(Duration::from_secs(30))
+        .expect("play_launch did not stop");
+    assert!(status.success(), "{status:?}");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        text.contains("The shutdown watchdog woke"),
+        "the ladder was not woken"
+    );
+    assert!(
+        !text.contains("SIGKILLed by the shutdown watchdog"),
+        "an idle CPU needs no ladder"
+    );
+}
