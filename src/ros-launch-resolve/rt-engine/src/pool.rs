@@ -94,21 +94,21 @@ pub fn serialized(pool: &Thread, cpus: &[Core], wake: Fact<Ns>) -> Core {
         .chain(&pool.callbacks)
         .map(|c| c.name.as_str())
         .collect();
-    let outside: Vec<String> = core
+    let outside: Vec<(String, String)> = core
         .threads
         .iter()
         .flat_map(|t| &t.callbacks)
-        .flat_map(|c| &c.releases)
-        .filter_map(|r| match r {
+        .flat_map(|c| c.releases.iter().map(move |r| (c, r)))
+        .filter_map(|(c, r)| match r {
             Release::After { callback, .. } if !names.contains(callback.as_str()) => {
-                Some(callback.clone())
+                Some((c.name.clone(), callback.clone()))
             }
             _ => None,
         })
         .collect();
-    for producer in outside {
+    for (consumer, producer) in outside {
         pool.missing.push(format!(
-            "how often a thread that can delay {} runs: a message from {producer}, which \
+            "how often {consumer} runs, which can delay {}: a message from {producer}, which \
              is on no CPU of its set, releases it",
             pool.name
         ));
@@ -215,13 +215,13 @@ pub fn settle_within<T>(
     let mut last: Option<BTreeMap<String, Fact<Arrival>>> = None;
     // The CPUs' own releases, before any pool's message is stated: what a
     // CPU thread's message into a pool starts from.
-    let mut stated = Some(stated_of(&analyse_cpus(cores), &view));
+    let mut stated = stated_of(&analyse_cpus(cores), &view);
     let mut round = 0;
     loop {
         round += 1;
         // What each pool's callback is released by, from the last round.
         let mut arrivals: BTreeMap<String, Fact<Arrival>> = BTreeMap::new();
-        let prior = stated.as_ref();
+        let prior = &stated;
         for pool in pools {
             for cb in &pool.thread.callbacks {
                 let a = pool_arrival(&cb.name, pools, &in_pool, &windows, prior, &mut Vec::new());
@@ -305,7 +305,7 @@ pub fn settle_within<T>(
                 (v.callback.clone(), w)
             })
             .collect();
-        stated = Some(stated_of(&cpus, &view));
+        stated = stated_of(&cpus, &view);
         last = Some(arrivals);
     }
 }
@@ -371,7 +371,7 @@ fn pool_arrival(
     pools: &[Pool],
     in_pool: &BTreeMap<&str, usize>,
     windows: &BTreeMap<String, Fact<Ns>>,
-    prior: Option<&BTreeMap<String, Fact<Arrival>>>,
+    prior: &BTreeMap<String, Fact<Arrival>>,
     path: &mut Vec<String>,
 ) -> Fact<Arrival> {
     let cb = pools[in_pool[name]]
@@ -395,11 +395,8 @@ fn pool_arrival(
                 path.pop();
                 a
             } else {
-                match prior.and_then(|p| p.get(callback)) {
+                match prior.get(callback) {
                     Some(a) => a.clone(),
-                    None if prior.is_none() => {
-                        return Fact::Missing(format!("how often {callback} is released"));
-                    }
                     None => Fact::Missing(format!(
                         "how often {callback} is released, which releases {name}"
                     )),
@@ -513,4 +510,332 @@ fn pool_verdicts<T>(
             v
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    //! The edges the attacks do not reach (#34, mutation testing of this file).
+    use super::*;
+    use crate::Callback;
+
+    fn every(period: Ns, jitter: Ns) -> Release {
+        Release::Every(Fact::Known(Arrival { period, jitter }))
+    }
+
+    fn thread(name: &str, priority: i32, cost: Fact<Ns>, release: Release) -> Thread {
+        Thread {
+            name: name.into(),
+            priority,
+            dispatch: Dispatch::AnyOrder,
+            callbacks: vec![Callback {
+                name: name.into(),
+                cost,
+                best: None,
+                releases: vec![release],
+                rank: 0,
+                tail: 0,
+            }],
+            missing: vec![],
+        }
+    }
+
+    fn pool(set: Vec<usize>, callbacks: Vec<(&str, Ns, Release)>) -> Pool {
+        Pool {
+            set,
+            label: "CPUs [0, 1]".into(),
+            thread: Thread {
+                name: "pool".into(),
+                priority: 10,
+                dispatch: Dispatch::Pooled,
+                callbacks: callbacks
+                    .into_iter()
+                    .map(|(n, cost, r)| Callback {
+                        name: n.into(),
+                        cost: Fact::Known(cost),
+                        best: None,
+                        releases: vec![r],
+                        rank: 0,
+                        tail: 0,
+                    })
+                    .collect(),
+                missing: vec![],
+            },
+            wake: Fact::Known(0),
+        }
+    }
+
+    fn run(cores: &[Core], pools: &[Pool], rounds: usize) -> Settled<(Analysis, Vec<Core>)> {
+        settle_within(
+            rounds,
+            cores,
+            pools,
+            |c| (crate::analyse(c), c.to_vec()),
+            |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+            |(a, _): &mut (Analysis, Vec<Core>)| a,
+        )
+    }
+
+    fn bounded(v: &Verdict) -> Option<Ns> {
+        match v.outcome {
+            Outcome::Bounded(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn missing(v: &Verdict) -> Vec<String> {
+        match &v.outcome {
+            Outcome::Unbounded { missing, .. } => missing.clone(),
+            _ => vec![],
+        }
+    }
+
+    /// Alone on its CPUs a pool takes its own cost, and its own work on
+    /// those CPUs, which is there for the others, is not charged to it
+    /// again. A less urgent thread there, even of no known cost, delays it
+    /// by nothing.
+    #[test]
+    fn a_pool_is_not_charged_its_own_work_nor_a_less_urgent_thread() {
+        let mut cpu1 = Core::default();
+        cpu1.threads.push(thread(
+            "below",
+            5,
+            Fact::Missing("its cost".into()),
+            every(100, 0),
+        ));
+        let cores = vec![Core::default(), cpu1];
+        let p = pool(
+            vec![0, 1],
+            vec![("a", 10, every(100, 0)), ("b", 7, every(100, 0))],
+        );
+        let s = run(&cores, std::slice::from_ref(&p), 64);
+        assert_eq!(
+            s.pools[0].iter().map(bounded).collect::<Vec<_>>(),
+            [Some(17), Some(17)]
+        );
+        // Other work on a CPU of the set is charged; only its own is left out.
+        let mut cores = cores;
+        cores[0].loads.push(Load {
+            name: "interrupts".into(),
+            above: None,
+            also: Vec::new(),
+            work: Fact::Known((
+                2,
+                Arrival {
+                    period: 100,
+                    jitter: 0,
+                },
+            )),
+        });
+        let s = run(&cores, &[p], 64);
+        assert_eq!(
+            s.pools[0].iter().map(bounded).collect::<Vec<_>>(),
+            [Some(19), Some(19)]
+        );
+    }
+
+    /// A thread of the set more urgent than the pool, released from a
+    /// callback the core does not hold, makes the pool's bound name it.
+    #[test]
+    fn a_producer_outside_the_set_is_named() {
+        let mut cpu0 = Core::default();
+        cpu0.threads.push(thread(
+            "above",
+            20,
+            Fact::Known(1),
+            Release::After {
+                callback: "elsewhere".into(),
+                transit: Fact::Known(0),
+            },
+        ));
+        let p = pool(vec![0], vec![("a", 10, every(100, 0))]);
+        let core = serialized(&p.thread, &[cpu0], Fact::Known(0));
+        assert!(
+            core.threads[0]
+                .missing
+                .iter()
+                .any(|m| m.contains("elsewhere") && m.contains("above")),
+            "{:?}",
+            core.threads[0].missing
+        );
+        // A producer the core holds is not named.
+        let mut cpu0 = Core::default();
+        cpu0.threads
+            .push(thread("src", 30, Fact::Known(1), every(100, 0)));
+        cpu0.threads.push(thread(
+            "above",
+            20,
+            Fact::Known(1),
+            Release::After {
+                callback: "src".into(),
+                transit: Fact::Known(0),
+            },
+        ));
+        let core = serialized(&p.thread, &[cpu0], Fact::Known(0));
+        assert!(
+            core.threads[0].missing.is_empty(),
+            "{:?}",
+            core.threads[0].missing
+        );
+    }
+
+    /// A jitter of exactly a hundred periods is kept; past it, it has run
+    /// away. A period of 0 is no division by 0.
+    #[test]
+    fn a_jitter_runs_away_past_a_hundred_periods() {
+        let at = |jitter: Ns, period: Ns| {
+            let arrivals =
+                BTreeMap::from([("p".to_string(), Fact::Known(Arrival { period, jitter }))]);
+            let windows = BTreeMap::from([("p".to_string(), Fact::Known(0))]);
+            message("p", &Fact::Known(0), &arrivals, &windows)
+        };
+        assert_eq!(
+            at(1000, 10),
+            Fact::Known(Arrival {
+                period: 10,
+                jitter: 1000
+            })
+        );
+        assert!(matches!(at(1009, 10), Fact::Known(_)), "1009 / 10 is 100");
+        assert!(matches!(at(1010, 10), Fact::Missing(m) if m.contains("run away")));
+        assert!(matches!(at(5, 0), Fact::Known(_)));
+        // The window and the transit count toward it too.
+        let arrivals = BTreeMap::from([(
+            "p".to_string(),
+            Fact::Known(Arrival {
+                period: 10,
+                jitter: 0,
+            }),
+        )]);
+        let windows = BTreeMap::from([("p".to_string(), Fact::Known(1000))]);
+        assert!(matches!(
+            message("p", &Fact::Known(10), &arrivals, &windows),
+            Fact::Missing(_)
+        ));
+        assert_eq!(
+            message("p", &Fact::Known(9), &arrivals, &windows),
+            Fact::Known(Arrival {
+                period: 10,
+                jitter: 1009
+            })
+        );
+    }
+
+    /// A pool callback on a cycle of messages, through itself or another of
+    /// the pool's, is named, and one fed in a line is not.
+    #[test]
+    fn a_cycle_through_a_pool_is_named() {
+        let after = |p: &str| Release::After {
+            callback: p.into(),
+            transit: Fact::Known(0),
+        };
+        let cyclic = |p: &Pool, name: &str| {
+            let in_pool: BTreeMap<&str, usize> = p
+                .thread
+                .callbacks
+                .iter()
+                .map(|c| (c.name.as_str(), 0))
+                .collect();
+            pool_arrival(
+                name,
+                std::slice::from_ref(p),
+                &in_pool,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &mut Vec::new(),
+            )
+        };
+        let own = pool(vec![0], vec![("a", 1, after("a"))]);
+        assert!(matches!(cyclic(&own, "a"), Fact::Missing(m) if m.contains("cycle")));
+        let two = pool(vec![0], vec![("a", 1, after("b")), ("b", 1, after("a"))]);
+        assert!(matches!(cyclic(&two, "a"), Fact::Missing(m) if m.contains("cycle")));
+        let line = pool(
+            vec![0],
+            vec![
+                ("a", 1, every(100, 0)),
+                ("b", 1, after("a")),
+                ("c", 1, after("b")),
+            ],
+        );
+        assert_eq!(
+            cyclic(&line, "c"),
+            Fact::Known(Arrival {
+                period: 100,
+                jitter: 0
+            })
+        );
+    }
+
+    /// The round limit is the number of rounds after the first: a system
+    /// that settles in round `m` is settled with a limit of `m - 1`, and cut
+    /// short with `m - 2`. Cut short, a consumer of the pool's message is
+    /// unsettled, and another bound of the CPUs keeps its figure with the
+    /// reason.
+    #[test]
+    fn the_round_limit_counts_rounds() {
+        // a, released by a timer on CPU 1 above it, releases `c` on CPU 0
+        // above it: each round moves c's jitter until it settles.
+        let mut cpu0 = Core::default();
+        cpu0.threads.push(thread(
+            "c",
+            20,
+            Fact::Known(3),
+            Release::After {
+                callback: "a".into(),
+                transit: Fact::Known(1),
+            },
+        ));
+        let mut cpu1 = Core::default();
+        cpu1.threads
+            .push(thread("t", 30, Fact::Known(4), every(50, 0)));
+        let p = pool(vec![0, 1], vec![("a", 10, every(50, 0))]);
+        let cores = vec![cpu0, cpu1];
+        let calls = std::cell::Cell::new(0);
+        let full = settle_within(
+            64,
+            &cores,
+            std::slice::from_ref(&p),
+            |c| {
+                calls.set(calls.get() + 1);
+                (crate::analyse(c), c.to_vec())
+            },
+            |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+            |(a, _): &mut (Analysis, Vec<Core>)| a,
+        );
+        // Round 0, a round per round until the releases repeat in round m,
+        // and the last.
+        let m = calls.get() - 1;
+        assert!(m >= 3, "settles in round {m}: too soon to tell");
+        let c = |s: &Settled<(Analysis, Vec<Core>)>| {
+            s.cpus
+                .0
+                .verdicts
+                .iter()
+                .flatten()
+                .find(|v| v.callback == "c")
+                .unwrap()
+                .clone()
+        };
+        let t = |s: &Settled<(Analysis, Vec<Core>)>| {
+            s.cpus
+                .0
+                .verdicts
+                .iter()
+                .flatten()
+                .find(|v| v.callback == "t")
+                .unwrap()
+                .clone()
+        };
+        assert!(bounded(&c(&full)).is_some());
+        let just = run(&cores, std::slice::from_ref(&p), m - 1);
+        assert_eq!(c(&just).outcome, c(&full).outcome);
+        let cut = run(&cores, std::slice::from_ref(&p), m - 2);
+        assert_eq!(c(&cut).outcome, Outcome::Unsettled);
+        assert_eq!(cut.pools[0][0].outcome, Outcome::Unsettled);
+        // t is no consumer: it keeps its figure, with the reason.
+        assert!(matches!(
+            &t(&cut).outcome,
+            Outcome::Unbounded { known: Some(_), .. }
+        ));
+        assert!(missing(&t(&cut))[0].contains("settle"));
+    }
 }

@@ -1047,7 +1047,7 @@ mutants-engine jobs="6":
     trap 'rm -rf "$scratch"' EXIT
     cd src/ros-launch-resolve
     TMPDIR="$scratch" cargo mutants -p ros-launch-rt-engine \
-        -f rt-engine/src/lib.rs -f rt-engine/src/cluster.rs \
+        -f rt-engine/src/lib.rs -f rt-engine/src/cluster.rs -f rt-engine/src/pool.rs \
         -j {{jobs}} -o "$out"
     echo "missed mutants: $out/mutants.out/missed.txt"
 
