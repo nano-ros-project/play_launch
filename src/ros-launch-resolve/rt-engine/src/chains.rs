@@ -8,7 +8,10 @@
 //! judges the total over everything it was decided over:
 //!
 //! 1. **A response time replaces the declared latency** where the analysis
-//!    gives one: a bound, or the window without the missing facts.
+//!    gives one: a bound, or the window without the missing facts. A vertex
+//!    no declared path accounts for is charged what the realizer states for
+//!    its node: the longest of all the node's paths, response times in
+//!    place ([`Hop::node_ms`]).
 //! 2. **The total is a bound only if every branch it was decided over is
 //!    bounded**, not only the route: the search reads an unstated step as
 //!    0, so its branch can lose to a stated one and still be the longer.
@@ -37,6 +40,12 @@ pub struct Hop {
     /// The least time the path takes: its analysed best case, else its
     /// declared `min_latency`, else 0.
     pub best: Ns,
+    /// On a vertex no declared path accounts for, what it is charged: the
+    /// longest of ALL its node's paths, each with its response time where
+    /// one is analysed and its declared latency otherwise. The realizer
+    /// states it, since the graph need not hold every path of the node.
+    /// `None` keeps the vertex's lowered latency. Ignored on a path.
+    pub node_ms: Option<f64>,
 }
 
 /// One chain to compose.
@@ -93,7 +102,7 @@ fn missing_of(node: &str, outcome: &Outcome, into: &mut BTreeSet<String>) {
 }
 
 /// The window an outcome puts in place of the declared latency, ms.
-fn window_ms(outcome: &Outcome) -> Option<f64> {
+pub fn window_ms(outcome: &Outcome) -> Option<f64> {
     match outcome {
         Outcome::Bounded(x) => Some(*x as f64 / MS),
         Outcome::Unbounded { known, .. } => known.map(|x| x as f64 / MS),
@@ -111,21 +120,13 @@ pub fn compose(chain: &Chain) -> Result<Composed, NotComposed> {
             vertex.exec_ms = Some(ms);
         }
     }
-    // Rule 1, on a vertex no declared path accounts for: it is charged the
-    // longest of its node's paths, each now with its response time.
-    for v in 0..g.vertices.len() {
-        if g.vertices[v].path.is_some() {
-            continue;
-        }
-        let node = &g.vertices[v].node;
-        let longest = g
-            .vertices
-            .iter()
-            .filter(|w| w.path.is_some() && &w.node == node)
-            .filter_map(|w| w.exec_ms)
-            .reduce(f64::max);
-        if let Some(ms) = longest {
-            g.vertices[v].exec_ms = Some(ms.max(0.0));
+    // Rule 1, on a vertex no declared path accounts for: it is charged what
+    // the realizer states for its node (`Hop::node_ms`).
+    for (v, vertex) in g.vertices.iter_mut().enumerate() {
+        if vertex.path.is_none()
+            && let Some(ms) = hop(v).and_then(|h| h.node_ms)
+        {
+            vertex.exec_ms = Some(ms);
         }
     }
     let found = search::longest_or_first(&g).map_err(NotComposed::Route)?;
@@ -223,6 +224,7 @@ mod tests {
         Hop {
             outcome: Some(Outcome::Bounded(ms * 1_000_000)),
             best: best_ms * 1_000_000,
+            node_ms: None,
         }
     }
 
@@ -269,6 +271,7 @@ mod tests {
                 known: Some(2_000_000),
             }),
             best: 0,
+            node_ms: None,
         };
         let c = compose(&series([known, bounded(4, 2)])).unwrap();
         assert_eq!(c.found.total_ms, 1.0 + 2.0 + 1.0 + 4.0);
@@ -277,6 +280,7 @@ mod tests {
         let over = Hop {
             outcome: Some(Outcome::Overloaded),
             best: 0,
+            node_ms: None,
         };
         let c = compose(&series([over, bounded(4, 2)])).unwrap();
         assert_eq!(c.found.total_ms, 1.0 + 10.0 + 1.0 + 4.0);
@@ -289,10 +293,12 @@ mod tests {
         let over = Hop {
             outcome: Some(Outcome::Overloaded),
             best: 0,
+            node_ms: None,
         };
         let unsettled = Hop {
             outcome: Some(Outcome::Unsettled),
             best: 0,
+            node_ms: None,
         };
         let c = compose(&series([over, unsettled])).unwrap();
         assert_eq!(
@@ -305,6 +311,7 @@ mod tests {
         let not_rt = Hop {
             outcome: None,
             best: 0,
+            node_ms: None,
         };
         let mut chain = series([bounded(3, 1), not_rt]);
         chain
@@ -334,6 +341,7 @@ mod tests {
         chain.hops.push(Hop {
             outcome: None,
             best: 0,
+            node_ms: None,
         });
         let c = compose(&chain).unwrap();
         assert!(!c.found.vertices.iter().any(|(n, _)| n == "/slow"));
@@ -349,6 +357,7 @@ mod tests {
         let none = || Hop {
             outcome: None,
             best: 0,
+            node_ms: None,
         };
         let mut chain = series([none(), none()]);
         chain.hops[0] = none();
@@ -374,18 +383,13 @@ mod tests {
         assert_eq!(compose(&chain).unwrap().best_ms, None);
     }
 
-    /// Rule 1 on a vertex no declared path accounts for: it is charged the
-    /// longest of its node's paths, response times in place.
+    /// Rule 1 on a vertex no declared path accounts for: it is charged what
+    /// the realizer states for its node, here 6 ms (a path of /b analysed at
+    /// 6 ms that this graph does not hold), not the 10 ms lowered, and not
+    /// the longest of the node's paths in the graph (4 ms).
     #[test]
-    fn a_vertex_without_a_path_takes_its_nodes_longest_response_time() {
+    fn a_vertex_without_a_path_takes_what_the_realizer_states_for_its_node() {
         let mut chain = series([bounded(3, 1), bounded(4, 2)]);
-        // /b has a second path, declared at 2 ms, analysed at 6 ms, and a
-        // hop no path of /b accounts for, from /a.
-        chain.graph.vertices.push(Vertex {
-            path: Some("q".into()),
-            ..vertex("/b", Some(2.0))
-        });
-        chain.hops.push(bounded(6, 0));
         chain.graph.vertices.push(Vertex {
             path: None,
             ..vertex("/b", Some(10.0))
@@ -393,11 +397,37 @@ mod tests {
         chain.hops.push(Hop {
             outcome: None,
             best: 0,
+            node_ms: Some(6.0),
         });
-        chain.graph.edges = vec![edge(0, 1), edge(1, 4)];
-        chain.graph.ends = vec![4];
+        chain.graph.edges = vec![edge(0, 1), edge(1, 3)];
+        chain.graph.ends = vec![3];
         let c = compose(&chain).unwrap();
-        // 1 + 3 + 1 + max(4, 6), not the 10 declared.
-        assert_eq!(c.found.total_ms, 11.0);
+        assert_eq!(c.found.total_ms, 1.0 + 3.0 + 1.0 + 6.0);
+    }
+
+    /// The same where the graph holds no path of the node at all: the
+    /// stated window, not the declared maximum lowered into the vertex.
+    #[test]
+    fn a_node_with_no_path_in_the_graph_takes_its_stated_window() {
+        let mut chain = series([bounded(3, 1), bounded(4, 2)]);
+        chain.graph.vertices.push(Vertex {
+            path: None,
+            ..vertex("/c", Some(10.0))
+        });
+        chain.hops.push(Hop {
+            outcome: None,
+            best: 0,
+            node_ms: Some(7.0),
+        });
+        chain.graph.edges = vec![edge(0, 1), edge(1, 3)];
+        chain.graph.ends = vec![3];
+        let c = compose(&chain).unwrap();
+        assert_eq!(c.found.total_ms, 1.0 + 3.0 + 1.0 + 7.0);
+        // Nothing stated: the lowered latency stays.
+        chain.hops[3].node_ms = None;
+        assert_eq!(
+            compose(&chain).unwrap().found.total_ms,
+            1.0 + 3.0 + 1.0 + 10.0
+        );
     }
 }

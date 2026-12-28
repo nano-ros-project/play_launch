@@ -2877,9 +2877,27 @@ fn chains(
                         .and_then(|d| d.min_latency.as_ref()?.ms())
                         .map_or(0, down),
                 };
+                // A vertex no declared path accounts for: the longest of
+                // all its node's paths, response times in place.
+                let node_ms = v.path.is_none().then(|| {
+                    moded.nodes.get(&v.node).and_then(|n| {
+                        n.paths
+                            .iter()
+                            .filter_map(|(name, decl)| {
+                                of.get(&(v.node.as_str(), name.as_str()))
+                                    .and_then(|p| chains::window_ms(&p.outcome))
+                                    .or_else(|| {
+                                        ros_launch_manifest_types::OptBound::ms(&decl.max_latency)
+                                    })
+                            })
+                            .reduce(f64::max)
+                            .map(|m| m.max(0.0))
+                    })
+                });
                 chains::Hop {
                     outcome: analysed.map(|p| p.outcome.clone()),
                     best,
+                    node_ms: node_ms.flatten(),
                 }
             })
             .collect();
