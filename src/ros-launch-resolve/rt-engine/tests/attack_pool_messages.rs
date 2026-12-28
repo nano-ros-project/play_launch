@@ -281,6 +281,7 @@ fn model(s: &System, leave: Leave) -> (Vec<Core>, Pool) {
         })
         .collect();
     let pool = Pool {
+        pinned: None,
         set: (0..s.cpus).collect(),
         label: "every CPU".into(),
         thread: Thread {

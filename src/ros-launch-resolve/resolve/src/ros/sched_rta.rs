@@ -2200,6 +2200,7 @@ impl<'a> Builder<'a> {
                 }
                 let wake = self.pool_wake(&t.name, set, &mut thread.missing);
                 pool::Pool {
+                    pinned: None,
                     set: cpus
                         .iter()
                         .enumerate()
