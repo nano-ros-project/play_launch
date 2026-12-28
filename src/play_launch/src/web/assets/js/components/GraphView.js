@@ -74,7 +74,7 @@ function toElements(scene, layout, nodesMap, opts) {
     for (const n of scene.nodes.values()) {
         const pos = positions.get(n.id);
         const state = stateOf(n, nodesMap);
-        /** @type {Record<string, any>} */
+        /** @type {Record<string, unknown>} */
         const data = { id: n.id, fqn: n.fqn, label: n.label, memberId: n.memberId, role: n.role, state, ...nodeSize(n) };
         if (n.parent) data.parent = n.parent;
         els.push({

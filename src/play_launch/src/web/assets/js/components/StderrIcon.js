@@ -7,7 +7,7 @@ import { useState, useEffect, useCallback } from '../vendor/hooks.module.js';
 import { html } from '../html.js';
 import { getStatusString } from '../store.js';
 
-/** @param {{node: any}} props */
+/** @param {{ node: import('../types').NodeSummary | undefined }} props */
 export function StderrIcon({ node }) {
     // Every hook before any return: the card's copy returned early above a
     // useCallback, so the hook count changed when a node first wrote to

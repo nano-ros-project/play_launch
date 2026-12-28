@@ -55,14 +55,24 @@ export const eventRecording = signal(null);
 // --- Health summary ---
 
 /** @type {{ value: import('./types').HealthSummary }} */
-export const healthSummary = signal(/** @type {any} */ ({
+export const healthSummary = signal({
+    processes_running: 0,
+    processes_stopped: 0,
     nodes_running: 0,
+    nodes_stopped: 0,
+    nodes_failed: 0,
     nodes_total: 0,
     containers_running: 0,
+    containers_stopped: 0,
+    containers_failed: 0,
     containers_total: 0,
     composable_loaded: 0,
+    composable_failed: 0,
+    composable_pending: 0,
     composable_total: 0,
-}));
+    noisy: 0,
+    excluded: 0,
+});
 
 // --- Health issues (the Health page) ---
 
@@ -293,7 +303,7 @@ function reduceNode(node, event) {
             // string, not the reason value.
             updated.status = {
                 type: 'Composable',
-                value: { status: 'blocked', reason: /** @type {any} */ (event.reason) },
+                value: { status: 'blocked', reason: event.reason },
             };
             break;
 

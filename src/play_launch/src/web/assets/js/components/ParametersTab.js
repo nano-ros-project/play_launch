@@ -4,8 +4,10 @@ import { useState, useEffect, useCallback, useRef, useMemo } from '../vendor/hoo
 import { html } from '../html.js';
 import { nodes, parameterVersion, getStatusString } from '../store.js';
 import { clickable } from '../a11y.js';
+import { nameColumnPercent } from './column-resize.js';
 
-/** Short abbreviations for type badges. */
+/** Short abbreviations for type badges.
+ * @type {Record<string, string>} */
 const TYPE_ABBREV = {
     bool: 'bool',
     integer: 'i64',
@@ -25,6 +27,10 @@ const SORT_MODES = [
     { key: 'type', label: 'Type' },
 ];
 
+/**
+ * @param {import('../types').ParamEntry[]} params
+ * @param {string} mode
+ */
 function sortParams(params, mode) {
     const sorted = [...params];
     switch (mode) {
@@ -56,10 +62,12 @@ function canQueryParams(statusStr) {
 
 /**
  * Render the appropriate input for a parameter based on its type.
+ * @param {{ entry: import('../types').ParamEntry, onSubmit: (name: string, value: import('../types').ParamValue) => void }} props
  */
 function ParamInput({ entry, onSubmit }) {
     const [value, setValue] = useState('');
     const [editing, setEditing] = useState(false);
+    /** @type {{ current: HTMLInputElement | null }} */
     const inputRef = useRef(null);
 
     // Sync displayed value when entry changes externally
@@ -77,7 +85,7 @@ function ParamInput({ entry, onSubmit }) {
         setEditing(false);
     }, [entry, value, onSubmit]);
 
-    const onKeyDown = useCallback((e) => {
+    const onKeyDown = useCallback((/** @type {KeyboardEvent} */ e) => {
         if (e.key === 'Enter') submit();
         if (e.key === 'Escape') { setEditing(false); setValue(formatValue(entry.value)); }
     }, [submit, entry.value]);
@@ -88,10 +96,10 @@ function ParamInput({ entry, onSubmit }) {
 
     // Bool: toggle switch
     if (entry.type_name === 'bool') {
-        const checked = entry.value?.value === true;
+        const checked = entry.value.type === 'Bool' && entry.value.value === true;
         return html`<label class="param-toggle">
             <input type="checkbox" checked=${checked}
-                onChange=${(e) => onSubmit(entry.name, { type: 'Bool', value: e.target.checked })} />
+                onChange=${(/** @type {Event} */ e) => onSubmit(entry.name, { type: 'Bool', value: /** @type {HTMLInputElement} */ (e.target).checked })} />
             <span class="param-toggle-slider"></span>
         </label>`;
     }
@@ -111,13 +119,15 @@ function ParamInput({ entry, onSubmit }) {
     return html`<input ref=${inputRef} class="param-input" type=${inputType}
         step=${step} min=${min} max=${max}
         value=${value}
-        onInput=${(e) => setValue(e.target.value)}
+        onInput=${(/** @type {Event} */ e) => setValue(/** @type {HTMLInputElement} */ (e.target).value)}
         onKeyDown=${onKeyDown}
         onBlur=${submit} />`;
 }
 
 /**
  * Format a ParamValue for display.
+ * @param {import('../types').ParamValue | null | undefined} pv
+ * @returns {string}
  */
 function formatValue(pv) {
     if (!pv) return '(not set)';
@@ -138,6 +148,9 @@ function formatValue(pv) {
 
 /**
  * Parse user input back to a ParamValue wire format.
+ * @param {import('../types').ParamEntry} entry
+ * @param {string} rawValue
+ * @returns {import('../types').ParamValue | null}
  */
 function parseInput(entry, rawValue) {
     const type = entry.type_name;
@@ -169,8 +182,10 @@ function parseInput(entry, rawValue) {
 
 /**
  * Build a tooltip string for a parameter (description + range info).
+ * @param {import('../types').ParamEntry} entry
  */
 function buildTooltip(entry) {
+    /** @type {string[]} */
     const parts = [];
     if (entry.description) parts.push(entry.description);
     if (entry.integer_range) {
@@ -184,15 +199,21 @@ function buildTooltip(entry) {
     return parts.join('\n') || entry.name;
 }
 
+/** @param {{ nodeName: string }} props */
 export function ParametersTab({ nodeName }) {
+    /** @type {[import('../types').ParamEntry[], (v: import('../types').ParamEntry[]) => void]} */
     const [params, setParams] = useState([]);
     const [loading, setLoading] = useState(false);
+    /** @type {[string | null, (v: string | null) => void]} */
     const [error, setError] = useState(null);
     const [filter, setFilter] = useState('');
     const [sortMode, setSortMode] = useState('name-asc');
-    const [feedback, setFeedback] = useState({}); // { paramName: { ok: bool, msg: string } }
+    /** @typedef {Record<string, { ok: boolean, msg: string }>} Feedback */
+    /** @type {[Feedback, (v: Feedback | ((prev: Feedback) => Feedback)) => void]} */
+    const [feedback, setFeedback] = useState({});
     const [nameColWidth, setNameColWidth] = useState(50); // percentage
     const dragging = useRef(false);
+    /** @type {{ current: HTMLTableElement | null }} */
     const tableRef = useRef(null);
 
     const storeNode = nodes.value.get(nodeName);
@@ -214,10 +235,10 @@ export function ParametersTab({ nodeName }) {
             signal: controller.signal,
         })
             .then(res => {
-                if (!res.ok) return res.json().then(e => Promise.reject(e.error || res.statusText));
+                if (!res.ok) return res.json().then((/** @type {{ error?: string }} */ e) => Promise.reject(e.error || res.statusText));
                 return res.json();
             })
-            .then(data => { setParams(data); setLoading(false); })
+            .then((/** @type {import('../types').ParamEntry[]} */ data) => { setParams(data); setLoading(false); })
             .catch(err => {
                 if (err.name === 'AbortError') {
                     setError('Request timed out');
@@ -230,45 +251,43 @@ export function ParametersTab({ nodeName }) {
         return () => { controller.abort(); clearTimeout(timeout); };
     }, [nodeName, statusStr, isContainer, version]);
 
-    const handleSet = useCallback((paramName, newValue) => {
+    const handleSet = useCallback((/** @type {string} */ paramName, /** @type {import('../types').ParamValue} */ newValue) => {
         fetch('/api/nodes/' + encodeURIComponent(nodeName) + '/parameters', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ name: paramName, value: newValue }),
         })
         .then(res => res.json())
-        .then(result => {
+        .then((/** @type {import('../types').SetParamResult} */ result) => {
             if (result.successful) {
-                setFeedback(f => ({ ...f, [paramName]: { ok: true, msg: '' } }));
+                setFeedback((/** @type {Feedback} */ f) => ({ ...f, [paramName]: { ok: true, msg: '' } }));
                 // Re-fetch to get updated values
                 return fetch('/api/nodes/' + encodeURIComponent(nodeName) + '/parameters')
                     .then(r => r.json())
-                    .then(data => setParams(data));
+                    .then((/** @type {import('../types').ParamEntry[]} */ data) => setParams(data));
             } else {
-                setFeedback(f => ({ ...f, [paramName]: { ok: false, msg: result.reason } }));
+                setFeedback((/** @type {Feedback} */ f) => ({ ...f, [paramName]: { ok: false, msg: result.reason } }));
             }
         })
         .catch(err => {
-            setFeedback(f => ({ ...f, [paramName]: { ok: false, msg: String(err) } }));
+            setFeedback((/** @type {Feedback} */ f) => ({ ...f, [paramName]: { ok: false, msg: String(err) } }));
         });
 
         // Clear feedback after 3 seconds
-        setTimeout(() => setFeedback(f => { const n = { ...f }; delete n[paramName]; return n; }), 3000);
+        setTimeout(() => setFeedback((/** @type {Feedback} */ f) => { const n = { ...f }; delete n[paramName]; return n; }), 3000);
     }, [nodeName]);
 
     // Column resize handlers
-    const onResizeStart = useCallback((e) => {
+    const onResizeStart = useCallback((/** @type {Event} */ e) => {
         e.preventDefault();
         dragging.current = true;
         document.body.style.cursor = 'col-resize';
         document.body.style.userSelect = 'none';
 
-        const onMove = (ev) => {
+        const onMove = (/** @type {MouseEvent | TouchEvent} */ ev) => {
             if (!dragging.current || !tableRef.current) return;
-            const rect = tableRef.current.getBoundingClientRect();
-            const x = (ev.clientX || ev.touches?.[0]?.clientX) - rect.left;
-            const pct = Math.max(20, Math.min(80, (x / rect.width) * 100));
-            setNameColWidth(pct);
+            const pct = nameColumnPercent(ev, tableRef.current.getBoundingClientRect());
+            if (pct !== null) setNameColWidth(pct);
         };
         const onUp = () => {
             dragging.current = false;
@@ -320,9 +339,9 @@ export function ParametersTab({ nodeName }) {
         <div class="param-container">
             <div class="param-toolbar">
                 <input class="param-search" type="text" placeholder="Filter parameters..."
-                    value=${filter} onInput=${(e) => setFilter(e.target.value)} />
+                    value=${filter} onInput=${(/** @type {Event} */ e) => setFilter(/** @type {HTMLInputElement} */ (e.target).value)} />
                 <select class="param-sort-select" value=${sortMode}
-                    onChange=${(e) => setSortMode(e.target.value)}>
+                    onChange=${(/** @type {Event} */ e) => setSortMode(/** @type {HTMLSelectElement} */ (e.target).value)}>
                     ${SORT_MODES.map(m => html`<option key=${m.key} value=${m.key}>${m.label}</option>`)}
                 </select>
                 <button class="param-refresh-btn" onClick=${() => {
@@ -348,7 +367,7 @@ export function ParametersTab({ nodeName }) {
                             <th class="param-th-value">Value</th>
                         </tr></thead>
                         <tbody>
-                            ${displayed.map(entry => html`
+                            ${displayed.map((/** @type {import('../types').ParamEntry} */ entry) => html`
                                 <tr key=${entry.name}
                                     class=${feedback[entry.name]?.ok === true ? 'param-row-success' : ''}>
                                     <td class="param-name" title=${buildTooltip(entry)}>

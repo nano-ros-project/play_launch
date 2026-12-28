@@ -410,7 +410,7 @@ function TfTree({ tf }) {
         children.add(e.child);
     }
     const roots = [...byParent.keys()].filter(p => !children.has(p)).sort();
-    /** @type {Array<{root?: string, e?: any, depth?: number}>} */
+    /** @type {Array<{root?: string, e?: import('../types').TfEdgeView, depth?: number}>} */
     const rows = [];
     const seen = new Set();
     const walk = (frame, depth) => {
