@@ -1973,15 +1973,39 @@ executor and asks for the lock; and a worker that gets the lock goes back to
 waiting. A figure that leaves out the look is too low. State that as
 `terms.executor_handoff` in a `--host` file. Without it, such a node is NOT
 BOUNDED, naming the term. Its bounds are never proved, and nothing else on its
-CPU is proved either, since no certificate states such an executor. On several
-CPUs it is NOT BOUNDED: the workers then run callbacks at once, which nothing
-here analyses yet (#35). Under `SCHED_RR` it is NOT BOUNDED too: a slice that
-expires puts the running worker behind another, which can start a callback. Until 2026-12-28, an isolated composable of a
+CPU is proved either, since no certificate states such an executor. Under
+`SCHED_RR` it is NOT BOUNDED: a slice that expires puts the running worker behind
+another, which can start a callback. Until 2026-12-28, an isolated composable of a
 multi-threaded container was analysed as one thread with nothing charged for
 the hand-off, and could read as proved (#520).
 
-What is not analysed, and says so: an executor with several threads on several
-CPUs, and the composables of a container that runs each on a thread of its own
+**On several CPUs** (`cpus: [2, 3]`) such an executor is bounded as if its work
+ran on one CPU that every CPU of its set could stall. Each of its runs can wait
+for whatever runs at its priority or above on any of those CPUs, and for a less
+urgent section of the host at each of three wake-ups. That holds however many
+workers it has and wherever Linux puts them, including the late placement that
+leaves a thread free on several CPUs without a bound (#407). Its work is charged
+to the threads at its priority and below on each CPU of the set, and nothing on
+those CPUs is proved. The bound gives the executor no credit for running on
+several CPUs at once, and it costs a lot. On 8 callback groups of 5 ms each
+100 ms on 4 CPUs, with a more urgent thread every 10 ms on each CPU:
+
+| More urgent per CPU | Bound   | Worst seen, a worker per CPU | Worst seen, all on one CPU |
+| ------------------- | ------- | ---------------------------- | -------------------------- |
+| none                | 41.1 ms | 10.4 ms                      | 40.7 ms                    |
+| 0.5 ms (5%)         | 53.1 ms | 11.4 ms                      | 43.2 ms                    |
+| 1 ms (10%)          | 69.1 ms | 12.4 ms                      | 45.7 ms                    |
+| 2 ms (20%)          | none    | 14.4 ms                      | 53.5 ms                    |
+
+The bound has to allow every worker on one CPU, since nothing tells it where they
+run, and it gives none once the work of the whole set, summed, and the executor's
+own reach a CPU's worth. Pinning the workers is what would credit the spread
+(#522). Also named, not counted: a middleware lock that costs anything (a worker
+can wait for one held on another CPU), threads free on a set that overlaps the
+executor's, and a callback that a message of such an executor releases on another
+CPU, or the reverse.
+
+What is not analysed, and says so: the composables of a container that runs each on a thread of its own
 (`component_container_isolated`) when they share its CPU. A service
 client's response callback runs on its node's thread, released by each run of
 a server of its service and the client's link's `max_transport` after it, so
