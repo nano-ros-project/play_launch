@@ -35,7 +35,8 @@ overrides:
 realization:
   nodes:
     obstacle_detector:
-      # DDS detects (the lease); the watchdog only reacts.
-      fault_reaction: { scan: { mechanism: qos } }
+      # The node's watchdog tick detects (`max_outage`); DDS's lease is
+      # applied and only reported (#532).
+      fault_reaction: { scan: { mechanism: application } }
     brake_controller:
       fault_reaction: { obstacles: { mechanism: application } }

@@ -20,9 +20,9 @@ public:
   {
     burn_ms_ = this->declare_parameter<double>("burn_ms", 8.0);
     burn_jitter_ms_ = this->declare_parameter<double>("burn_jitter_ms", 0.0);
-    // Phase 71: the detector. `watchdog_ms` is the contract's
-    // `lease_duration` on this subscription, applied by the node itself
-    // (mechanism: application). On expiry the `declare_lost` reaction
+    // Phase 71: the detector. `watchdog_ms` is the contract's `max_outage`
+    // on this subscription, evaluated by the node itself on a 5 ms tick
+    // (mechanism: application). Past it the `declare_lost` path, that tick,
     // publishes an "unknown obstacles" message once, so the brake reacts.
     watchdog_ms_ = this->declare_parameter<double>("watchdog_ms", 0.0);
     // `just fault-detector`: after `silent_after` seconds this node stops
@@ -49,9 +49,9 @@ public:
     }
 
     pub_ = this->create_publisher<rt_av_demo::msg::Stamped>("obstacles", 10);
-    // Phase 74: opt in to the contract's QoS (see lidar_driver.cpp). The
-    // lease then makes DDS the detector; the watchdog below stays as the
-    // application-level reaction that publishes "lost".
+    // Phase 74: opt in to the contract's QoS (see lidar_driver.cpp). DDS
+    // then reports the lease's lapse, which the callback below only prints:
+    // the watchdog above detects and reacts (#532).
     rclcpp::SubscriptionOptions sub_opts;
     sub_opts.qos_overriding_options = rclcpp::QosOverridingOptions({
       rclcpp::QosPolicyKind::Deadline,
