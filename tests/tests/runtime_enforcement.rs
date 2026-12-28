@@ -1863,8 +1863,7 @@ fn a_lossless_topic_without_a_stamp_on_cyclone_is_unverified() {
 /// #55 M2 (b): a hazard's `when` on its guard is the fault (the `reported`
 /// class), detected from the field the interceptor reads. `vf_sensor`
 /// counts 0..4 on `/vf_level` at 10 Hz; `level_high` (`data >= 3`) is
-/// reported, and says its reaction is not judged at run time yet (#545);
-/// `level_never` (`data >= 100`), on the same guard, never is.
+/// reported; `level_never` (`data >= 100`), on the same guard, never is.
 #[test]
 fn a_guard_message_satisfying_a_hazards_when_is_detected_and_one_that_does_not_is_not() {
     let env = fixtures::install_env();
@@ -1975,9 +1974,215 @@ hazards:
     let msg = high[0]["message"].as_str().unwrap_or_default();
     assert!(msg.contains("'/vf_level' reported the fault"), "{msg}");
     assert!(msg.contains("data >= 3"), "{msg}");
-    assert!(msg.contains("play_launch #545"), "{msg}");
     assert!(
         !violations.iter().any(|v| detected(v, "level_never")),
         "level_never (data >= 100) is never satisfied, got: {violations:?}"
+    );
+}
+
+/// #545: a reported fault's reaction, linked by the reported message's
+/// stamp. `vr_guard` reports a fault on every fifth `/vr_status` message.
+/// `fault_answers`' reactor echoes the fault message's stamp: it fits.
+/// `fault_stale`'s answers the "ok" message before it: no reaction, a
+/// violation. `fault_relay`'s reaction is real and timely, but a relay
+/// stamps it fresh, so nothing links it to the fault: unverified, named
+/// once, never a violation.
+#[test]
+fn a_reported_faults_reaction_is_judged_by_the_stamp_it_answers() {
+    let env = fixtures::install_env();
+    if env.is_empty() {
+        eprintln!("skip: ROS env not available");
+        return;
+    }
+    let contracts = tempfile::TempDir::new().expect("tempdir");
+    let launch_dir = contracts.path().join("_/launch");
+    std::fs::create_dir_all(&launch_dir).expect("create overlay launch dir");
+    std::fs::write(
+        launch_dir.join("reported_reaction.contract.yaml"),
+        r#"nodes:
+  vr_guard:
+    pub:
+      vr_status: {}
+    paths:
+      tick:
+        trigger: { timer: { rate: 10Hz } }
+        output: [vr_status]
+        max_latency: 20ms
+  vr_answers:
+    sub:
+      vr_status:
+        fault_reaction: { on: [reported], reaction: stop }
+    pub:
+      vr_cmd_answers: {}
+    paths:
+      stop:
+        trigger: { input: [vr_status] }
+        output: [vr_cmd_answers]
+        max_latency: 50ms
+        safe_state: { emits: vr_cmd_answers, settle: 10ms }
+  vr_stale:
+    sub:
+      vr_status:
+        fault_reaction: { on: [reported], reaction: stop }
+    pub:
+      vr_cmd_stale: {}
+    paths:
+      stop:
+        trigger: { input: [vr_status] }
+        output: [vr_cmd_stale]
+        max_latency: 50ms
+        safe_state: { emits: vr_cmd_stale, settle: 10ms }
+  vr_react:
+    sub:
+      vr_status:
+        fault_reaction: { on: [reported], reaction: stop }
+    pub:
+      vr_mid: {}
+    paths:
+      stop:
+        trigger: { input: [vr_status] }
+        output: [vr_mid]
+        max_latency: 50ms
+        safe_state: { emits: vr_mid, settle: 10ms }
+  vr_relay:
+    sub:
+      vr_mid: {}
+    pub:
+      vr_cmd_relay: {}
+    paths:
+      relay:
+        trigger: { input: [vr_mid] }
+        output: [vr_cmd_relay]
+        max_latency: 50ms
+
+event_chains:
+  answers.stop:
+    trigger: { input: [/vr_status] }
+    output: [/vr_cmd_answers]
+  stale.stop:
+    trigger: { input: [/vr_status] }
+    output: [/vr_cmd_stale]
+  relay.stop:
+    trigger: { input: [/vr_status] }
+    output: [/vr_cmd_relay]
+
+topics:
+  /vr_status:
+    type: std_msgs/msg/Header
+    pub: [vr_guard/vr_status]
+    sub: [vr_answers/vr_status, vr_stale/vr_status, vr_react/vr_status]
+  /vr_cmd_answers:
+    type: std_msgs/msg/Header
+    pub: [vr_answers/vr_cmd_answers]
+  /vr_cmd_stale:
+    type: std_msgs/msg/Header
+    pub: [vr_stale/vr_cmd_stale]
+  /vr_mid:
+    type: std_msgs/msg/Header
+    pub: [vr_react/vr_mid]
+    sub: [vr_relay/vr_mid]
+  /vr_cmd_relay:
+    type: std_msgs/msg/Header
+    pub: [vr_relay/vr_cmd_relay]
+
+hazards:
+  fault_answers:
+    monitors: [/vr_status]
+    on: reported
+    when: { field: frame_id, equals: fault }
+    ftti: 1s
+    reaction: answers.stop
+  fault_stale:
+    monitors: [/vr_status]
+    on: reported
+    when: { field: frame_id, equals: fault }
+    ftti: 1s
+    reaction: stale.stop
+  fault_relay:
+    monitors: [/vr_status]
+    on: reported
+    when: { field: frame_id, equals: fault }
+    ftti: 1s
+    reaction: relay.stop
+"#,
+    )
+    .expect("write contract");
+    let run = spawn_launch_file(
+        contracts.path(),
+        None,
+        &["--enforce-rules", "warn"],
+        "reported_reaction.launch.xml",
+        "stock",
+    );
+    fixtures::wait_for_processes(&run.play_log(), 5, Duration::from_secs(15));
+    let violations_path = run.play_log().join("runtime_violations.jsonl");
+    let reaction = |v: &serde_json::Value, hazard: &str, says: &str| {
+        v["rule_id"] == "hazard-reaction"
+            && v["message"].as_str().is_some_and(|m| {
+                // The key is scoped: `<launch file>/<hazard>`.
+                m.contains(&format!("/{hazard}':")) && m.contains(says)
+            })
+    };
+    // A fault every half second, an FTTI of a second: poll until the
+    // answering reactor fits and the stale one is past its FTTI.
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while std::time::Instant::now() < deadline {
+        let seen = read_violations_so_far(&violations_path);
+        if seen
+            .iter()
+            .any(|v| reaction(v, "fault_answers", "fits ftti"))
+            && seen
+                .iter()
+                .any(|v| reaction(v, "fault_stale", "no reaction within ftti"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Two more seconds: past an FTTI for the relayed reaction too.
+    std::thread::sleep(Duration::from_secs(2));
+    let StrictRun { work_dir, mut proc } = run;
+    assert!(
+        proc.terminate(Duration::from_secs(30)).is_some(),
+        "play_launch did not exit within 30s of SIGTERM"
+    );
+    // The tracing lines go to stdout.
+    let output = std::fs::read_to_string(work_dir.path().join("stdout.log")).unwrap_or_default();
+    let violations = read_violations(
+        &work_dir
+            .path()
+            .join("play_log/latest/runtime_violations.jsonl"),
+    );
+    let any = |hazard: &str, says: &str| violations.iter().any(|v| reaction(v, hazard, says));
+    assert!(
+        any("fault_answers", "fits ftti"),
+        "the reaction echoing the fault's stamp fits: {violations:?}"
+    );
+    assert!(
+        !any("fault_answers", "no reaction within") && !any("fault_answers", "EXCEEDS"),
+        "the answered fault is never unanswered: {violations:?}"
+    );
+    assert!(
+        any("fault_stale", "no reaction within ftti"),
+        "a reactor answering only the message before the fault: {violations:?}"
+    );
+    assert!(
+        !any("fault_stale", "fits ftti"),
+        "an answer to older data is not the reaction: {violations:?}"
+    );
+    assert!(
+        !violations.iter().any(|v| v["rule_id"] == "hazard-reaction"
+            && v["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("/fault_relay':"))),
+        "a re-stamped reaction is neither a fit nor a violation: {violations:?}"
+    );
+    let named = output
+        .lines()
+        .filter(|l| l.contains("fault_relay'") && l.contains("reaction-unverified"))
+        .count();
+    assert!(
+        named >= 1,
+        "the re-stamped reaction is named unverified: {output}"
     );
 }
