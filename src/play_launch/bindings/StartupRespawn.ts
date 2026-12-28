@@ -6,4 +6,9 @@
  * spawn. A lifecycle node's activation is not timed per respawn, so such a
  * node's `ready_ms` is absent here.
  */
-export type StartupRespawn = { spawned_ms: number | null, first_endpoint_ms: number | null, first_publish_ms: number | null, ready_ms: number | null, };
+export type StartupRespawn = { spawned_ms: number | null, first_endpoint_ms: number | null, first_publish_ms: number | null, ready_ms: number | null, 
+/**
+ * Neither published nor ready: how long it waited, until the next
+ * spawn replaced it or until the timeline was taken (#543).
+ */
+waiting_ms: number | null, };

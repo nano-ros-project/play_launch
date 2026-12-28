@@ -263,11 +263,17 @@ impl StartupBook {
                             "node" | "executable" | "container" => Some(at),
                             _ => None,
                         };
+                        let ready = if activates { None } else { ready };
+                        // Not up (#543): how long it waited, until the next
+                        // spawn replaced it or until now.
+                        let waiting_ms = (publish.is_none() && ready.is_none())
+                            .then(|| until.min(now_ns).saturating_sub(at) / 1_000_000);
                         StartupRespawn {
                             spawned_ms: self.ms(Some(at)),
                             first_endpoint_ms: self.ms(endpoint),
                             first_publish_ms: self.ms(publish),
-                            ready_ms: if activates { None } else { self.ms(ready) },
+                            ready_ms: self.ms(ready),
+                            waiting_ms,
                         }
                     })
                     .collect();
@@ -393,6 +399,9 @@ pub struct StartupRespawn {
     pub first_endpoint_ms: Option<u64>,
     pub first_publish_ms: Option<u64>,
     pub ready_ms: Option<u64>,
+    /// Neither published nor ready: how long it waited, until the next
+    /// spawn replaced it or until the timeline was taken (#543).
+    pub waiting_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -553,12 +562,15 @@ mod tests {
                     first_endpoint_ms: Some(8_400),
                     first_publish_ms: Some(8_500),
                     ready_ms: Some(8_400),
+                    waiting_ms: None,
                 },
+                // Never up: waiting from its spawn at 20 s to now, 30 s.
                 StartupRespawn {
                     spawned_ms: Some(19_000),
                     first_endpoint_ms: None,
                     first_publish_ms: None,
                     ready_ms: None,
+                    waiting_ms: Some(10_000),
                 },
             ]
         );

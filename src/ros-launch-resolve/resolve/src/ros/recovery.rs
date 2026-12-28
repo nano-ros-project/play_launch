@@ -84,10 +84,21 @@ fn startup_of(row: &serde_json::Value) -> Option<f64> {
     Some((up - spawned).max(0.0))
 }
 
-/// Member FQN to its slowest startup in ms and how many startups the run
-/// timed, from a run's `startup_timeline.json`. A file written before
-/// `respawns` has one startup per member.
-fn startup_times(run: &Path) -> Option<BTreeMap<String, (f64, usize)>> {
+/// What a run shows of one member's startups.
+#[derive(Clone, Debug, PartialEq)]
+struct Startups {
+    /// The slowest startup that finished, ms.
+    slowest: f64,
+    /// How many finished.
+    seen: usize,
+    /// The respawns that never came up in the run, each with how long it
+    /// had waited when last seen, ms (#543): a lower bound on its startup.
+    not_up: Vec<f64>,
+}
+
+/// Member FQN to its startups, from a run's `startup_timeline.json`. A file
+/// written before `respawns` has one startup per member.
+fn startup_times(run: &Path) -> Option<BTreeMap<String, Startups>> {
     let path = run.join("startup_timeline.json");
     let text = std::fs::read_to_string(&path).ok()?;
     let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -101,8 +112,23 @@ fn startup_times(run: &Path) -> Option<BTreeMap<String, (f64, usize)>> {
             .chain(row["respawns"].as_array().into_iter().flatten())
             .filter_map(startup_of)
             .collect();
+        // A respawn that never came up is evidence, not a missing sample.
+        let not_up: Vec<f64> = row["respawns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| startup_of(r).is_none())
+            .map(|r| r["waiting_ms"].as_f64().unwrap_or(0.0))
+            .collect();
         if let Some(slowest) = seen.iter().copied().reduce(f64::max) {
-            out.insert(fqn, (slowest, seen.len()));
+            out.insert(
+                fqn,
+                Startups {
+                    slowest,
+                    seen: seen.len(),
+                    not_up,
+                },
+            );
         }
     }
     Some(out)
@@ -155,8 +181,16 @@ pub(crate) fn check_recovery(
             let delay_ms = delay_s * 1000.0;
             let startup = startups
                 .as_ref()
-                .and_then(|s| s.get(&node).or_else(|| s.get(&unit)).copied());
-            let (Some((startup, seen)), Some(fdti)) = (startup, fdti) else {
+                .and_then(|s| s.get(&node).or_else(|| s.get(&unit)).cloned());
+            let (
+                Some(Startups {
+                    slowest: startup,
+                    seen,
+                    not_up,
+                }),
+                Some(fdti),
+            ) = (startup, fdti)
+            else {
                 let why = match (&startups, fdti) {
                     (_, None) => "the hazard's detection time is unknown".to_string(),
                     (None, _) => "a startup time comes only from a run (`check --against \
@@ -185,6 +219,47 @@ pub(crate) fn check_recovery(
                 1 => " (the startup is the one the run timed)".to_string(),
                 n => format!(" (the startup is the slowest of {n} the run timed)"),
             };
+            // #543: a restart that never came up. Its wait is a lower bound
+            // on its startup: past the FTTI it proves the restart unfit;
+            // within it, the run does not show whether it fits, so it is
+            // not credited. Never credited either way.
+            if let Some(waited) = not_up.iter().copied().reduce(f64::max) {
+                let n = not_up.len();
+                let restarts = if n == 1 { "restart" } else { "restarts" };
+                let did = format!(
+                    "{n} {restarts} of {unit} did not come up before the run ended (waiting \
+                     {waited:.2}ms when last seen)"
+                );
+                let least = fdti + delay_ms + waited;
+                if least > ftti {
+                    diags.push(diag(
+                        "recovery-unfit",
+                        Severity::Warning,
+                        format!(
+                            "{where_}: hazard '{}': {did}, so a restart takes at least \
+                             detection {fdti:.2}ms + respawn_delay {delay_ms:.2}ms + startup \
+                             {waited:.2}ms = {least:.2}ms, past the FTTI {ftti:.2}ms -- the \
+                             hazard degrades before the restart completes. Shorten the \
+                             restart, or add a redundant member",
+                            h.name
+                        ),
+                        at.clone(),
+                    ));
+                } else {
+                    diags.push(diag(
+                        "recovery-uncredited",
+                        Severity::Info,
+                        format!(
+                            "{where_}: hazard '{}': {unit} respawns (after {delay_ms:.0}ms), but \
+                             its restart is not credited: {did}, and the run does not show \
+                             whether it fits the FTTI {ftti:.2}ms",
+                            h.name
+                        ),
+                        at.clone(),
+                    ));
+                }
+                continue;
+            }
             if total <= ftti {
                 diags.push(diag(
                     "recovery-credited",
