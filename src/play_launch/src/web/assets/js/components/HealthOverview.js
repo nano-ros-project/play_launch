@@ -10,20 +10,26 @@ import {
 } from '../store.js';
 import { clickable } from '../a11y.js';
 
-/** Open the Nodes page with a status facet. */
+/** Open the Nodes page with a status facet.
+ * @param {string} facet */
 function toNodes(facet) {
     statusFacet.value = facet;
     graphSelectedElement.value = null;
     currentView.value = 'nodes';
 }
 
-/** Level class for a percentage: ok under 60, warn under 85, else bad. */
+/** Level class for a percentage: ok under 60, warn under 85, else bad.
+ * @param {number} p */
 function pctLevel(p) {
     if (p >= 85) return 'bad';
     if (p >= 60) return 'warn';
     return 'ok';
 }
 
+/**
+ * @param {{ label: string, value: unknown, sub?: unknown, level?: string | null,
+ *   onOpen?: (() => void) | null, title?: string }} props
+ */
 function Tile({ label, value, sub, level, onOpen, title }) {
     return html`
         <div class=${'hl-tile' + (level ? ' hl-tile-' + level : '') + (onOpen ? ' hl-tile-link' : '')}

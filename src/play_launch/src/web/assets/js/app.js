@@ -41,6 +41,7 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', e =
  * on a slow link), and no other page uses them, so they are fetched only
  * then, and kept for the rest of the session.
  */
+/** @type {typeof import('./components/GraphView.js').GraphView | null} */
 let graphView = null;
 function LazyGraphView() {
     const [View, setView] = useState(() => graphView);
@@ -69,7 +70,7 @@ function LazyGraphView() {
         return html`
             <div class="graph-loading graph-load-failed">
                 <div>The graph did not load: ${failed}</div>
-                <button class="graph-btn" onClick=${() => setAttempt((n) => n + 1)}>Try again</button>
+                <button class="graph-btn" onClick=${() => setAttempt((/** @type {number} */ n) => n + 1)}>Try again</button>
             </div>`;
     }
     return html`<div class="graph-loading">Loading the graph…</div>`;

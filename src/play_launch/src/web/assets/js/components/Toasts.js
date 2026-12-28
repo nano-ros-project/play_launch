@@ -21,6 +21,7 @@ export function notify(text, kind = 'info') {
     setTimeout(() => dismiss(id), kind === 'error' ? 10000 : 5000);
 }
 
+/** @param {number} id */
 function dismiss(id) {
     toasts.value = toasts.value.filter((t) => t.id !== id);
 }

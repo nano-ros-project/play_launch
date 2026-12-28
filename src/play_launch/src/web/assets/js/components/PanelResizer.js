@@ -9,7 +9,7 @@ export function PanelResizer() {
     const resizerRef = useRef(null);
     const [width, setWidthState] = useState(60);
 
-    const setWidth = useCallback((pct) => {
+    const setWidth = useCallback((/** @type {number} */ pct) => {
         pct = Math.round(Math.max(30, Math.min(80, pct)));
         document.documentElement.style.setProperty('--right-panel-width', pct + '%');
         setWidthState(pct);
@@ -24,12 +24,12 @@ export function PanelResizer() {
     }, [setWidth]);
 
     // Arrow keys move the divider by 5% (phase 105 W5: it was mouse-only).
-    const onKeyDown = useCallback((e) => {
+    const onKeyDown = useCallback((/** @type {KeyboardEvent} */ e) => {
         if (e.key === 'ArrowLeft') { e.preventDefault(); setWidth(width + 5); }
         if (e.key === 'ArrowRight') { e.preventDefault(); setWidth(width - 5); }
     }, [width, setWidth]);
 
-    const onMouseDown = useCallback((e) => {
+    const onMouseDown = useCallback((/** @type {MouseEvent} */ e) => {
         isResizing.current = true;
         if (resizerRef.current) resizerRef.current.classList.add('dragging');
         document.body.style.cursor = 'col-resize';
@@ -38,7 +38,7 @@ export function PanelResizer() {
     }, []);
 
     useEffect(() => {
-        const onMouseMove = (e) => {
+        const onMouseMove = (/** @type {MouseEvent} */ e) => {
             if (!isResizing.current) return;
             const rightPx = window.innerWidth - e.clientX;
             const pct = (rightPx / window.innerWidth) * 100;

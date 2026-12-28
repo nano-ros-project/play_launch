@@ -20,19 +20,23 @@ export const pendingReport = signal(null);
 /** What the server says about the current selection (`GET /api/selection`). */
 export const selectionInfo = signal(null);
 
-/** Whether a member is on now (not Excluded). */
+/** Whether a member is on now (not Excluded).
+ * @param {string} id */
 export function isOn(id) {
     const n = nodes.value.get(id);
     return !!n && !n.excluded;
 }
 
-/** The state a member's switch shows: the pending one, else the current one. */
+/** The state a member's switch shows: the pending one, else the current one.
+ * @param {string} id */
 export function effectiveOn(id) {
     const p = pending.value;
     return p.has(id) ? p.get(id) : isOn(id);
 }
 
-/** Set members' switches; an edit back to the current state is dropped. */
+/** Set members' switches; an edit back to the current state is dropped.
+ * @param {Iterable<string>} ids
+ * @param {boolean} on */
 export function setSwitches(ids, on) {
     const next = new Map(pending.value);
     for (const id of ids) {
@@ -46,13 +50,16 @@ export function setSwitches(ids, on) {
 export const pendingCount = computed(() => pending.value.size);
 
 function body() {
+    /** @type {string[]} */
     const on = [];
+    /** @type {string[]} */
     const off = [];
     for (const [id, v] of pending.value) (v ? on : off).push(id);
     return { on, off };
 }
 
-let checkTimer = null;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let checkTimer;
 function scheduleCheck() {
     clearTimeout(checkTimer);
     if (pending.value.size === 0) {
@@ -62,6 +69,10 @@ function scheduleCheck() {
     checkTimer = setTimeout(runCheck, 150);
 }
 
+/**
+ * @param {string} url
+ * @param {unknown} payload
+ */
 async function post(url, payload) {
     const r = await fetch(url, {
         method: 'POST',
@@ -83,7 +94,8 @@ async function runCheck() {
     }
 }
 
-/** Carry out the pending set. `mode` is 'live' or 'fresh'. */
+/** Carry out the pending set. `mode` is 'live' or 'fresh'.
+ * @param {string} mode */
 export async function applyPending(mode) {
     try {
         const r = await post('/api/selection/apply', { ...body(), mode });
