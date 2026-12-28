@@ -160,6 +160,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub mod certificate;
 pub mod cluster;
+pub mod route;
 pub mod simulate;
 
 /// Nanoseconds.
