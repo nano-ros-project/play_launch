@@ -2,7 +2,10 @@
 """The reaction to a reported fault (play_launch #545).
 
 `guard`: publishes std_msgs/Header on vr_status at 10 Hz with fresh stamps;
-    every fifth message's frame_id is "fault", the others "ok".
+    every twentieth message's frame_id is "fault", the others "ok". Two
+    seconds apart, each fault's FTTI (a second) ends before the next: a
+    fault recurring while one is owed shares its reaction, and an answer to
+    an "ok" message after the fault may be a reaction (a node that latches).
 `answers`: on a "fault" message, publishes a Header carrying ITS stamp on
     vr_cmd_answers: the reaction answers the reported message.
 `stale`: on a "fault" message, publishes the stamp of the message before
@@ -30,7 +33,7 @@ def main():
 
         def tick():
             count[0] += 1
-            frame = "fault" if count[0] % 5 == 0 else "ok"
+            frame = "fault" if count[0] % 20 == 0 else "ok"
             pub.publish(Header(stamp=node.get_clock().now().to_msg(), frame_id=frame))
 
         node.create_timer(0.1, tick)

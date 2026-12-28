@@ -1981,7 +1981,8 @@ hazards:
 }
 
 /// #545: a reported fault's reaction, linked by the reported message's
-/// stamp. `vr_guard` reports a fault on every fifth `/vr_status` message.
+/// stamp. `vr_guard` reports a fault on every twentieth `/vr_status`
+/// message, two seconds apart, each with an FTTI of a second.
 /// `fault_answers`' reactor echoes the fault message's stamp: it fits.
 /// `fault_stale`'s answers the "ok" message before it: no reaction, a
 /// violation. `fault_relay`'s reaction is real and timely, but a relay
@@ -2123,8 +2124,8 @@ hazards:
                 m.contains(&format!("/{hazard}':")) && m.contains(says)
             })
     };
-    // A fault every half second, an FTTI of a second: poll until the
-    // answering reactor fits and the stale one is past its FTTI.
+    // A fault every two seconds: poll until the answering reactor fits and
+    // the stale one is past its FTTI.
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     while std::time::Instant::now() < deadline {
         let seen = read_violations_so_far(&violations_path);
