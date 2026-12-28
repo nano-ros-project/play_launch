@@ -1540,7 +1540,22 @@ fn test_triggered_edges_form_a_chain_and_an_old_stamp_is_reported() {
             break (chains, issues, answer);
         }
     };
-    drop(proc);
+    // #534: `chains.json` is the last thing the shutdown writes. Dropping
+    // the process allowed it two seconds before SIGKILL, and under the full
+    // suite the shutdown had only reached the web server by then. Let it
+    // finish: the file is written before play_launch exits, or never.
+    let mut proc = proc;
+    let stopping = std::time::Instant::now();
+    let exited = proc.terminate(SHUTDOWN_GRACE);
+    eprintln!(
+        "play_launch shut down in {:.2}s ({exited:?})",
+        stopping.elapsed().as_secs_f64()
+    );
+    assert!(
+        exited.is_some(),
+        "play_launch did not exit within {}s of SIGTERM",
+        SHUTDOWN_GRACE.as_secs()
+    );
 
     let topics: Vec<Vec<String>> = chains["chains"]
         .as_array()
@@ -1693,10 +1708,8 @@ fn test_triggered_edges_form_a_chain_and_an_old_stamp_is_reported() {
     let bundle = work_dir
         .path()
         .join("play_log/latest/interception/chains.json");
-    assert!(
-        wait_for_file(&bundle, Duration::from_secs(5)),
-        "chains.json not written"
-    );
+    // play_launch has exited: the shutdown wrote the file or never will.
+    assert!(bundle.is_file(), "chains.json not written by the shutdown");
     let written: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&bundle).expect("chains.json written"))
             .unwrap();
