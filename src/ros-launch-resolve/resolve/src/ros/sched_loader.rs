@@ -298,6 +298,11 @@ pub struct Containers {
     /// container and not in stock ones, unless it forks others of them
     /// ([`Self::run_by_rank`]).
     pub ranked: std::collections::BTreeSet<String>,
+    /// Several threads for all of them, an rclcpp `MultiThreadedExecutor`:
+    /// `component_container_mt`, or `--use_multi_threaded_executor` (#35). A
+    /// composable of one that runs in a process of its own runs
+    /// `component_node` with one too.
+    pub multi_threaded: std::collections::BTreeSet<String>,
 }
 
 impl Containers {
@@ -309,6 +314,7 @@ impl Containers {
             let ns = effective_ns(Some(c.namespace.as_str()), c.scope, &by_id);
             let fqn = join_fqn(&ns, &c.name);
             if is_multi_threaded(&c.executable, c.args.as_deref()) {
+                out.multi_threaded.insert(fqn);
                 continue;
             }
             if c.executable == "component_container" {
@@ -324,6 +330,16 @@ impl Containers {
 
 impl Containers {
     /// Whether `node`, a composable or a container, has play_launch's executor.
+    /// Whether `node`'s executor is a pool of threads: it is a composable of a
+    /// multi-threaded container, on the container's executor or, in a process
+    /// of its own, on `component_node`'s (#35).
+    pub fn pooled(&self, node: &str, index: &super::manifest_loader::ManifestIndex) -> bool {
+        index
+            .executor_of
+            .get(node)
+            .is_some_and(|c| self.multi_threaded.contains(c))
+    }
+
     pub fn run_by_rank(&self, node: &str, index: &super::manifest_loader::ManifestIndex) -> bool {
         let container = index.executor_of.get(node);
         let executor = container.map_or(node, String::as_str);
@@ -1973,6 +1989,7 @@ mod run_by_rank_tests {
         let containers = Containers {
             single_threaded: ["/box".to_string()].into(),
             ranked: ["/box".to_string()].into(),
+            multi_threaded: Default::default(),
         };
         let index = |processes| {
             let mut i = super::super::manifest_loader::ManifestIndex::default();

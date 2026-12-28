@@ -702,6 +702,13 @@ impl<'a> Builder<'a> {
         // by rank on a priority of the thread's own.
         let several = |t: &Thread| t.callbacks.len() > 1;
         let unfit = core.threads.iter().find_map(|t| {
+            if t.dispatch == Dispatch::Pooled {
+                return Some(format!(
+                    "{} is a multi-threaded executor, which is analysed by standard \
+                     analysis and not proved",
+                    t.name
+                ));
+            }
             if several(t) && t.dispatch != Dispatch::Ranked {
                 return Some(format!(
                     "{} runs several callbacks in rclcpp's order, and the certificate states \
@@ -1368,6 +1375,10 @@ impl<'a> Builder<'a> {
             // `shared` already means the node runs on its container's
             // thread; a container runs composables unless every one is a
             // process of its own.
+            // A pool of threads (#520): a composable of a multi-threaded
+            // container in a process of its own runs `component_node` with a
+            // `MultiThreadedExecutor`.
+            let pooled = self.containers.pooled(node, self.index) && !shared;
             if (shared || (is_container && !self.index.composable_processes.all()))
                 && !self.containers.single_threaded.contains(&executor)
             {
@@ -1393,6 +1404,18 @@ impl<'a> Builder<'a> {
                      several is not analysed"
                 ));
             }
+            // Its workers' hand-off is each callback's tail: stated, or named.
+            let handoff = if pooled {
+                match self.host.executor_handoff().0 {
+                    Fact::Known(ns) => ns,
+                    Fact::Missing(why) => {
+                        missing.insert(format!("{why}, for {executor}"));
+                        0
+                    }
+                }
+            } else {
+                0
+            };
             missing.extend(self.waits(node));
             if callbacks.is_empty() && !is_container {
                 missing.insert(format!(
@@ -1477,6 +1500,10 @@ impl<'a> Builder<'a> {
             });
             for c in &mut mine {
                 self.woken_late(&mut c.releases);
+                c.tail += handoff;
+            }
+            if pooled {
+                entry.1.dispatch = Dispatch::Pooled;
             }
             entry.1.callbacks.extend(mine);
             entry.1.missing.extend(missing);
@@ -1484,6 +1511,15 @@ impl<'a> Builder<'a> {
         let timers = self.timers();
         for (key, (cpu, mut t)) in threads {
             let alarms = self.alarms(&t, &timers);
+            // On several CPUs a pool runs several callbacks at once, which no
+            // analysis here bounds (#35).
+            if t.dispatch == Dispatch::Pooled && self.cluster_of(&key).is_some() {
+                t.missing.push(format!(
+                    "a response time for {} on several CPUs: its executor has several \
+                     threads, analysed only on one CPU",
+                    t.name
+                ));
+            }
             if let Some(set) = self.cluster_of(&key) {
                 self.alarms_on_a_cluster(&mut t, alarms, &set);
                 self.clustered.borrow_mut().push((set, t));
@@ -7278,8 +7314,41 @@ topics:
         assert_eq!(ms(&r, "/brake"), Some(15.0));
         let r = of("component_container_mt", false, false);
         assert!(missing(&r, "/brake")[0].contains("a single thread"));
+        let handoff = "terms:\n  executor_handoff: { longest: 100us, source: test }\n";
+        let mut with: Vec<&str> = q.clone();
+        with.push(handoff);
+        let mt = |isolated| {
+            run_in(
+                &launch("component_container_mt"),
+                CONTRACT,
+                &plan,
+                &with,
+                isolated,
+                false,
+            )
+        };
+        // #520: in a process of its own, `component_node` runs a pool of
+        // threads, bounded only with its hand-off stated, never with a
+        // default for it, and never proved.
         let r = of("component_container_mt", true, false);
-        assert_eq!(ms(&r, "/brake"), Some(5.0), "a process of its own");
+        assert!(
+            missing(&r, "/brake")
+                .iter()
+                .any(|m| m.contains("terms.executor_handoff") && m.contains("/brake")),
+            "{:?}",
+            missing(&r, "/brake")
+        );
+        let r = mt(true);
+        assert_eq!(
+            ms(&r, "/brake"),
+            Some(5.1),
+            "5 ms, and 100 us for its one run"
+        );
+        assert!(
+            r.cases.is_empty(),
+            "no certificate states a pool: {}",
+            r.certificates()
+        );
         // #49: brake alone in a process of its own; detect stays on the
         // container's executor. With a multi-threaded container detect is
         // not bounded, and neither is brake, which shares CPU 2 with it.

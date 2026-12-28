@@ -120,6 +120,12 @@ struct Terms {
     /// thread that wakes it on time, and the round after it (#344). For every
     /// other callback the stated execution time holds the executor's work.
     release_overhead: Option<Longest>,
+    /// What one run of a callback costs an rclcpp `MultiThreadedExecutor`'s
+    /// workers besides the callback (#35): the worker that waits takes the
+    /// run and lets the executor's lock go, the one that ran it signals the
+    /// executor and asks for the lock, and one that gets it goes back to
+    /// waiting. Charged on every callback such an executor runs.
+    executor_handoff: Option<Longest>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -274,6 +280,7 @@ impl Host {
                     ("reservation_partition", t.reservation_partition.is_some()),
                     ("parameter_services", t.parameter_services.is_some()),
                     ("release_overhead", t.release_overhead.is_some()),
+                    ("executor_handoff", t.executor_handoff.is_some()),
                 ] {
                     if stated {
                         out.sources.from.insert(key, from.clone());
@@ -290,6 +297,7 @@ impl Host {
                     t.reservation_partition.or(o.reservation_partition.take());
                 o.parameter_services = t.parameter_services.or(o.parameter_services.take());
                 o.release_overhead = t.release_overhead.or(o.release_overhead.take());
+                o.executor_handoff = t.executor_handoff.or(o.executor_handoff.take());
             }
         }
         Ok(out)
@@ -560,6 +568,8 @@ impl Host {
             reservation_partition: mine.reservation_partition.or(theirs.reservation_partition),
             parameter_services: mine.parameter_services.or(theirs.parameter_services),
             release_overhead: mine.release_overhead.or(theirs.release_overhead),
+            // Only a `--host` file states it.
+            executor_handoff: mine.executor_handoff,
         };
     }
 
@@ -752,6 +762,19 @@ impl Host {
              (`--host`)",
         );
         (cost, name("the timer's alarm", t))
+    }
+
+    /// What one run of a callback costs a multi-threaded executor's workers
+    /// besides the callback (#35), and where that was stated. Never a default:
+    /// missing, it names the term.
+    pub fn executor_handoff(&self) -> (Fact<Ns>, String) {
+        let t = &self.terms.executor_handoff;
+        let cost = longest(
+            t,
+            "what a multi-threaded executor's workers cost each callback run besides it: \
+             `terms.executor_handoff` (`--host`)",
+        );
+        (cost, name("the executor's hand-off", t))
     }
 
     /// The share of time the kernel allows real-time work, `(runtime, period)`,
