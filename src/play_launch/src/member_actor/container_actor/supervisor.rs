@@ -1634,6 +1634,18 @@ mod exit_order_tests {
             .await;
     }
 
+    /// Every composable's state, and none in flight.
+    fn states(sup: &ComposableSupervisor) -> Vec<(String, ComposableState)> {
+        assert!(sup.load_in_flight.is_none());
+        let mut out: Vec<_> = sup
+            .composable_nodes
+            .iter()
+            .map(|(n, e)| (n.clone(), e.state.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
     fn events(rx: &mut mpsc::Receiver<StateEvent>) -> Vec<String> {
         let mut out = Vec::new();
         while let Ok(e) = rx.try_recv() {
@@ -1661,12 +1673,14 @@ mod exit_order_tests {
         sup.handle_load_completion(gone(), true).await;
         exited(&mut sup).await;
         let channel_first = events(&mut rx);
+        let channel_states = states(&sup);
 
         // The process first; the wait's completion comes after.
         let (mut sup, mut rx) = waiting();
         exited(&mut sup).await;
         sup.handle_load_completion(gone(), true).await;
         let exit_first = events(&mut rx);
+        let exit_states = states(&sup);
 
         assert_eq!(
             channel_first,
@@ -1677,6 +1691,26 @@ mod exit_order_tests {
             ]
         );
         assert_eq!(exit_first, channel_first);
+        // Either way both end blocked, nothing in flight: the state a
+        // respawned container turns back into `Unloaded` and loads
+        // (`ContainerActor`, Blocked to Unloaded on its next start), and a
+        // member `--on-startup-failure exit` does not count as failed.
+        let blocked = [
+            (
+                "composable:/listener".to_string(),
+                ComposableState::Blocked {
+                    reason: BlockReason::ContainerFailed,
+                },
+            ),
+            (
+                "composable:/talker".to_string(),
+                ComposableState::Blocked {
+                    reason: BlockReason::ContainerFailed,
+                },
+            ),
+        ];
+        assert_eq!(channel_states, blocked);
+        assert_eq!(exit_states, blocked);
     }
 
     /// A stock container has no control channel: its load waits for its
