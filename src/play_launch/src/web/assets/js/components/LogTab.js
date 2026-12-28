@@ -107,7 +107,7 @@ function nextFrame(fn) {
 
 /** @param {{ nodeName: string, logType: string, containerName?: string | null }} props */
 export function LogTab({ nodeName, logType, containerName }) {
-    /** @type {[Line[], (v: any) => void]} */
+    /** @type {[Line[], (v: Line[] | ((prev: Line[]) => Line[])) => void]} */
     const [lines, setLines] = useState([]);
     const [status, setStatus] = useState('Not connected');
     const [connected, setConnected] = useState(false);

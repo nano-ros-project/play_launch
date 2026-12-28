@@ -188,6 +188,6 @@ if (headerEl) {
 }
 
 // Expose store on window for debugging (browser console: store.nodes.value)
-/** @type {any} */ (window).store = store;
+window.store = store;
 
 console.debug('[app] play_launch Preact app initialized');
