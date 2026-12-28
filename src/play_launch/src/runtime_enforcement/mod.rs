@@ -8017,8 +8017,10 @@ mod tests {
     /// the model could not resolve, nothing is detected.
     #[test]
     fn a_guard_message_satisfying_the_hazards_when_is_the_fault() {
-        use crate::interception::{EventKind, InterceptionEvent};
-        use crate::runtime_enforcement::view::TopicView;
+        use crate::{
+            interception::{EventKind, InterceptionEvent},
+            runtime_enforcement::view::TopicView,
+        };
         use ros_launch_manifest_model::{CompareOp, PredicateContract, PredicateValueContract};
         let view = |when: Option<PredicateValueContract>| {
             let mut v = ContractView::default();

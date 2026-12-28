@@ -1942,7 +1942,8 @@ hazards:
         v["rule_id"] == "hazard-detected"
             && v["message"]
                 .as_str()
-                .is_some_and(|m| m.contains(&format!("hazard '{hazard}'")))
+                // The key is scoped: `<launch file>/<hazard>`.
+                .is_some_and(|m| m.contains(&format!("/{hazard}':")))
     };
     // A level of 3 comes every half second; poll until one is reported.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
