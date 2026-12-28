@@ -21,6 +21,7 @@ export type { StartupTimeline } from '../../../../bindings/StartupTimeline';
 export type { EntitySnapshot } from '../../../../bindings/EntitySnapshot';
 export type { ChainSnapshot } from '../../../../bindings/ChainSnapshot';
 export type { ChainPath } from '../../../../bindings/ChainPath';
+export type { TopicAge } from '../../../../bindings/TopicAge';
 export type { GraphSnapshot } from '../../../../bindings/GraphSnapshot';
 export type { DiagnosticStatus } from '../../../../bindings/DiagnosticStatus';
 export type { LevelHistory } from '../../../../bindings/LevelHistory';
@@ -44,4 +45,40 @@ export type GraphElement = {
     data(key: 'count'): number;
     data(key: 'state' | 'status'): string | undefined;
     data(key: 'segW' | 'segD'): unknown;
+};
+
+/** The parts of a scene (graph-model.js's `buildScene`) the layout reads:
+ *  graph-layout.js turns these into ELK's graph. */
+export type LayoutGroup = { id: string, kind: string, label: string, members: number, parent: string | null, collapsed?: boolean };
+export type LayoutNode = { id: string, label: string, parent: string | null, ports: { id: string, side: string }[] };
+export type LayoutScene = {
+    groups: Map<string, LayoutGroup>,
+    nodes: Map<string, LayoutNode>,
+    channels: Map<string, { id: string, parent: string | null }>,
+    edges: Map<string, { id: string, source: string, target: string }>,
+};
+
+/** A scope of `GET /api/launch-tree` (the resolver's `ScopeEntry`, which
+ *  has no generated binding), as far as the page reads it. */
+export type LaunchScope = {
+    id: number,
+    origin?: { pkg?: string | null, file: string },
+    ns: string,
+    args?: Record<string, string>,
+    parent: number | null,
+};
+
+/** `GET /api/launch-tree`: the scope table and each member's scope. */
+export type LaunchTree = { scopes: LaunchScope[], node_scopes: Record<string, number> };
+
+/** `GET /api/chains/paths` (handlers.rs builds it with `json!`, so it has no
+ *  generated binding). */
+export type ChainPathsResponse = {
+    version: number,
+    from: string,
+    to: string,
+    paths: import('../../../../bindings/ChainPath').ChainPath[],
+    truncated: boolean,
+    sink_age: import('../../../../bindings/TopicAge').TopicAge | null,
+    budget: { name: string, max_latency_ms: number } | null,
 };

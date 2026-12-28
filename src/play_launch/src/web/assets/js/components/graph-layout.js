@@ -35,7 +35,8 @@ export const SIZES = {
     collapsedHeight: 34,
 };
 
-/** A node box's size: wide enough for its label, tall enough for its ports. */
+/** A node box's size: wide enough for its label, tall enough for its ports.
+ * @param {import('../types').LayoutNode} node */
 export function nodeSize(node) {
     const ins = node.ports.filter(p => p.side === 'in').length;
     const outs = node.ports.filter(p => p.side === 'out').length;
@@ -44,13 +45,19 @@ export function nodeSize(node) {
     return { w, h };
 }
 
-/** A collapsed group's box. */
+/** A collapsed group's box.
+ * @param {import('../types').LayoutGroup} group */
 export function collapsedSize(group) {
     const text = group.label + ' (' + group.members + ')';
     return { w: Math.max(text.length * SIZES.charWidth + 28, 70), h: SIZES.collapsedHeight };
 }
 
+/**
+ * @param {import('../types').LayoutScene} scene
+ * @returns {import('../vendor/elk.bundled.esm.js').ElkNode}
+ */
 export function buildElkGraph(scene) {
+    /** @type {import('../vendor/elk.bundled.esm.js').ElkNode & { children: import('../vendor/elk.bundled.esm.js').ElkNode[], edges: import('../vendor/elk.bundled.esm.js').ElkEdge[] }} */
     const root = {
         id: 'root',
         layoutOptions: {
@@ -71,11 +78,17 @@ export function buildElkGraph(scene) {
         children: [],
         edges: [],
     };
+    /** @type {Map<string, import('../vendor/elk.bundled.esm.js').ElkNode>} */
     const byId = new Map([['root', root]]);
+    /**
+     * @param {import('../vendor/elk.bundled.esm.js').ElkNode} elkNode
+     * @param {string | null} parent
+     */
     const place = (elkNode, parent) => {
         byId.set(elkNode.id, elkNode);
         return { elkNode, parent: parent || 'root' };
     };
+    /** @type {{ elkNode: import('../vendor/elk.bundled.esm.js').ElkNode, parent: string }[]} */
     const pending = [];
 
     for (const g of scene.groups.values()) {
@@ -98,6 +111,11 @@ export function buildElkGraph(scene) {
         const { w, h } = nodeSize(n);
         const ins = n.ports.filter(p => p.side === 'in');
         const outs = n.ports.filter(p => p.side === 'out');
+        /**
+         * @param {{ id: string }[]} list
+         * @param {'WEST' | 'EAST'} side
+         * @returns {import('../vendor/elk.bundled.esm.js').ElkPort[]}
+         */
         const portsOf = (list, side) => list.map((p, i) => ({
             id: p.id,
             width: SIZES.port,
@@ -133,11 +151,19 @@ export function buildElkGraph(scene) {
  * `pos` maps groups, nodes, ports and channels to `{x, y, w, h}` with x/y
  * the CENTRE (Cytoscape's convention); `routes` maps an edge id to the
  * points ELK routed it through, start and end included.
+ * @param {import('../types').LayoutScene} scene
  */
 export async function layoutScene(scene) {
     const result = await elk.layout(buildElkGraph(scene));
+    /** @type {Map<string, { x: number, y: number, w: number, h: number }>} */
     const pos = new Map();
+    /** @type {Map<string, import('../vendor/elk.bundled.esm.js').ElkPoint[]>} */
     const routes = new Map();
+    /**
+     * @param {import('../vendor/elk.bundled.esm.js').ElkLaidOutNode} n
+     * @param {number} ox
+     * @param {number} oy
+     */
     const walk = (n, ox, oy) => {
         const x = ox + (n.x || 0);
         const y = oy + (n.y || 0);
