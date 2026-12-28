@@ -9,7 +9,7 @@
 use ros_launch_rt_engine::{
     Analysis, Arrival, Blocking, Callback, Core, Dispatch, Fact, Ns, Outcome, Release, Thread,
     analyse,
-    pool::{Pool, settle},
+    pool::{Pool, settle, settle_within},
     simulate::{
         Random,
         cpus::{Other, Placement, System, Work, simulate},
@@ -285,6 +285,7 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
             std::slice::from_ref(&pool),
             |c| (analyse(c), c.to_vec()),
             |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+            |(a, _): &mut (Analysis, Vec<Core>)| a,
         );
         let bound = |v: &ros_launch_rt_engine::Verdict| match v.outcome {
             Outcome::Bounded(b) => Some(b),
@@ -365,6 +366,7 @@ fn a_message_across_a_pool_carries_the_propagated_jitter() {
             std::slice::from_ref(&pool),
             |c| (analyse(c), c.to_vec()),
             |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+            |(a, _): &mut (Analysis, Vec<Core>)| a,
         );
         let (analysis, ran) = &found.cpus;
         let window = |name: &str| {
@@ -429,4 +431,73 @@ fn a_message_across_a_pool_carries_the_propagated_jitter() {
         }
     }
     assert!(out > 50 && into > 50, "only {out} out and {into} in");
+}
+
+/// Rounds that run out before the releases repeat leave nothing bounded:
+/// a callback a pool's message releases was analysed on a jitter below the
+/// fixed point, so its figure is no bound (#527 review). Forced here with one
+/// round, against the same system settled in full.
+#[test]
+fn rounds_that_run_out_leave_no_consumer_bounded() {
+    let (mut cut, mut converged) = (0, 0);
+    for seed in 1..400 {
+        let mut r = Random::new(seed);
+        let s = random_system(&mut r);
+        let (cores, pool) = model(&s, Leave::Nothing);
+        let run = |rounds| {
+            settle_within(
+                rounds,
+                &cores,
+                std::slice::from_ref(&pool),
+                |c| (analyse(c), c.to_vec()),
+                |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+                |(a, _): &mut (Analysis, Vec<Core>)| a,
+            )
+        };
+        let (full, one) = (run(64), run(1));
+        let outcome = |f: &ros_launch_rt_engine::pool::Settled<(Analysis, Vec<Core>)>,
+                       name: &str| {
+            f.cpus
+                .0
+                .verdicts
+                .iter()
+                .flatten()
+                .chain(f.pools.iter().flatten())
+                .find(|v| v.callback == name)
+                .map(|v| v.outcome.clone())
+                .unwrap()
+        };
+        for (i, o) in s.others.iter().enumerate() {
+            if o.after.is_none() {
+                continue;
+            }
+            let name = format!("o{i}");
+            match (outcome(&one, &name), outcome(&full, &name)) {
+                // It settled within the one round: the same bound.
+                (Outcome::Bounded(a), Outcome::Bounded(b)) => {
+                    assert_eq!(a, b, "seed {seed}: a bound from rounds that ran out");
+                    converged += 1;
+                }
+                (Outcome::Bounded(a), b) => {
+                    panic!("seed {seed}: {name} bounded at {a} after one round, {b:?} settled")
+                }
+                (Outcome::Unsettled, _) => {
+                    cut += 1;
+                    // And nothing else on the CPUs keeps a bound.
+                    assert!(
+                        one.cpus
+                            .0
+                            .verdicts
+                            .iter()
+                            .flatten()
+                            .chain(one.pools.iter().flatten())
+                            .all(|v| !matches!(v.outcome, Outcome::Bounded(_))),
+                        "seed {seed}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(cut > 50, "only {cut} cut short ({converged} converged)");
 }

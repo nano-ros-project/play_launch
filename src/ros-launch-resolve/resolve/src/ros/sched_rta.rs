@@ -2219,9 +2219,10 @@ impl<'a> Builder<'a> {
             &pools,
             |given| self.analyse_cpus(given, &timers),
             |(timed, _)| (&timed.analysis, timed.cores.as_slice()),
+            |(timed, _)| &mut timed.analysis,
         );
         let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
-        self.solve_on(&cpus, timed, limited, pool_verdicts)
+        self.solve_on(&cpus, timed, limited, pool_verdicts, &settled.fed)
     }
 
     /// The CPUs' analysis, with each core that reaches the kernel's limit on
@@ -2267,6 +2268,7 @@ impl<'a> Builder<'a> {
         timed: ros_launch_rt_engine::Timed,
         limited: BTreeSet<usize>,
         pool_verdicts: Vec<Vec<Verdict>>,
+        fed: &BTreeSet<String>,
     ) -> BTreeMap<String, (Option<u32>, Verdict)> {
         // From here on with each timer as late as its executor can set it.
         let (cores, found) = (&timed.cores, &timed.analysis);
@@ -2285,7 +2287,8 @@ impl<'a> Builder<'a> {
                 .iter()
                 .zip(&core.threads)
                 .flat_map(|(s, t)| s.callbacks.iter().zip(&t.callbacks))
-                .filter(|(s, c)| s.releases != c.releases)
+                // A pool's message too, which the cores already state (#527).
+                .filter(|(s, c)| s.releases != c.releases || fed.contains(&c.name))
                 .map(|(_, c)| c.name.as_str())
                 .collect();
             let changed = messages.first().copied();
@@ -7535,6 +7538,18 @@ topics:
         assert_eq!(ms(&r, "/brake"), Some(8.0));
         // Nothing on CPU 2, which carries the pool's work, is certified.
         assert!(r.cases.is_empty(), "{}", r.certificates());
+        // brake on a CPU outside the pool's set: its release comes from the
+        // pool's bound, which nothing proves, so brake is not proved either,
+        // though the core states it a period and a jitter (#527).
+        let apart = plan.replace("priority: 25, core: 2,", "priority: 25, core: 5,");
+        assert_ne!(apart, plan);
+        let r5 = run(LAUNCH, &contract, &apart, &host, false);
+        assert!(ms(&r5, "/brake").is_some());
+        assert!(
+            matches!(kind(&r5, "/brake"), Kind::Bounded { .. }),
+            "{:?}",
+            kind(&r5, "/brake")
+        );
         // Under SCHED_RR, not bounded, as on one CPU.
         let rr = plan.replace(
             "detect: { sched_class: SCHED_FIFO,",

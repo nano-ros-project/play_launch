@@ -140,6 +140,10 @@ pub struct Settled<T> {
     pub cpus: T,
     /// Each pool's verdicts, in the order of its callbacks.
     pub pools: Vec<Vec<Verdict>>,
+    /// The callbacks on the CPUs a pool's message releases. Their cores
+    /// state them released by a period and a jitter, which nothing proves a
+    /// run keeps: a proof has to take those as given, as for any message.
+    pub fed: BTreeSet<String>,
 }
 
 /// How many rounds [`settle`] takes before it says the windows do not settle.
@@ -167,13 +171,32 @@ const RUNAWAY: Ns = 100;
 pub fn settle<T>(
     cores: &[Core],
     pools: &[Pool],
+    analyse_cpus: impl FnMut(&[Core]) -> T,
+    view: impl Fn(&T) -> (&Analysis, &[Core]),
+    view_mut: impl Fn(&mut T) -> &mut Analysis,
+) -> Settled<T> {
+    settle_within(ROUNDS, cores, pools, analyse_cpus, view, view_mut)
+}
+
+/// [`settle`], giving up after `rounds` rounds. Where the releases have not
+/// repeated by then, nothing the rounds reach is bounded: each pool's
+/// callback and each callback a pool's message releases is
+/// [`Outcome::Unsettled`], since its last figure rests on a jitter below the
+/// fixed point, and every other bound of the CPUs, which can be delayed by
+/// those or released after them, is kept only as a figure with the reason.
+pub fn settle_within<T>(
+    rounds: usize,
+    cores: &[Core],
+    pools: &[Pool],
     mut analyse_cpus: impl FnMut(&[Core]) -> T,
     view: impl Fn(&T) -> (&Analysis, &[Core]),
+    view_mut: impl Fn(&mut T) -> &mut Analysis,
 ) -> Settled<T> {
     if pools.is_empty() {
         return Settled {
             cpus: analyse_cpus(cores),
             pools: Vec::new(),
+            fed: BTreeSet::new(),
         };
     }
     let in_pool: BTreeMap<&str, usize> = pools
@@ -207,6 +230,8 @@ pub fn settle<T>(
         }
         // The CPUs, with a pool's messages and work stated.
         let mut patched = cores.to_vec();
+        // The callbacks a pool's message releases.
+        let mut fed: BTreeSet<String> = BTreeSet::new();
         for core in &mut patched {
             for cb in core.threads.iter_mut().flat_map(|t| &mut t.callbacks) {
                 let from_pool = cb.releases.iter().any(|r| {
@@ -226,6 +251,7 @@ pub fn settle<T>(
                     )),
                 };
                 arrivals.insert(cb.name.clone(), a.clone());
+                fed.insert(cb.name.clone());
                 cb.releases = vec![Release::Every(a)];
             }
         }
@@ -235,26 +261,32 @@ pub fn settle<T>(
             }
         }
         // Settled once the releases repeat.
-        if last.as_ref() == Some(&arrivals) || round > ROUNDS {
+        if last.as_ref() == Some(&arrivals) || round > rounds {
             let unsettled = last.as_ref() != Some(&arrivals);
-            let cpus = analyse_cpus(&patched);
+            let mut cpus = analyse_cpus(&patched);
             let mut verdicts = pool_verdicts(pools, &arrivals, &cpus, &view);
             if unsettled {
                 let why = "response times that settle: a multi-threaded executor on several \
                            CPUs and the threads it exchanges messages with keep raising each \
                            other";
                 for v in verdicts.iter_mut().flatten() {
-                    if let Outcome::Bounded(x) = v.outcome {
-                        v.outcome = Outcome::Unbounded {
+                    v.outcome = Outcome::Unsettled;
+                }
+                for v in view_mut(&mut cpus).verdicts.iter_mut().flatten() {
+                    v.outcome = match std::mem::replace(&mut v.outcome, Outcome::Unsettled) {
+                        _ if fed.contains(&v.callback) => Outcome::Unsettled,
+                        Outcome::Bounded(x) => Outcome::Unbounded {
                             missing: vec![why.into()],
                             known: Some(x),
-                        };
-                    }
+                        },
+                        other => other,
+                    };
                 }
             }
             return Settled {
                 cpus,
                 pools: verdicts,
+                fed,
             };
         }
         let cpus = analyse_cpus(&patched);
@@ -450,9 +482,8 @@ fn pool_verdicts<T>(
                 .iter()
                 .map(|&c| {
                     let mut k = analysis.stated(&ran[c]);
-                    k.loads.retain(|l| {
-                        !(l.name.ends_with(&own) && mine.iter().any(|n| l.name.starts_with(n)))
-                    });
+                    k.loads
+                        .retain(|l| !mine.iter().any(|n| l.name == format!("{n}{own}")));
                     k
                 })
                 .collect();
