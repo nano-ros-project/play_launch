@@ -310,10 +310,18 @@ pub fn case(
         let Outcome::Bounded(r) = v.outcome else {
             continue;
         };
+        // The busy period the claim is judged over: the claim itself where it
+        // is one, which a window is. Where the engine counted the callback run
+        // by run (#492), the claim is below it, and the least one is found.
+        let length = if is_busy(&charged, i, blocking, r) {
+            r
+        } else {
+            busy(&charged, i, blocking).unwrap_or(r)
+        };
         claims.push(Claim {
             task: i,
             r,
-            found: found(&charged, i, blocking, r, facts.tasks[i].cost),
+            found: found(&charged, i, blocking, length, facts.tasks[i].cost),
         });
     }
     let tailed = facts.tail;
@@ -516,6 +524,47 @@ fn found(tasks: &[Task], i: usize, section: Ns, length: Ns, own: Ns) -> Found {
     }
 }
 
+/// The least busy period of task `i`'s level and rank: `L` with `L >=
+/// blocking + demand(L)` of every task that runs ahead of one of its jobs, its
+/// own included. `None` where there is none within the horizon.
+fn busy(tasks: &[Task], i: usize, section: Ns) -> Option<Ns> {
+    let mut l: Ns = 1;
+    for _ in 0..1_000_000 {
+        let next = busy_demand(tasks, i, section, l);
+        if next <= l {
+            return Some(l);
+        }
+        l = next;
+        if l > crate::HORIZON {
+            break;
+        }
+    }
+    None
+}
+
+/// Whether `l` is a busy period of task `i`'s level and rank.
+fn is_busy(tasks: &[Task], i: usize, section: Ns, l: Ns) -> bool {
+    l > 0 && busy_demand(tasks, i, section, l) <= l
+}
+
+/// What blocks task `i` once, and what every task that runs ahead of one of
+/// its jobs, its own included, releases in `l`.
+fn busy_demand(tasks: &[Task], i: usize, section: Ns, l: Ns) -> Ns {
+    let me = &tasks[i];
+    let running = tasks
+        .iter()
+        .filter(|t| t.level == me.level && t.rank > me.rank)
+        .map(|t| t.cost)
+        .max()
+        .unwrap_or(0);
+    tasks
+        .iter()
+        .filter(|t| t.level < me.level || (t.level == me.level && t.rank <= me.rank))
+        .map(|t| demand(t, l))
+        .fold(section.saturating_add(running), Ns::saturating_add)
+        .max(1)
+}
+
 /// The Lean `Solves` inequalities with `X = 0`, and `covers` for the
 /// actual release, on separate threads: a mirror of
 /// `Check.solves`. It is not the oracle; `lake exe rta-check` is, and
@@ -634,6 +683,32 @@ mod tests {
         let lo = case.claims.iter().find(|c| c.task == 1).unwrap();
         assert!(solves(&case.facts.tasks, 1, &lo.found, lo.r));
         assert!(!solves(&case.facts.tasks, 1, &lo.found, lo.r - 1));
+    }
+
+    /// A claim below its busy period, as a callback counted run by run gives
+    /// (#492), is judged over that period: the claim is not a busy period
+    /// itself, and stated as one it was refused though it holds.
+    #[test]
+    fn a_claim_below_the_busy_period_is_judged_over_it() {
+        let core = Core {
+            threads: vec![thread("hi", 20, 2, 4, 0), thread("lo", 10, 2, 5, 4)],
+            ..Default::default()
+        };
+        let mut verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
+        let window = case(&core, &verdicts, "w", producer(), NONE).unwrap();
+        let lo = window.claims.iter().find(|c| c.task == 1).unwrap().clone();
+        let t = &window.facts.tasks[1];
+        let per_run = (lo.found.ends.iter().enumerate())
+            .map(|(q, e)| e - (q as Ns * t.period).saturating_sub(t.jitter))
+            .max()
+            .unwrap();
+        assert!(per_run < lo.r, "{per_run} is below the window {}", lo.r);
+        verdicts[1].outcome = Outcome::Bounded(per_run);
+        let below = case(&core, &verdicts, "r", producer(), NONE).unwrap();
+        let claim = below.claims.iter().find(|c| c.task == 1).unwrap();
+        assert_eq!((claim.r, claim.found.length), (per_run, lo.r));
+        assert!(solves(&below.facts.tasks, 1, &claim.found, per_run));
+        assert!(!solves(&below.facts.tasks, 1, &claim.found, per_run - 1));
     }
 
     /// Over a small domain of three threads at three priorities, every claim
