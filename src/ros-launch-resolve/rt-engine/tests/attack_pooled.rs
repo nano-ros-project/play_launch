@@ -2,7 +2,7 @@
 //! simulator. The simulator runs the workers themselves (the executor's lock,
 //! the worker that waits taking a run, the others waiting for the lock) and
 //! not the callbacks' tails; the analysis charges each run its tail. The
-//! attack shows that a tail of the three steps a run costs the workers is
+//! attack shows that a tail of the four steps a run costs the workers is
 //! enough, and that leaving out any one of them is noticed.
 
 use ros_launch_rt_engine::{
@@ -30,18 +30,20 @@ fn random_core(r: &mut Random) -> (Core, BTreeMap<usize, Pool>) {
             .map(|_| r.below(pool_callbacks as u64) as usize)
             .collect(),
         take: r.below(300),
+        look: r.below(300),
         release: r.below(300),
         enter: r.below(300),
     };
     // Sometimes one step dominates, so that leaving it out shows.
     if r.below(2) == 0 {
-        match r.below(3) {
+        match r.below(4) {
             0 => pool.take += 400,
-            1 => pool.release += 400,
+            1 => pool.look += 400,
+            2 => pool.release += 400,
             _ => pool.enter += 400,
         }
     }
-    let handoff = pool.take + pool.release + pool.enter;
+    let handoff = pool.take + pool.look + pool.release + pool.enter;
     let threads: Vec<Thread> = (0..count)
         .map(|t| {
             let here = t == pooled;
@@ -165,7 +167,7 @@ fn attack(seeds: std::ops::Range<u64>, weaken: impl Fn(&mut Core, &Pool)) -> (us
                                 .iter()
                                 .any(|c| c.name == v.callback)
                         })
-                        .map_or(0, |(_, p)| p.release + p.enter);
+                        .map_or(0, |(_, p)| p.look + p.release + p.enter);
                     close += usize::from((seen + after) * 100 >= bound * 98);
                 }
             }
@@ -197,8 +199,11 @@ fn the_attack_notices_each_step_of_the_handoff_left_out() {
         });
         assert!(over > 0, "leaving out {what} went unnoticed");
     };
-    without("the whole hand-off", &|p| p.take + p.release + p.enter);
+    without("the whole hand-off", &|p| {
+        p.take + p.look + p.release + p.enter
+    });
     without("the take", &|p| p.take);
+    without("the look after a callback's end", &|p| p.look);
     without("the release", &|p| p.release);
     without("the return to waiting", &|p| p.enter);
 }
@@ -219,6 +224,7 @@ fn a_pool_of_one_worker_with_no_handoff_runs_as_one_thread() {
                 workers: 1,
                 groups: vec![0],
                 take: 0,
+                look: 0,
                 release: 0,
                 enter: 0,
             };

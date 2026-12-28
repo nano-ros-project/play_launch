@@ -39,7 +39,9 @@ enum Step {
     /// A callback's run; for a pooled thread `released` is set once its
     /// callback has ended and the worker goes on with [`Pool::release`].
     Run { releasing: bool },
-    /// The worker that waits wakes, rebuilds its wait set and takes a run.
+    /// The worker that waits wakes, rebuilds its wait set and takes a run of a
+    /// free group if there is one: woken by a run's release ([`Pool::take`]),
+    /// or by a callback's end ([`Pool::look`]).
     Take,
     /// A worker gets the executor's lock and goes back to waiting.
     Enter,
@@ -49,11 +51,13 @@ enum Step {
 /// runs it, for [`longest_pooled`]: `workers` threads of the thread's priority
 /// on its CPU, one of which holds the executor's lock (`wait_mutex_`) and waits
 /// for work while the others wait for the lock. Each run of a callback costs
-/// the pool three steps besides the callback: the waiting worker takes it
-/// (`take`, then lets the lock go), the worker that ran it signals the
-/// executor and asks for the lock (`release`), and a worker that gets the
-/// lock goes back to waiting (`enter`). A callback is taken only while no run
-/// of its group is in flight.
+/// the pool four steps besides the callback: the waiting worker takes it
+/// (`take`, then lets the lock go); when it ends, rclcpp triggers the
+/// executor's guard condition and the waiting worker wakes to look again
+/// (`look`), taking a run it then finds; the worker that ran it signals the
+/// executor and asks for the lock (`release`); and a worker that gets the lock
+/// goes back to waiting (`enter`). A callback is taken only while no run of its
+/// group is in flight.
 ///
 /// The simulator charges these steps and not the callback's `tail`: the tail
 /// is what the analysis charges for them, so the two are compared.
@@ -63,6 +67,7 @@ pub struct Pool {
     /// Each callback's mutually exclusive group, in the thread's order.
     pub groups: Vec<usize>,
     pub take: Ns,
+    pub look: Ns,
     pub release: Ns,
     pub enter: Ns,
 }
@@ -82,6 +87,9 @@ struct Workers {
     waiting: Vec<Job>,
     /// The waiting worker is awake and on its way to take a run.
     taking: bool,
+    /// The guard condition a callback's end triggered with no worker waiting:
+    /// the next to wait returns at once and looks.
+    guard: bool,
 }
 
 /// How the executor inside a thread picks, where [`Dispatch::AnyOrder`] leaves
@@ -413,7 +421,16 @@ fn simulate(
                     // worker goes on to signal the executor.
                     let t = ready[at].thread;
                     let group = pool.groups[ready[at].callback];
-                    workers.get_mut(&t).unwrap().busy.remove(&group);
+                    let w = workers.get_mut(&t).unwrap();
+                    w.busy.remove(&group);
+                    // The guard condition wakes the waiting worker to look
+                    // again, whether or not a run waits; with none waiting it
+                    // stays triggered for the next.
+                    if w.waiter && !w.taking {
+                        look(w, pool, t, &mut ready, now);
+                    } else {
+                        w.guard = true;
+                    }
                     ready[at].step = Step::Run { releasing: true };
                     ready[at].left = pool.release;
                     ready[at].clone()
@@ -462,6 +479,9 @@ fn simulate(
                         Step::Enter => {
                             w.entering = false;
                             w.waiter = true;
+                            if std::mem::take(&mut w.guard) {
+                                look(w, pool, t, &mut ready, now);
+                            }
                         }
                     }
                     take(w, pool, t, &mut ready, now, picks, random);
@@ -517,6 +537,21 @@ fn simulate(
             }
         }
     }
+}
+
+/// The waiting worker wakes for the guard condition and looks.
+fn look(w: &mut Workers, pool: &Pool, thread: usize, ready: &mut Vec<Job>, now: Ns) {
+    w.taking = true;
+    w.guard = false;
+    ready.push(Job {
+        released: now,
+        since: now,
+        left: pool.look,
+        thread,
+        callback: 0,
+        started: false,
+        step: Step::Take,
+    });
 }
 
 /// The waiting worker wakes to take a run, if one of a free group waits.
