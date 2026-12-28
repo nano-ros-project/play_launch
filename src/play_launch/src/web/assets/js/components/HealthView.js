@@ -15,9 +15,11 @@ import {
 import { useSnapshotStream, usePoll } from '../hooks.js';
 import { clickable } from '../a11y.js';
 import { HealthOverview } from './HealthOverview.js';
+import { tfRows } from './tf-rows.js';
 
 const UNAVAILABLE = 'Health is not available for this run.';
 
+/** @type {Record<string, number>} */
 const SEVERITY_RANK = { error: 0, warning: 1, info: 2 };
 
 /** Collapse "Recently resolved" by default when it holds more than this. */
@@ -25,12 +27,14 @@ const RESOLVED_COLLAPSE_AT = 5;
 
 // --- formatting -----------------------------------------------------------
 
-/** crash_loop -> "crash loop". */
+/** crash_loop -> "crash loop".
+ * @param {string} kind */
 function humanKind(kind) {
     return (kind || '').replace(/_/g, ' ');
 }
 
-/** A duration in ms as "2m 10s", "45s", "1h 5m", "3d 2h". */
+/** A duration in ms as "2m 10s", "45s", "1h 5m", "3d 2h".
+ * @param {number | null | undefined} ms */
 function fmtDuration(ms) {
     if (ms == null || !isFinite(ms)) return '—';
     let s = Math.max(0, Math.floor(ms / 1000));
@@ -45,6 +49,7 @@ function fmtDuration(ms) {
 
 const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
 
+/** @param {number | null | undefined} b */
 function fmtBytes(b) {
     if (b == null || !isFinite(b)) return '—';
     let i = 0;
@@ -53,6 +58,7 @@ function fmtBytes(b) {
     return (i === 0 ? Math.round(v) : v.toFixed(v < 10 ? 2 : 1)) + ' ' + UNITS[i];
 }
 
+/** @param {number | null | undefined} p */
 function fmtPct(p) {
     if (p == null || !isFinite(p)) return '—';
     return p < 10 ? p.toFixed(1) : Math.round(p).toString();
@@ -62,7 +68,8 @@ function fmtPct(p) {
 
 /** Resolve a link target to a member key in the node store, or null.
  * The target may be a canonical member id, a member's display name, or a
- * ROS node FQN (a composable inside a container). */
+ * ROS node FQN (a composable inside a container).
+ * @param {string | null} target */
 function resolveMember(target) {
     if (!target) return null;
     const direct = getNodeByKey(target);
@@ -74,6 +81,7 @@ function resolveMember(target) {
     return null;
 }
 
+/** @param {import('../types').Link | null} link */
 function followLink(link) {
     if (!link || !link.view) return;
     if (link.view === 'nodes' && link.target) {
@@ -103,15 +111,21 @@ function useStartupTimeline() {
     return data;
 }
 
+/** @type {Record<string, string>} */
 const KIND_TAG = { node: 'node', executable: 'exec', container: 'cont', composable: 'comp' };
 
+/** @param {number | null | undefined} ms */
 function fmtMs(ms) {
     if (ms == null) return '—';
     return ms < 10000 ? (ms / 1000).toFixed(2) + 's' : (ms / 1000).toFixed(1) + 's';
 }
 
-/** Segments of one member's bar, as [from, to, class, title]. */
+/** Segments of one member's bar, as [from, to, class, title].
+ * @param {import('../types').StartupRow} r
+ * @param {number} end
+ * @returns {[number, number, string, string][]} */
 function startupSegments(r, end) {
+    /** @type {[number, number, string, string][]} */
     const seg = [];
     if (r.kind === 'composable') {
         if (r.load_started_ms != null) {
@@ -160,14 +174,15 @@ function StartupTimeline() {
 
     const end = Math.max(t.complete_ms ?? t.now_ms, 1);
     const span = end * 1.02;
-    const pct = (ms) => Math.min(100, Math.max(0, (ms / span) * 100));
+    const pct = (/** @type {number} */ ms) => Math.min(100, Math.max(0, (ms / span) * 100));
     const rows = t.rows.slice();
     if (order === 'ready') {
-        const key = (r) => r.ready_ms ?? (r.failed_ms != null ? -1 : Infinity);
+        const key = (/** @type {import('../types').StartupRow} */ r) => r.ready_ms ?? (r.failed_ms != null ? -1 : Infinity);
         rows.sort((a, b) => key(b) - key(a));
     }
     const last = t.rows.find(r => r.id === t.last_ready);
     const pending = t.rows.filter(r => r.ready_ms == null && r.failed_ms == null).length;
+    /** @type {number[]} */
     const ticks = [];
     const step = [100, 250, 500, 1000, 2000, 5000, 10000, 20000, 30000, 60000, 120000]
         .find(s => end / s <= 8) || 300000;
@@ -186,7 +201,7 @@ function StartupTimeline() {
             </h3>
             ${open && html`
                 <div class="st-controls">
-                    <label>order <select value=${order} onChange=${(e) => setOrder(e.target.value)}>
+                    <label>order <select value=${order} onChange=${(/** @type {Event} */ e) => setOrder(/** @type {HTMLSelectElement} */ (e.target).value)}>
                         <option value="spawn">by spawn</option>
                         <option value="ready">last ready first</option>
                     </select></label>
@@ -231,10 +246,12 @@ function StartupTimeline() {
 
 // --- pieces ---------------------------------------------------------------
 
+/** @param {{ severity: string }} props */
 function SeverityBadge({ severity }) {
     return html`<span class=${'hl-sev hl-sev-' + severity}>${severity}</span>`;
 }
 
+/** @param {{ subject: import('../types').Subject | null }} props */
 function Subject({ subject }) {
     if (!subject) return html`<span class="hl-muted">—</span>`;
     return html`
@@ -244,6 +261,7 @@ function Subject({ subject }) {
     `;
 }
 
+/** @param {{ issue: import('../types').Issue, now: number }} props */
 function IssueRow({ issue, now }) {
     const link = issue.link;
     return html`
@@ -265,6 +283,7 @@ function IssueRow({ issue, now }) {
     `;
 }
 
+/** @param {{ issue: import('../types').Issue, now: number }} props */
 function ResolvedRow({ issue, now }) {
     const closed = issue.closed_ms ?? issue.last_seen_ms;
     const lasted = closed != null ? closed - issue.opened_ms : null;
@@ -282,8 +301,10 @@ function ResolvedRow({ issue, now }) {
 }
 
 /** Log activity per member: rate, ERROR/WARN per minute, and the most
- *  frequent message signatures (repeats collapsed, counted). */
+ *  frequent message signatures (repeats collapsed, counted).
+ * @param {{ logs: import('../types').MemberLogView[] }} props */
 function Logs({ logs }) {
+    /** @type {[string | null, (m: string | null) => void]} */
     const [open, setOpen] = useState(null);
     if (!logs || logs.length === 0) return null;
     return html`
@@ -321,19 +342,20 @@ function Logs({ logs }) {
     `;
 }
 
-/** Members' memory and descriptors, with their trend over the window. */
+/** Members' memory and descriptors, with their trend over the window.
+ * @param {{ res: import('../types').ResourceSnapshot }} props */
 function Resources({ res }) {
     const rows = res.members || [];
     if (rows.length === 0) return null;
     const win = Math.round(res.window_s / 60);
-    const trend = (f, fmt) => {
+    const trend = (/** @type {import('../types').Fit | null} */ f, /** @type {(v: number) => string} */ fmt) => {
         if (!f) return html`<span class="hl-muted">—</span>`;
         const steady = f.r2 >= 0.8;
         return html`<span class=${steady && f.per_min > 0 ? 'hl-trend-up' : 'hl-muted'}
             title=${'r² ' + f.r2.toFixed(2) + ' over ' + Math.round(f.span_s) + ' s'}>${fmt(f.per_min)}/min</span>`;
     };
-    const mb = (b) => (b / 1048576).toFixed(b >= 10485760 ? 0 : 1) + ' MiB';
-    const signed = (v, text) => (v > 0 ? '+' : '') + text;
+    const mb = (/** @type {number} */ b) => (b / 1048576).toFixed(b >= 10485760 ? 0 : 1) + ' MiB';
+    const signed = (/** @type {number} */ v, /** @type {string} */ text) => (v > 0 ? '+' : '') + text;
     return html`
         <section class="hl-section">
             <h3 class="hl-heading">Resources <span class="hl-muted hl-heading-count">(fastest-growing first; trend over ${win > 0 ? win + ' min' : res.window_s + ' s'})</span></h3>
@@ -362,7 +384,8 @@ function Resources({ res }) {
 }
 
 /** The parameter probe (launched values against running ones) and the
- * time base the nodes run on. */
+ * time base the nodes run on.
+ * @param {{ p: import('../types').ParamsReport }} props */
 function Params({ p }) {
     const nodes = p.nodes || [];
     const answered = nodes.filter(n => !n.error);
@@ -398,45 +421,21 @@ function Params({ p }) {
 }
 
 /** The TF tree as published: each frame under its parent, with who sends
- * it, how often, and whether it moves. */
+ * it, how often, and whether it moves.
+ * @param {{ tf: import('../types').TfSnapshot }} props */
 function TfTree({ tf }) {
     const edges = tf.edges || [];
     if (edges.length === 0) return null;
-    const byParent = new Map();
-    const children = new Set();
-    for (const e of edges) {
-        if (!byParent.has(e.parent)) byParent.set(e.parent, []);
-        byParent.get(e.parent).push(e);
-        children.add(e.child);
-    }
-    const roots = [...byParent.keys()].filter(p => !children.has(p)).sort();
-    /** @type {Array<{root?: string, e?: import('../types').TfEdgeView, depth?: number}>} */
-    const rows = [];
-    const seen = new Set();
-    const walk = (frame, depth) => {
-        for (const e of (byParent.get(frame) || []).slice().sort((a, b) => a.child.localeCompare(b.child))) {
-            const key = e.parent + '>' + e.child + '>' + (e.publisher || '');
-            if (seen.has(key)) continue;
-            seen.add(key);
-            rows.push({ e, depth });
-            if (depth < 32) walk(e.child, depth + 1);
-        }
-    };
-    roots.forEach(r => { rows.push({ root: r }); walk(r, 1); });
-    // Cycles leave edges no root reaches; list them after.
-    for (const e of edges) {
-        const key = e.parent + '>' + e.child + '>' + (e.publisher || '');
-        if (!seen.has(key)) { seen.add(key); rows.push({ e, depth: 1 }); }
-    }
-    const fmtHz = (h) => h >= 10 ? Math.round(h) : h.toFixed(1);
+    const { rows, roots } = tfRows(edges);
+    const fmtHz = (/** @type {number} */ h) => h >= 10 ? Math.round(h) : h.toFixed(1);
     return html`
         <section class="hl-section">
             <h3 class="hl-heading">TF <span class="hl-muted hl-heading-count">(${edges.length} edges, ${roots.length} root${roots.length === 1 ? '' : 's'}; as published, read by the interceptor)</span></h3>
             <table class="hl-table">
                 <thead><tr><th>frame</th><th>publisher</th><th></th><th class="hl-num">rate</th><th class="hl-num">last</th><th class="hl-num">changes</th></tr></thead>
                 <tbody>
-                    ${rows.map((r, i) => r.root ? html`
-                        <tr class="hl-row" key=${'r' + i}><td><b>${r.root}</b></td><td></td><td></td><td></td><td></td><td></td></tr>` : html`
+                    ${rows.map((r, i) => r.kind === 'root' ? html`
+                        <tr class="hl-row" key=${'r' + i}><td><b>${r.frame}</b></td><td></td><td></td><td></td><td></td><td></td></tr>` : html`
                         <tr class="hl-row" key=${'e' + i}>
                             <td style=${{ paddingLeft: (r.depth * 18 + 8) + 'px' }}><span class="hl-muted">└ </span>${r.e.child}</td>
                             <td class="hl-muted">${r.e.publisher || '?'}</td>
@@ -452,9 +451,10 @@ function TfTree({ tf }) {
 }
 
 /** DDS participants this run holds against the middleware's limit, and
- * datagrams the domain's sockets dropped. */
+ * datagrams the domain's sockets dropped.
+ * @param {{ d: import('../types').DiscoveryView }} props */
 function Discovery({ d }) {
-    const rate = (r) => r == null ? '—' : (r < 10 ? r.toFixed(1) : Math.round(r)) + '/min';
+    const rate = (/** @type {number | null} */ r) => r == null ? '—' : (r < 10 ? r.toFixed(1) : Math.round(r)) + '/min';
     const rows = [
         ['participants', html`<b>${d.participants}</b>${d.executables ? html` <span class="hl-muted">(+${d.executables} if the executables are ROS processes)</span>` : ''}${d.participants_observable < d.participants ? html`; <span class="hl-muted">${d.participants_observable} under --container-mode observable</span>` : ''}`],
         ['limit', d.limit != null ? html`${d.limit} <span class="hl-muted">(${d.limit_reason})</span>` : html`<span class="hl-muted">none known for ${d.rmw}</span>`],
@@ -471,16 +471,18 @@ function Discovery({ d }) {
     `;
 }
 
-/** Share of time tasks stalled since the last read, from /proc/pressure. */
+/** Share of time tasks stalled since the last read, from /proc/pressure.
+ * @param {import('../types').Pressure | null | undefined} p */
 function pressure(p) {
     if (!p) return html`<span class="hl-muted">not reported: this kernel has no /proc/pressure (PSI)</span>`;
-    const pct = (x) => (x < 10 ? x.toFixed(1) : Math.round(x)) + '%';
-    const one = (name, s, full) => s ? `${name} ${pct(s.some)}${full ? ` (all ${pct(s.full)})` : ''}` : `${name} —`;
+    const pct = (/** @type {number} */ x) => (x < 10 ? x.toFixed(1) : Math.round(x)) + '%';
+    const one = (/** @type {string} */ name, /** @type {import('../types').Stall | null} */ s, /** @type {boolean} */ full) => s ? `${name} ${pct(s.some)}${full ? ` (all ${pct(s.full)})` : ''}` : `${name} —`;
     return html`${one('cpu', p.cpu, false)}, ${one('memory', p.memory, true)}, ${one('io', p.io, true)} <span class="hl-muted">of the time some task waited</span>`;
 }
 
+/** @param {{ host: import('../types').HostFacts }} props */
 function Host({ host }) {
-    const used = (u, t) => (u != null && t) ? `${fmtBytes(u)} of ${fmtBytes(t)} (${Math.round(u * 100 / t)}%)` : '—';
+    const used = (/** @type {number | null} */ u, /** @type {number | null} */ t) => (u != null && t) ? `${fmtBytes(u)} of ${fmtBytes(t)} (${Math.round(u * 100 / t)}%)` : '—';
     const rows = [
         ['middleware', html`<b>${host.rmw}</b>${host.rmw_is_default ? html` <span class="hl-muted">(RMW_IMPLEMENTATION unset: the ${host.ros_distro || 'distro'} default)</span>` : ''}`],
         ['DDS config', host.dds_config.length ? host.dds_config.map(c => html`<div class="hl-mono">${c}</div>`) : html`<span class="hl-muted">none set</span>`],
@@ -534,6 +536,7 @@ function DdsReport() {
     `;
 }
 
+/** @param {{ cost: import('../types').Usage }} props */
 function SelfCost({ cost }) {
     const subs = Array.isArray(cost.subsystems) ? cost.subsystems : [];
     const cpu = cost.cpu_percent || 0;
@@ -580,6 +583,7 @@ export function HealthView() {
     // server's timeline and a skewed browser clock does not distort it.
     const [skew, setSkew] = useState(0);
     const [tick, setTick] = useState(Date.now());
+    /** @type {[boolean | null, (v: boolean | null) => void]} */
     const [resolvedOpen, setResolvedOpen] = useState(null); // null = auto
 
     useEffect(() => {
@@ -597,6 +601,7 @@ export function HealthView() {
     const offMsg = stream.off ? { text: stream.offText } : null;
     const disconnected = stream.disconnected;
 
+    /** @type {import('../types').Issue[]} */
     const openIssues = useMemo(() => {
         const list = (snap && snap.open) ? snap.open.slice() : [];
         list.sort((a, b) =>

@@ -13,17 +13,28 @@ import {
     exportOpen, exportResult, exportSelection,
 } from '../selection.js';
 
+/** @typedef {import('../types').LaunchScope} Scope */
+/** @typedef {Map<number, number[]>} ScopeChildren scope id to its child scopes' ids */
+/** @typedef {Map<number, string[]>} ScopeNodes scope id to its members' ids */
+
 /**
  * Export what is on as a launch file (phase 106 W5). The server writes it
  * into this run's log directory and says how to run it; the zip is for
  * another machine.
  */
 function ExportPanel() {
+    /** @type {{ current: HTMLSelectElement | null }} */
     const formRef = useRef(null);
+    /** @type {{ current: HTMLInputElement | null }} */
     const nameRef = useRef(null);
     if (!exportOpen.value) return null;
     const r = exportResult.value;
-    const run = () => exportSelection(formRef.current.value, nameRef.current.value.trim());
+    // The written export, once the server answered with one (only it has `file`).
+    const done = r && r.file ? /** @type {import('../types').ExportDone} */ (r) : null;
+    // Both refs are set once the panel has rendered, before any click.
+    const run = () => exportSelection(
+        /** @type {'include' | 'self-contained' | 'command'} */ (/** @type {HTMLSelectElement} */ (formRef.current).value),
+        /** @type {HTMLInputElement} */ (nameRef.current).value.trim());
     return html`
         <div class="lt-pending lt-export" role="region" aria-label="Export">
             <div class="lt-pending-head">
@@ -42,17 +53,17 @@ function ExportPanel() {
             </div>
             ${r && r.busy && html`<div class="lt-pending-list">Resolving and checking the export…</div>`}
             ${r && r.error && html`<div class="lt-pending-error">${r.error}</div>`}
-            ${r && r.file && html`
+            ${done && html`
                 <div class="lt-pending-list"><span class="lt-pending-label">Written on the host:</span>
-                    <span class="lt-pending-item">${r.file}</span>
-                    <a class="lt-btn" href=${r.zip} download>Download zip</a></div>
+                    <span class="lt-pending-item">${done.file}</span>
+                    <a class="lt-btn" href=${done.zip} download>Download zip</a></div>
                 <div class="lt-pending-list"><span class="lt-pending-label">Run it with:</span></div>
-                ${r.run.map((c) => html`<pre class="lt-export-cmd">${c}</pre>`)}
-                ${r.opened.length > 0 && html`<ul class="lt-pending-warnings">${r.opened.map((o) =>
+                ${done.run.map((c) => html`<pre class="lt-export-cmd">${c}</pre>`)}
+                ${done.opened.length > 0 && html`<ul class="lt-pending-warnings">${done.opened.map((o) =>
                     html`<li>written one level down (the include alone did not match): ${o}</li>`)}</ul>`}
-                ${r.lost.length > 0 && html`<ul class="lt-pending-warnings">${r.lost.map((l) =>
+                ${done.lost.length > 0 && html`<ul class="lt-pending-warnings">${done.lost.map((l) =>
                     html`<li>not expressible in XML, noted in a comment: ${l}</li>`)}</ul>`}
-                ${r.differences.length > 0 && html`<ul class="lt-pending-warnings">${r.differences.map((d) =>
+                ${done.differences.length > 0 && html`<ul class="lt-pending-warnings">${done.differences.map((d) =>
                     html`<li>does not reproduce the selection exactly: ${d}</li>`)}</ul>`}
             `}
         </div>
@@ -62,25 +73,34 @@ function ExportPanel() {
 /**
  * For a file included more than once, the argument that tells this
  * inclusion apart (`part=a`), as `resolve --explain` labels it; else null.
+ * @param {Scope} scope
+ * @param {Scope[]} scopes
  */
 function repeatLabel(scope, scopes) {
-    if (!scope.origin) return null;
-    const same = scopes.filter((s) => s.origin && s.origin.file === scope.origin.file
-        && s.origin.pkg === scope.origin.pkg);
+    const origin = scope.origin;
+    if (!origin) return null;
+    const same = scopes.filter((s) => s.origin && s.origin.file === origin.file
+        && s.origin.pkg === origin.pkg);
     if (same.length < 2) return null;
     const parent = scope.parent != null ? scopes[scope.parent] : null;
-    const keys = Object.keys(scope.args || {}).filter((k) => same.every(
-        (o) => o === scope || (o.args || {})[k] !== scope.args[k]));
+    // Only a key of the scope's own arguments is ever looked up in them.
+    const args = scope.args || {};
+    const keys = Object.keys(args).filter((k) => same.every(
+        (o) => o === scope || (o.args || {})[k] !== args[k]));
     // Prefer an argument the include passed (it differs from the parent's).
     keys.sort((a, b) => {
-        const pa = parent && (parent.args || {})[a] === scope.args[a] ? 1 : 0;
-        const pb = parent && (parent.args || {})[b] === scope.args[b] ? 1 : 0;
+        const pa = parent && (parent.args || {})[a] === args[a] ? 1 : 0;
+        const pb = parent && (parent.args || {})[b] === args[b] ? 1 : 0;
         return pa - pb || a.length - b.length || a.localeCompare(b);
     });
-    return keys.length ? `${keys[0]}=${scope.args[keys[0]]}` : null;
+    return keys.length ? `${keys[0]}=${args[keys[0]]}` : null;
 }
 
-/** Every member id in a scope's subtree. */
+/** Every member id in a scope's subtree.
+ * @param {number} scopeId
+ * @param {ScopeChildren} scopeChildren
+ * @param {ScopeNodes} scopeNodes
+ * @returns {string[]} */
 function subtreeMembers(scopeId, scopeChildren, scopeNodes) {
     const out = [...(scopeNodes.get(scopeId) || [])];
     for (const c of scopeChildren.get(scopeId) || []) {
@@ -93,6 +113,7 @@ function subtreeMembers(scopeId, scopeChildren, scopeNodes) {
  * The on/off switch of a node or a whole include (phase 106). An include's
  * switch shows `on`, `off` or `partly` over its subtree; a click turns the
  * whole subtree on unless all of it already is.
+ * @param {{ ids: string[], label: string }} props
  */
 function Switch({ ids, label }) {
     pending.value; // re-render on edits
@@ -100,7 +121,7 @@ function Switch({ ids, label }) {
     const on = ids.filter((id) => effectiveOn(id)).length;
     const state = on === 0 ? 'off' : on === ids.length ? 'on' : 'partly';
     const edited = ids.some((id) => pending.value.has(id));
-    const toggle = (e) => {
+    const toggle = (/** @type {Event} */ e) => {
         e.stopPropagation();
         setSwitches(ids, state !== 'on');
     };
@@ -118,13 +139,15 @@ function PendingBar() {
     const n = pendingCount.value;
     if (n === 0) return null;
     const r = pendingReport.value;
+    // The evaluation, when the server gave one rather than an error.
+    const plan = r && !r.error ? /** @type {import('../types').SelectionPlan} */ (r) : null;
     return html`
         <div class="lt-pending" role="region" aria-label="Pending change">
             <div class="lt-pending-head">
                 <strong>Pending:</strong>
-                ${r && !r.error
-                    ? html`<span>start ${r.start.length}, stop ${r.stop.length}${
-                        r.restart.length ? `, restart ${r.restart.length}` : ''}</span>`
+                ${plan
+                    ? html`<span>start ${plan.start.length}, stop ${plan.stop.length}${
+                        plan.restart.length ? `, restart ${plan.restart.length}` : ''}</span>`
                     : html`<span>${n} switch(es) edited</span>`}
                 <span class="lt-pending-btns">
                     <button class="lt-btn lt-btn-primary" disabled=${!!(r && r.error)}
@@ -137,22 +160,24 @@ function PendingBar() {
                 </span>
             </div>
             ${r && r.error && html`<div class="lt-pending-error">${r.error}</div>`}
-            ${r && !r.error && r.added.length > 0 && html`
+            ${plan && plan.added.length > 0 && html`
                 <div class="lt-pending-list"><span class="lt-pending-label">Kept for their composables:</span>
-                    ${r.added.map((a) => html`<span class="lt-pending-item">${memberFqn(a.container)} (${a.needed_by})</span>`)}
+                    ${plan.added.map((a) => html`<span class="lt-pending-item">${memberFqn(a.container)} (${a.needed_by})</span>`)}
                 </div>`}
-            ${r && !r.error && r.cut_inputs.length > 0 && html`
+            ${plan && plan.cut_inputs.length > 0 && html`
                 <div class="lt-pending-list"><span class="lt-pending-label">Inputs cut:</span>
-                    ${r.cut_inputs.map((c) => html`<span class="lt-pending-item"
+                    ${plan.cut_inputs.map((c) => html`<span class="lt-pending-item"
                         title=${'published only by ' + c.publishers.join(', ')}>${c.topic} (${c.subscribers})</span>`)}
                 </div>`}
-            ${r && !r.error && r.warnings.length > 0 && html`
-                <ul class="lt-pending-warnings">${r.warnings.map((w) => html`<li>${w}</li>`)}</ul>`}
+            ${plan && plan.warnings.length > 0 && html`
+                <ul class="lt-pending-warnings">${plan.warnings.map((w) => html`<li>${w}</li>`)}</ul>`}
         </div>
     `;
 }
 
-/** Toggle expand/collapse of a scope. */
+/** Toggle expand/collapse of a scope.
+ * @param {number} scopeId
+ * @param {Event} [e] */
 function toggleExpand(scopeId, e) {
     if (e) e.stopPropagation();
     const expanded = new Set(launchTreeExpanded.value);
@@ -164,7 +189,8 @@ function toggleExpand(scopeId, e) {
     launchTreeExpanded.value = expanded;
 }
 
-/** Expand all scopes. */
+/** Expand all scopes.
+ * @param {Scope[]} scopes */
 function expandAll(scopes) {
     launchTreeExpanded.value = new Set(scopes.map(s => s.id));
 }
@@ -174,12 +200,14 @@ function collapseAll() {
     launchTreeExpanded.value = new Set([0]);
 }
 
-/** Expand this scope and all its descendants. */
+/** Expand this scope and all its descendants.
+ * @param {number} scopeId
+ * @param {ScopeChildren} scopeChildren */
 function expandSubtree(scopeId, scopeChildren) {
     const expanded = new Set(launchTreeExpanded.value);
     const stack = [scopeId];
     while (stack.length > 0) {
-        const id = stack.pop();
+        const id = /** @type {number} */ (stack.pop()); // the loop runs while it is not empty
         expanded.add(id);
         const children = scopeChildren.get(id) || [];
         for (const child of children) stack.push(child);
@@ -187,7 +215,9 @@ function expandSubtree(scopeId, scopeChildren) {
     launchTreeExpanded.value = expanded;
 }
 
-/** Expand this scope but collapse all descendant scopes. */
+/** Expand this scope but collapse all descendant scopes.
+ * @param {number} scopeId
+ * @param {ScopeChildren} scopeChildren */
 function collapseSubtree(scopeId, scopeChildren) {
     const expanded = new Set(launchTreeExpanded.value);
     // Ensure this scope is open (so user sees immediate children)
@@ -195,7 +225,7 @@ function collapseSubtree(scopeId, scopeChildren) {
     // Collapse all descendants
     const stack = [...(scopeChildren.get(scopeId) || [])];
     while (stack.length > 0) {
-        const id = stack.pop();
+        const id = /** @type {number} */ (stack.pop()); // the loop runs while it is not empty
         expanded.delete(id);
         const children = scopeChildren.get(id) || [];
         for (const child of children) stack.push(child);
@@ -208,12 +238,16 @@ function collapseSubtree(scopeId, scopeChildren) {
  * The group scope's own `ns` is captured at entry (before push-ros-namespace),
  * so it typically equals its parent's ns.  We look at direct child scopes
  * to find the namespace segment(s) introduced by the group.
+ * @param {Scope} scope
+ * @param {Scope[]} scopes
+ * @param {ScopeChildren} scopeChildren
  */
 function getGroupLabel(scope, scopes, scopeChildren) {
     const groupNs = scope.ns;
 
     // Check direct children for namespace differences
     const childIds = scopeChildren.get(scope.id) || [];
+    /** @type {string[]} */
     const childNamespaces = [];
     for (const cid of childIds) {
         const cs = scopes[cid];
@@ -235,7 +269,9 @@ function getGroupLabel(scope, scopes, scopeChildren) {
     return 'group';
 }
 
-/** Check if a node has recent stderr activity. Returns 'hot'|'warm'|null. */
+/** Check if a node has recent stderr activity.
+ * @param {string} nodeName
+ * @returns {'hot' | 'warm' | null} */
 function getNodeActivity(nodeName) {
     const node = getNodeByKey(nodeName);
     if (!node || !node.stderr_last_modified || !node.stderr_size) return null;
@@ -245,7 +281,11 @@ function getNodeActivity(nodeName) {
     return null;
 }
 
-/** Check if any node in a subtree has recent activity. */
+/** Check if any node in a subtree has recent activity.
+ * @param {number} scopeId
+ * @param {ScopeChildren} scopeChildren
+ * @param {ScopeNodes} scopeNodes
+ * @returns {'hot' | 'warm' | null} */
 function getSubtreeActivity(scopeId, scopeChildren, scopeNodes) {
     // Check direct nodes
     const nodeNames = scopeNodes.get(scopeId) || [];
@@ -265,12 +305,14 @@ function getSubtreeActivity(scopeId, scopeChildren, scopeNodes) {
     return hasWarm ? 'warm' : null;
 }
 
-/** Activity icon for a node: the node card's. */
+/** Activity icon for a node: the node card's.
+ * @param {{ nodeName: string }} props */
 function ActivityIcon({ nodeName }) {
     return html`<${StderrIcon} node=${getNodeByKey(nodeName)} />`;
 }
 
-/** Activity icon for a scope — propagates from subtree nodes. */
+/** Activity icon for a scope — propagates from subtree nodes.
+ * @param {{ scopeId: number, scopeChildren: ScopeChildren, scopeNodes: ScopeNodes }} props */
 function ScopeActivityIcon({ scopeId, scopeChildren, scopeNodes }) {
     const [, setTick] = useState(0);
 
@@ -280,7 +322,7 @@ function ScopeActivityIcon({ scopeId, scopeChildren, scopeNodes }) {
     useEffect(() => {
         if (!activity) return;
         const interval = activity === 'hot' ? 2000 : 5000;
-        const timer = setInterval(() => setTick(t => t + 1), interval);
+        const timer = setInterval(() => setTick((/** @type {number} */ t) => t + 1), interval);
         return () => clearInterval(timer);
     }, [activity]);
 
@@ -293,14 +335,19 @@ function ScopeActivityIcon({ scopeId, scopeChildren, scopeNodes }) {
     return html`<span class=${cls}>${'\uD83D\uDCCB'}</span>`;
 }
 
-/** Get status string for a node. */
+/** Get status string for a node.
+ * @param {string} name */
 function statusClass(name) {
     const node = getNodeByKey(name);
     if (!node) return 'stopped';
     return getStatusString(node.status);
 }
 
-/** Compute aggregate status for a subtree: { running, loaded, failed, total }. */
+/** Compute aggregate status for a subtree: { running, loaded, failed, total }.
+ * @param {number} scopeId
+ * @param {ScopeChildren} scopeChildren
+ * @param {ScopeNodes} scopeNodes
+ * @returns {{ running: number, loaded: number, failed: number, stopped: number, total: number }} */
 function getSubtreeStatus(scopeId, scopeChildren, scopeNodes) {
     const counts = { running: 0, loaded: 0, failed: 0, stopped: 0, total: 0 };
 
@@ -329,7 +376,8 @@ function getSubtreeStatus(scopeId, scopeChildren, scopeNodes) {
     return counts;
 }
 
-/** Render a single scope row with aggregate status. */
+/** Render a single scope row with aggregate status.
+ * @param {{ scope: Scope, scopes: Scope[], depth: number, isExpanded: boolean, hasChildren: boolean, scopeId: number, scopeChildren: ScopeChildren, scopeNodes: ScopeNodes }} props */
 function ScopeRow({ scope, scopes, depth, isExpanded, hasChildren, scopeId, scopeChildren, scopeNodes }) {
     const sel = launchTreeSelection.value;
     const isSelected = sel?.type === 'scope' && sel?.id === scope.id;
@@ -342,27 +390,27 @@ function ScopeRow({ scope, scopes, depth, isExpanded, hasChildren, scopeId, scop
     // Has child scopes (not just nodes) — determines if subtree button is shown
     const hasChildScopes = (scopeChildren.get(scopeId) || []).length > 0;
 
-    const handleSelect = useCallback((e) => {
+    const handleSelect = useCallback((/** @type {Event} */ e) => {
         e.stopPropagation();
         launchTreeSelection.value = { type: 'scope', id: scope.id };
     }, [scope.id]);
 
-    const handleToggle = useCallback((e) => {
+    const handleToggle = useCallback((/** @type {Event} */ e) => {
         toggleExpand(scope.id, e);
     }, [scope.id]);
 
-    const handleDblClick = useCallback((e) => {
+    const handleDblClick = useCallback((/** @type {Event} */ e) => {
         e.stopPropagation();
         e.preventDefault();
         toggleExpand(scope.id);
     }, [scope.id]);
 
-    const handleExpandSubtree = useCallback((e) => {
+    const handleExpandSubtree = useCallback((/** @type {Event} */ e) => {
         e.stopPropagation();
         expandSubtree(scopeId, scopeChildren);
     }, [scopeId, scopeChildren]);
 
-    const handleCollapseSubtree = useCallback((e) => {
+    const handleCollapseSubtree = useCallback((/** @type {Event} */ e) => {
         e.stopPropagation();
         collapseSubtree(scopeId, scopeChildren);
     }, [scopeId, scopeChildren]);
@@ -415,7 +463,8 @@ function ScopeRow({ scope, scopes, depth, isExpanded, hasChildren, scopeId, scop
     `;
 }
 
-/** Render a node row with type-aware styling. */
+/** Render a node row with type-aware styling.
+ * @param {{ name: string, depth: number }} props */
 function NodeRow({ name, depth }) {
     const sel = launchTreeSelection.value;
     const isSelected = sel?.type === 'node' && sel?.name === name;
@@ -425,7 +474,7 @@ function NodeRow({ name, depth }) {
     const fqn = memberFqn(name);
     const shortName = fqn.split('/').filter(Boolean).pop() || fqn;
 
-    const handleClick = useCallback((e) => {
+    const handleClick = useCallback((/** @type {Event} */ e) => {
         e.stopPropagation();
         launchTreeSelection.value = { type: 'node', name };
     }, [name]);
@@ -461,7 +510,8 @@ function NodeRow({ name, depth }) {
     `;
 }
 
-/** Recursive tree renderer. */
+/** Recursive tree renderer.
+ * @param {{ scopes: Scope[], scopeChildren: ScopeChildren, scopeNodes: ScopeNodes, scopeId: number, depth: number }} props */
 function ScopeTree({ scopes, scopeChildren, scopeNodes, scopeId, depth }) {
     const expanded = launchTreeExpanded.value;
     const scope = scopes[scopeId];
@@ -509,19 +559,21 @@ export function LaunchTreeView() {
     const nodeScopes = tree.node_scopes || {};
 
     // Build children map
+    /** @type {ScopeChildren} */
     const scopeChildren = new Map();
     for (const s of scopes) {
         if (s.parent !== null && s.parent !== undefined) {
             if (!scopeChildren.has(s.parent)) scopeChildren.set(s.parent, []);
-            scopeChildren.get(s.parent).push(s.id);
+            scopeChildren.get(s.parent)?.push(s.id);
         }
     }
 
     // Build scope → node names map
+    /** @type {ScopeNodes} */
     const scopeNodes = new Map();
     for (const [name, scopeId] of Object.entries(nodeScopes)) {
         if (!scopeNodes.has(scopeId)) scopeNodes.set(scopeId, []);
-        scopeNodes.get(scopeId).push(name);
+        scopeNodes.get(scopeId)?.push(name);
     }
     for (const names of scopeNodes.values()) names.sort();
 

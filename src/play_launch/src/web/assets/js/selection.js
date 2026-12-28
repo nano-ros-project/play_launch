@@ -14,10 +14,12 @@ import { notify } from './components/Toasts.js';
 /** Member id -> the state a switch asks for (true = on). */
 export const pending = signal(new Map());
 
-/** The server's evaluation of the pending set, or null. */
+/** The server's evaluation of the pending set, or null.
+ * @type {{ value: import('./types').SelectionReport | null }} */
 export const pendingReport = signal(null);
 
-/** What the server says about the current selection (`GET /api/selection`). */
+/** What the server says about the current selection (`GET /api/selection`).
+ * @type {{ value: import('./types').SelectionInfo | null }} */
 export const selectionInfo = signal(null);
 
 /** Whether a member is on now (not Excluded).
@@ -171,6 +173,7 @@ export async function copyCommand() {
 
 /** Whether the Export panel is open, and the last export's answer. */
 export const exportOpen = signal(false);
+/** @type {{ value: import('./types').ExportResult | null }} */
 export const exportResult = signal(null);
 
 /**
