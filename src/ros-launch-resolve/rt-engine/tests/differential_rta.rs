@@ -296,24 +296,23 @@ fn both_bound_the_same_callbacks() {
 }
 
 /// Every callback whose engine bound is above the proved one, by cause. The
-/// engine states one window per rank of a thread (`analyse` in `lib.rs`): the
-/// level's busy window, which every run released in it has ended by. The
-/// proof bounds each run from its own release. So the engine's bound is
-/// always the proof's window `L`, and the proof's is shorter for one of two
-/// reasons, tried in this order:
+/// engine counts each callback run by run in the window of its rank (#492),
+/// each run from its own release, as the proof does. Where it is above, the
+/// cause is one of two, tried in this order:
 ///
 /// - **Run to completion**: once started, a callback is preempted only by a
-///   more urgent thread. The window still charges what the callback's own
-///   thread releases at its rank or above while it runs. Taking that away
-///   (`solve(.., true)`) gives the window back.
-/// - **Later runs**: the window holds more than one run of the callback, and
-///   each is counted from its own release, which comes up to a period after
-///   the window starts.
+///   more urgent thread. The engine counts each run as preempted by
+///   everything that runs ahead of it, the callback's own thread at its rank
+///   or above included. Its bound is exactly the proof's with that taken
+///   away (`solve(.., true)`).
+/// - **Too many runs**: the window holds more than 2^17 runs of the callback
+///   (the engine's `PER_RUN`), so it is not counted run by run and the bound is
+///   the window `L`.
 ///
-/// A case neither explains fails, as does an engine bound other than `L`.
+/// A case neither explains fails.
 #[test]
 fn the_pessimism_is_accounted_for() {
-    let (mut equal, mut run, mut later) = (0u64, 0u64, 0u64);
+    let (mut equal, mut run, mut many) = (0u64, 0u64, 0u64);
     let mut worst = (0u64, 1u64);
     let mut spread = [[0u64; 4]; 2];
     for (s, e, _) in compared() {
@@ -326,11 +325,6 @@ fn the_pessimism_is_accounted_for() {
                 equal += 1;
                 continue;
             }
-            assert_eq!(
-                *e, p.window,
-                "callback {k}: engine {e}, proved {} on {s:?}",
-                p.response
-            );
             if (*e - p.response) * worst.1 > worst.0 * *e {
                 worst = (*e - p.response, *e);
             }
@@ -344,28 +338,25 @@ fn the_pessimism_is_accounted_for() {
             .iter()
             .position(|&b| b)
             .unwrap_or(3);
-            if preemptible.response == p.window {
+            if *e == preemptible.response {
                 run += 1;
                 spread[0][ratio] += 1;
             } else {
                 assert!(
-                    eta(&ts[k], p.window) > 1,
+                    *e == p.window && eta(&ts[k], p.window) > 1 << 17,
                     "callback {k}: neither cause explains {e} > {} on {s:?}",
                     p.response
                 );
-                later += 1;
+                many += 1;
                 spread[1][ratio] += 1;
             }
         }
     }
     println!(
-        "equal {equal}; above: run to completion {run}, later runs {later}; \
+        "equal {equal}; above: run to completion {run}, too many runs {many}; \
          largest share of the engine's bound above the proof's {}/{}; \
-         by engine/proof < 1.25, < 2, < 10, more: run {:?}, later {:?}",
+         by engine/proof < 1.25, < 2, < 10, more: run {:?}, many {:?}",
         worst.0, worst.1, spread[0], spread[1]
     );
-    assert!(
-        equal > 10_000 && run > 1_000 && later > 1_000,
-        "{equal} {run} {later}"
-    );
+    assert!(equal > 50_000 && run > 1_000, "{equal} {run} {many}");
 }
