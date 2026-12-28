@@ -2037,10 +2037,22 @@ being discovered, up to its depth of 10, and a run judging the curve
 (`arrival-curve-runtime`) reports a breach about 265 ms in. The curve that
 holds then, a burst of 11, puts the chain at 81.85 ms. The 50 us is a stated
 budget, not a measured one, and the bound rests on it: at 500 us a tick,
-lidar and the executor raise each other's windows every round and nothing is
-bounded. `play_launch measure` on a run of the demo prints what each path
+lidar is bounded at 39.25 ms and the chain at 55.15 ms. `play_launch measure` on a run of the demo prints what each path
 took, and while a run goes Health reports `rt_budget_exceeded` for a callback
-past its budget. With `brake_controller` on
+past its budget.
+
+Lidar's messages release the executor's `detect`, which is charged on
+lidar's CPU above it. Counted by its arrival, `detect`'s jitter holds lidar's
+own window, so each round lidar's window raised the jitter and the jitter
+raised the window: at 500 us a tick nothing was bounded (P15). In lidar's own
+window `detect` is now counted by lidar's runs instead: once for each run
+before the one counted, and for those left over as the window starts, which
+were released less than `detect`'s own bound and the transit before. Each
+way of counting is a bound alone, and the lesser is kept. The rounds also
+take each thread's least bound, counted run by run where that is lower. Not yet
+where the thread's timer can be set late (its `sleep_setup` above 0): the
+lateness counts the executor's callback by its arrival, and the two still
+raise each other. With `brake_controller` on
 CPU 3, brake and its 100 Hz watchdog are charged to the detector too, as if all
 three shared one CPU: the bound holds, but the chain's is 188 ms. That
 detector is a plain node, whose executor play_launch does not start, so its

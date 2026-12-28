@@ -1345,6 +1345,7 @@ mod tests {
             above: None,
             work: Fact::Known(pair(&pairs[0])),
             also: pairs[1..].iter().map(pair).collect(),
+            after: None,
         }
     }
 

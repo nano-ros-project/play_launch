@@ -487,6 +487,7 @@ pub fn reserved_system(r: &mut Random) -> ReservedSystem {
                 above: None,
                 work: Fact::Known((cost, a)),
                 also,
+                after: None,
             }
         })
         .collect();
@@ -626,6 +627,7 @@ pub fn reservation_dimensions(
         above,
         work,
         also,
+        after: None,
     }) = l
     {
         out.push((
