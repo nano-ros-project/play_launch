@@ -24,6 +24,7 @@ function close() {
     graphPanelOpen.value = false;
 }
 
+/** @param {{ title: string, subtitle?: string, badge?: string | null }} props */
 function Header({ title, subtitle, badge }) {
     return html`
         <div class="right-panel-header">
@@ -36,12 +37,17 @@ function Header({ title, subtitle, badge }) {
     `;
 }
 
+/**
+ * @param {string} groupId
+ * @param {string} action
+ */
 function groupAction(groupId, action) {
     document.dispatchEvent(new CustomEvent('graph-group', { detail: { groupId, action } }));
 }
 
 // ─── Node ──────────────────────────────────────────────────────────────────
 
+/** @param {{ data: { fqn: string, memberId?: string | null } }} props */
 function NodeDetail({ data }) {
     const [tab, setTab] = useState('topics');
     const snap = graphSnapshot.value;
@@ -92,9 +98,11 @@ function NodeDetail({ data }) {
 
 // ─── Group ─────────────────────────────────────────────────────────────────
 
+/** @param {{ id: string, data: { kind: string, name: string } }} props */
 function GroupDetail({ id, data }) {
     const snap = graphSnapshot.value;
     const idx = useMemo(() => indexSnapshot(snap), [snap]);
+    /** @type {import('../types').GraphSnapshot['nodes'][number][]} */
     const members = useMemo(() => {
         const all = snap?.nodes || [];
         if (data.kind === 'container') {
@@ -137,6 +145,7 @@ function GroupDetail({ id, data }) {
 
 // ─── Topic, service, action ───────────────────────────────────────────────
 
+/** @param {{ kind: 'topic' | 'service' | 'action', name: string }} props */
 function ChannelDetail({ kind, name }) {
     const snap = graphSnapshot.value;
     const idx = useMemo(() => indexSnapshot(snap), [snap]);
@@ -144,12 +153,12 @@ function ChannelDetail({ kind, name }) {
     if (!entry) {
         return html`<${Header} title=${name} /><div class="graph-panel-message">No longer on the graph.</div>`;
     }
-    const measured = !!snap.traffic && kind === 'topic';
+    const measured = !!snap?.traffic && kind === 'topic';
     const sides = kind === 'topic'
         ? [['Publishers', entry.publishers], ['Subscribers', entry.subscribers]]
         : kind === 'service'
-            ? [['Servers', entry.servers.map(node => ({ node }))], ['Clients', entry.clients.map(node => ({ node }))]]
-            : [['Action servers', entry.servers.map(node => ({ node }))], ['Action clients', entry.clients.map(node => ({ node }))]];
+            ? [['Servers', entry.servers.map((/** @type {string} */ node) => ({ node }))], ['Clients', entry.clients.map((/** @type {string} */ node) => ({ node }))]]
+            : [['Action servers', entry.servers.map((/** @type {string} */ node) => ({ node }))], ['Action clients', entry.clients.map((/** @type {string} */ node) => ({ node }))]];
     const t = entry.traffic;
     const flags = new Map();
     if (kind === 'topic') {
@@ -169,7 +178,7 @@ function ChannelDetail({ kind, name }) {
                 <div class="graph-panel-summary">
                     ${t
                         ? html`${formatRate(t.publish_rate_hz)} published · ${t.measured} of ${entry.publishers.length + entry.subscribers.length} endpoints measured`
-                        : snap.traffic ? 'Not measured: no endpoint of it belongs to this run' : 'Traffic not measured (interception off)'}
+                        : snap?.traffic ? 'Not measured: no endpoint of it belongs to this run' : 'Traffic not measured (interception off)'}
                 </div>
             `}
             ${[...flags.values()].map(f => html`
@@ -181,7 +190,7 @@ function ChannelDetail({ kind, name }) {
                 ${sides.map(([label, list]) => html`
                     <div class="topic-detail-label">${label} (${list.length})</div>
                     ${list.length
-                        ? list.map(e => html`<${PeerRow} key=${label + e.node} fqn=${e.node} idx=${idx}
+                        ? list.map((/** @type {{ node: string, qos?: unknown, traffic?: unknown }} */ e) => html`<${PeerRow} key=${label + e.node} fqn=${e.node} idx=${idx}
                             qos=${e.qos} traffic=${e.traffic} measured=${measured} />`)
                         : html`<div class="topic-endpoint-none">None</div>`}
                 `)}
@@ -192,10 +201,11 @@ function ChannelDetail({ kind, name }) {
 
 // ─── Topics between two collapsed boxes ───────────────────────────────────
 
+/** @param {{ data: { source: string, target: string, names: string[] } }} props */
 function BundleDetail({ data }) {
     const snap = graphSnapshot.value;
     const idx = useMemo(() => indexSnapshot(snap), [snap]);
-    const label = (gid) => gid.replace(/^g:(ns|c):/, '');
+    const label = (/** @type {string} */ gid) => gid.replace(/^g:(ns|c):/, '');
     return html`
         <${Header} title=${label(data.source) + ' \u2192 ' + label(data.target)} />
         <div class="graph-panel-summary">${data.names.length} topics between two collapsed groups</div>

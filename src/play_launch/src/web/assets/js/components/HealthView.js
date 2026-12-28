@@ -95,8 +95,8 @@ function followLink(link) {
 /** Poll `/api/startup` every 2 s until startup completes, then every 30 s. */
 function useStartupTimeline() {
     const [done, setDone] = useState(false);
-    /** @type {{data: import('../types').StartupTimeline|null}} */
-    const { data } = usePoll('/api/startup', done ? 30000 : 2000);
+    const { data } = /** @type {import('../hooks.js').PollState<import('../types').StartupTimeline>} */ (
+        usePoll('/api/startup', done ? 30000 : 2000));
     useEffect(() => {
         if (data && data.complete_ms != null) setDone(true);
     }, [data]);
@@ -588,12 +588,11 @@ export function HealthView() {
     }, []);
 
     const stream = useSnapshotStream('/api/health/issues', '/api/health/issues/stream', {
-        onData: (data) => {
+        onData: (/** @type {import('../types').HealthSnapshot} */ data) => {
             if (typeof data.t_ms === 'number') setSkew(data.t_ms - Date.now());
             applyHealthResponse(data); // keep the tab badge in step
         },
     });
-    /** @type {import('../types').HealthSnapshot|null} */
     const snap = stream.data;
     const offMsg = stream.off ? { text: stream.offText } : null;
     const disconnected = stream.disconnected;

@@ -274,8 +274,8 @@ export function EntitiesView() {
     // Stream while mounted and visible; reconnect when "Top rows only"
     // changes.
     const q = topOnly ? '' : '?all=1';
-    const stream = useSnapshotStream('/api/entities' + q, '/api/entities/stream' + q);
-    /** @type {import('../types').EntitySnapshot|null} */
+    const stream = /** @type {import('../hooks.js').StreamState<import('../types').EntitySnapshot>} */ (
+        useSnapshotStream('/api/entities' + q, '/api/entities/stream' + q));
     const snap = stream.data;
     const offMsg = stream.off ? (stream.offText || INTERCEPTION_OFF) : null;
     const disconnected = stream.disconnected;
