@@ -721,10 +721,27 @@ impl<'a> Builder<'a> {
                     t.name, o.name
                 ));
             }
+            // What keeps a callback from the certificate, named as it is
+            // (#486).
             t.callbacks
                 .iter()
-                .find_map(|c| match c.releases.as_slice() {
-                    [Release::Every(Fact::Known(_))] if matches!(c.cost, Fact::Known(_)) => None,
+                .find_map(|c| match (&c.cost, c.releases.as_slice()) {
+                    (Fact::Missing(_), _) => Some(format!(
+                        "{} has no known execution time, and the certificate states one for \
+                         each callback",
+                        c.name
+                    )),
+                    (_, [Release::Every(Fact::Known(_))]) => None,
+                    (_, [Release::Every(Fact::Missing(_))]) => Some(format!(
+                        "how often {} is released is not known, and the certificate states a \
+                         period and jitter for each callback",
+                        c.name
+                    )),
+                    (_, [Release::After { callback, .. }]) => Some(format!(
+                        "{} is released when {callback} ends, which gives it no period and \
+                         jitter here, and the certificate states one for each callback",
+                        c.name
+                    )),
                     _ => Some(format!(
                         "{} is released by several streams, and the certificate states one \
                          period and jitter for each callback",
@@ -3936,6 +3953,44 @@ overrides:
             Some(Some(vec![2, 3])),
             "x: lidar's set, in its container"
         );
+    }
+
+    /// #486: a bound kept from a proof names what keeps it: a missing cost,
+    /// a release with no period, or several streams.
+    #[test]
+    fn a_bound_kept_from_a_proof_names_its_own_cause() {
+        let why = |r: &Responses, node: &str| match kind(r, node) {
+            Kind::Bounded { why, .. } => why,
+            k => panic!("{node}: {k:?}"),
+        };
+        // brake has no budget: lidar above it is bounded, for brake's cost.
+        let r = on_quiet(CONTRACT, &PLAN.replace(", budget: 3ms", ""));
+        assert_eq!(
+            why(&r, "/lidar"),
+            "/brake/obstacles has no known execution time, and the certificate states one for \
+             each callback"
+        );
+        // brake overloads the CPU: detect has no response, so brake's release
+        // after it has no period.
+        let r = on_quiet(CONTRACT, &PLAN.replace("budget: 3ms", "budget: 10ms"));
+        let w = why(&r, "/lidar");
+        assert!(w.contains("is released when /detect/"), "{w}");
+        assert!(!w.contains("several streams"), "{w}");
+        // Fan-in: two topics release one callback.
+        let fan_in = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }",
+                "    sub: { scan: { link: local }, also: { link: local } }",
+            )
+            .replace("input: [scan] }", "input: [scan, also] }")
+            .replace(
+                "  lidar:\n    pub: { scan: {} }",
+                "  lidar:\n    pub: { scan: {}, also: {} }",
+            )
+            + "  /also: { type: std_msgs/msg/Header, pub: [lidar/also], sub: [detect/also] }\n";
+        let r = on_quiet(&fan_in, PLAN);
+        let w = why(&r, "/lidar");
+        assert!(w.contains("released by several streams"), "{w}");
     }
 
     /// #429: a set of one CPU confines a thread to it, as `core` does.
