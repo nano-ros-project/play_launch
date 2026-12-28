@@ -1671,6 +1671,19 @@ fn cycles(vertices: &[PathVertex], edges: &[(usize, usize, f64)]) -> Vec<Vec<Str
 /// release cycle, an algebraic loop, and is refused naming it. The same
 /// rule as rlm derive's `loop_path`.
 pub fn loop_route(sg: &ScopeSubgraph, route: ChainRoute) -> Result<CriticalPath, LoopFailure> {
+    let (g, vertices, edges) = loop_graph(sg, route)?;
+    longest_or_first(&g).map_err(|e| match e {
+        search::RouteError::Cycle => LoopFailure::Cycle(cycles(&vertices, &edges)),
+        search::RouteError::NoRoute => LoopFailure::NoRoute,
+    })
+}
+
+/// The graph [`loop_route`] searches, with the path graph it was lowered
+/// from (for naming a cycle).
+fn loop_graph(
+    sg: &ScopeSubgraph,
+    route: ChainRoute,
+) -> Result<(route::Graph, Vec<PathVertex>, Vec<PathEdge>), LoopFailure> {
     let (release_vertices, release_edges, _, _, _) = build_path_graph_with(sg, false);
     let found = cycles(&release_vertices, &release_edges);
     if !found.is_empty() {
@@ -1721,10 +1734,7 @@ pub fn loop_route(sg: &ScopeSubgraph, route: ChainRoute) -> Result<CriticalPath,
             .collect(),
         ends: ends.clone(),
     };
-    longest_or_first(&g).map_err(|e| match e {
-        search::RouteError::Cycle => LoopFailure::Cycle(cycles(&vertices, &edges)),
-        search::RouteError::NoRoute => LoopFailure::NoRoute,
-    })
+    Ok((g, vertices, edges))
 }
 
 fn critical_path_with(
@@ -1732,6 +1742,15 @@ fn critical_path_with(
     sampled: bool,
     route: ChainRoute,
 ) -> Option<CriticalPath> {
+    longest_or_first(&critical_graph_with(subgraph, sampled, route)?).ok()
+}
+
+/// The graph [`critical_path_with`] searches.
+fn critical_graph_with(
+    subgraph: &ScopeSubgraph,
+    sampled: bool,
+    route: ChainRoute,
+) -> Option<route::Graph> {
     if subgraph.sources.is_empty() || subgraph.sinks.is_empty() {
         return None;
     }
@@ -1803,7 +1822,25 @@ fn critical_path_with(
             .collect(),
         ends,
     };
-    longest_or_first(&g).ok()
+    Some(g)
+}
+
+/// The graph [`critical_path`] finds its route on, lowered for the shared
+/// search: the loop's, else the triggering hops', else, where those reach no
+/// end, the one with the sampled reads. Which one does not depend on the
+/// costs, so a caller may put response times in it and search it again
+/// (`rt_engine::chains::compose`).
+pub fn route_graph(subgraph: &ScopeSubgraph, route: ChainRoute) -> Option<route::Graph> {
+    let found = |g: &route::Graph| search::longest_or_first(g).is_ok();
+    if subgraph.is_loop {
+        return loop_graph(subgraph, route)
+            .ok()
+            .map(|(g, ..)| g)
+            .filter(found);
+    }
+    critical_graph_with(subgraph, false, route)
+        .filter(found)
+        .or_else(|| critical_graph_with(subgraph, true, route).filter(found))
 }
 
 // ── Rate propagation (phase 68 follow-up) ────────────────────────────────────
