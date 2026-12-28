@@ -72,8 +72,23 @@ graph and diagnostics payloads are typed (19 to 71 binding files, large
 integers as `number`, which is what JSON carries), and typing them found a
 defect at once: the header's diagnostics badges compared levels against
 `'OK'`/`'WARNING'`/... while the payload says `'Ok'`/`'Warning'`/..., so
-they never showed. `strict` per file is left to each later wave, for the
-files it touches.
+they never showed.
+
+**`strict` done (2026-12-28).** It was turned on file by file behind a
+ratchet: a listed file had to stay clean, and a clean file had to be
+listed. The work took nine PRs, #508 to #518, going from 1 of 35 files
+(810 errors) to 37 of 37. #519 then made `"strict": true` the project
+default and deleted the ratchet.
+- The vendored ELK and Cytoscape got declaration files of our own, which
+  type only the API we call.
+- The payloads built with `json!`, which have no binding, are stated in
+  `types.d.ts`.
+- No `any` annotation is left.
+- Two defects turned up, each fixed in its own commit with a `node --test`
+  case:
+  - dragging the parameter name column to the left edge set its width to
+    `NaN%` (#511);
+  - a TF root frame named '' broke the Health page (#518).
 
 - `scripts/lint-inline-js.js` reads `js/` non-recursively, so ESLint never
   sees `components/` (~6k lines). Walk recursively; fix what it finds.
@@ -228,8 +243,9 @@ nothing a `modulepreload` list cannot give), and a framework change.
 ## Acceptance
 
 - W1: the three refusal tests pass and fail with the middleware removed.
-- W2: `just check` lints every file under `js/` and fails on a stale
-  binding.
+- W2: `just check` lints every file under `js/`, fails on a stale
+  binding, and type-checks every file under `strict` (an untyped
+  parameter fails it).
 - W3: on a launch where a node crashes, the header count changes with no
   page action.
 - W4: two tabs of the UI on Autoware load every page; connection count per
