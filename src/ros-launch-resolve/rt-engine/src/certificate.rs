@@ -164,6 +164,10 @@ pub enum Unfit {
     /// A load stated by several pairs (#161) whose verdicts no one pair
     /// gives: the checker's task is one pair.
     SeveralPairs(String),
+    /// A thread of several workers ([`crate::Dispatch::Pooled`], #35): no
+    /// proof covers it, and its work delays every other task of the core, so
+    /// the whole core is refused.
+    Pooled(String),
 }
 
 /// What the realizer states of the core that the engine's model does not
@@ -218,6 +222,9 @@ pub fn case(
     let mut work: Vec<(i64, u32, Ns, Arrival, Option<String>)> = Vec::new();
     // Each task's tail, by task.
     let mut tails: Vec<Ns> = Vec::new();
+    if let Some(t) = core.threads.iter().find(|t| t.dispatch == Dispatch::Pooled) {
+        return Err(Unfit::Pooled(t.name.clone()));
+    }
     for t in &core.threads {
         if let Some(m) = t.missing.first() {
             return Err(Unfit::Missing(m.clone()));
@@ -853,6 +860,41 @@ mod tests {
             case(&core, &[], "x", producer(), NONE),
             Err(Unfit::SeveralCallbacks(_))
         ));
+    }
+
+    /// #35: a thread of several workers is standard analysis, not proved, so
+    /// no certificate states it, nor anything else on its CPU, which its work
+    /// delays. One callback on one thread is what a certificate states best,
+    /// so it is refused even then.
+    #[test]
+    fn a_certificate_never_carries_a_pooled_thread() {
+        let mut pooled = thread("pool", 5, 1, 4, 0);
+        pooled.dispatch = Dispatch::Pooled;
+        let other = thread("other", 9, 1, 4, 0);
+        for threads in [vec![pooled.clone()], vec![other.clone(), pooled]] {
+            let core = Core {
+                threads,
+                ..Default::default()
+            };
+            let verdicts = &crate::analyse(std::slice::from_ref(&core)).verdicts[0];
+            assert!(
+                verdicts
+                    .iter()
+                    .all(|v| matches!(v.outcome, crate::Outcome::Bounded(_))),
+                "bounded, so only the certificate refuses it"
+            );
+            assert!(matches!(
+                case(&core, verdicts, "x", producer(), NONE),
+                Err(Unfit::Pooled(name)) if name == "pool"
+            ));
+        }
+        // The same core with a single-threaded executor is stated.
+        let core = Core {
+            threads: vec![thread("pool", 5, 1, 4, 0)],
+            ..Default::default()
+        };
+        let verdicts = &crate::analyse(std::slice::from_ref(&core)).verdicts[0];
+        assert!(case(&core, verdicts, "x", producer(), NONE).is_ok());
     }
 
     fn ranked(name: &str, priority: i32, callbacks: &[(i64, Ns, Ns)]) -> Thread {
