@@ -135,7 +135,7 @@ fn run(rx: Receiver<Msg>, after: Duration) {
     let mut planned = Vec::new();
     loop {
         match rx.recv() {
-            Ok(Msg::Planned { pid, fd }) => planned.push((pid, fd)),
+            Ok(Msg::Planned { pid, fd }) => enter(&mut planned, pid, fd),
             Ok(Msg::Begin) => {
                 WOKE_NS.store(now_ns(), Ordering::Release);
                 break;
@@ -153,6 +153,40 @@ fn run(rx: Receiver<Msg>, after: Duration) {
     KILLED.fetch_add(n, Ordering::AcqRel);
 }
 
+/// Add a process, first dropping those that have exited: a real-time node
+/// that crash-loops all run long would otherwise leave play_launch one open
+/// pidfd per incarnation until the shutdown.
+fn enter(planned: &mut Vec<(u32, OwnedFd)>, pid: u32, fd: OwnedFd) {
+    let mut fds = pollfds(planned);
+    // A zero timeout: this only reads which pidfds are readable now.
+    if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 0) } > 0 {
+        retain_alive(planned, &fds);
+    }
+    planned.push((pid, fd));
+}
+
+fn pollfds(planned: &[(u32, OwnedFd)]) -> Vec<libc::pollfd> {
+    planned
+        .iter()
+        .map(|(_, fd)| libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect()
+}
+
+/// Keep the entries whose pidfd `poll` did not report: a pidfd is readable
+/// once its process has exited.
+fn retain_alive(planned: &mut Vec<(u32, OwnedFd)>, fds: &[libc::pollfd]) {
+    let mut i = 0;
+    planned.retain(|_| {
+        let gone = fds[i].revents != 0;
+        i += 1;
+        !gone
+    });
+}
+
 /// Wait until every process in `planned` has exited or `deadline` passes,
 /// then SIGKILL those still alive. Returns how many it SIGKILLed.
 fn stop_by(mut planned: Vec<(u32, OwnedFd)>, deadline: Instant) -> usize {
@@ -164,24 +198,10 @@ fn stop_by(mut planned: Vec<(u32, OwnedFd)>, deadline: Instant) -> usize {
         if left.is_zero() {
             break;
         }
-        let mut fds: Vec<libc::pollfd> = planned
-            .iter()
-            .map(|(_, fd)| libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        // A pidfd is readable once its process has exited.
+        let mut fds = pollfds(&planned);
         let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
-        let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
-        if r > 0 {
-            let mut i = 0;
-            planned.retain(|_| {
-                let gone = fds[i].revents != 0;
-                i += 1;
-                !gone
-            });
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } > 0 {
+            retain_alive(&mut planned, &fds);
         }
     }
     planned.iter().filter(|(_, fd)| pidfd_kill(fd)).count()
@@ -245,6 +265,28 @@ mod tests {
         assert_eq!(killed, 0);
         assert!(began.elapsed() < Duration::from_secs(5));
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn an_exited_process_is_dropped_when_another_is_entered() {
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let gone_fd = pidfd_open(gone.id()).unwrap();
+        // Exited, not reaped: its pidfd is readable.
+        let mut fds = [libc::pollfd {
+            fd: gone_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        assert_eq!(unsafe { libc::poll(fds.as_mut_ptr(), 1, 5_000) }, 1);
+        let mut planned = Vec::new();
+        enter(&mut planned, gone.id(), gone_fd);
+        let mut live = stubborn();
+        enter(&mut planned, live.id(), pidfd_open(live.id()).unwrap());
+        let pids: Vec<u32> = planned.iter().map(|(p, _)| *p).collect();
+        assert_eq!(pids, vec![live.id()]);
+        gone.wait().unwrap();
+        live.kill().unwrap();
+        live.wait().unwrap();
     }
 
     #[test]
