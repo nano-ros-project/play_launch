@@ -16,6 +16,7 @@ use super::manifest_loader::ManifestIndex;
 // manifest crate's `derive` layer at all — see `build_global_graph`.
 use ros_launch_manifest_derive::TopicView;
 use ros_launch_manifest_types::{ChainRoute, EffectiveTrigger, OptBound, PathDecl};
+use ros_launch_rt_engine::route;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A node in the global dataflow graph (one ROS 2 node).
@@ -1101,27 +1102,95 @@ fn later(a: Option<Arrival>, b: Arrival) -> Option<Arrival> {
     }
 }
 
-/// What [`longest_or_first`] searches over.
+/// What [`longest_or_first`] searches over: a chain's [`route::Graph`],
+/// and the arrays the search reads it through (play_launch #31). Every
+/// number here is the graph's; where the graph says a value is unknown, the
+/// search reads 0 to rank routes, and [`Decided`] and `unknown_reads` say so.
 struct Search<'a> {
-    sg: &'a ScopeSubgraph<'a>,
+    g: &'a route::Graph,
     route: ChainRoute,
-    vertices: &'a [PathVertex],
-    edges: &'a [(usize, usize, f64)],
+    vertices: Vec<PathVertex>,
+    /// `(from, to, weight)`: the link's transport and a sampled read's wait.
+    edges: Vec<(usize, usize, f64)>,
     /// For each edge, the subscription whose cache it reads, `None` for a
     /// triggering hop.
-    caches: &'a [Option<String>],
+    caches: Vec<Option<String>>,
     /// Where a route may start, and what it has spent before the vertex's
     /// own cost: a cached input's link, an input-triggered reader's wait.
-    start: &'a [Option<f64>],
+    start: Vec<Option<f64>>,
     /// A stimulus (or a feedback loop's source copy): both instants are its
     /// start, and nothing before it is the chain's.
-    fixed: &'a [bool],
-    ends: &'a [usize],
+    fixed: Vec<bool>,
     /// A sampled read's wait for an input-triggered reader, by edge
     /// `(from, to)`; `Some(None)` is a wait that is unknown.
-    waits: &'a HashMap<(usize, usize), Option<f64>>,
+    waits: HashMap<(usize, usize), Option<f64>>,
     /// The same wait at a route's start.
-    start_wait: &'a dyn Fn(usize) -> Option<Option<f64>>,
+    start_wait: Vec<Option<Option<f64>>>,
+}
+
+/// A wait as the search reads it: `Some(None)` unknown.
+fn wait_ms(w: Option<route::Wait>) -> Option<Option<f64>> {
+    w.map(|w| match w {
+        route::Wait::Known { ms } => Some(ms),
+        route::Wait::Unknown => None,
+    })
+}
+
+impl<'a> Search<'a> {
+    fn of(g: &'a route::Graph) -> Self {
+        let mut waits = HashMap::new();
+        for e in &g.edges {
+            if let Some(w) = wait_ms(e.wait) {
+                waits.insert((e.from, e.to), w);
+            }
+        }
+        Search {
+            g,
+            route: match g.route {
+                route::Route::Latest => ChainRoute::Latest,
+                route::Route::Earliest => ChainRoute::Earliest,
+            },
+            vertices: g
+                .vertices
+                .iter()
+                .map(|v| (v.node.clone(), v.path.clone()))
+                .collect(),
+            edges: g
+                .edges
+                .iter()
+                .map(|e| {
+                    let wait = wait_ms(e.wait).flatten().unwrap_or(0.0);
+                    (e.from, e.to, e.transport_ms.unwrap_or(0.0) + wait)
+                })
+                .collect(),
+            caches: g.edges.iter().map(|e| e.cache.clone()).collect(),
+            start: g
+                .vertices
+                .iter()
+                .map(|v| {
+                    if v.stimulus {
+                        Some(0.0)
+                    } else {
+                        v.start
+                            .map(|s| s.before_ms + wait_ms(s.wait).flatten().unwrap_or(0.0))
+                    }
+                })
+                .collect(),
+            fixed: g.vertices.iter().map(|v| v.stimulus).collect(),
+            waits,
+            start_wait: g
+                .vertices
+                .iter()
+                .map(|v| v.start.and_then(|s| wait_ms(s.wait)))
+                .collect(),
+        }
+    }
+
+    /// The vertex's own cost: its clock's sampling and its stated latency.
+    fn cost(&self, v: usize) -> f64 {
+        let v = &self.g.vertices[v];
+        v.sampling_ms + v.exec_ms.unwrap_or(0.0)
+    }
 }
 
 /// Why [`longest_or_first`] found no route.
@@ -1153,7 +1222,7 @@ enum RouteError {
 /// contract key states either (rlm #72).
 fn longest_or_first(s: &Search) -> Result<CriticalPath, RouteError> {
     let n = s.vertices.len();
-    let order = topo_sort_paths(n, s.edges).ok_or(RouteError::Cycle)?;
+    let order = topo_sort_paths(n, &s.edges).ok_or(RouteError::Cycle)?;
     let mut incoming: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (e, &(_, b, _)) in s.edges.iter().enumerate() {
         incoming[b].push(e);
@@ -1167,14 +1236,9 @@ fn longest_or_first(s: &Search) -> Result<CriticalPath, RouteError> {
             first_way[v] = begin.map(|_| Way::Start);
             continue;
         }
-        let (fqn, path) = &s.vertices[v];
-        let cost =
-            s.sg.graph
-                .nodes
-                .get(fqn)
-                .map(|node| node.traversal_latency_ms(path.as_deref()))
-                .unwrap_or(0.0);
-        let sync = synchronises(s.sg, &s.vertices[v]);
+        let (_, path) = &s.vertices[v];
+        let cost = s.cost(v);
+        let sync = s.g.vertices[v].sync;
         let mut last: Option<Arrival> = None;
         let mut ways: Vec<(Arrival, Way)> = Vec::new();
         let mut cached: std::collections::BTreeMap<String, Option<Arrival>> =
@@ -1252,7 +1316,7 @@ fn longest_or_first(s: &Search) -> Result<CriticalPath, RouteError> {
         ChainRoute::Earliest => Which::First,
     };
     let mut best: Option<(usize, f64)> = None;
-    for &v in s.ends {
+    for &v in &s.g.ends {
         let Some(a) = out[v][which as usize] else {
             continue;
         };
@@ -1271,13 +1335,13 @@ fn longest_or_first(s: &Search) -> Result<CriticalPath, RouteError> {
     // the others cost).
     let wait_of = |p: Option<usize>, v: usize| match p {
         Some(p) => s.waits.get(&(p, v)).copied(),
-        None => (s.start_wait)(v),
+        None => s.start_wait[v],
     };
     let mut decided = Decided::default();
     let mut seen = vec![[false; 2]; n];
     let mut named = vec![false; n];
     let mut stack: Vec<(usize, Which)> = match s.route {
-        ChainRoute::Latest => s.ends.iter().map(|&v| (v, Which::Last)).collect(),
+        ChainRoute::Latest => s.g.ends.iter().map(|&v| (v, Which::Last)).collect(),
         ChainRoute::Earliest => vec![(sink, Which::First)],
     };
     while let Some((v, w)) = stack.pop() {
@@ -1313,7 +1377,7 @@ fn longest_or_first(s: &Search) -> Result<CriticalPath, RouteError> {
         };
         let from: Vec<(Option<usize>, Which)> = match w {
             Which::Last => every(&|_| Some(Which::Last)),
-            Which::First if synchronises(s.sg, &s.vertices[v]) => every(&|e| {
+            Which::First if s.g.vertices[v].sync => every(&|e| {
                 Some(if cache_of(e).is_some() {
                     Which::Last
                 } else {
@@ -1374,12 +1438,7 @@ fn longest_or_first(s: &Search) -> Result<CriticalPath, RouteError> {
             None => {}
         }
         if !s.fixed[v] {
-            here +=
-                s.sg.graph
-                    .nodes
-                    .get(name)
-                    .map(|node| node.sampling_cost_ms(path_name.as_deref()))
-                    .unwrap_or(0.0);
+            here += s.g.vertices[v].sampling_ms;
         }
         sampling_cost_ms += here;
         vertex_sampling_ms.push(here);
@@ -1421,6 +1480,7 @@ type RawPathEdge = (
     f64,
     Option<String>,
     Option<Option<f64>>,
+    Option<f64>,
 );
 
 /// [`build_path_graph_with`]'s answer: vertices, edges, for each edge the
@@ -1430,7 +1490,12 @@ type PathGraph = (
     Vec<PathEdge>,
     Vec<Option<String>>,
     HashMap<(usize, usize), Option<f64>>,
+    Vec<EdgeFacts>,
 );
+
+/// What an edge's weight was made of, for [`route::Graph`]: the link's
+/// stated transport, and a sampled read's wait (`Some(None)` unknown).
+type EdgeFacts = (Option<f64>, Option<Option<f64>>);
 
 /// Lower a node-level subgraph to path granularity.
 ///
@@ -1544,7 +1609,7 @@ fn build_path_graph_with(sg: &ScopeSubgraph, sampled: bool) -> PathGraph {
                 let b = (edge.to.clone(), c.clone());
                 vset.insert(a.clone());
                 vset.insert(b.clone());
-                raw.push((a, b, transport, None, None));
+                raw.push((a, b, transport, None, None, edge.max_transport_ms));
             }
         }
         let consumers = read;
@@ -1569,6 +1634,7 @@ fn build_path_graph_with(sg: &ScopeSubgraph, sampled: bool) -> PathGraph {
                     transport + wait.flatten().unwrap_or(0.0),
                     edge.is_state.then(|| edge.sub_endpoint.clone()),
                     wait,
+                    edge.max_transport_ms,
                 ));
             }
         }
@@ -1600,14 +1666,14 @@ fn build_path_graph_with(sg: &ScopeSubgraph, sampled: bool) -> PathGraph {
             let b = (sn.clone(), Some(c));
             vset.insert(a.clone());
             vset.insert(b.clone());
-            raw.push((a, b, 0.0, latched.then(|| sep.clone()), None));
+            raw.push((a, b, 0.0, latched.then(|| sep.clone()), None, None));
         }
         for (p, c) in hops.response {
             let a = (sn.clone(), Some(p));
             let b = (cn.clone(), Some(c));
             vset.insert(a.clone());
             vset.insert(b.clone());
-            raw.push((a, b, 0.0, None, None));
+            raw.push((a, b, 0.0, None, None, None));
         }
     }
 
@@ -1615,18 +1681,20 @@ fn build_path_graph_with(sg: &ScopeSubgraph, sampled: bool) -> PathGraph {
     let index: HashMap<&PathVertex, usize> =
         vertices.iter().enumerate().map(|(i, v)| (v, i)).collect();
     let mut waits: HashMap<(usize, usize), Option<f64>> = HashMap::new();
+    let mut facts: Vec<EdgeFacts> = Vec::new();
     let (edges, reads): (Vec<PathEdge>, Vec<Option<String>>) = raw
         .iter()
-        .filter_map(|(a, b, t, s, w)| {
+        .filter_map(|(a, b, t, s, w, stated)| {
             let (ia, ib) = (*index.get(a)?, *index.get(b)?);
             if let Some(w) = w {
                 waits.insert((ia, ib), *w);
             }
+            facts.push((*stated, *w));
             Some(((ia, ib, *t), s.clone()))
         })
         .unzip();
 
-    (vertices, edges, reads, waits)
+    (vertices, edges, reads, waits, facts)
 }
 
 /// The edges on the routes from a start to an end that cross the fewest
@@ -1837,6 +1905,64 @@ pub fn critical_path(subgraph: &ScopeSubgraph, route: ChainRoute) -> Option<Crit
 
 /// Whether a path waits for a matched set of its inputs (`sync:`), so it
 /// takes its slowest input whichever route a chain is judged on.
+/// A sampled read's wait as [`route::Graph`] states it.
+fn route_wait(w: Option<Option<f64>>) -> Option<route::Wait> {
+    w.map(|w| match w {
+        Some(ms) => route::Wait::Known { ms },
+        None => route::Wait::Unknown,
+    })
+}
+
+/// One path of the subgraph as [`route::Graph`] states it: its stated
+/// latency (`None` where none is), its clock's sampling, and whether it
+/// synchronises.
+fn route_vertex(
+    sg: &ScopeSubgraph,
+    v: &PathVertex,
+    stimulus: bool,
+    start: Option<route::Start>,
+) -> route::Vertex {
+    let (fqn, path) = v;
+    let node = sg.graph.nodes.get(fqn);
+    let exec_ms = node.and_then(|n| match path.as_deref().and_then(|p| n.paths.get(p)) {
+        Some(decl) => decl.max_latency.ms(),
+        // The node's longest stated path, as `traversal_latency_ms`.
+        None => n
+            .paths
+            .values()
+            .filter_map(|p| p.max_latency.ms())
+            .reduce(f64::max)
+            .map(|m| m.max(0.0)),
+    });
+    route::Vertex {
+        node: fqn.clone(),
+        path: path.clone(),
+        exec_ms,
+        sampling_ms: node.map_or(0.0, |n| n.sampling_cost_ms(path.as_deref())),
+        sync: synchronises(sg, v),
+        stimulus,
+        start,
+    }
+}
+
+/// A kept edge as [`route::Graph`] states it.
+fn route_edge(e: &PathEdge, cache: &Option<String>, facts: &EdgeFacts) -> route::Edge {
+    route::Edge {
+        from: e.0,
+        to: e.1,
+        transport_ms: facts.0,
+        cache: cache.clone(),
+        wait: route_wait(facts.1),
+    }
+}
+
+fn route_of(r: ChainRoute) -> route::Route {
+    match r {
+        ChainRoute::Latest => route::Route::Latest,
+        ChainRoute::Earliest => route::Route::Earliest,
+    }
+}
+
 fn synchronises(sg: &ScopeSubgraph, v: &PathVertex) -> bool {
     let (fqn, path) = v;
     path.as_deref().is_some_and(|p| {
@@ -1948,12 +2074,12 @@ fn cycles(vertices: &[PathVertex], edges: &[(usize, usize, f64)]) -> Vec<Vec<Str
 /// release cycle, an algebraic loop, and is refused naming it. The same
 /// rule as rlm derive's `loop_path`.
 pub fn loop_route(sg: &ScopeSubgraph, route: ChainRoute) -> Result<CriticalPath, LoopFailure> {
-    let (release_vertices, release_edges, _, _) = build_path_graph_with(sg, false);
+    let (release_vertices, release_edges, _, _, _) = build_path_graph_with(sg, false);
     let found = cycles(&release_vertices, &release_edges);
     if !found.is_empty() {
         return Err(LoopFailure::Cycle(found));
     }
-    let (mut vertices, edges, reads, waits) = build_path_graph_with(sg, true);
+    let (mut vertices, edges, reads, _, facts) = build_path_graph_with(sg, true);
     let n0 = vertices.len();
     let ends: Vec<usize> = (0..n0)
         .filter(|&v| sg.stimulus_paths.contains(&vertices[v]))
@@ -1970,38 +2096,35 @@ pub fn loop_route(sg: &ScopeSubgraph, route: ChainRoute) -> Result<CriticalPath,
     starts.sort_unstable();
     // An edge out of a stimulus path leaves from its source copy; the sink
     // copy (the original index) is terminal.
-    let mut split_waits: HashMap<(usize, usize), Option<f64>> = HashMap::new();
     let split: Vec<(usize, usize, f64)> = edges
         .iter()
-        .map(|&(a, b, t)| {
-            let a2 = copy.get(&a).copied().unwrap_or(a);
-            if let Some(w) = waits.get(&(a, b)) {
-                split_waits.insert((a2, b), *w);
-            }
-            (a2, b, t)
-        })
+        .map(|&(a, b, t)| (copy.get(&a).copied().unwrap_or(a), b, t))
         .collect();
     let n = vertices.len();
     let kept = fewest_reads(n, &split, &reads, &starts, &ends);
     let all: Vec<usize> = kept;
     let kept = between_ends(n, &split, &all, &starts, &ends);
     let edges: Vec<(usize, usize, f64)> = kept.iter().map(|&e| split[e]).collect();
-    let caches: Vec<Option<String>> = kept.iter().map(|&e| reads[e].clone()).collect();
-    let start: Vec<Option<f64>> = (0..n).map(|v| (v >= n0).then_some(0.0)).collect();
-    let fixed: Vec<bool> = (0..n).map(|v| v >= n0).collect();
-    longest_or_first(&Search {
-        sg,
-        route,
-        vertices: &vertices,
-        edges: &edges,
-        caches: &caches,
-        start: &start,
-        fixed: &fixed,
-        ends: &ends,
-        waits: &split_waits,
-        start_wait: &|_| None,
-    })
-    .map_err(|e| match e {
+    // The source copies start the loop, as its stimulus.
+    let g = route::Graph {
+        route: route_of(route),
+        vertices: (0..n)
+            .map(|v| {
+                let copy = v >= n0;
+                let start = copy.then_some(route::Start {
+                    before_ms: 0.0,
+                    wait: None,
+                });
+                route_vertex(sg, &vertices[v], copy, start)
+            })
+            .collect(),
+        edges: kept
+            .iter()
+            .map(|&e| route_edge(&split[e], &reads[e], &facts[e]))
+            .collect(),
+        ends: ends.clone(),
+    };
+    longest_or_first(&Search::of(&g)).map_err(|e| match e {
         RouteError::Cycle => LoopFailure::Cycle(cycles(&vertices, &edges)),
         RouteError::NoRoute => LoopFailure::NoRoute,
     })
@@ -2016,7 +2139,7 @@ fn critical_path_with(
         return None;
     }
 
-    let (vertices, edges, reads, waits) = build_path_graph_with(subgraph, sampled);
+    let (vertices, edges, reads, _, facts) = build_path_graph_with(subgraph, sampled);
     if vertices.is_empty() {
         return None;
     }
@@ -2046,52 +2169,44 @@ fn critical_path_with(
         (0..edges.len()).collect()
     };
     let kept = between_ends(n, &edges, &among, &starts, &ends);
-    let caches: Vec<Option<String>> = kept.iter().map(|&e| reads[e].clone()).collect();
-    let edges: Vec<(usize, usize, f64)> = kept.iter().map(|&e| edges[e]).collect();
     // autoware-contract #86: a path that publishes the chain's input is its
     // stimulus. The chain starts at that publication, so what the path
     // waited for and ran before it is not the chain's, and nothing upstream
     // of it is either.
-    let fixed: Vec<bool> = (0..n)
-        .map(|v| subgraph.stimulus_paths.contains(&vertices[v]))
-        .collect();
     // A source may start the route. An input-triggered path that reads a
     // sampled chain input starts at its next release (design issue 65), and
     // a cached input published inside the scope after its link (issue 0140).
-    let start: Vec<Option<f64>> = (0..n)
-        .map(|v| {
-            if fixed[v] {
-                Some(0.0)
-            } else {
-                is_start(&vertices[v]).then(|| {
-                    subgraph
-                        .source_delay
-                        .get(&vertices[v])
-                        .copied()
-                        .unwrap_or(0.0)
-                        + subgraph
-                            .start_wait
+    let g = route::Graph {
+        route: route_of(route),
+        vertices: (0..n)
+            .map(|v| {
+                let stimulus = subgraph.stimulus_paths.contains(&vertices[v]);
+                let wait = route_wait(subgraph.start_wait.get(&vertices[v]).copied());
+                let start = if stimulus {
+                    Some(route::Start {
+                        before_ms: 0.0,
+                        wait,
+                    })
+                } else {
+                    is_start(&vertices[v]).then(|| route::Start {
+                        before_ms: subgraph
+                            .source_delay
                             .get(&vertices[v])
                             .copied()
-                            .flatten()
-                            .unwrap_or(0.0)
-                })
-            }
-        })
-        .collect();
-    longest_or_first(&Search {
-        sg: subgraph,
-        route,
-        vertices: &vertices,
-        edges: &edges,
-        caches: &caches,
-        start: &start,
-        fixed: &fixed,
-        ends: &ends,
-        waits: &waits,
-        start_wait: &|v| subgraph.start_wait.get(&vertices[v]).copied(),
-    })
-    .ok()
+                            .unwrap_or(0.0),
+                        wait,
+                    })
+                };
+                route_vertex(subgraph, &vertices[v], stimulus, start)
+            })
+            .collect(),
+        edges: kept
+            .iter()
+            .map(|&e| route_edge(&edges[e], &reads[e], &facts[e]))
+            .collect(),
+        ends,
+    };
+    longest_or_first(&Search::of(&g)).ok()
 }
 
 // ── Rate propagation (phase 68 follow-up) ────────────────────────────────────
