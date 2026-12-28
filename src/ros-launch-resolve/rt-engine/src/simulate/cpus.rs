@@ -62,6 +62,11 @@ pub struct System {
     pub work: Vec<Work>,
     /// The steps of [`super::Pool`].
     pub take: Ns,
+    /// When a callback ends, rclcpp triggers the executor's guard condition:
+    /// the waiting worker wakes and rebuilds its wait set, and takes a run of a
+    /// free group it finds then, else waits again. With no worker waiting the
+    /// condition stays triggered, and the next to wait looks at once.
+    pub look: Ns,
     pub release: Ns,
     pub enter: Ns,
 }
@@ -86,6 +91,8 @@ enum State {
     /// Holding the lock, waiting for work.
     Waiter,
     Taking(Ns),
+    /// Woken by the guard condition a callback's end triggered.
+    Looking(Ns),
     /// Running a run of callback `.0`, released at `.1`, `.2` left.
     Running(usize, Ns, Ns),
     Releasing(Ns),
@@ -135,7 +142,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
     assert!(s.workers > 0 && s.cpus > 0);
     // Each step takes at least the unit it is run in.
     assert!(
-        s.take > 0 && s.release > 0 && s.enter > 0,
+        s.take > 0 && s.look > 0 && s.release > 0 && s.enter > 0,
         "steps of at least 1"
     );
     if let Placement::Pinned(cpus) = &s.placement {
@@ -160,6 +167,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
     state[0] = State::Waiter;
     let mut lock_queue: VecDeque<usize> = (1..s.workers).collect();
     let mut lock_held = true;
+    let mut guard = false;
     let mut busy = vec![0usize; s.work.iter().map(|w| w.group + 1).max().unwrap_or(0)];
     // Where each worker last ran, and since when it has waited for a CPU.
     let mut last_cpu: Vec<Option<usize>> = match &s.placement {
@@ -217,8 +225,11 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
             if !jobs.is_empty() {
                 let t = Thread::Other(i);
                 let was = running[s.others[i].cpu] == Some(t);
-                // A started section goes on, whatever wakes beside it.
-                let p = if was && s.others[i].section {
+                // A started section goes on, whatever wakes beside it. A job
+                // not yet begun is not started: it is a new section, which a
+                // more urgent thread waiting on the CPU goes before.
+                let begun = jobs.front().is_some_and(|j| j.1 < s.others[i].cost);
+                let p = if was && begun && s.others[i].section {
                     i32::MAX
                 } else {
                     s.others[i].priority
@@ -303,6 +314,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
                         &mut busy,
                         &mut lock_queue,
                         &mut lock_held,
+                        &mut guard,
                         &mut worker_since,
                         &mut seen,
                         r,
@@ -329,6 +341,7 @@ fn step(
     busy: &mut [usize],
     lock_queue: &mut VecDeque<usize>,
     lock_held: &mut bool,
+    guard: &mut bool,
     since: &mut [Ns],
     seen: &mut Seen,
     r: &mut Random,
@@ -337,6 +350,7 @@ fn step(
     let left = |n: Ns| n.saturating_sub(1);
     state[w] = match state[w] {
         State::Taking(n) => State::Taking(left(n)),
+        State::Looking(n) => State::Looking(left(n)),
         State::Running(cb, at, n) => State::Running(cb, at, left(n)),
         State::Releasing(n) => State::Releasing(left(n)),
         State::Entering(n) => State::Entering(left(n)),
@@ -345,7 +359,7 @@ fn step(
     // A step that ended, and what it starts.
     loop {
         state[w] = match state[w] {
-            State::Taking(0) => {
+            State::Taking(0) | State::Looking(0) => {
                 let free: Vec<usize> = (0..waiting.len())
                     .filter(|&i| busy[s.work[waiting[i].1].group] == 0)
                     .collect();
@@ -368,6 +382,15 @@ fn step(
             State::Running(cb, at, 0) => {
                 seen.longest[cb] = seen.longest[cb].max(end - at);
                 busy[s.work[cb].group] -= 1;
+                // The guard condition wakes the waiting worker to look, or
+                // stays triggered for the next to wait.
+                match state.iter().position(|&x| x == State::Waiter) {
+                    Some(v) => {
+                        state[v] = State::Looking(s.look);
+                        since[v] = end;
+                    }
+                    None => *guard = true,
+                }
                 State::Releasing(s.release)
             }
             State::Releasing(0) => {
@@ -379,6 +402,7 @@ fn step(
                     State::Entering(s.enter)
                 }
             }
+            State::Entering(0) if std::mem::take(guard) => State::Looking(s.look),
             State::Entering(0) => State::Waiter,
             other => {
                 state[w] = other;

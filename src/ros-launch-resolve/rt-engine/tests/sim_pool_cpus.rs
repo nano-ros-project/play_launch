@@ -23,6 +23,7 @@ fn pool(cpus: usize, workers: usize, placement: Placement, work: Vec<Work>) -> S
         placement,
         work,
         take: 1,
+        look: 1,
         release: 1,
         enter: 1,
     }
@@ -169,6 +170,7 @@ fn on_one_cpu_every_response_is_within_case_one_s_bound() {
             placement: Placement::Pinned(vec![0; workers]),
             work: work.clone(),
             take: 1 + r.below(8),
+            look: 1 + r.below(8),
             release: 1 + r.below(8),
             enter: 1 + r.below(8),
         };
@@ -196,7 +198,7 @@ fn on_one_cpu_every_response_is_within_case_one_s_bound() {
                 best: None,
                 releases: vec![Release::Every(Fact::Known(w.arrival))],
                 rank: 0,
-                tail: s.take + s.release + s.enter,
+                tail: s.take + s.look + s.release + s.enter,
             })
             .collect();
         let mut threads = vec![pool];
