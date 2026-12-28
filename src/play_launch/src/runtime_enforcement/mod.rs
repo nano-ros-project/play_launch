@@ -211,6 +211,10 @@ struct HazardRuntime {
     /// `fault_reaction.within` was judged for it (register K31).
     reaction_ns: Option<u64>,
     within_judged: bool,
+    /// #55 M2 (b): guards whose last declared field satisfied the hazard's
+    /// `when`, a `reported` fault in progress on that guard. It ends at the
+    /// first message that does not satisfy it.
+    reported_open: std::collections::HashSet<String>,
 }
 
 /// Per-topic aggregated state used by the runtime rules.
@@ -5699,6 +5703,41 @@ impl RuleEngine {
         }
 
         let mut pending: Vec<(Severity, String, String, String)> = Vec::new();
+        // #55 M2 (b): a hazard's `when` on its guard is the fault, the
+        // `reported` class (contract-semantics 4.3). Detected here, once per
+        // run of satisfying messages; the reaction and FTTI of such a fault
+        // are not judged at run time yet (#545), and the finding says so.
+        for (i, watch) in self.view.hazards.iter().enumerate() {
+            let Some(when) = self.view.hazard_whens.get(&watch.key) else {
+                continue;
+            };
+            if when.field != path || !watch.guards.contains(&topic) {
+                continue;
+            }
+            let rt = &mut self.hazards[i];
+            match levels::eval(when, kind, bits) {
+                Some(true) if rt.reported_open.insert(topic.clone()) => pending.push((
+                    Severity::Error,
+                    "hazard-detected".into(),
+                    watch.key.clone(),
+                    format!(
+                        "hazard '{}': '{topic}' reported the fault: a message carried {path} = \
+                         {}, which satisfies its when ({path} {} {}). The reaction and the FTTI \
+                         of a reported fault are not judged at run time yet (play_launch #545)",
+                        watch.key,
+                        levels::show(kind, bits),
+                        op_symbol(when.op),
+                        predicate_constant(&when.value),
+                    ),
+                )),
+                Some(false) => {
+                    rt.reported_open.remove(&topic);
+                }
+                // Satisfied again within the same run, or a constant the
+                // model could not resolve (said once at startup).
+                _ => {}
+            }
+        }
         for m in &self.view.modes {
             let Some(&entered) = self.levels.active.get(&m.key) else {
                 continue;
@@ -7968,6 +8007,118 @@ mod tests {
         re.observe(&field(t0 + 2_200 * ms, 1, 1, 0.5f64.to_bits()));
         assert_eq!(re.violation_count, 4, "no level active, nothing judged");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #55 M2 (b): a hazard's `when` on its guard is the fault (the
+    /// `reported` class). A message that does not satisfy it starts nothing;
+    /// one that does is `hazard-detected`, once per run of satisfying
+    /// messages, and says its reaction is not judged at run time yet (#545).
+    /// With no `when` claimed (an `on:` without `reported`), or a constant
+    /// the model could not resolve, nothing is detected.
+    #[test]
+    fn a_guard_message_satisfying_the_hazards_when_is_the_fault() {
+        use crate::interception::{EventKind, InterceptionEvent};
+        use crate::runtime_enforcement::view::TopicView;
+        use ros_launch_manifest_model::{CompareOp, PredicateContract, PredicateValueContract};
+        let view = |when: Option<PredicateValueContract>| {
+            let mut v = ContractView::default();
+            v.topics.insert(
+                "/status".into(),
+                TopicView {
+                    msg_type: "x".into(),
+                    ..Default::default()
+                },
+            );
+            v.fields = vec![("/status".into(), "level".into())];
+            v.hazards
+                .push(crate::runtime_enforcement::view::HazardWatch {
+                    key: "s/blind".into(),
+                    guards: vec!["/status".into()],
+                    sinks: vec!["/cmd".into()],
+                    ftti_ms: Some(500.0),
+                    ..Default::default()
+                });
+            if let Some(value) = when {
+                v.hazard_whens.insert(
+                    "s/blind".into(),
+                    PredicateContract {
+                        field: "level".into(),
+                        op: CompareOp::Ge,
+                        value,
+                    },
+                );
+            }
+            v
+        };
+        let field = |t: u64, level: i64| InterceptionEvent {
+            kind: EventKind::FieldValue,
+            _pad: [0, 2, 0],
+            topic_hash: 0,
+            stamp_sec: 0,
+            stamp_nanosec: 0,
+            handle: 1,
+            monotonic_ns: t,
+            cpu_ns: level as u64,
+            tid: 0,
+            payload_bytes: 0,
+        };
+        let ms = 1_000_000u64;
+        let t0 = 1_000 * ms;
+        let run = |v: ContractView, tag: &str, levels: &[i64]| {
+            let tmp = std::env::temp_dir()
+                .join(format!("play_launch_reported_{tag}_{}", std::process::id()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let mut re = RuleEngine::new(Arc::new(v), EnforceMode::Warn, &tmp);
+            let mut counts = Vec::new();
+            for (i, l) in levels.iter().enumerate() {
+                re.observe(&field(t0 + i as u64 * 10 * ms, *l));
+                counts.push(re.violation_count);
+            }
+            re.flush();
+            let log =
+                std::fs::read_to_string(tmp.join("runtime_violations.jsonl")).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            (counts, log)
+        };
+        // Below the threshold: nothing. At and above it: one finding for the
+        // run of satisfying messages; it ends below the threshold and a new
+        // run is a new finding.
+        let (counts, log) = run(
+            view(Some(PredicateValueContract::Int(2))),
+            "int",
+            &[0, 1, 2, 3, 2, 0, 1, 2],
+        );
+        assert_eq!(counts, [0, 0, 1, 1, 1, 1, 1, 2], "{log}");
+        assert!(log.contains("hazard-detected"), "{log}");
+        assert!(
+            log.contains("'/status' reported the fault: a message carried level = 2"),
+            "{log}"
+        );
+        assert!(log.contains("level >= 2"), "{log}");
+        assert!(
+            log.contains("not judged at run time yet (play_launch #545)"),
+            "{log}"
+        );
+        // Never satisfied: never a fault.
+        let (counts, _) = run(
+            view(Some(PredicateValueContract::Int(2))),
+            "never",
+            &[0, 1, 0, 1],
+        );
+        assert_eq!(counts, [0, 0, 0, 0]);
+        // No `when` claimed: an `on:` without `reported`.
+        let (counts, _) = run(view(None), "unclaimed", &[3, 3]);
+        assert_eq!(counts, [0, 0]);
+        // A constant the model could not resolve is never read as held.
+        let (counts, _) = run(
+            view(Some(PredicateValueContract::Constant {
+                constant: "LEVEL_STOP".into(),
+                value: None,
+            })),
+            "unresolved",
+            &[3, 3],
+        );
+        assert_eq!(counts, [0, 0]);
     }
 
     /// Register K27: a commanded topic whose external consumer states

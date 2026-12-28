@@ -29,8 +29,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// Does `pred` hold on a field value the interceptor encoded as (`kind`,
-/// `bits`)? `None` when it cannot be judged: a message constant name (the
-/// model carries the name, not its value) or a value of the wrong kind.
+/// `bits`)? `None` when it cannot be judged: a message constant whose value
+/// the model does not carry (its definition was not found when the model was
+/// built), or a value of the wrong kind.
 pub(super) fn eval(pred: &model::PredicateContract, kind: u8, bits: u64) -> Option<bool> {
     use model::{CompareOp as Op, PredicateValueContract as V};
     let number = || -> Option<f64> {
