@@ -4,6 +4,7 @@
 #   just check     validate the contract + show the derived schedule
 #   just trace     one run with RT applied, dumps a Chrome trace
 #   just ab        THE experiment: same workload with RT off, then on
+#   just pool      the brake bounded with the detector an executor on two CPUs
 #
 # Prerequisite for anything involving RT: `just setcap` in the repo root.
 # Without CAP_SYS_NICE on play_launch_rt_helper the RT-on run is identical to
@@ -231,6 +232,12 @@ bound:
     export PLAY_LAUNCH_INTERCEPTION_SO="{{ interception_so }}"
     python3 "{{ justfile_directory() }}/bound.py" "{{ play_launch }}" \
         "{{ justfile_directory() }}/out/bound" {{ bound_cpus }} {{ duration }}
+
+# The brake bounded with the detector a multi-threaded executor on two CPUs.
+# See pool.py. Static: no node runs, and nothing needs building here.
+pool:
+    python3 "{{ justfile_directory() }}/pool.py" "{{ play_launch }}" \
+        "{{ justfile_directory() }}/out/pool"
 
 # Does `priority_assignment: response_time` keep limits a simpler rule misses?
 #
