@@ -30,7 +30,7 @@ use super::{
 };
 use ros_launch_manifest_check::{Diagnostic, Severity};
 use ros_launch_manifest_sched::{ResolvedTask, ResolvedTaskTable, posix::PosixAffinity};
-use ros_launch_manifest_types::{CallMode, EffectiveTrigger, bound::spelled, field_table::Context};
+use ros_launch_manifest_types::{CallMode, EffectiveTrigger};
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
@@ -2307,37 +2307,6 @@ impl<'a> Builder<'a> {
                 }
             }
             let core = &stated;
-            // A host term of several windows (#161) is charged the least of
-            // its pairs. One pair is what the proof's task states, so a core
-            // whose verdicts no single pair gives is bounded, not proved.
-            if core.loads.iter().any(|l| !l.also.is_empty())
-                && let Err(ros_launch_rt_engine::certificate::Unfit::SeveralPairs(name)) =
-                    ros_launch_rt_engine::certificate::case(
-                        core,
-                        &found.verdicts[c],
-                        "",
-                        ros_launch_rt_engine::certificate::Producer {
-                            name: String::new(),
-                            version: String::new(),
-                        },
-                        ros_launch_rt_engine::certificate::Premises {
-                            budgeted: false,
-                            suspends: false,
-                        },
-                    )
-            {
-                let mut rows = self.rows.borrow_mut();
-                for cb in core.threads.iter().flat_map(|t| &t.callbacks) {
-                    if let Some((_, why)) = rows.get_mut(&cb.name)
-                        && why.is_none()
-                    {
-                        *why = Some(format!(
-                            "{name} is charged the least of several windows, and no one of them \
-                             gives the same bound, while the proof's task is one"
-                        ));
-                    }
-                }
-            }
             // The bounded verdicts as a case ros-contract's Lean checker reads: the
             // premises are the run's to keep, so stated false here.
             let producer = Producer {
@@ -2369,13 +2338,30 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
-            if let Ok(mut case) = certificate::case(
+            let made = certificate::case(
                 core,
                 &found.verdicts[c],
                 &format!("cpu-{c}"),
                 producer,
                 premises,
-            ) {
+            );
+            // A CPU the certificate refuses proves nothing on it, whatever
+            // its rows said: an unknown load below a callback leaves that
+            // callback's bound known, and no case to check it (#34). A host
+            // term of several windows (#161) whose verdicts no one pair gives
+            // is refused here too, since the proof's task is one pair.
+            if let Err(unfit) = &made {
+                let why = unfit_why(unfit);
+                let mut rows = self.rows.borrow_mut();
+                for cb in core.threads.iter().flat_map(|t| &t.callbacks) {
+                    if let Some((_, w)) = rows.get_mut(&cb.name)
+                        && w.is_none()
+                    {
+                        *w = Some(why.clone());
+                    }
+                }
+            }
+            if let Ok(mut case) = made {
                 // `case` lists the callbacks first, in order.
                 let names: Vec<String> = core
                     .threads
@@ -2530,6 +2516,35 @@ impl<'a> Builder<'a> {
                 .map(|(name, v)| (name, (None, v))),
         );
         out
+    }
+}
+
+/// Why the certificate refuses a CPU, for a row's reason.
+fn unfit_why(u: &ros_launch_rt_engine::certificate::Unfit) -> String {
+    use ros_launch_rt_engine::certificate::Unfit;
+    match u {
+        Unfit::Missing(m) => format!(
+            "nothing on this CPU is certified while a fact of it is missing ({m}), since a \
+             certificate states every task and load of the CPU"
+        ),
+        Unfit::SeveralCallbacks(t) => format!(
+            "{t} runs several callbacks in rclcpp's order, and the certificate states one per \
+             thread, or several that run by rank"
+        ),
+        Unfit::RanksInTie(t) => {
+            format!("{t} runs its callbacks by rank at another thread's priority")
+        }
+        Unfit::NotPeriodic(c) => {
+            format!("{c} is released with no period and jitter the certificate can state")
+        }
+        Unfit::SeveralPairs(l) => format!(
+            "{l} is charged the least of several windows, and no one of them gives the same \
+             bound, while the proof's task is one"
+        ),
+        Unfit::Pooled(t) => format!(
+            "{t} is a multi-threaded executor, which is analysed by standard analysis and not \
+             proved"
+        ),
     }
 }
 
@@ -2831,7 +2846,8 @@ pub(super) fn responses_of(
 }
 
 /// Each event chain on the route its budget is judged on, with every path's
-/// declared `max_latency` replaced by its response time.
+/// declared `max_latency` replaced by its response time
+/// (`rt_engine::chains::compose`, rule 1).
 fn chains(
     index: &ManifestIndex,
     graph: &GlobalDataflowGraph,
@@ -2841,28 +2857,12 @@ fn chains(
         .iter()
         .map(|p| ((p.node.as_str(), p.path.as_str()), p))
         .collect();
-    let mut analysed = graph.clone();
-    for (fqn, n) in &mut analysed.nodes {
-        for (name, decl) in &mut n.paths {
-            let window = of
-                .get(&(fqn.as_str(), name.as_str()))
-                .and_then(|p| match &p.outcome {
-                    Outcome::Bounded(x) => Some(*x),
-                    Outcome::Unbounded { known, .. } => *known,
-                    Outcome::Overloaded | Outcome::Unsettled => None,
-                });
-            if let Some(x) = window {
-                let value = ros_launch_manifest_types::duration::Duration::from_nanos(x as i64);
-                decl.max_latency = Some(spelled(Context::Path, "max_latency", value));
-            }
-        }
-    }
     let mut out = Vec::new();
     for sp in &index.scope_paths {
         let Some(max_latency_ms) = sp.path.max_latency.as_ref().and_then(|b| b.ms()) else {
             continue;
         };
-        let moded = analysed.running_in(&sp.path.in_mode);
+        let moded = graph.running_in(&sp.path.in_mode);
         let subgraph = subgraph_for_scope_path(
             &moded,
             subtree_scope_ids(index, sp.scope_id),
@@ -2892,9 +2892,27 @@ fn chains(
                         .and_then(|d| d.min_latency.as_ref()?.ms())
                         .map_or(0, down),
                 };
+                // A vertex no declared path accounts for: the longest of
+                // all its node's paths, response times in place.
+                let node_ms = v.path.is_none().then(|| {
+                    moded.nodes.get(&v.node).and_then(|n| {
+                        n.paths
+                            .iter()
+                            .filter_map(|(name, decl)| {
+                                of.get(&(v.node.as_str(), name.as_str()))
+                                    .and_then(|p| chains::window_ms(&p.outcome))
+                                    .or_else(|| {
+                                        ros_launch_manifest_types::OptBound::ms(&decl.max_latency)
+                                    })
+                            })
+                            .reduce(f64::max)
+                            .map(|m| m.max(0.0))
+                    })
+                });
                 chains::Hop {
                     outcome: analysed.map(|p| p.outcome.clone()),
                     best,
+                    node_ms: node_ms.flatten(),
                 }
             })
             .collect();
@@ -3886,7 +3904,7 @@ overrides:
         if !plan.contains("sleep_setup") {
             costs = costs.punctual(build_global_graph(&index).nodes.keys());
         }
-        responses(
+        let r = responses(
             &index,
             &derived,
             &costs,
@@ -3896,7 +3914,45 @@ overrides:
                 &dump,
                 Some(&index),
             )),
-        )
+        );
+        every_proof_has_its_claims(&r);
+        r
+    }
+
+    /// Every path reported proved has a claim for each of its callbacks in a
+    /// case, which is what the checker answers (#34: a mutant that dropped a
+    /// proved callback's claim was invisible to every verdict). Checked for
+    /// every test's run. The same for a path that waits only on a message's
+    /// releases.
+    fn every_proof_has_its_claims(r: &Responses) {
+        let claimed: BTreeSet<&str> = r
+            .cases
+            .iter()
+            .flat_map(|(case, names)| case.claims.iter().filter_map(|c| names.get(c.task)))
+            .map(String::as_str)
+            .collect();
+        for p in &r.paths {
+            if let Kind::Proved { .. } = p.kind {
+                for cb in &p.callbacks {
+                    assert!(
+                        claimed.contains(cb.as_str()),
+                        "{} is reported proved and no case claims {cb}",
+                        p.node
+                    );
+                }
+            }
+            // A path whose only obstacle to a proof is a message's releases
+            // has its claims in the case those releases are given in.
+            if p.message == Some(Message::Claimed) {
+                for cb in &p.callbacks {
+                    assert!(
+                        claimed.contains(cb.as_str()),
+                        "{} waits only on a message's releases and no case claims {cb}",
+                        p.node
+                    );
+                }
+            }
+        }
     }
 
     /// The analysis's own builder for a launch, contract, platform file and
@@ -7485,6 +7541,89 @@ topics:
         );
         let plain = run(LAUNCH, CONTRACT, &rr, &host, false);
         assert!(ms(&plain, "/detect").is_some(), "one thread has no sibling");
+    }
+
+    /// A proved window is kept, and so is its claim, even where counting
+    /// run by run gives less (#34: a mutant that also took the run-by-run
+    /// figure for a proved callback dropped its claim from the certificate,
+    /// which only `every_proof_has_its_claims` sees). lidar alone on CPU 2
+    /// under a host load of 15 ms in 20 ms: its window holds more than one
+    /// of its runs.
+    #[test]
+    fn a_proved_window_keeps_its_claim_where_runs_count_less() {
+        let q = QUIET.replace(
+            "interrupts: { cost: 0us, period: 10ms, source: test }",
+            "interrupts: { cost: 15ms, period: 20ms, source: test }",
+        );
+        assert_ne!(q, QUIET);
+        let h = [hosts::model("6.8.0-rt", true, -1), q];
+        let h: Vec<&str> = h.iter().map(String::as_str).collect();
+        let plan = PLAN
+            .replace("priority: 25, core: 2,", "priority: 25, core: 3,")
+            .replace("priority: 20, core: 2,", "priority: 20, core: 3,");
+        assert_ne!(plan, PLAN);
+        let r = run(LAUNCH, CONTRACT, &plan, &h, false);
+        assert_eq!(kind(&r, "/lidar"), Kind::Proved { row: "R1" });
+        assert_eq!(ms(&r, "/lidar"), Some(34.0));
+    }
+
+    /// #161: a host term of several windows is charged the least of its
+    /// pairs in each window. Where no one pair gives every verdict of a CPU,
+    /// the proof's task (one pair) states none of them, so the CPU is
+    /// bounded and not proved; where one pair gives them all, it is proved.
+    #[test]
+    fn several_windows_that_no_one_pair_gives_prove_nothing() {
+        let host = |terms: &str| {
+            let q = QUIET.replace(
+                "middleware_threads: { cost: 0us, period: 10ms, source: test }",
+                terms,
+            );
+            assert_ne!(q, QUIET);
+            vec![hosts::model("6.8.0-rt", true, -1), q]
+        };
+        let kinds = |h: Vec<String>| {
+            let h: Vec<&str> = h.iter().map(String::as_str).collect();
+            let r = run(LAUNCH, CONTRACT, PLAN, &h, false);
+            ["/lidar", "/brake", "/detect"].map(|n| (kind(&r, n), ms(&r, n)))
+        };
+        let one = kinds(host(
+            "middleware_threads: { cost: 1666us, period: 10ms, source: test }",
+        ));
+        assert_eq!(one[0].0, Kind::Proved { row: "R1" });
+        // The 100 ms window is the lesser in detect's window (15.0 ms, not
+        // 15.998), the 10 ms one in lidar's: no one pair gives both.
+        let several = kinds(host(
+            "middleware_threads: { windows: [{ cost: 1666us, period: 10ms }, \
+             { cost: 2000us, period: 100ms }], source: test }",
+        ));
+        assert_eq!((one[0].1, several[0].1), (Some(5.332), Some(5.332)));
+        assert_eq!((one[2].1, several[2].1), (Some(15.998), Some(15.0)));
+        assert!(
+            matches!(&several[0].0, Kind::Bounded { why, .. } if why.contains("several windows")),
+            "{:?}",
+            several[0].0
+        );
+        // The same where every load of the CPU states several windows.
+        let all = |h: Vec<String>| {
+            h.into_iter()
+                .map(|t| {
+                    t.replace(
+                        "interrupts: { cost: 0us, period: 10ms, source: test }",
+                        "interrupts: { windows: [{ cost: 0us, period: 10ms }, \
+                         { cost: 0us, period: 100ms }], source: test }",
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let several = kinds(all(host(
+            "middleware_threads: { windows: [{ cost: 1666us, period: 10ms }, \
+             { cost: 2000us, period: 100ms }], source: test }",
+        )));
+        assert!(
+            matches!(&several[0].0, Kind::Bounded { why, .. } if why.contains("several windows")),
+            "{:?}",
+            several[0].0
+        );
     }
 
     /// #35, case 2: a pool free on CPUs 2 and 3 is serialised onto one CPU

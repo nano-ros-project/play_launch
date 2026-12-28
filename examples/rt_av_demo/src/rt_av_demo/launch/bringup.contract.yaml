@@ -17,6 +17,13 @@ use:
 let:
   lidar_rate: $(var lidar_hz) Hz
 
+# The scan callback both runs `detect` per message and stores the scan for
+# the watchdog's tick (`declare_lost` reads it), which is what the code does.
+deviations:
+  - rule: sampled-triggering
+    at: nodes.obstacle_detector.sub.scan.sampled
+    reason: "detect runs on every scan and also stores it for the watchdog's tick (#532)"
+
 # Phase 71: the hazard the chain exists to prevent, and the one number that
 # turns the rate requirements below into a safety requirement. Phase 72
 # derives each node's criticality from it — lidar_driver FEEDS the guard,
@@ -24,8 +31,9 @@ let:
 # ASIL_D — which is why no node below carries a `criticality:` label any
 # more: the three `high`s that used to be here were reported redundant by
 # `derivable-criticality`, and deleting them left the schedule byte-identical. Detection is
-# the lease on obstacle_detector's subscription; reaction is `safety.stop`'s
-# route plus the brake's settle. `just fault` kills the lidar mid-run and
+# obstacle_detector's watchdog on its subscription (`max_outage`, evaluated
+# on the node's own 200 Hz tick); reaction is `safety.stop`'s route plus the
+# brake's settle. `just fault` kills the lidar mid-run and
 # compares the observed fault-to-brake time to what `check` derives.
 # Phase 75 — the mode the chain runs in, and the one it falls to. `driving`
 # needs perception; losing it takes the ladder to `stopped`, whose reaction
@@ -89,6 +97,12 @@ nodes:
         # The detector: `watchdog_ms` without a scan is a lost lidar, read
         # from bringup.launch.xml, where the node applies it itself.
         qos: { liveliness: manual_by_topic, lease_duration: $(param watchdog_ms) ms }
+        # The watchdog's threshold: `watchdog_ms` with no scan is a lost
+        # lidar. The node's own clock notices (the platform file's
+        # `mechanism: application`); its liveliness callback only prints.
+        max_outage: $(param watchdog_ms) ms
+        # Each scan is also stored for the watchdog's tick, which reads it.
+        sampled: true
         fault_reaction:
           on: [omission]
           reaction: declare_lost
@@ -101,9 +115,12 @@ nodes:
         trigger: { input: [scan] }
         output: [obstacles]
         max_latency: 12ms
-      # Publishes an "obstacles unknown" message so the brake reacts.
+      # The watchdog tick: publishes an "obstacles unknown" message once
+      # the scans stop, so the brake reacts. Once they stop, no scan calls
+      # back, so it is the node's 5 ms timer (rlm v0.3.65, K46; #532).
       declare_lost:
-        trigger: { input: [scan] }
+        trigger: { timer: { rate: 200Hz } }
+        reads: [scan]
         output: [obstacles]
         max_latency: 2ms
 
