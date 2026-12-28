@@ -65,14 +65,7 @@ pub(crate) async fn parse_to_launch_dump(
             serde_json::from_str(&json)?
         }
         ParserBackend::Python => {
-            let scratch_path = std::env::temp_dir().join(format!(
-                "play_launch-parse-{}-{}.record.json",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0),
-            ));
+            let scratch_path = ros_launch_resolve::verbs::scratch_record_path();
             let launcher = ros_launch_resolve::python::dump_launcher::DumpLauncher::new()
                 .wrap_err("Failed to initialize dump_launch. Ensure ROS workspace is sourced.")?;
             launcher

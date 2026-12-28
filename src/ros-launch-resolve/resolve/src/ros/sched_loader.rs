@@ -3518,26 +3518,17 @@ mod tests {
         index
     }
 
-    /// RAII temp-file guard (same pattern as `execution::sched_plan` tests).
-    struct TempFileGuard(std::path::PathBuf);
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
+    /// A file of its own for each call: `tempfile` picks a name no other
+    /// test holds. A name from the process id and the clock was shared by
+    /// two tests that wrote at one instant, and one read the other's (#496).
     fn with_temp_file<F: FnOnce(&Path)>(ext: &str, contents: &str, f: F) {
-        let path = std::env::temp_dir().join(format!(
-            "play_launch_sched_loader_test_{}_{}.{ext}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::write(&path, contents).expect("write temp file");
-        let guard = TempFileGuard(path);
-        f(&guard.0);
+        let file = tempfile::Builder::new()
+            .prefix("play_launch_sched_loader_test_")
+            .suffix(&format!(".{ext}"))
+            .tempfile()
+            .expect("create temp file");
+        std::fs::write(file.path(), contents).expect("write temp file");
+        f(file.path());
     }
 
     const V2_RM_BAND: &str = "\
