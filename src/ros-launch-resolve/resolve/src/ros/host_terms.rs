@@ -121,10 +121,13 @@ struct Terms {
     /// other callback the stated execution time holds the executor's work.
     release_overhead: Option<Longest>,
     /// What one run of a callback costs an rclcpp `MultiThreadedExecutor`'s
-    /// workers besides the callback (#35): the worker that waits takes the
-    /// run and lets the executor's lock go, the one that ran it signals the
-    /// executor and asks for the lock, and one that gets it goes back to
-    /// waiting. Charged on every callback such an executor runs.
+    /// workers besides the callback (#35), all four: the worker that waits
+    /// takes the run and lets the executor's lock go; when the callback ends,
+    /// rclcpp triggers the executor's guard condition and the waiting worker
+    /// wakes, rebuilds its wait set and looks again, whether or not anything
+    /// is ready; the one that ran it signals the executor and asks for the
+    /// lock; and one that gets it goes back to waiting. Charged on every
+    /// callback such an executor runs.
     executor_handoff: Option<Longest>,
 }
 
@@ -771,7 +774,8 @@ impl Host {
         let t = &self.terms.executor_handoff;
         let cost = longest(
             t,
-            "what a multi-threaded executor's workers cost each callback run besides it: \
+            "what a multi-threaded executor's workers cost each callback run besides it \
+             (the take, the look after it ends, the release and the return to waiting): \
              `terms.executor_handoff` (`--host`)",
         );
         (cost, name("the executor's hand-off", t))
