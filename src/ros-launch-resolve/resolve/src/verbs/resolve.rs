@@ -103,15 +103,25 @@ pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> 
             .bringup_root
             .as_deref()
             .or_else(|| launch_path.parent().and_then(|p| p.parent()));
-        super::missing_packages::unresolved_packages(
+        let packages = super::missing_packages::unresolved_packages(
             &unresolved_packages,
             &dump,
             input_base,
             &launch_path,
-        )
+        );
+        // Where a failed `$(command …)` placed its lookup (#434).
+        let details = super::missing_packages::detail_diagnostics(
+            &unresolved_packages,
+            input_base,
+            &launch_path,
+        );
+        (packages, details)
     });
-    if let Some(packages) = &partial {
+    if let Some((packages, details)) = &partial {
         eprint!("{}", super::missing_packages::summary(packages));
+        for d in details {
+            eprintln!("  {d}");
+        }
     }
 
     let arg_binding: BTreeMap<String, String> = super::parse_launch_arguments(&launch_arguments)
@@ -147,9 +157,10 @@ pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> 
             (meta_only_model(&e), Vec::new())
         }
     };
-    if let Some(packages) = partial {
+    if let Some((packages, details)) = partial {
         model.meta.partial = true;
         model.meta.unresolved_packages = packages;
+        model.meta.diagnostics.extend(details);
     }
     for a in &accepted {
         eprintln!(

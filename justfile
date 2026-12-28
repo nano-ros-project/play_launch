@@ -999,17 +999,25 @@ test-ir:
 test-lean-rta:
     #!/usr/bin/env bash
     set -e
-    exe="${RTA_CHECK:-${RLM_PROOFS:-$HOME/repos/ros-launch-manifest/proofs}/.lake/build/bin/rta-check}"
+    # The checker of the ros-contract tag the manifests pin, built once in
+    # cargo's checkout of it ($RTA_CHECK or $RLM_PROOFS override).
     mkdir -p tmp
     cases="$PWD/tmp/rta_check_cases.jsonl"
+    if found=$(scripts/pinned_rta_check.sh); then
+        exe=$(sed -n 1p <<<"$found")
+        from=$(sed -n 2p <<<"$found")
+        echo "lean-rta: rta-check from $from"
+    else
+        exe=""
+    fi
     cd src/ros-launch-resolve
-    if [ -x "$exe" ]; then
-        RTA_CHECK="$exe" RTA_CHECK_CASES="$cases" \
+    if [ -n "$exe" ]; then
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         # A plan's own certificates, through `check`'s path.
-        RTA_CHECK="$exe" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank
     else
-        echo "SKIP: lean-rta: no rta-check executable at $exe; cases written to $cases, not checked"
+        echo "SKIP: lean-rta: no rta-check of the pinned ros-contract (see above); cases written to $cases, not checked"
         env -u RTA_CHECK RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         env -u RTA_CHECK -u RLM_PROOFS \

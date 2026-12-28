@@ -247,6 +247,13 @@ impl LaunchContext {
     /// Record that `package`, located in the current file, is not installed.
     /// Returns `false` (recording nothing) outside collect mode.
     pub fn record_missing_package(&self, package: &str) -> bool {
+        self.record_missing_package_with(package, None)
+    }
+
+    /// [`Self::record_missing_package`], with where the lookup was made
+    /// beyond the launch file's line
+    /// ([`crate::missing_packages::UnresolvedPackageRef::detail`]).
+    pub fn record_missing_package_with(&self, package: &str, detail: Option<String>) -> bool {
         let Some(c) = &self.unresolved_packages else {
             return false;
         };
@@ -258,6 +265,7 @@ impl LaunchContext {
                 line: None,
                 scope: None,
                 skipped: crate::missing_packages::Skipped::Value,
+                detail,
             },
         );
         true

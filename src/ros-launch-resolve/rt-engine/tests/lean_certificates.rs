@@ -31,9 +31,12 @@ fn ask(exe: &str, input: String) -> Vec<serde_json::Value> {
     let out = child.wait_with_output().unwrap();
     writer.join().unwrap().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
+    // Which checkout and tag the checker was built from, so that a format
+    // it does not know names the checker, not the case.
+    let from = std::env::var("RTA_CHECK_FROM").unwrap_or_else(|_| "unstated".into());
     assert!(
         out.status.success(),
-        "{exe} failed to decode a case: {text}"
+        "{exe} (from {from}) failed to decode a case: {text}"
     );
     text.lines()
         .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}")))

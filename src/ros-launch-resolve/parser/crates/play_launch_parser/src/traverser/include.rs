@@ -427,6 +427,7 @@ impl LaunchTraverser {
                     line,
                     scope: None,
                     skipped: Skipped::Include,
+                    detail: None,
                 }),
             }
         });

@@ -17,6 +17,15 @@
 //!   substituted into ([`Skipped::Value`]): a parameter file path, an
 //!   argument, a command line.
 //!
+//! A `$(command …)` that fails because a package it looks up is not
+//! installed (xacro's `PackageNotFoundError`, #434) is the one lookup the
+//! parser does not make itself. In collect mode its stderr is read
+//! ([`package_not_found_in`]): the package is recorded as a
+//! [`Skipped::Value`] reference, with what the command said about where it
+//! asked for it in [`UnresolvedPackageRef::detail`], and the substitution's
+//! value is the package's placeholder prefix. Any other failure of the
+//! command is still an error.
+//!
 //! Conditions are evaluated as usual, so a substitution inside an `if=` that
 //! is false is never performed and never recorded.
 //!
@@ -73,6 +82,12 @@ pub struct UnresolvedPackageRef {
     pub scope: Option<usize>,
     /// What was not evaluated because of it.
     pub skipped: Skipped,
+    /// Where the lookup was made beyond the launch file's line, when it was
+    /// not the launch file's own: for a `$(command …)` (#434), the lines of
+    /// its stderr that place the lookup (xacro's `when instantiating macro:
+    /// m (file)`, `in file:`, `included from:`), joined with `; `.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// The collector a launch context carries in collect mode. Shared, so a
@@ -104,6 +119,44 @@ pub fn placeholder_package(value: &str) -> Option<&str> {
     let rest = value.strip_prefix(PLACEHOLDER_ROOT)?.strip_prefix('/')?;
     let package = rest.split('/').next()?;
     (!package.is_empty()).then_some(package)
+}
+
+/// The package a failed command's output says was not found, and the lines
+/// that place the lookup (see [`UnresolvedPackageRef::detail`]).
+///
+/// It is `ament_index_python`'s `PackageNotFoundError`, as xacro reports it:
+///
+/// ```text
+/// error: <class 'ament_index_python.packages.PackageNotFoundError'>: "package 'imu_description' not found, searching: [...]"
+/// when instantiating macro: sensor_kit_macro (/ws/share/kit/urdf/sensor_kit.xacro)
+/// in file: /ws/share/kit/urdf/sensors.xacro
+/// included from: /ws/share/vehicle/urdf/vehicle.xacro
+/// ```
+///
+/// Only a line that names `PackageNotFoundError` counts, so a command that
+/// merely prints a package name fails as it always has.
+pub fn package_not_found_in(output: &str) -> Option<(String, Option<String>)> {
+    static NOT_FOUND: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"PackageNotFoundError\b.*?package '([^']+)' not found"#)
+            .expect("valid regex")
+    });
+    let package = output
+        .lines()
+        .find_map(|line| NOT_FOUND.captures(line))?
+        .get(1)?
+        .as_str()
+        .to_string();
+    let placed: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            ["when instantiating macro:", "in file:", "included from:"]
+                .iter()
+                .any(|p| line.starts_with(p))
+        })
+        .collect();
+    let detail = (!placed.is_empty()).then(|| placed.join("; "));
+    Some((package, detail))
 }
 
 /// Drop exact repeats, keeping the first of each. A substitution can be
@@ -141,6 +194,34 @@ mod tests {
         );
         assert_eq!(placeholder_package("/opt/ros/humble/share/abc"), None);
         assert_eq!(placeholder_package(PLACEHOLDER_ROOT), None);
+    }
+
+    #[test]
+    fn xacros_package_not_found_error_names_the_package_and_where() {
+        let stderr = "error: <class 'ament_index_python.packages.PackageNotFoundError'>: \
+                      \"package 'imu_description' not found, searching: ['/opt/ros/humble']\"\n\
+                      when instantiating macro: sensor_kit_macro (/w/sensor_kit.xacro)\n\
+                      in file: /w/sensors.xacro\n\
+                      included from: /w/vehicle.xacro\n";
+        let (package, detail) = package_not_found_in(stderr).unwrap();
+        assert_eq!(package, "imu_description");
+        assert_eq!(
+            detail.as_deref(),
+            Some(
+                "when instantiating macro: sensor_kit_macro (/w/sensor_kit.xacro); \
+                 in file: /w/sensors.xacro; included from: /w/vehicle.xacro"
+            )
+        );
+        // ament_index_python's own spelling, outside xacro: no placing lines.
+        assert_eq!(
+            package_not_found_in(
+                "PackageNotFoundError: \"package 'x_pkg' not found, searching: []\""
+            ),
+            Some(("x_pkg".to_string(), None))
+        );
+        // Any other failure is not a missing package.
+        assert_eq!(package_not_found_in("package 'x' not found"), None);
+        assert_eq!(package_not_found_in("No such file or directory"), None);
     }
 
     #[test]

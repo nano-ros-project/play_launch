@@ -132,6 +132,7 @@ impl Substitution {
             Substitution::Command { cmd, error_mode } => {
                 let cmd_str = resolve_substitutions(cmd, context)?;
                 execute_command(&cmd_str, error_mode)
+                    .or_else(|failure| command_missing_package(&cmd_str, failure, context))
             }
             Substitution::FindPackageShare(package_subs) => {
                 let package_name = resolve_substitutions(package_subs, context)?;
@@ -278,14 +279,130 @@ const COMMAND_TIMEOUT_SECS: u32 = 30;
 /// Grace period before SIGKILL after SIGTERM on timeout (seconds).
 const COMMAND_KILL_AFTER_SECS: u32 = 5;
 
-fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, SubstitutionError> {
+/// How long the output of a `$(command ...)` is read after the command
+/// itself has ended (#435).
+const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run `command` with its output captured, both streams into one when
+/// `merge`. Reading ends at EOF, or [`OUTPUT_GRACE`] after the command has
+/// ended, whichever is first: a process it started outside its process group
+/// may hold the pipe open for as long as it lives. The second value says
+/// whether the read was cut short that way.
+fn run_bounded(
+    mut command: std::process::Command,
+    merge: bool,
+) -> std::io::Result<(std::process::Output, bool)> {
+    use std::{
+        io::Read,
+        sync::{Arc, Mutex},
+    };
+
+    type Sink = Arc<Mutex<Vec<u8>>>;
+    let drain = |mut pipe: std::io::PipeReader, sink: Sink| {
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        })
+    };
+    let (out_r, out_w) = std::io::pipe()?;
+    let (err_r, err_w) = if merge {
+        (None, out_w.try_clone()?)
+    } else {
+        let (r, w) = std::io::pipe()?;
+        (Some(r), w)
+    };
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(out_w)
+        .stderr(err_w)
+        .spawn()?;
+    // The child's copies of the write ends must be the only ones left, or no
+    // read sees EOF.
+    drop(command);
+    let (out, err): (Sink, Sink) = Default::default();
+    let readers: Vec<_> = std::iter::once(drain(out_r, out.clone()))
+        .chain(err_r.map(|r| drain(r, err.clone())))
+        .collect();
+    let status = child.wait()?;
+    let deadline = std::time::Instant::now() + OUTPUT_GRACE;
+    while readers.iter().any(|r| !r.is_finished()) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // A reader still blocked ends when the last holder closes the pipe.
+    let held = readers.iter().any(|r| !r.is_finished());
+    let take = |s: &Sink| std::mem::take(&mut *s.lock().unwrap());
+    Ok((
+        std::process::Output {
+            status,
+            stdout: take(&out),
+            stderr: take(&err),
+        },
+        held,
+    ))
+}
+
+/// A `$(command …)` that failed: the error, and what the command wrote that
+/// says why (its stderr, or its merged output under `capture`), for
+/// [`command_missing_package`]. Empty when it never ran.
+#[derive(Debug)]
+struct CommandFailure {
+    error: SubstitutionError,
+    output: String,
+}
+
+impl From<SubstitutionError> for CommandFailure {
+    fn from(error: SubstitutionError) -> Self {
+        Self {
+            error,
+            output: String::new(),
+        }
+    }
+}
+
+/// A failed `$(command …)` in `--missing-packages collect` mode (#434): when
+/// it failed because a package it looked up is not installed (xacro's
+/// `PackageNotFoundError`, which is how a `robot_description` xacro meets an
+/// undeclared URDF dependency), record that package and substitute its
+/// placeholder prefix, so the resolve goes on to find the rest. Any other
+/// failure, and every failure outside collect mode, is the error it was.
+fn command_missing_package(
+    cmd: &str,
+    failure: CommandFailure,
+    context: &LaunchContext,
+) -> Result<String, SubstitutionError> {
+    if !context.collecting_missing_packages() {
+        return Err(failure.error);
+    }
+    let Some((package, detail)) = crate::missing_packages::package_not_found_in(&failure.output)
+    else {
+        return Err(failure.error);
+    };
+    log::warn!(
+        "$(command {cmd}) failed: package '{package}' not found{}; recorded \
+         (--missing-packages collect)",
+        detail
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default()
+    );
+    context.record_missing_package_with(&package, detail);
+    Ok(crate::missing_packages::placeholder_prefix(&package))
+}
+
+fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, CommandFailure> {
     use std::process::Command;
 
     if BLOCK_COMMANDS.load(Ordering::Relaxed) {
         return Err(SubstitutionError::CommandFailed(format!(
             "$(command {}) blocked: command substitutions are disabled via --block-commands.",
             cmd
-        )));
+        ))
+        .into());
     }
     log::warn!(
         "Executing $(command {}) — command substitutions run arbitrary shell commands. \
@@ -307,13 +424,13 @@ fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, S
         return Err(SubstitutionError::CommandFailed(format!(
             "Empty command in $(command {})",
             cmd
-        )));
+        ))
+        .into());
     }
 
     // Wrap with `timeout` to prevent indefinite hangs (e.g., xacro on missing files).
     // `timeout` handles cleanup: SIGTERM after COMMAND_TIMEOUT_SECS, SIGKILL after
     // COMMAND_KILL_AFTER_SECS grace period. Exit code 124 = timed out.
-    // `output()` drains pipes correctly, avoiding deadlocks.
     let mut command = Command::new("timeout");
     command
         .arg(format!("--kill-after={}", COMMAND_KILL_AFTER_SECS))
@@ -322,36 +439,34 @@ fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, S
     let spawn_err = |e: std::io::Error| {
         SubstitutionError::CommandFailed(format!("Failed to execute '{}': {}", cmd, e))
     };
-    let output = if *error_mode == CommandErrorMode::Capture {
-        // `stderr=subprocess.STDOUT`: one stream, interleaved as written.
-        use std::io::Read;
-        let (mut reader, writer) = std::io::pipe().map_err(spawn_err)?;
-        let mut child = command
-            .stdout(writer.try_clone().map_err(spawn_err)?)
-            .stderr(writer)
-            .spawn()
-            .map_err(spawn_err)?;
-        // The command's own copies of the write end must be the only ones
-        // left, or the read below never sees EOF.
-        drop(command);
-        let mut merged = Vec::new();
-        reader.read_to_end(&mut merged).map_err(spawn_err)?;
-        let status = child.wait().map_err(spawn_err)?;
-        std::process::Output {
-            status,
-            stdout: merged,
-            stderr: Vec::new(),
-        }
-    } else {
-        command.output().map_err(spawn_err)?
-    };
+    // `stderr=subprocess.STDOUT` in capture mode: one stream, interleaved as
+    // written.
+    let (output, held) =
+        run_bounded(command, *error_mode == CommandErrorMode::Capture).map_err(spawn_err)?;
+    // #435: a process the command started outside its process group (a
+    // daemon, `setsid`) keeps the output pipe open after the command and
+    // `timeout`'s group are gone. Reading to EOF waited for it: a "timed out
+    // after 30s" came 7.5 minutes later. The read now ends OUTPUT_GRACE
+    // after the command does, and says what it left unread.
+    let held_note = format!(
+        "a process $(command {cmd}) started outside its process group still held its output \
+         {}s after the command ended, so what it wrote after that was not read",
+        OUTPUT_GRACE.as_secs()
+    );
 
     // Exit code 124 = timeout killed the command
     if output.status.code() == Some(124) {
-        return Err(SubstitutionError::CommandFailed(format!(
+        let mut msg = format!(
             "$(command {}) timed out after {}s",
             cmd, COMMAND_TIMEOUT_SECS
-        )));
+        );
+        if held {
+            msg.push_str(&format!("; {held_note}"));
+        }
+        return Err(SubstitutionError::CommandFailed(msg).into());
+    }
+    if held {
+        log::warn!("{held_note}; its output may be incomplete");
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -366,14 +481,28 @@ fn execute_command(cmd: &str, error_mode: &CommandErrorMode) -> Result<String, S
         if !stderr.is_empty() {
             msg.push_str(&format!("\nCaptured stderr output: {stderr}"));
         }
-        return Err(SubstitutionError::CommandFailed(msg));
+        // Under `capture` the command's stderr is in its stdout.
+        let output = if *error_mode == CommandErrorMode::Capture {
+            stdout
+        } else {
+            stderr
+        };
+        return Err(CommandFailure {
+            error: SubstitutionError::CommandFailed(msg),
+            output,
+        });
     }
     if !stderr.is_empty() {
         let msg = format!(
             "executed command showed stderr output. Command: {cmd}\nCaptured stderr output:\n{stderr}"
         );
         match error_mode {
-            CommandErrorMode::Strict => return Err(SubstitutionError::CommandFailed(msg)),
+            CommandErrorMode::Strict => {
+                return Err(CommandFailure {
+                    error: SubstitutionError::CommandFailed(msg),
+                    output: stderr,
+                });
+            }
             CommandErrorMode::Warn => log::warn!("{msg}"),
             CommandErrorMode::Ignore => {}
             CommandErrorMode::Capture => return Ok(format!("{stdout}{stderr}")),
@@ -691,5 +820,39 @@ mod find_exec_tests {
             !is_executable_file(&dir.path().join("absent")),
             "nor is nothing"
         );
+    }
+}
+
+#[cfg(test)]
+mod command_output_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// #435: a command that ends while a process it started outside its
+    /// process group still holds the output pipe. The substitution returns
+    /// what was written within OUTPUT_GRACE of the command's end, not when
+    /// that process exits (6 s here).
+    #[test]
+    fn a_process_left_holding_the_output_does_not_hold_the_substitution() {
+        for mode in [CommandErrorMode::Strict, CommandErrorMode::Capture] {
+            let start = Instant::now();
+            let out = execute_command(r#"sh -c "setsid sleep 6 & echo hi""#, &mode)
+                .expect("the command succeeds");
+            let took = start.elapsed();
+            assert_eq!(out, "hi\n", "{mode:?}");
+            assert!(
+                took < OUTPUT_GRACE + Duration::from_secs(2),
+                "{mode:?}: took {took:?}, waiting for the process that held the pipe"
+            );
+        }
+    }
+
+    /// The bound costs a command that does not leave such a process nothing.
+    #[test]
+    fn a_command_that_closes_its_output_returns_at_once() {
+        let start = Instant::now();
+        let out = execute_command("echo hi", &CommandErrorMode::Strict).unwrap();
+        assert_eq!(out, "hi\n");
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

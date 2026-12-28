@@ -1,3 +1,7 @@
+NOTE, 2026-12-28: in the RESPONSE series below k loops until its CPU clock has moved 0.2 ms. That clock can miss time
+(#471), so jobs in which k started in time and ended late are the program's doing and no scheduling delay. Jobs in
+which k STARTED late are real. shared-cpus-work.txt has the response with a fixed amount of work.
+
 Threads free on two CPUs under fixed priority, on the RT laptop (play_launch #407).
 i9-13900H, 6.8.1-1069-realtime, CPUs 4 and 6, SMT off, governor performance, no isolcpus,
 no device interrupt on CPUs 4 to 9 (irqaffinity=0-3,10-19), rcu_nocbs=4-9,
