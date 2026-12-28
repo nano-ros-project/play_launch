@@ -4399,14 +4399,14 @@ overrides:
                 .clone()
         };
         let r = at(LAUNCH, RESERVED, "500us");
-        assert_eq!(outcome(&r, "/lidar"), Outcome::Bounded(5_000_000));
-        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
-        assert_eq!(ms(&r, "/brake"), Some(16.75 + 15.0));
+        assert_eq!(placed(&r, "/lidar"), Some(5.0));
+        assert_eq!(placed(&r, "/detect"), Some(16.75 + 12.0));
+        assert_eq!(placed(&r, "/brake"), Some(16.75 + 15.0));
         // The lowest priority of the band is 1.
         let low = RESERVED.replace("min: 10, max: 40", "min: 1, max: 1");
         let r = at(LAUNCH, &low, "0us");
-        assert_eq!(ms(&r, "/detect"), Some(16.75 + 12.0));
-        assert_eq!(ms(&r, "/brake"), Some(16.75 + 15.0));
+        assert_eq!(placed(&r, "/detect"), Some(16.75 + 12.0));
+        assert_eq!(placed(&r, "/brake"), Some(16.75 + 15.0));
         let boxed = r#"<launch>
   <node_container pkg="rclcpp_components" exec="component_container" name="box" namespace="/">
     <composable_node pkg="p" plugin="L" name="lidar"/>
@@ -4415,7 +4415,7 @@ overrides:
   <node pkg="p" exec="brake" name="brake"/>
 </launch>"#;
         let r = at(boxed, &low, "500us");
-        assert_eq!(ms(&r, "/detect"), Some(17.0 + 12.0));
+        assert_eq!(placed(&r, "/detect"), Some(17.0 + 12.0));
         // sleep_setup past the budget: 5 ms known, and not bounded.
         let long = RESERVED.replace(
             "lidar: { budget: 2ms }",
