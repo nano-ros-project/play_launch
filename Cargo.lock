@@ -2125,8 +2125,8 @@ checksum = "a96887878f22d7bad8a3b6dc5b7440e0ada9a245242924394987b21cf2210a4c"
 
 [[package]]
 name = "ros-launch-manifest-check"
-version = "0.45.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.73#4475688d2e2228795ad7d06cd297487c34dc6b1f"
+version = "0.46.0"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.74#5cdccd3c0f9175d48a08a3e89c91c14226fa6c3b"
 dependencies = [
  "codespan-reporting",
  "petgraph",
@@ -2139,18 +2139,19 @@ dependencies = [
 
 [[package]]
 name = "ros-launch-manifest-derive"
-version = "0.45.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.73#4475688d2e2228795ad7d06cd297487c34dc6b1f"
+version = "0.46.0"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.74#5cdccd3c0f9175d48a08a3e89c91c14226fa6c3b"
 dependencies = [
  "ros-launch-manifest-model",
+ "ros-launch-manifest-route",
  "ros-launch-manifest-sched",
  "ros-launch-manifest-types",
 ]
 
 [[package]]
 name = "ros-launch-manifest-model"
-version = "0.45.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.73#4475688d2e2228795ad7d06cd297487c34dc6b1f"
+version = "0.46.0"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.74#5cdccd3c0f9175d48a08a3e89c91c14226fa6c3b"
 dependencies = [
  "indexmap",
  "ros-launch-manifest-sched",
@@ -2163,8 +2164,8 @@ dependencies = [
 
 [[package]]
 name = "ros-launch-manifest-rlx"
-version = "0.45.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.73#4475688d2e2228795ad7d06cd297487c34dc6b1f"
+version = "0.46.0"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.74#5cdccd3c0f9175d48a08a3e89c91c14226fa6c3b"
 dependencies = [
  "libc",
  "sha2",
@@ -2173,9 +2174,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ros-launch-manifest-route"
+version = "0.46.0"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.74#5cdccd3c0f9175d48a08a3e89c91c14226fa6c3b"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "ros-launch-manifest-sched"
-version = "0.45.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.73#4475688d2e2228795ad7d06cd297487c34dc6b1f"
+version = "0.46.0"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.74#5cdccd3c0f9175d48a08a3e89c91c14226fa6c3b"
 dependencies = [
  "ros-launch-manifest-types",
  "serde",
@@ -2185,8 +2194,8 @@ dependencies = [
 
 [[package]]
 name = "ros-launch-manifest-types"
-version = "0.45.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.73#4475688d2e2228795ad7d06cd297487c34dc6b1f"
+version = "0.46.0"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.74#5cdccd3c0f9175d48a08a3e89c91c14226fa6c3b"
 dependencies = [
  "ros-launch-manifest-rlx",
  "serde",
@@ -2230,6 +2239,7 @@ dependencies = [
 name = "ros-launch-rt-engine"
 version = "0.9.0"
 dependencies = [
+ "ros-launch-manifest-route",
  "serde",
 ]
 

@@ -160,8 +160,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub mod certificate;
 pub mod cluster;
-pub mod route;
 pub mod simulate;
+
+/// The one route search and its input, from ros-contract (v0.3.74, #31).
+pub use ros_launch_manifest_route::{route, search};
 
 /// Nanoseconds.
 pub type Ns = u64;
