@@ -22,6 +22,21 @@ export type { UnifiedStatus } from '../../../../bindings/UnifiedStatus';
 // Phase 105 W2: the payloads added after phase 20.
 export type { HealthSnapshot } from '../../../../bindings/HealthSnapshot';
 export type { StartupTimeline } from '../../../../bindings/StartupTimeline';
+export type { StartupRow } from '../../../../bindings/StartupRow';
+export type { Issue } from '../../../../bindings/Issue';
+export type { Subject } from '../../../../bindings/Subject';
+export type { Link } from '../../../../bindings/Link';
+export type { MemberLogView } from '../../../../bindings/MemberLogView';
+export type { ResourceSnapshot } from '../../../../bindings/ResourceSnapshot';
+export type { MemberResources } from '../../../../bindings/MemberResources';
+export type { ParamsReport } from '../../../../bindings/ParamsReport';
+export type { TfSnapshot } from '../../../../bindings/TfSnapshot';
+export type { DiscoveryView } from '../../../../bindings/DiscoveryView';
+export type { HostFacts } from '../../../../bindings/HostFacts';
+export type { Usage } from '../../../../bindings/Usage';
+export type { Pressure } from '../../../../bindings/Pressure';
+export type { Stall } from '../../../../bindings/Stall';
+export type { Fit } from '../../../../bindings/Fit';
 export type { EntitySnapshot } from '../../../../bindings/EntitySnapshot';
 export type { LiveRow } from '../../../../bindings/LiveRow';
 export type { QosView } from '../../../../bindings/QosView';
@@ -199,4 +214,43 @@ export type Scene = {
     nodes: Map<string, SceneNode>,
     channels: Map<string, SceneChannel>,
     edges: Map<string, SceneEdge>,
+};
+
+// The Launch page's selection endpoints (web/selection.rs builds them with
+// `json!`, so they have no generated binding).
+
+/** `GET /api/selection`. */
+export type SelectionInfo = {
+    reload: boolean,
+    export: boolean,
+    excluded: string[],
+    /** Members whose resolution changed at the last Reload. */
+    changed: string[],
+    flags: string[],
+    command: string,
+};
+
+/** `POST /api/selection/check`: what Apply would do, or why it cannot. */
+export type SelectionReport = SelectionPlan | { error: string };
+export type SelectionPlan = {
+    error?: undefined,
+    start: string[],
+    stop: string[],
+    restart: string[],
+    added: { container: string, needed_by: number }[],
+    cut_inputs: { topic: string, subscribers: number, publishers: string[] }[],
+    warnings: string[],
+};
+
+/** `POST /api/selection/export`, while it runs, or its error. */
+export type ExportResult = ExportDone | { busy: true, error?: undefined, file?: undefined } | { error: string, busy?: undefined, file?: undefined };
+export type ExportDone = {
+    busy?: undefined,
+    error?: undefined,
+    file: string,
+    run: string[],
+    lost: string[],
+    opened: string[],
+    differences: string[],
+    zip: string,
 };
