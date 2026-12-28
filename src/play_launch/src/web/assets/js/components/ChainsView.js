@@ -18,7 +18,8 @@ const INTERCEPTION_OFF =
 // The pick survives a tab switch.
 const prefs = { from: '', to: '', ageFilter: '' };
 
-/** A duration with its unit: ms below 10 s, seconds above. */
+/** A duration with its unit: ms below 10 s, seconds above.
+ * @param {number | null | undefined} ms */
 function fmtMs(ms) {
     if (ms == null || !isFinite(ms)) return '—';
     if (ms < 1) return ms.toFixed(2) + ' ms';
@@ -27,10 +28,12 @@ function fmtMs(ms) {
     return (ms / 1000).toFixed(1) + ' s';
 }
 
+/** @param {number | null | undefined} x */
 function pct(x) {
     return x == null ? '—' : Math.round(x * 100) + '%';
 }
 
+/** @param {{ kind: string }} props */
 function KindBadge({ kind }) {
     const title = kind === 'triggered'
         ? 'The stamp crossed the node: take to publish, measured'
@@ -39,6 +42,7 @@ function KindBadge({ kind }) {
     return html`<span class="chain-kind chain-kind-${kind}" title=${title}>${kind}</span>`;
 }
 
+/** @param {{ age: import('../types').TopicAge | null | undefined }} props */
 function AgeLine({ age }) {
     if (!age) {
         return html`<div class="chain-age ent-muted">No data age for this topic yet (needs 20 publishes with an upstream).</div>`;
@@ -61,11 +65,12 @@ function AgeLine({ age }) {
     `;
 }
 
+/** @param {{ path: import('../types').ChainPath, budget: import('../types').ChainPathsResponse['budget'] }} props */
 function BudgetBar({ path, budget }) {
     if (!budget) return null;
     const b = budget.max_latency_ms;
     const scale = Math.max(b, path.p99_ms) * 1.05;
-    const w = (v) => Math.min(100, (v / scale) * 100) + '%';
+    const w = (/** @type {number} */ v) => Math.min(100, (v / scale) * 100) + '%';
     const over = path.p99_ms > b;
     return html`
         <div class="chain-budget" title=${'Contract event chain ' + budget.name + ': ' + fmtMs(b)}>
@@ -76,6 +81,7 @@ function BudgetBar({ path, budget }) {
     `;
 }
 
+/** @param {{ path: import('../types').ChainPath, index: number, budget: import('../types').ChainPathsResponse['budget'] }} props */
 function PathCard({ path, index, budget }) {
     return html`
         <div class="chain-path">
@@ -116,6 +122,7 @@ function PathCard({ path, index, budget }) {
     `;
 }
 
+/** @param {{ from: string, to: string }} props */
 function Paths({ from, to }) {
     const url = from && to
         ? '/api/chains/paths?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to)
@@ -143,13 +150,16 @@ export function ChainsView() {
     const [from, setFromRaw] = useState(prefs.from);
     const [to, setToRaw] = useState(prefs.to);
     const [ageFilter, setAgeFilterRaw] = useState(prefs.ageFilter);
-    const setFrom = (v) => { prefs.from = v; setFromRaw(v); };
-    const setTo = (v) => { prefs.to = v; setToRaw(v); };
-    const setAgeFilter = (v) => { prefs.ageFilter = v; setAgeFilterRaw(v); };
+    const setFrom = (/** @type {string} */ v) => { prefs.from = v; setFromRaw(v); };
+    const setTo = (/** @type {string} */ v) => { prefs.to = v; setToRaw(v); };
+    const setAgeFilter = (/** @type {string} */ v) => { prefs.ageFilter = v; setAgeFilterRaw(v); };
 
+    /** @type {{ sources: string[], sinks: string[] }} */
     const topics = useMemo(() => {
         if (!snap) return { sources: [], sinks: [] };
+        /** @type {Set<string>} */
         const src = new Set();
+        /** @type {Set<string>} */
         const dst = new Set();
         for (const e of [...snap.edges, ...snap.sampled]) { src.add(e.from); dst.add(e.to); }
         return { sources: [...src].sort(), sinks: [...dst].sort() };
@@ -161,7 +171,7 @@ export function ChainsView() {
 
     if (off) return html`<div class="entities-view"><div class="ent-empty">${INTERCEPTION_OFF}</div></div>`;
 
-    const pick = (f, t) => { setFrom(f); setTo(t); };
+    const pick = (/** @type {string} */ f, /** @type {string} */ t) => { setFrom(f); setTo(t); };
     const shownAges = snap
         ? snap.ages
             .filter(a => !ageFilter || a.topic.includes(ageFilter) || a.source.includes(ageFilter))
@@ -184,10 +194,10 @@ export function ChainsView() {
             </div>
             <div class="ent-controls">
                 <input type="text" class="ent-search" list="chain-sources" placeholder="Source topic..."
-                    value=${from} onInput=${(e) => setFrom(e.target.value)} />
+                    value=${from} onInput=${(/** @type {Event} */ e) => setFrom(/** @type {HTMLInputElement} */ (e.target).value)} />
                 <span class="ent-muted">→</span>
                 <input type="text" class="ent-search" list="chain-sinks" placeholder="Sink topic..."
-                    value=${to} onInput=${(e) => setTo(e.target.value)} />
+                    value=${to} onInput=${(/** @type {Event} */ e) => setTo(/** @type {HTMLInputElement} */ (e.target).value)} />
                 ${(from || to) && html`<button class="chain-clear" onClick=${() => pick('', '')}>Clear</button>`}
                 <datalist id="chain-sources">${topics.sources.map(t => html`<option value=${t} />`)}</datalist>
                 <datalist id="chain-sinks">${topics.sinks.map(t => html`<option value=${t} />`)}</datalist>
@@ -220,7 +230,7 @@ export function ChainsView() {
                 <h3 class="chain-heading">Data age, oldest first</h3>
                 <div class="ent-controls">
                     <input type="text" class="ent-search" placeholder="Filter topic / source..."
-                        value=${ageFilter} onInput=${(e) => setAgeFilter(e.target.value)} />
+                        value=${ageFilter} onInput=${(/** @type {Event} */ e) => setAgeFilter(/** @type {HTMLInputElement} */ (e.target).value)} />
                 </div>
                 <table class="ent-table">
                     <thead><tr>

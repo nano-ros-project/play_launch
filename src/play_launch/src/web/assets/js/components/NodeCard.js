@@ -7,16 +7,19 @@ import { clickable } from '../a11y.js';
 import { postAction as postAndReport } from './Toasts.js';
 import { StderrIcon } from './StderrIcon.js';
 
-/** Get CSS class for the node card based on status. */
+/** Get CSS class for the node card based on status.
+ * @param {import('../types').NodeSummary['status'] | undefined} status */
 function getStatusClass(status) {
     return 'status-' + getStatusString(status);
 }
 
-/** Get the display label for node type. */
+/** Names of the signals an exit is commonly from.
+ * @type {Record<number, string>} */
 const SIGNALS = { 1: 'SIGHUP', 2: 'SIGINT', 3: 'SIGQUIT', 4: 'SIGILL', 5: 'SIGTRAP', 6: 'SIGABRT',
     7: 'SIGBUS', 8: 'SIGFPE', 9: 'SIGKILL', 11: 'SIGSEGV', 13: 'SIGPIPE', 14: 'SIGALRM', 15: 'SIGTERM' };
 
-/** "SIGSEGV after 12 s", "code 1 after 3 min", "killed by the OOM killer". */
+/** "SIGSEGV after 12 s", "code 1 after 3 min", "killed by the OOM killer".
+ * @param {import('../types').ExitRecord | null | undefined} e */
 export function describeExit(e) {
     if (!e) return '';
     let how;
@@ -30,6 +33,8 @@ export function describeExit(e) {
         : `${how} after ${Math.round(e.uptime_ms / 60000)} min`;
 }
 
+/** The display label for a node type.
+ * @param {string} nodeType */
 function getTypeLabel(nodeType) {
     switch (nodeType) {
         case 'node': return 'Node';
@@ -39,7 +44,8 @@ function getTypeLabel(nodeType) {
     }
 }
 
-/** Get CSS class for node type badge. */
+/** Get CSS class for node type badge.
+ * @param {string} nodeType */
 function getTypeClass(nodeType) {
     switch (nodeType) {
         case 'node': return 'type-node';
@@ -50,6 +56,7 @@ function getTypeClass(nodeType) {
 }
 
 /** Build clickable namespace segments from a ROS name. */
+/** @param {{ namespace?: string | null, nodeName?: string | null, onFilterNamespace: (ns: string) => void }} props */
 function RosName({ namespace, nodeName, onFilterNamespace }) {
     if (!namespace && !nodeName) return null;
 
@@ -85,18 +92,25 @@ function RosName({ namespace, nodeName, onFilterNamespace }) {
  * @param {boolean} value
  * @returns {import('../types').BoolParam}
  */
+/** @param {boolean} value */
 function toBoolParam(value) {
     return value ? 'true' : 'false';
 }
 
-/** POST a member action, report a failure, and refresh the store. */
+/** POST a member action, report a failure, and refresh the store.
+ * @param {string} url */
 async function postAction(url) {
     await postAndReport(url, 'Action');
     // SSE will update store, but also do a full fetch for completeness
     setTimeout(() => { fetchNodes(); }, 500);
 }
 
-/** Process node action button (Start or Stop, mutually exclusive). */
+/**
+ * @typedef {{ id: string, statusStr: string, pendingAction: string | null, setPendingAction: (a: string | null) => void }} ActionButtonProps
+ */
+
+/** Process node action button (Start or Stop, mutually exclusive).
+ * @param {ActionButtonProps} props */
 function ProcessButton({ id, statusStr, pendingAction, setPendingAction }) {
     if (pendingAction === 'starting' || statusStr === 'pending') {
         return html`<button class="btn-pending" disabled>Starting...</button>`;
@@ -117,7 +131,8 @@ function ProcessButton({ id, statusStr, pendingAction, setPendingAction }) {
     }}>Start</button>`;
 }
 
-/** Composable node action button (Load or Unload, mutually exclusive). */
+/** Composable node action button (Load or Unload, mutually exclusive).
+ * @param {ActionButtonProps} props */
 function ComposableButton({ id, statusStr, pendingAction, setPendingAction }) {
     if (pendingAction === 'loading' || statusStr === 'loading') {
         return html`<button class="btn-pending" disabled>Loading...</button>`;
@@ -151,6 +166,7 @@ function ComposableButton({ id, statusStr, pendingAction, setPendingAction }) {
  *
  * The level comes from the registry's aged view, so a node whose publishers
  * went silent shows `stale` rather than keeping the green it last published.
+ * @param {{ level?: string | null }} props
  */
 function DiagnosticBadge({ level }) {
     if (!level) return null;
@@ -161,10 +177,11 @@ function DiagnosticBadge({ level }) {
         warning: 'Diagnostics reporting WARNING',
         error: 'Diagnostics reporting ERROR',
         stale: 'Diagnostics stale — no update within the staleness window',
-    }[l] || `Diagnostics: ${level}`;
+    }[/** @type {'ok' | 'warn' | 'warning' | 'error' | 'stale'} */ (l)] || `Diagnostics: ${level}`;
     return html`<span class="diag-badge diag-badge-${l}" title=${title}>${l}</span>`;
 }
 
+/** @param {{ node: import('../types').NodeSummary, isChild?: boolean, onFilterNamespace: (ns: string) => void, onViewNode: (id: string) => void }} props */
 export function NodeCard({ node, isChild, onFilterNamespace, onViewNode }) {
     // Phase-50: id is THE key (API routes, selection, topic counts);
     // name is display-only. Every /api/nodes/:key path takes the id —
@@ -228,16 +245,16 @@ export function NodeCard({ node, isChild, onFilterNamespace, onViewNode }) {
             </div>
             <div class="node-controls">
                 ${isProcess && node.respawn_enabled !== undefined && html`
-                    <label class="toggle-checkbox" onClick=${(e) => e.stopPropagation()}>
+                    <label class="toggle-checkbox" onClick=${(/** @type {Event} */ e) => e.stopPropagation()}>
                         <input type="checkbox" checked=${node.respawn_enabled}
-                            onChange=${(e) => postAction('/api/nodes/' + encodeURIComponent(id) + '/respawn/' + toBoolParam(e.target.checked))} />
+                            onChange=${(/** @type {Event} */ e) => postAction('/api/nodes/' + encodeURIComponent(id) + '/respawn/' + toBoolParam(/** @type {HTMLInputElement} */ (e.target).checked))} />
                         <span class="toggle-label">Auto-restart</span>
                     </label>
                 `}
                 ${isComposable && node.auto_load !== undefined && html`
-                    <label class="toggle-checkbox" onClick=${(e) => e.stopPropagation()}>
+                    <label class="toggle-checkbox" onClick=${(/** @type {Event} */ e) => e.stopPropagation()}>
                         <input type="checkbox" checked=${node.auto_load}
-                            onChange=${(e) => postAction('/api/nodes/' + encodeURIComponent(id) + '/auto-load/' + toBoolParam(e.target.checked))} />
+                            onChange=${(/** @type {Event} */ e) => postAction('/api/nodes/' + encodeURIComponent(id) + '/auto-load/' + toBoolParam(/** @type {HTMLInputElement} */ (e.target).checked))} />
                         <span class="toggle-label">Auto-load</span>
                     </label>
                 `}
