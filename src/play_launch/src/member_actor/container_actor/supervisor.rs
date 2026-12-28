@@ -630,6 +630,42 @@ impl ComposableSupervisor {
         }
     }
 
+    /// The load in flight when our container exits fails as `container-gone`
+    /// (#498). Two observers see the exit: the control channel closing, which
+    /// ends the load's wait for its LoadNode service, and the child process
+    /// ending, which drains the queue and blocks every composable. Whichever
+    /// comes first, the load fails once, with the same error, before the
+    /// composables are blocked; a completion that arrives later finds it no
+    /// longer loading and is ignored. Only with a control channel: a stock
+    /// container's load waits for its timeout, as before.
+    pub(super) async fn fail_load_in_flight_on_exit(&mut self) {
+        if self.container_alive.is_none() {
+            return;
+        }
+        let Some((name, _)) = self.load_in_flight.clone() else {
+            return;
+        };
+        let Some(entry) = self.composable_nodes.get_mut(&name) else {
+            return;
+        };
+        let ComposableState::Loading { started_at } = entry.state else {
+            return;
+        };
+        let error = crate::member_actor::container_control::LoadError::ContainerGone {
+            secs: started_at.elapsed().as_secs(),
+        }
+        .to_string();
+        entry.state = ComposableState::Failed {
+            error: error.clone(),
+        };
+        entry.load_started_at = None;
+        warn!(
+            "{}: LoadNode service call failed for '{}': {}",
+            self.container_name, name, error
+        );
+        emit(&self.state_tx, StateEvent::LoadFailed { name, error }).await;
+    }
+
     /// Drain the load queue.
     ///
     /// Pending loads are dropped. In-flight spawned tasks will send completions
@@ -1535,6 +1571,127 @@ mod start_delay_tests {
                 .1
                 .is_empty(),
             "the same wait was announced twice"
+        );
+    }
+}
+
+#[cfg(test)]
+mod exit_order_tests {
+    use super::*;
+    use crate::member_actor::container_control::LoadError;
+
+    fn metadata(name: &str) -> ComposableNodeMetadata {
+        ComposableNodeMetadata {
+            package: "composition".to_string(),
+            plugin: "composition::Talker".to_string(),
+            node_name: name.to_string(),
+            namespace: "/".to_string(),
+            remap_rules: Vec::new(),
+            parameters: Vec::new(),
+            extra_args: Vec::new(),
+            auto_load: true,
+            output_dir: PathBuf::new(),
+            sched: None,
+            start_after: None,
+        }
+    }
+
+    /// `talker`'s load in flight, waiting for its LoadNode service, and
+    /// `listener` queued behind it, on a container with a control channel.
+    fn waiting() -> (ComposableSupervisor, mpsc::Receiver<StateEvent>) {
+        let (state_tx, rx) = mpsc::channel(64);
+        let mut sup = ComposableSupervisor::new(
+            "container:/c".to_string(),
+            state_tx,
+            LoadTimings::default(),
+            std::sync::Arc::new(crate::execution::startup_governor::StartupGovernor::disabled()),
+        );
+        for name in ["composable:/talker", "composable:/listener"] {
+            sup.add_composable_node(name.to_string(), metadata(name));
+            sup.composable_nodes.get_mut(name).unwrap().state = ComposableState::Loading {
+                started_at: Instant::now(),
+            };
+        }
+        sup.load_in_flight = Some(("composable:/talker".to_string(), 7));
+        let (_alive_tx, alive_rx) = tokio::sync::watch::channel(false);
+        sup.container_alive = Some(alive_rx);
+        (sup, rx)
+    }
+
+    fn gone() -> LoadCompletion {
+        LoadCompletion {
+            composable_name: "composable:/talker".to_string(),
+            dispatch_seq: 7,
+            result: Err(LoadError::ContainerGone { secs: 2 }),
+        }
+    }
+
+    /// What the actor does when the child process ends.
+    async fn exited(sup: &mut ComposableSupervisor) {
+        sup.fail_load_in_flight_on_exit().await;
+        sup.drain_queue("Container crashed");
+        sup.transition_all_composables_to_blocked(BlockReason::ContainerFailed)
+            .await;
+    }
+
+    fn events(rx: &mut mpsc::Receiver<StateEvent>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(match e {
+                StateEvent::LoadFailed { name, error } => {
+                    format!("{name} failed: {}", error.split(':').next().unwrap())
+                }
+                StateEvent::Blocked { name, reason } => format!("{name} blocked: {reason:?}"),
+                other => format!("{other:?}"),
+            });
+        }
+        out.sort();
+        out
+    }
+
+    /// #498: the container's exit is seen twice, by its control channel
+    /// closing (the waiting load fails as `container-gone`) and by its
+    /// process ending (the queue drains and the composables are blocked).
+    /// Whichever comes first, the user is told the same: the waiting load
+    /// failed as `container-gone`, and both composables are blocked.
+    #[tokio::test]
+    async fn a_container_exit_ends_a_waiting_load_the_same_whichever_observer_is_first() {
+        // The channel first.
+        let (mut sup, mut rx) = waiting();
+        sup.handle_load_completion(gone(), true).await;
+        exited(&mut sup).await;
+        let channel_first = events(&mut rx);
+
+        // The process first; the wait's completion comes after.
+        let (mut sup, mut rx) = waiting();
+        exited(&mut sup).await;
+        sup.handle_load_completion(gone(), true).await;
+        let exit_first = events(&mut rx);
+
+        assert_eq!(
+            channel_first,
+            [
+                "composable:/listener blocked: ContainerFailed",
+                "composable:/talker blocked: ContainerFailed",
+                "composable:/talker failed: container-gone",
+            ]
+        );
+        assert_eq!(exit_first, channel_first);
+    }
+
+    /// A stock container has no control channel: its load waits for its
+    /// own timeout, and the exit only blocks it, as before.
+    #[tokio::test]
+    async fn a_stock_containers_exit_only_blocks_its_load() {
+        let (mut sup, mut rx) = waiting();
+        sup.container_alive = None;
+        exited(&mut sup).await;
+        assert_eq!(
+            events(&mut rx),
+            [
+                "composable:/listener blocked: ContainerFailed",
+                "composable:/talker blocked: ContainerFailed",
+            ]
         );
     }
 }

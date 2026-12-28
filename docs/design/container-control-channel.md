@@ -108,7 +108,10 @@ says `LoadNode service not discovered after Ns; container alive (control
 channel up)` every 30 s, and gives up at `total_budget` (600 s) as
 `service-not-discovered`, naming both facts. The channel's reader task flips a
 `watch` to `false` at EOF, so a container that exits fails the waiting load at
-once as `container-gone`, never after the budget. A stock container, and ours
+once as `container-gone`, never after the budget. The child's exit can be
+seen first, under load: the actor then fails the load in flight as
+`container-gone` itself before it drains the queue and blocks the composables,
+so the user is told the same whichever comes first (#498). A stock container, and ours
 when the hello never came or named another protocol version, keep the 30 s
 `service-not-ready` bound unchanged
 (`ros_client::wait_for_load_service`).
