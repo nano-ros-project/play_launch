@@ -1,0 +1,1 @@
+- **Fixed:** `check --explain` names what keeps a bound from a proof: a callback with no known execution time, one released after another callback ends with no period, or one released by several streams. Before this, all three were called "released by several streams" (#486).
