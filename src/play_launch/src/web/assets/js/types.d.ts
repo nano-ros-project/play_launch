@@ -26,3 +26,22 @@ export type { DiagnosticStatus } from '../../../../bindings/DiagnosticStatus';
 export type { LevelHistory } from '../../../../bindings/LevelHistory';
 export type { Counts } from '../../../../bindings/Counts';
 export type { DiagnosticCounts } from '../../../../bindings/DiagnosticCounts';
+
+// Phase 105 W2: shapes the page itself makes, shared by the store, the
+// router and the components that read them.
+
+/** The graph element the Graph page has selected. The router writes it
+ *  into the hash as `<type>:<id>`; `data` is what the element carries. */
+export type GraphSelection = { type: string, id: string, data: Record<string, unknown> };
+
+/** The scope or node the Launch page has selected. */
+export type LaunchSelection = { type: 'scope', id: number } | { type: 'node', name: string };
+
+/** A Cytoscape element as the stylesheet reads it (graph-styles.js): the
+ *  data fields graph-model.js puts on the scene's elements. */
+export type GraphElement = {
+    data(key: 'depth' | 'rate'): number | undefined;
+    data(key: 'count'): number;
+    data(key: 'state' | 'status'): string | undefined;
+    data(key: 'segW' | 'segD'): unknown;
+};

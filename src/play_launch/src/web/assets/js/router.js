@@ -34,7 +34,8 @@ const COALESCE_MS = 600;
 
 /** `{view, member}` from a hash; `view` null when it names no page.
  *  `member` is the rest of the hash, decoded: a member id on the node
- *  pages, `<type>:<id>` on the graph and launch-tree pages. */
+ *  pages, `<type>:<id>` on the graph and launch-tree pages.
+ * @param {string | null | undefined} hash */
 export function parseHash(hash) {
     const parts = (hash || '').replace(/^#\/?/, '').split('/');
     const view = VIEWS.has(parts[0]) ? parts[0] : null;
@@ -49,20 +50,26 @@ export function parseHash(hash) {
     return { view, member };
 }
 
-/** The hash for a page and an optional selection. */
+/** The hash for a page and an optional selection.
+ * @param {string} view
+ * @param {string | null} [member] */
 export function formatHash(view, member) {
     return '#/' + view + (member ? '/' + encodeURIComponent(member) : '');
 }
 
-/** A graph selection as the hash writes it, `<type>:<id>`. */
+/** A graph selection as the hash writes it, `<type>:<id>`.
+ * @param {import('./types').GraphSelection | null} sel */
 export function graphSelectionKey(sel) {
     return sel ? sel.type + ':' + sel.id : null;
 }
 
 /** A graph selection from its hash key, as far as the key can say: a
- *  group's and a bundle's details are filled in when the graph draws. */
+ *  group's and a bundle's details are filled in when the graph draws.
+ * @param {string | null} key
+ * @returns {import('./types').GraphSelection | null} */
 export function graphSelectionFromKey(key) {
-    const i = key ? key.indexOf(':') : -1;
+    if (!key) return null;
+    const i = key.indexOf(':');
     if (i <= 0) return null;
     const type = key.slice(0, i);
     const id = key.slice(i + 1);
@@ -78,11 +85,16 @@ export function graphSelectionFromKey(key) {
     return null;
 }
 
+/** @param {import('./types').LaunchSelection | null} sel */
 function launchKey(sel) {
     if (!sel) return null;
     return sel.type === 'scope' ? 'scope:' + sel.id : 'node:' + sel.name;
 }
 
+/**
+ * @param {string | null} key
+ * @returns {import('./types').LaunchSelection | null}
+ */
 function launchFromKey(key) {
     if (!key) return null;
     if (key.startsWith('scope:')) {
@@ -108,7 +120,10 @@ function snapshot() {
     };
 }
 
-/** What makes two snapshots one state. */
+/** @typedef {ReturnType<typeof snapshot>} Snapshot */
+
+/** What makes two snapshots one state.
+ * @param {Snapshot} s */
 function keyOf(s) {
     return JSON.stringify([
         s.view, s.nodePanel ? s.member : null, s.nodePanel,
@@ -117,7 +132,8 @@ function keyOf(s) {
     ]);
 }
 
-/** The hash a snapshot shows. */
+/** The hash a snapshot shows.
+ * @param {Snapshot} s */
 function hashOf(s) {
     let sel = null;
     if (MEMBER_VIEWS.has(s.view) && s.nodePanel) sel = s.member;
@@ -126,7 +142,8 @@ function hashOf(s) {
     return formatHash(s.view, sel);
 }
 
-/** Put a snapshot back in the store. */
+/** Put a snapshot back in the store.
+ * @param {Snapshot} s */
 function restore(s) {
     batch(() => {
         currentView.value = s.view;
@@ -161,6 +178,7 @@ function applyHash() {
     });
 }
 
+/** @type {string | null} */
 let lastKey = null;
 let lastPush = 0;
 

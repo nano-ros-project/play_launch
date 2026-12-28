@@ -16,11 +16,11 @@ import {
 
 /** Named events on the global stream, and the signal each one sets. */
 const NAMED = {
-    summary: (v) => { healthSummary.value = v; },
-    issue_counts: (v) => { healthIssueCounts.value = v; },
-    diagnostic_counts: (v) => { diagnosticCounts.value = v; },
-    recording: (v) => { eventRecording.value = v; },
-    metrics: (v) => { systemMetrics.value = v; },
+    summary: (/** @type {typeof healthSummary.value} */ v) => { healthSummary.value = v; },
+    issue_counts: (/** @type {typeof healthIssueCounts.value} */ v) => { healthIssueCounts.value = v; },
+    diagnostic_counts: (/** @type {typeof diagnosticCounts.value} */ v) => { diagnosticCounts.value = v; },
+    recording: (/** @type {typeof eventRecording.value} */ v) => { eventRecording.value = v; },
+    metrics: (/** @type {typeof systemMetrics.value} */ v) => { systemMetrics.value = v; },
 };
 
 /** How long to wait without any SSE message before declaring disconnect (ms). */
@@ -29,9 +29,12 @@ const KEEPALIVE_TIMEOUT_MS = 8000;
 /** How often to probe the server when disconnected (ms). */
 const RECONNECT_INTERVAL_MS = 2000;
 
+/** @type {EventSource | null} */
 let eventSource = null;
-let keepAliveTimer = null;
-let reconnectTimer = null;
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let keepAliveTimer;
+/** @type {ReturnType<typeof setInterval> | undefined} */
+let reconnectTimer;
 
 /** Reset the keep-alive watchdog. Called on every SSE message/comment. */
 function resetKeepAlive() {
@@ -59,6 +62,7 @@ function disconnect() {
 }
 
 /** The assets version the page loaded with (`x-play-launch-assets`). */
+/** @type {string | null} */
 let loadedAssets = null;
 
 /**
@@ -86,7 +90,7 @@ async function checkAssets() {
 function connect() {
     disconnect();
     clearInterval(reconnectTimer);
-    reconnectTimer = null;
+    reconnectTimer = undefined;
 
     eventSource = new EventSource('/api/state/updates');
 
