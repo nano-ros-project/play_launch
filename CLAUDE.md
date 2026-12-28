@@ -934,7 +934,9 @@ gate. `rt_workspace` is a real colcon workspace (`rt_demo` package) exercising R
   and event chain can take; rules `response-time`, `chain-response-time`
   (warnings: an upper bound past a limit proves nothing missed). The arithmetic
   is `src/ros-launch-resolve/rt-engine` (`ros-launch-rt-engine`: no ROS, no
-  Linux, no sibling crate; nano-ros's engine joins it later),
+  Linux, no play_launch sibling crate; its one dependency besides serde is
+  ros-contract's route crate, pinned at the same tag as the other
+  ros-launch-manifest crates),
   the tasks `ros/sched_rta.rs`, the host `ros/host_terms.rs`. Five things a
   later change must keep: a chain's missing facts come from every branch its
   total was decided over (`CriticalPath::decided`), since the search reads an

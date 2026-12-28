@@ -161,6 +161,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod certificate;
 pub mod chains;
 pub mod cluster;
+pub mod pool;
 pub mod simulate;
 
 /// The one route search and its input, from ros-contract (v0.3.74, #31).
