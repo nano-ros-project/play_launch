@@ -212,9 +212,8 @@ max_outage along a chain.
 
 Availability over sliding windows.
 
-- **Monitored while it runs: partly.** `max_outage`, `availability` and `outages` are judged per subscription from its creation, with the clock offset and the discovery allowance; every subscriber is expected to receive from its creation on, because the model does not yet say which mode's publishers are active (#328).
+- **Monitored while it runs: partly.** `max_outage`, `availability` and `outages` are judged per subscription from its creation, with the clock offset and the discovery allowance. System modes take no publishing path away, so a subscriber is expected to receive from its creation on. A topic that only one node-internal mode publishes (every publishing path's `in_mode` needs a common value) is not judged, and `outage-unverified` says so once per subscription (#328): which value such a mode has is not observable, and ros-contract #162 asks how it could be. A topic whose paths need different values of a mode is judged as before, since they may cover every value.
   Evidence: `availability-runtime` (monitor).
-  Open: [#328](https://github.com/nano-ros-project/play_launch/issues/328).
 
 ### P5c
 
