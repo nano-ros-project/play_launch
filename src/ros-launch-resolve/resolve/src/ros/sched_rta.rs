@@ -1507,6 +1507,19 @@ impl<'a> Builder<'a> {
         let timers = self.timers();
         for (key, (cpu, mut t)) in threads {
             let alarms = self.alarms(&t, &timers);
+            // A pool runs one callback at a time on one CPU because a started
+            // worker keeps the CPU against its siblings, which have its
+            // priority: true under SCHED_FIFO only. Under SCHED_RR a slice that
+            // expires requeues it behind a sibling, which can start another
+            // callback, and neither the analysis nor its simulator models that.
+            if t.dispatch == Dispatch::Pooled && self.class_of(&t.name) == Some("SCHED_RR") {
+                t.missing.push(format!(
+                    "a response time for {} under SCHED_RR: its executor has several \
+                     threads, and a slice that expires lets another of them start a \
+                     callback, which is not analysed; give it SCHED_FIFO",
+                    t.name
+                ));
+            }
             // On several CPUs a pool runs several callbacks at once, which no
             // analysis here bounds (#35).
             if t.dispatch == Dispatch::Pooled && self.cluster_of(&key).is_some() {
@@ -7320,6 +7333,24 @@ topics:
             !plain.cases.is_empty(),
             "the same plan without a pool is stated"
         );
+        // Under SCHED_RR a worker's slice can expire mid-callback and a
+        // sibling start another: NOT BOUNDED, naming that, with the hand-off
+        // stated. One thread under SCHED_RR is still bounded.
+        let rr = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO,",
+            "detect: { sched_class: SCHED_RR,",
+        );
+        assert_ne!(rr, PLAN);
+        let r = run(LAUNCH, &contract, &rr, &host, false);
+        assert!(
+            missing(&r, "/detect")
+                .iter()
+                .any(|m| m.contains("SCHED_RR")),
+            "{:?}",
+            missing(&r, "/detect")
+        );
+        let plain = run(LAUNCH, CONTRACT, &rr, &host, false);
+        assert!(ms(&plain, "/detect").is_some(), "one thread has no sibling");
     }
 
     #[test]

@@ -1960,9 +1960,9 @@ time the analysis gave (#407). The table still prints that time as `over ... ms`
 `component_container_mt` (or a container given `--use_multi_threaded_executor`),
 each of its composables that has a process of its own under
 `--container-mode isolated`, and, as `check` takes it, any node that states
-`concurrency:`. Such an executor is analysed on one CPU only. There a worker
-that has started a callback keeps the CPU against the other workers, which share
-its priority, until the callback ends, so the executor still runs one callback at
+`concurrency:`. Such an executor is analysed on one CPU and under `SCHED_FIFO` only. There a
+worker that has started a callback keeps the CPU against the other workers, which
+share its priority, until the callback ends, so the executor still runs one callback at
 a time, whatever its callback groups. What the workers do between callbacks is
 charged on every run: the waiting worker takes the run and lets the executor's
 lock go, the worker that ran it signals the executor and asks for the lock, and a
@@ -1971,7 +1971,8 @@ worker that gets the lock goes back to waiting. State that as
 BOUNDED, naming the term. Its bounds are never proved, and nothing else on its
 CPU is proved either, since no certificate states such an executor. On several
 CPUs it is NOT BOUNDED: the workers then run callbacks at once, which nothing
-here analyses yet (#35). Until 2026-12-28, an isolated composable of a
+here analyses yet (#35). Under `SCHED_RR` it is NOT BOUNDED too: a slice that
+expires puts the running worker behind another, which can start a callback. Until 2026-12-28, an isolated composable of a
 multi-threaded container was analysed as one thread with nothing charged for
 the hand-off, and could read as proved (#520).
 
