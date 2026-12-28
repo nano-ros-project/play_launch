@@ -258,8 +258,9 @@ pub enum Dispatch {
     /// realizer states or names as missing.
     ///
     /// Standard analysis, not proved: no certificate states such a thread
-    /// ([`certificate::Unfit::Pooled`]). Several CPUs, a callback in a
-    /// reentrant group, and a callback that waits mid-run are outside it.
+    /// ([`certificate::Unfit::Pooled`]). Several CPUs are outside it. A
+    /// reentrant group is inside: on one CPU two runs of a callback overlap
+    /// only if one waits mid-run, which no bound here allows.
     Pooled,
 }
 
