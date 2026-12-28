@@ -1385,7 +1385,6 @@ fn fewest_reads(
         .collect()
 }
 
-
 /// The edges of the path graph that lie between a start and an end (#47):
 /// both ends of the edge are reached from a start and reach an end. Cycles
 /// among them are cut at the edges a depth-first walk from the starts (in
