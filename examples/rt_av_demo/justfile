@@ -411,12 +411,14 @@ fault:
     if not m:
         sys.exit("FAIL: measure did not observe a reaction to the dead lidar")
     observed = float(m.group(1))
-    lease = 100.0; route = 17.0; outage = 60.0
+    # route: declare_lost 2 + its 5 ms tick + emergency_stop 5 + its 10 ms
+    # tick, as `check` derives it since #532 made declare_lost a timer path.
+    lease = 100.0; route = 22.0; outage = 60.0
     # Two detectors race. The detector's lease (100ms on scan) is the one the
     # hazard names; the brake's own watchdog (max_outage 60ms on obstacles,
     # which stop with the scans) usually wins, so the earliest reaction is
     # the outage, and the latest the lease plus the route.
-    lo, hi = outage, lease + route + 40.0   # detector polls every 5ms, brake every 10ms; DDS wakeups
+    lo, hi = outage, lease + route + 35.0   # the ticks are in the route; DDS wakeups
     print(f"observed fault->reaction {observed:.2f} ms; oracle expects {lo:.0f}..{hi:.0f} ms (the brake's outage {outage:.0f}, or lease {lease:.0f} + route {route:.0f} + noise)")
     if not (lo <= observed <= hi):
         sys.exit("ORACLE MISMATCH")
