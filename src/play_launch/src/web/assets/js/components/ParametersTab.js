@@ -4,6 +4,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from '../vendor/hoo
 import { html } from '../html.js';
 import { nodes, parameterVersion, getStatusString } from '../store.js';
 import { clickable } from '../a11y.js';
+import { nameColumnPercent } from './column-resize.js';
 
 /** Short abbreviations for type badges.
  * @type {Record<string, string>} */
@@ -285,12 +286,8 @@ export function ParametersTab({ nodeName }) {
 
         const onMove = (/** @type {MouseEvent | TouchEvent} */ ev) => {
             if (!dragging.current || !tableRef.current) return;
-            const rect = tableRef.current.getBoundingClientRect();
-            // A mouse at x = 0 reads as no position (#57's wave 4 fixes it).
-            const clientX = ('clientX' in ev && ev.clientX) || ('touches' in ev ? ev.touches[0]?.clientX : undefined);
-            const x = (clientX ?? NaN) - rect.left;
-            const pct = Math.max(20, Math.min(80, (x / rect.width) * 100));
-            setNameColWidth(pct);
+            const pct = nameColumnPercent(ev, tableRef.current.getBoundingClientRect());
+            if (pct !== null) setNameColWidth(pct);
         };
         const onUp = () => {
             dragging.current = false;
