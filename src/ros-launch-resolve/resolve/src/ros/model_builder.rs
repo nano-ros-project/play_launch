@@ -484,6 +484,7 @@ fn sub_contract(
         && p.link.is_none()
         && p.arrival_curve.is_none()
         && p.min_interarrival.is_none()
+        && p.arrival_ceiling.is_none()
         && p.budget.is_none()
         && p.budget_period.is_none()
         && p.count.is_none()
@@ -546,7 +547,11 @@ fn sub_contract(
         // arrivals. The grammar refuses a budget without its period, so the
         // two arrive together or not at all.
         min_interarrival_ms: p.min_interarrival.map(|d| d.as_millis_f64()),
-        arrival_ceiling: None,
+        // rlm v0.3.73: how the target holds this input to its arrival curve,
+        // folded from the platform file's `realization.nodes.<n>.arrival_ceiling`
+        // by `apply_realization`, which leaves an entry it refuses absent and
+        // reports it. Absent means not stated: nano-ros reads it so.
+        arrival_ceiling: p.arrival_ceiling,
         budget_ms: p.budget.map(|d| d.as_millis_f64()),
         budget_period_ms: p.budget_period.map(|d| d.as_millis_f64()),
         sources: BTreeMap::new(),
@@ -583,7 +588,8 @@ fn srv_contract(p: &ros_launch_manifest_types::SrvEndpointProps) -> Option<model
         created: p.created.map(created_contract),
         max_response_ms: p.max_response.ms(),
         min_interarrival_ms: p.min_interarrival.map(|d| d.as_millis_f64()),
-        arrival_ceiling: None,
+        // rlm v0.3.73: as a subscriber's, from the platform file.
+        arrival_ceiling: p.arrival_ceiling,
         budget_ms: p.budget.map(|d| d.as_millis_f64()),
         budget_period_ms: p.budget_period.map(|d| d.as_millis_f64()),
         // rlm v0.2.5 (phase 95): what licenses a retry, and the staleness

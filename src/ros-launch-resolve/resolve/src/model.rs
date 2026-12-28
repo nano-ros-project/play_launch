@@ -820,4 +820,111 @@ topics:
             model.meta.diagnostics
         );
     }
+
+    /// A node with three inputs bound by an arrival curve or not, and a
+    /// platform file stating how each is held to it (`ceilings`).
+    fn build_ceilings(
+        ceilings: &str,
+        accept: &[String],
+    ) -> Result<(ros_launch_manifest_model::SystemModel, Vec<AcceptedError>)> {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = dir.path().join("bringup.launch.xml");
+        std::fs::write(
+            &launch,
+            "<launch>\n  <node pkg=\"p\" exec=\"h\" name=\"h\"/>\n</launch>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("bringup.contract.yaml"),
+            "nodes:\n  h:\n    sub:\n      scan: { arrival_curve: { rate: 10Hz, burst: 2 } }\n      \
+             bare: { max_latency: 5ms }\n    srv:\n      mode: { arrival_curve: { \
+             min_interarrival: 10ms } }\ntopics:\n  /scan: { type: T, sub: [h/scan], external: \
+             pub }\n  /bare: { type: T, sub: [h/bare], external: pub }\nservices:\n  /mode: { \
+             type: S, server: [h/mode], external: client }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("bringup.system.posix.yaml"),
+            format!(
+                "target: posix\npriority_assignment: manual\nrealization:\n  nodes:\n    h:\n      \
+                 arrival_ceiling:\n{ceilings}"
+            ),
+        )
+        .unwrap();
+        let record = crate::verbs::parse_launch_file(&launch, Default::default()).unwrap();
+        let dump: LaunchDump =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        build_checked_model_accepting(ModelBuildInputs {
+            dump: &dump,
+            launch_path: Some(&launch),
+            bringup_root: None,
+            arg_binding: BTreeMap::new(),
+            contracts: &[],
+            no_provider_contracts: false,
+            sched: None,
+            system: None,
+            target: "posix",
+            explain: false,
+            composable_processes: Default::default(),
+            sched_apply: crate::config::SchedApplyMode::Warn,
+            accept_errors: accept,
+        })
+    }
+
+    /// rlm v0.3.73: how the target holds an input to its arrival curve
+    /// reaches the model from the platform file, for a subscriber and a
+    /// server, and survives a write and a read. An entry for an input with no
+    /// curve is refused, `realization-unusable`, and the input carries none:
+    /// nano-ros reads an absent ceiling as not stated.
+    #[test]
+    fn an_arrival_ceiling_reaches_the_model_from_the_platform_file() {
+        use ros_launch_manifest_types::{ArrivalCeiling, BeyondCurve};
+        let (model, _) = build_ceilings(
+            "        sub.scan: monitor\n        srv.mode: { enforce: drop }\n",
+            &[],
+        )
+        .expect("both entries apply");
+        let c = &model.contracts;
+        assert_eq!(
+            c.sub_endpoints["/h/scan"].arrival_ceiling,
+            Some(ArrivalCeiling::Monitor)
+        );
+        assert_eq!(
+            c.srv_endpoints["/h/mode"].arrival_ceiling,
+            Some(ArrivalCeiling::Enforce(BeyondCurve::Drop))
+        );
+        let read =
+            ros_launch_manifest_model::SystemModel::from_yaml_str(&model.to_yaml_string().unwrap())
+                .unwrap();
+        assert_eq!(
+            read.contracts.sub_endpoints["/h/scan"].arrival_ceiling,
+            Some(ArrivalCeiling::Monitor)
+        );
+        assert_eq!(
+            read.contracts.srv_endpoints["/h/mode"].arrival_ceiling,
+            Some(ArrivalCeiling::Enforce(BeyondCurve::Drop))
+        );
+
+        let bare = "        sub.scan: monitor\n        sub.bare: { enforce: defer }\n";
+        let why = build_ceilings(bare, &[]).expect_err("refused").to_string();
+        assert!(why.contains("refusing to emit a SystemModel"), "{why}");
+        let (model, accepted) =
+            build_ceilings(bare, &["realization-unusable".to_string()]).expect("accepted");
+        assert_eq!(accepted.len(), 1, "{accepted:?}");
+        assert!(
+            accepted[0].text.contains("arrival_ceiling.sub.bare"),
+            "{accepted:?}"
+        );
+        let c = &model.contracts;
+        assert_eq!(
+            c.sub_endpoints["/h/scan"].arrival_ceiling,
+            Some(ArrivalCeiling::Monitor)
+        );
+        assert_eq!(
+            c.sub_endpoints
+                .get("/h/bare")
+                .and_then(|s| s.arrival_ceiling),
+            None
+        );
+    }
 }
