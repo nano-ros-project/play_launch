@@ -245,6 +245,22 @@ pub enum Dispatch {
     /// order they were released (a timer has one run waiting, a subscription
     /// takes its oldest message), which the verdict counts on (#492).
     Ranked,
+    /// Several worker threads of this priority, on this one CPU, taking
+    /// callbacks in any order, each callback in a mutually exclusive group:
+    /// rclcpp's `MultiThreadedExecutor` (#35). Analysed as
+    /// [`Dispatch::AnyOrder`]. On one CPU a worker that has started a
+    /// callback keeps the CPU against the others, which have its priority, until
+    /// the callback ends (`SCHED_FIFO`, a preempted thread staying at the head of
+    /// its priority's list), so the thread still runs one callback at a time,
+    /// and the runs of one callback still start in the order they were
+    /// released. What the workers do between callbacks (the executor's lock,
+    /// one waking another) is each callback's [`Callback::tail`], which the
+    /// realizer states or names as missing.
+    ///
+    /// Standard analysis, not proved: no certificate states such a thread
+    /// ([`certificate::Unfit::Pooled`]). Several CPUs, a callback in a
+    /// reentrant group, and a callback that waits mid-run are outside it.
+    Pooled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1607,7 +1623,7 @@ pub fn analyse(cores: &[Core]) -> Analysis {
                     let mut done: BTreeMap<Option<i64>, (Outcome, Vec<Share>)> = BTreeMap::new();
                     for cb in &t.callbacks {
                         let rank = match t.dispatch {
-                            Dispatch::AnyOrder => None,
+                            Dispatch::AnyOrder | Dispatch::Pooled => None,
                             Dispatch::Ranked => Some(cb.rank),
                         };
                         let level = Level { core, thread, rank };
