@@ -120,7 +120,7 @@ function Paths({ from, to }) {
     const url = from && to
         ? '/api/chains/paths?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to)
         : null;
-    const { data, error } = usePoll(url, 2000);
+    const { data, error } = /** @type {import('../hooks.js').PollState<import('../types').ChainPathsResponse>} */ (usePoll(url, 2000));
     if (!url) return null;
     if (error && !data) return html`<div class="ent-empty">${error}</div>`;
     if (!data) return html`<div class="ent-muted">loading…</div>`;
@@ -139,7 +139,7 @@ function Paths({ from, to }) {
 }
 
 export function ChainsView() {
-    const { data: snap, off, error } = usePoll('/api/chains', 2000);
+    const { data: snap, off, error } = /** @type {import('../hooks.js').PollState<import('../types').ChainSnapshot>} */ (usePoll('/api/chains', 2000));
     const [from, setFromRaw] = useState(prefs.from);
     const [to, setToRaw] = useState(prefs.to);
     const [ageFilter, setAgeFilterRaw] = useState(prefs.ageFilter);

@@ -12,10 +12,14 @@ import { signal } from './vendor/signals.module.js';
 import { nextSnapshot } from './patch.js';
 
 /**
- * @typedef {{ data: any, off: boolean, offText: string | null, error: string | null }} PollState
- * `data` is what `parse` gives, typed by the caller (`any` in `opts.parse`).
- * @typedef {{ data: any, off: boolean, offText: string | null, disconnected: boolean }} StreamState
- * `data` is the snapshot, typed by the caller (`any` in `opts.onData`).
+ * What `usePoll` returns; `data` is what `parse` gives.
+ * @template T
+ * @typedef {{ data: T | null, off: boolean, offText: string | null, error: string | null }} PollState
+ */
+/**
+ * What `useSnapshotStream` returns; `data` is the latest snapshot.
+ * @template T
+ * @typedef {{ data: T | null, off: boolean, offText: string | null, disconnected: boolean }} StreamState
  */
 
 /** Whether the page is visible. A hidden tab polls and streams nothing. */
@@ -46,9 +50,14 @@ async function errorText(r) {
  * the server's `{error}` text when it gives one. `parse` turns the response
  * into data (default: JSON). A null `url` polls nothing.
  *
+ * The default `parse` gives the JSON as `unknown`: a caller names its
+ * payload with a cast to `PollState<X>`.
+ *
+ * @template [T=unknown]
  * @param {string|null} url
  * @param {number} ms
- * @param {{parse?: (r: Response) => Promise<any>}} [opts]
+ * @param {{parse?: (r: Response) => Promise<T>}} [opts]
+ * @returns {PollState<T>}
  */
 export function usePoll(url, ms, opts = {}) {
     const parse = opts.parse || ((r) => r.json());
@@ -71,13 +80,13 @@ export function usePoll(url, ms, opts = {}) {
                     return;
                 }
                 if (!r.ok) {
-                    setState((/** @type {PollState} */ s) => ({ ...s, error: 'HTTP ' + r.status }));
+                    setState((/** @type {PollState<T>} */ s) => ({ ...s, error: 'HTTP ' + r.status }));
                     return;
                 }
                 const data = await parse(r);
                 if (alive) setState({ data, off: false, offText: null, error: null });
             } catch (e) {
-                if (alive) setState((/** @type {PollState} */ s) => ({ ...s, error: String(e) }));
+                if (alive) setState((/** @type {PollState<T>} */ s) => ({ ...s, error: String(e) }));
             }
         };
         load();
@@ -96,9 +105,14 @@ export function usePoll(url, ms, opts = {}) {
  * snapshot is probed again after `retryMs`. Returns
  * `{data, off, offText, disconnected}`; `data` is kept across a disconnect.
  *
+ * A caller names its snapshot with a cast to `StreamState<X>`, or through
+ * the type of `onData`'s parameter.
+ *
+ * @template [T=unknown]
  * @param {string} url the snapshot endpoint
  * @param {string} streamUrl its SSE stream
- * @param {{onData?: (data: any) => void, retryMs?: number}} [opts]
+ * @param {{onData?: (data: T) => void, retryMs?: number}} [opts]
+ * @returns {StreamState<T>}
  */
 export function useSnapshotStream(url, streamUrl, opts = {}) {
     const retryMs = opts.retryMs || 3000;
@@ -114,9 +128,9 @@ export function useSnapshotStream(url, streamUrl, opts = {}) {
         let retry = null;
 
         // The last snapshot taken, which a `patch` event changes (#272).
-        /** @type {StreamState['data']} */
+        /** @type {T | null} */
         let current = null;
-        const accept = (/** @type {StreamState['data']} */ data) => {
+        const accept = (/** @type {T} */ data) => {
             current = data;
             setState({ data, off: false, offText: null, disconnected: false });
             if (onData) onData(data);
@@ -152,7 +166,7 @@ export function useSnapshotStream(url, streamUrl, opts = {}) {
                 open();
             });
             es.onerror = () => {
-                setState((/** @type {StreamState} */ s) => ({ ...s, disconnected: true }));
+                setState((/** @type {StreamState<T>} */ s) => ({ ...s, disconnected: true }));
                 // A non-200 answer closes the source for good instead of
                 // retrying; probe again so a recovered server, or one that
                 // turns out to have the source off, is reported.
@@ -171,12 +185,12 @@ export function useSnapshotStream(url, streamUrl, opts = {}) {
                 if (!live) return;
                 if (r.status === 404 || r.status === 409) {
                     const offText = await errorText(r);
-                    if (live) setState((/** @type {StreamState} */ s) => ({ ...s, off: s.data == null, offText }));
+                    if (live) setState((/** @type {StreamState<T>} */ s) => ({ ...s, off: s.data == null, offText }));
                     return;
                 }
                 if (r.ok) accept(await r.json());
             } catch (_) {
-                setState((/** @type {StreamState} */ s) => ({ ...s, disconnected: true }));
+                setState((/** @type {StreamState<T>} */ s) => ({ ...s, disconnected: true }));
             }
             open();
         };
