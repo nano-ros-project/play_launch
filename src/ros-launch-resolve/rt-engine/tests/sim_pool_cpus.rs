@@ -43,11 +43,13 @@ fn groups_run_at_once_and_one_group_never_does() {
                 group: 0,
                 cost: 50,
                 arrival: every(200),
+                after: None,
             },
             Work {
                 group: group_b,
                 cost: 50,
                 arrival: every(200),
+                after: None,
             },
         ]
     };
@@ -77,6 +79,7 @@ fn a_callback_waits_for_the_cpu_of_the_worker_that_holds_the_lock() {
             period: 1_000,
             jitter: 5,
         },
+        after: None,
     }];
     let hog = Other {
         cpu: 0,
@@ -84,6 +87,7 @@ fn a_callback_waits_for_the_cpu_of_the_worker_that_holds_the_lock() {
         section: false,
         cost: 300,
         arrival: every(1_000),
+        after: None,
     };
     let mut s = pool(2, 2, Placement::Pinned(vec![0, 1]), work.clone());
     s.others = vec![hog.clone()];
@@ -107,6 +111,7 @@ fn a_free_worker_moves_to_an_idle_cpu_only_after_the_lag() {
         group: 0,
         cost: 10,
         arrival: every(100),
+        after: None,
     }];
     let hog = Other {
         cpu: 0,
@@ -117,6 +122,7 @@ fn a_free_worker_moves_to_an_idle_cpu_only_after_the_lag() {
             period: 10_000,
             jitter: 100,
         },
+        after: None,
     };
     let response = |lag| {
         let mut s = pool(2, 1, Placement::Free { lag }, work.clone());
@@ -151,6 +157,7 @@ fn on_one_cpu_every_response_is_within_case_one_s_bound() {
                 group: r.below(3) as usize,
                 cost: 1 + r.below(60),
                 arrival: arrival(&mut r),
+                after: None,
             })
             .collect();
         let others: Vec<Other> = (0..r.below(3))
@@ -160,6 +167,7 @@ fn on_one_cpu_every_response_is_within_case_one_s_bound() {
                 section: false,
                 cost: 1 + r.below(60),
                 arrival: arrival(&mut r),
+                after: None,
             })
             .collect();
         let s = System {
@@ -249,6 +257,7 @@ fn a_started_section_holds_back_a_worker_that_wakes_beside_it() {
             period: 1_000,
             jitter: 5,
         },
+        after: None,
     }];
     let low = |section| Other {
         cpu: 0,
@@ -256,6 +265,7 @@ fn a_started_section_holds_back_a_worker_that_wakes_beside_it() {
         section,
         cost: 40,
         arrival: every(1_000),
+        after: None,
     };
     let response = |section| {
         let mut s = pool(1, 1, Placement::Pinned(vec![0]), work.clone());

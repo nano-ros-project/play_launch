@@ -48,6 +48,7 @@ fn random_system(r: &mut Random) -> System {
                 section: priority < POOL && r.below(2) == 0,
                 cost: 1 + r.below(a.period / 8),
                 arrival: a,
+                after: None,
             });
         }
     }
@@ -64,6 +65,7 @@ fn random_system(r: &mut Random) -> System {
                 period,
                 jitter: r.below(period),
             },
+            after: None,
         });
     }
     let placement = match r.below(3) {
@@ -85,6 +87,7 @@ fn random_system(r: &mut Random) -> System {
                 group: r.below(3) as usize,
                 cost: 1 + r.below(a.period / 10),
                 arrival: a,
+                after: None,
             }
         })
         .collect();
@@ -115,6 +118,7 @@ fn tight(r: &mut Random) -> System {
             section: false,
             cost: 1 + r.below(a.period / 5),
             arrival: a,
+            after: None,
         });
     }
     // A less urgent section on the workers' CPU, often enough to meet a
@@ -127,6 +131,7 @@ fn tight(r: &mut Random) -> System {
             section: true,
             cost: period / 3 + r.below(period / 3),
             arrival: Arrival { period, jitter: 0 },
+            after: None,
         });
     }
     let work = (0..1 + r.below(4))
@@ -136,6 +141,7 @@ fn tight(r: &mut Random) -> System {
                 group: r.below(4) as usize,
                 cost: 1 + r.below(a.period / 4),
                 arrival: a,
+                after: None,
             }
         })
         .collect();
@@ -350,6 +356,7 @@ fn pessimism_on_an_autoware_like_pool() {
                         period: us(10_000),
                         jitter: 0,
                     },
+                    after: None,
                 })
                 .collect(),
             priority: POOL,
@@ -363,6 +370,7 @@ fn pessimism_on_an_autoware_like_pool() {
                         period: us(100_000),
                         jitter,
                     },
+                    after: None,
                 })
                 .collect(),
             take: us(40),
