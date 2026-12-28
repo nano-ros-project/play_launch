@@ -546,6 +546,7 @@ fn sub_contract(
         // arrivals. The grammar refuses a budget without its period, so the
         // two arrive together or not at all.
         min_interarrival_ms: p.min_interarrival.map(|d| d.as_millis_f64()),
+        arrival_ceiling: None,
         budget_ms: p.budget.map(|d| d.as_millis_f64()),
         budget_period_ms: p.budget_period.map(|d| d.as_millis_f64()),
         sources: BTreeMap::new(),
@@ -582,6 +583,7 @@ fn srv_contract(p: &ros_launch_manifest_types::SrvEndpointProps) -> Option<model
         created: p.created.map(created_contract),
         max_response_ms: p.max_response.ms(),
         min_interarrival_ms: p.min_interarrival.map(|d| d.as_millis_f64()),
+        arrival_ceiling: None,
         budget_ms: p.budget.map(|d| d.as_millis_f64()),
         budget_period_ms: p.budget_period.map(|d| d.as_millis_f64()),
         // rlm v0.2.5 (phase 95): what licenses a retry, and the staleness
