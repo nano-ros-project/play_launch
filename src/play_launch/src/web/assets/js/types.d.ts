@@ -102,3 +102,101 @@ export type ChainPathsResponse = {
     sink_age: import('../../../../bindings/TopicAge').TopicAge | null,
     budget: { name: string, max_latency_ms: number } | null,
 };
+
+// The scene graph-model.js's `buildScene` makes from a graph snapshot, and
+// GraphView draws. The layout reads part of it (`LayoutScene` above).
+export type ChannelKind = 'topic' | 'service' | 'action';
+
+/** What the graph page shows (its toolbar's switches). */
+export type GraphOpts = { hidden: boolean, infra: boolean, services: boolean, actions: boolean, unused: boolean };
+
+export type SceneGroup = {
+    id: string,
+    kind: 'namespace' | 'container',
+    /** A namespace, or a container's FQN. */
+    name: string,
+    label: string,
+    parent: string | null,
+    /** Visible nodes inside, at any depth. */
+    members: number,
+    /** A container box's own node. */
+    node?: import('../../../../bindings/GraphNode').GraphNode | null,
+    collapsed?: boolean,
+};
+
+export type ScenePort = {
+    id: string,
+    side: 'in' | 'out',
+    kind: ChannelKind,
+    name: string,
+    /** The scene node it is on. */
+    node: string,
+    parent: string | null,
+};
+
+export type SceneNode = {
+    id: string,
+    fqn: string,
+    label: string,
+    parent: string | null,
+    role: import('../../../../bindings/NodeRole').NodeRole,
+    memberId: string | null,
+    matchedBy: import('../../../../bindings/MatchedBy').MatchedBy,
+    duplicate: boolean,
+    ports: ScenePort[],
+};
+
+export type SceneChannel = {
+    id: string,
+    kind: ChannelKind,
+    name: string,
+    label: string,
+    parent: string | null,
+    status: import('../../../../bindings/TrafficStatus').TrafficStatus | null,
+    rate: number | null,
+    outs: number,
+    ins: number,
+};
+
+/** An endpoint's edge: an output port to its channel, or a channel to an
+ *  input port. */
+export type SceneChannelEdge = {
+    id: string,
+    kind: ChannelKind,
+    channel: string,
+    side: 'in' | 'out',
+    source: string,
+    target: string,
+    /** The FQN of the node the endpoint belongs to. */
+    node: string,
+    traffic: import('../../../../bindings/EndpointTraffic').EndpointTraffic | null,
+    measured: boolean,
+    /** Endpoints folded into it (several, inside a collapsed box). */
+    count: number,
+};
+
+/** The topics between two collapsed boxes, as one edge. */
+export type SceneBundleEdge = {
+    id: string,
+    kind: 'bundle',
+    channel: null,
+    side: 'bundle',
+    source: string,
+    target: string,
+    node: null,
+    traffic: null,
+    measured: boolean,
+    count: number,
+    names: string[],
+    rate: number,
+    status: import('../../../../bindings/TrafficStatus').TrafficStatus | null,
+};
+
+export type SceneEdge = SceneChannelEdge | SceneBundleEdge;
+
+export type Scene = {
+    groups: Map<string, SceneGroup>,
+    nodes: Map<string, SceneNode>,
+    channels: Map<string, SceneChannel>,
+    edges: Map<string, SceneEdge>,
+};

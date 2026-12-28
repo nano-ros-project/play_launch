@@ -10,6 +10,7 @@ components/diagnostics-model.js
 components/DiagnosticsView.js
 components/EntitiesView.js
 components/graph-layout.js
+components/graph-model.js
 components/graph-styles.js
 components/GraphPanel.js
 components/Header.js
