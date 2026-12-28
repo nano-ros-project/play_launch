@@ -118,6 +118,11 @@ pub struct StartupMark {
     pub node: Option<String>,
     pub first_endpoint_ns: u64,
     pub first_publish_ns: Option<u64>,
+    /// Every endpoint behind the two firsts: when it was created, and its
+    /// first data publish if it made one (#55 E4). A respawned process
+    /// creates its endpoints again, so the startup timeline splits these by
+    /// spawn to time each restart, not only the first start.
+    pub endpoints: Vec<(u64, Option<u64>)>,
 }
 
 /// One row of `endpoint_stats.json`.
@@ -577,17 +582,18 @@ impl EndpointTracker {
                     node: ep.node_hash.and_then(|h| self.node_names.get(&h).cloned()),
                     first_endpoint_ns: ep.created_ns,
                     first_publish_ns: None,
+                    endpoints: Vec::new(),
                 });
             m.first_endpoint_ns = m.first_endpoint_ns.min(ep.created_ns);
             let infrastructure = topic_names
                 .get(&ep.topic_hash)
                 .is_some_and(|t| t == "/rosout" || t == "/parameter_events");
-            if ep.direction == Direction::Pub && ep.messages > 0 && !infrastructure {
-                m.first_publish_ns = Some(
-                    m.first_publish_ns
-                        .map_or(ep.first_message_ns, |f| f.min(ep.first_message_ns)),
-                );
+            let published = (ep.direction == Direction::Pub && ep.messages > 0 && !infrastructure)
+                .then_some(ep.first_message_ns);
+            if let Some(first) = published {
+                m.first_publish_ns = Some(m.first_publish_ns.map_or(first, |f| f.min(first)));
             }
+            m.endpoints.push((ep.created_ns, published));
         }
         marks.into_values().collect()
     }

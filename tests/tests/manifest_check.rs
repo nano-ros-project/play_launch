@@ -1772,6 +1772,31 @@ fn a_restart_is_credited_only_from_a_run() {
             && unfit.contains("startup 400.00ms = 600.00ms, past the FTTI 500.00ms"),
         "{unfit}"
     );
+    // A run file from before #55 E4 has one startup per member.
+    assert!(
+        fits.contains("(the startup is the one the run timed)"),
+        "{fits}"
+    );
+}
+
+/// #55 E4, a negative control: the first start took 150 ms, which fits, and
+/// a respawn in the same run took 400 ms. The credit is the slowest startup
+/// seen, so the restart does not fit; crediting the first start alone would
+/// have counted it as a recovery.
+#[test]
+fn a_restart_is_credited_from_the_slowest_startup_the_run_saw() {
+    let run = fixtures::repo_root()
+        .join("tests/fixtures/contract_recovery/runs/respawn_slower")
+        .display()
+        .to_string();
+    let (_, out) = check_takeover("contract_recovery", &["--against", &run]);
+    assert!(
+        out.contains("warning[recovery-unfit]")
+            && out.contains("startup 400.00ms = 600.00ms, past the FTTI 500.00ms")
+            && out.contains("(the startup is the slowest of 2 the run timed)"),
+        "{out}"
+    );
+    assert!(!out.contains("recovery-credited"), "{out}");
 }
 
 /// rlm v0.3.13: the model carries every new fact, so `up` and nano-ros read
