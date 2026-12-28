@@ -241,6 +241,16 @@ pub struct Callback {
     /// Its place under [`Dispatch::Ranked`]; larger is more urgent, and equal
     /// ones delay each other.
     pub rank: i64,
+    /// The executor's work its run causes after it ends, until the executor's
+    /// wait next returns (#234): yielding, rebuilding the wait set and
+    /// waiting again. 0 where nothing states it, and then `cost` includes it.
+    ///
+    /// [`analyse`] charges every run `cost + tail`, its own included, so a
+    /// bound reaches the end of the tail and so also the end of the callback.
+    /// [`certificate::case`] states the two apart (rlm format 4), and the
+    /// checker judges the claim to the end of the callback
+    /// (`answerOwnTail`), which such a bound always meets.
+    pub tail: Ns,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1457,6 +1467,27 @@ impl Analysis {
 /// How late the message of a callback alone on its thread is comes from its runs
 /// one by one, where that is less than its window.
 pub fn analyse(cores: &[Core]) -> Analysis {
+    // #234: every run is charged its tail; see `Callback::tail`.
+    let tailed = |c: &Callback| c.tail > 0;
+    if cores
+        .iter()
+        .flat_map(|c| &c.threads)
+        .flat_map(|t| &t.callbacks)
+        .any(tailed)
+    {
+        let mut charged = cores.to_vec();
+        for cb in charged
+            .iter_mut()
+            .flat_map(|c| &mut c.threads)
+            .flat_map(|t| &mut t.callbacks)
+        {
+            if let Fact::Known(cost) = &mut cb.cost {
+                *cost = cost.saturating_add(cb.tail);
+            }
+            cb.tail = 0;
+        }
+        return analyse(&charged);
+    }
     let at = places(cores);
     let system = System { cores, at };
     let senders: BTreeSet<&str> = cores
@@ -1655,6 +1686,7 @@ mod tests {
             cost: Fact::Known(cost * MS),
             best: None,
             rank: 0,
+            tail: 0,
             releases: vec![Release::Every(Fact::Known(Arrival {
                 period: period * MS,
                 jitter: jitter * MS,
@@ -1797,6 +1829,7 @@ mod tests {
             cost: Fact::Known(cost * MS),
             best: None,
             rank: 0,
+            tail: 0,
             releases: vec![Release::After {
                 callback: producer.into(),
                 transit: Fact::Known(transit * MS),
@@ -1861,6 +1894,7 @@ mod tests {
             cost: Fact::Known(cost),
             best: None,
             rank: 0,
+            tail: 0,
             releases: vec![release],
         };
         let cores = [
@@ -2119,14 +2153,17 @@ mod tests {
                     vec![
                         Callback {
                             rank: 2,
+                            tail: 0,
                             ..cb("urgent", 1, 50, 0)
                         },
                         Callback {
                             rank: 1,
+                            tail: 0,
                             ..cb("slow", 9, 47, 0)
                         },
                         Callback {
                             rank: 1,
+                            tail: 0,
                             ..cb("other", 9, 53, 0)
                         },
                     ],

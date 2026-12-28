@@ -19,6 +19,7 @@ pub fn thread(name: &str, priority: i32, cost: Ns, period: Ns, jitter: Ns) -> Th
         priority,
         dispatch: Dispatch::AnyOrder,
         callbacks: vec![Callback {
+            tail: 0,
             name: format!("{name}/c"),
             cost: Fact::Known(cost),
             best: None,

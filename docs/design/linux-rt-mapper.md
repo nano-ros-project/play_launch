@@ -63,7 +63,7 @@ else *bounded, not proved*:
 | Callbacks ranked in one container thread (`RankedExecutor`) | one level, one slot for each queue, a rank for each callback; `waits` where a callback can wait one more pass | writes it (#240) |
 | The executor's own work after a callback | format 4: each task's tail cost, and a bound to the end of the callback | not stated |
 | Locks under a ceiling or priority inheritance | format 3 | charged as blocking, "not proved" |
-| A callback released by a message | a task with a period and a jitter, if both are given | writes it; *bounded*, with the arithmetic checked (#234) |
+| A callback released by a message | a task with a period and a jitter, if both are given, and unproved releases (format 5) | writes it; *bounded*, with the arithmetic checked, and so is every callback at its priority or below; one above every message is proved (#234) |
 | A plain mutex | refused, whoever takes it | NOT BOUNDED |
 | `SCHED_RR`, a budget, real-time throttling, `SCHED_DEADLINE` | outside the model | says so |
 
