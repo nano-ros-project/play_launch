@@ -2018,10 +2018,12 @@ held a callback for 692 ms.
   reason it is not proved: `SCHED_RR` among equals, real-time throttling that
   can engage, the fair server of 6.12 and later, a reservation, several CPUs,
   a lock charged as blocking, a node with its own `main()` and several
-  callbacks, or a callback released by a message. A message keeps every bound on its
-  CPU from being proved, those of timers included: the theorem takes the releases of
-  everything there as given, and no proof shows yet that a run keeps the period and
-  jitter a message gives. The CPU still has a certificate, and where Lean accepts it
+  callbacks, or a callback released by a message. A message keeps the bounds at
+  its own priority and below on its CPU from being proved: the proof takes as given
+  the releases of everything that can delay a bound, and no proof shows yet that a
+  run keeps the period and jitter a message gives. A callback at a higher priority
+  than every message-released one there, a timer above the pipeline it starts, is
+  proved over them. The others still have a certificate, and where Lean accepts it
   the line ends `ros-contract's Lean checker accepted the arithmetic`: the bound follows from
   that period and jitter. A bound that counts a message together with what sends it is
   left out of the certificate, and the line says so.
