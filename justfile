@@ -1147,7 +1147,8 @@ bump-manifest tag:
     for ws in src/ros-launch-resolve tests; do
         echo "  lock: $ws"
         for pkg in ros-launch-manifest-model ros-launch-manifest-types \
-                   ros-launch-manifest-sched ros-launch-manifest-check; do
+                   ros-launch-manifest-sched ros-launch-manifest-check \
+                   ros-launch-manifest-route; do
             (cd "$ws" && cargo update --quiet "$pkg" 2>/dev/null) || true
         done
     done
