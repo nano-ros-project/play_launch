@@ -10,14 +10,22 @@ releases, bounded, on this demo's own contract.
 It copies the launch directory and changes only what the analysis needs:
 - the detector states `concurrency: { exclusive: [] }`, so it is a pool;
 - the two subscriptions name a link with a `max_transport`;
+- the brake states how often `obstacles` arrives: at 50 Hz, two at once at
+  most. The detector's messages follow the scans, and its watchdog sends one
+  "lost" after they stop. The contract's `declare_lost` is a 200 Hz timer
+  path that outputs `obstacles` (#532), so without the curve the brake would
+  be charged 200 runs a second;
 - the platform file places the detector free on CPUs 2 and 3, lidar on CPU 2
   and brake on CPU 4, with budgets: the detector's per path, 8 ms for
-  `detect` (what it burns) and 500 us for `declare_lost`.
+  `detect` (what it burns) and 50 us for `declare_lost`, a tick that
+  compares two times.
 
 The host is a quiet PREEMPT_RT one, stated, not measured. No node runs.
 
-Both of the detector's paths run in its one `scan` callback, which is
-charged the larger budget, 8 ms. The brake is off the detector's CPUs: on
+The detector's `detect` runs in its `scan` callback and `declare_lost` in
+its 200 Hz timer callback. At 500 us a tick the holistic loop between lidar
+and the pool does not settle (lidar's window grows each round, which raises
+the scan messages' jitter, which raises lidar's window). The brake is off the detector's CPUs: on
 CPU 3 it and its 100 Hz watchdog would be charged to the detector as well,
 since the detector is bounded as if on one CPU that each CPU of its set can
 stall, and the chain would be bounded far past its 60 ms (#522 would credit
@@ -71,7 +79,8 @@ def write(out: Path) -> None:
     text = replace(
         text,
         "    sub:\n      obstacles:\n",
-        "    sub:\n      obstacles:\n        link: local\n",
+        "    sub:\n      obstacles:\n        link: local\n"
+        "        arrival_curve: { rate: 50Hz, burst: 2 }\n",
         "the brake's obstacles subscription",
     )
     c.write_text(text)
@@ -83,7 +92,7 @@ def write(out: Path) -> None:
         "  telemetry_logger: { sched_class: SCHED_OTHER }\n"
         "  lidar_driver: { core: 2, sleep_setup: 0us, budget: 2ms }\n"
         "  brake_controller: { core: 4, sleep_setup: 0us, budget: 3ms }\n"
-        "  obstacle_detector: { cpus: [2, 3], budgets: { detect: 8ms, declare_lost: 500us } }\n",
+        "  obstacle_detector: { cpus: [2, 3], budgets: { detect: 8ms, declare_lost: 50us } }\n",
         "the platform file's overrides",
     )
     p.write_text(text)
