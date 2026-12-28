@@ -72,7 +72,8 @@ export const healthSummary = signal(/** @type {any} */ ({
  *  Health page's own stream while open. */
 export const healthIssueCounts = signal(null);
 
-/** Take the issue counts from a Health snapshot. */
+/** Take the issue counts from a Health snapshot.
+ * @param {import('./types').HealthSnapshot | null | undefined} data */
 export function applyHealthResponse(data) {
     if (!data || typeof data !== 'object') return;
     if (data.counts && typeof data.counts === 'object') {
@@ -94,6 +95,7 @@ export const entitiesFilterRequest = signal(null);
 export const launchTree = signal(null);
 
 /** Currently selected scope or node in the launch tree view. */
+/** @type {{ value: import('./types').LaunchSelection | null }} */
 export const launchTreeSelection = signal(null);
 
 /** Expanded scope IDs in the launch tree view. */
@@ -107,6 +109,7 @@ export const graphSnapshot = signal(null);
 /** Currently focused graph element, or null.
  *  Shape: { type: 'node'|'namespace'|'edge', id: string, data: object }
  */
+/** @type {{ value: import('./types').GraphSelection | null, peek(): import('./types').GraphSelection | null }} */
 export const graphSelectedElement = signal(null);
 
 /** The graph's collapsed boxes (group ids), or null until the first
@@ -116,6 +119,7 @@ export const graphCollapsed = signal(null);
 
 // --- Computed values ---
 
+/** @type {{ value: import('./types').NodeSummary[] }} */
 export const nodeList = computed(() => Array.from(nodes.value.values()));
 
 export const nodeCount = computed(() => nodes.value.size);
@@ -165,6 +169,7 @@ export function memberFqn(id) {
     return colon === -1 ? id : id.slice(colon + 1);
 }
 
+/** @param {string} key */
 export function getNodeByKey(key) {
     const map = nodes.value;
     if (map.has(key)) return map.get(key);
@@ -213,7 +218,8 @@ export function applyActivity(rows) {
         if (!map) map = new Map(nodes.value);
         map.set(row.id, {
             ...node,
-            stderr_last_modified: row.stderr_last_modified,
+            // The stream sends null for none; the summary omits it.
+            stderr_last_modified: row.stderr_last_modified ?? undefined,
             stderr_size: row.stderr_size,
             stderr_preview: row.stderr_preview,
         });
@@ -222,7 +228,10 @@ export function applyActivity(rows) {
 }
 
 /** One event applied to one member: the updated member, or null when the
- *  event changes nothing on it. */
+ *  event changes nothing on it.
+ * @param {import('./types').NodeSummary} node
+ * @param {import('./types').StateEvent} event
+ * @returns {import('./types').NodeSummary | null} */
 function reduceNode(node, event) {
     const updated = { ...node };
 
@@ -293,6 +302,7 @@ function reduceNode(node, event) {
 }
 
 /** State events waiting for the next frame, in arrival order. */
+/** @type {import('./types').StateEvent[]} */
 let pendingEvents = [];
 let flushScheduled = false;
 
@@ -323,7 +333,8 @@ function flushStateEvents() {
 }
 
 /** Queue a state event from the global stream; applied at the next frame
- *  (or within 100 ms in a hidden tab, which has no frames). */
+ *  (or within 100 ms in a hidden tab, which has no frames).
+ * @param {import('./types').StateEvent} event */
 export function applyStateEvent(event) {
     // Actors are named by canonical member id (phase-50), so event.name IS
     // the store key.
@@ -383,6 +394,7 @@ export async function fetchLaunchTree() {
 }
 
 /** Debounced node-list refetch — called when SSE mentions an unknown member. */
+/** @type {ReturnType<typeof setTimeout> | null} */
 let _nodesDebounceTimer = null;
 export function debounceFetchNodes() {
     if (_nodesDebounceTimer) return;
@@ -399,6 +411,7 @@ export function debounceFetchNodes() {
  * current at once. It used to ride the global stream to every page. */
 export const activityWanted = computed(() =>
     currentView.value === 'nodes' || currentView.value === 'launch-tree');
+/** @type {EventSource | null} */
 let _activitySource = null;
 effect(() => {
     const wanted = activityWanted.value && pageVisible.value;
@@ -425,6 +438,7 @@ effect(() => {
  * refetched after every state event — hundreds of times during a big
  * launch's startup. */
 const GRAPH_REFRESH_MS = 10000;
+/** @type {ReturnType<typeof setInterval> | null} */
 let _graphTimer = null;
 /** Mounted components that read the graph snapshot outside those pages. */
 export const graphViewers = signal(0);

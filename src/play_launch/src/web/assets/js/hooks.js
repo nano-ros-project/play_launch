@@ -11,6 +11,13 @@ import { useState, useEffect } from './vendor/hooks.module.js';
 import { signal } from './vendor/signals.module.js';
 import { nextSnapshot } from './patch.js';
 
+/**
+ * @typedef {{ data: any, off: boolean, offText: string | null, error: string | null }} PollState
+ * `data` is what `parse` gives, typed by the caller (`any` in `opts.parse`).
+ * @typedef {{ data: any, off: boolean, offText: string | null, disconnected: boolean }} StreamState
+ * `data` is the snapshot, typed by the caller (`any` in `opts.onData`).
+ */
+
 /** Whether the page is visible. A hidden tab polls and streams nothing. */
 export const pageVisible = signal(typeof document === 'undefined' || !document.hidden);
 if (typeof document !== 'undefined') {
@@ -19,7 +26,9 @@ if (typeof document !== 'undefined') {
     });
 }
 
-/** Read an error answer's `{error}` text, if it has one. */
+/** Read an error answer's `{error}` text, if it has one.
+ * @param {Response} r
+ * @returns {Promise<string | null>} */
 async function errorText(r) {
     try {
         const j = await r.json();
@@ -62,13 +71,13 @@ export function usePoll(url, ms, opts = {}) {
                     return;
                 }
                 if (!r.ok) {
-                    setState((s) => ({ ...s, error: 'HTTP ' + r.status }));
+                    setState((/** @type {PollState} */ s) => ({ ...s, error: 'HTTP ' + r.status }));
                     return;
                 }
                 const data = await parse(r);
                 if (alive) setState({ data, off: false, offText: null, error: null });
             } catch (e) {
-                if (alive) setState((s) => ({ ...s, error: String(e) }));
+                if (alive) setState((/** @type {PollState} */ s) => ({ ...s, error: String(e) }));
             }
         };
         load();
@@ -99,12 +108,15 @@ export function useSnapshotStream(url, streamUrl, opts = {}) {
     useEffect(() => {
         if (!visible) return undefined;
         let live = true;
+        /** @type {EventSource | null} */
         let es = null;
+        /** @type {ReturnType<typeof setTimeout> | null} */
         let retry = null;
 
         // The last snapshot taken, which a `patch` event changes (#272).
+        /** @type {StreamState['data']} */
         let current = null;
-        const accept = (data) => {
+        const accept = (/** @type {StreamState['data']} */ data) => {
             current = data;
             setState({ data, off: false, offText: null, disconnected: false });
             if (onData) onData(data);
@@ -140,7 +152,7 @@ export function useSnapshotStream(url, streamUrl, opts = {}) {
                 open();
             });
             es.onerror = () => {
-                setState((s) => ({ ...s, disconnected: true }));
+                setState((/** @type {StreamState} */ s) => ({ ...s, disconnected: true }));
                 // A non-200 answer closes the source for good instead of
                 // retrying; probe again so a recovered server, or one that
                 // turns out to have the source off, is reported.
@@ -159,12 +171,12 @@ export function useSnapshotStream(url, streamUrl, opts = {}) {
                 if (!live) return;
                 if (r.status === 404 || r.status === 409) {
                     const offText = await errorText(r);
-                    if (live) setState((s) => ({ ...s, off: s.data == null, offText }));
+                    if (live) setState((/** @type {StreamState} */ s) => ({ ...s, off: s.data == null, offText }));
                     return;
                 }
                 if (r.ok) accept(await r.json());
             } catch (_) {
-                setState((s) => ({ ...s, disconnected: true }));
+                setState((/** @type {StreamState} */ s) => ({ ...s, disconnected: true }));
             }
             open();
         };
@@ -187,7 +199,7 @@ export function useSnapshotStream(url, streamUrl, opts = {}) {
  */
 export function useEscape(isOpen, onEscape) {
     useEffect(() => {
-        const onKey = (e) => {
+        const onKey = (/** @type {KeyboardEvent} */ e) => {
             if (e.key === 'Escape' && isOpen()) onEscape();
         };
         document.addEventListener('keydown', onKey);

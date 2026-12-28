@@ -6,13 +6,17 @@
 
 import { SIZES } from './graph-layout.js';
 
-/** A theme token's current value (theme.css), or `fallback` when unset. */
+/** A theme token's current value (theme.css), or `fallback` when unset.
+ * @param {string} name
+ * @param {string} fallback */
 function token(name, fallback) {
     const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
     return v || fallback;
 }
 
-/** Colours for a member's state; shared with the panel's legend. */
+/** Colours for a member's state; shared with the panel's legend.
+ * @param {string | undefined} state
+ * @param {boolean} isDark */
 export function stateColor(state, isDark) {
     switch (state) {
         case 'running': case 'loaded':
@@ -28,7 +32,9 @@ export function stateColor(state, isDark) {
     }
 }
 
-/** Colours for traffic on an edge or a topic. */
+/** Colours for traffic on an edge or a topic.
+ * @param {string | undefined} status
+ * @param {boolean} isDark */
 export function trafficColor(status, isDark) {
     switch (status) {
         case 'flowing': return isDark ? '#60a5fa' : '#2563eb';
@@ -39,12 +45,14 @@ export function trafficColor(status, isDark) {
     }
 }
 
-/** Edge width from a rate: 1 px silent, ~4 px at 100 Hz, capped at 6. */
+/** Edge width from a rate: 1 px silent, ~4 px at 100 Hz, capped at 6.
+ * @param {number | undefined} hz */
 export function rateWidth(hz) {
     if (!hz || hz <= 0) return 1.2;
     return Math.min(6, 1.5 + Math.log10(1 + hz) * 1.3);
 }
 
+/** @param {boolean} isDark */
 export function getCyStyle(isDark) {
     const bg = token('--bg-primary', isDark ? '#1a1d23' : '#ffffff');
     const text = token('--text-primary', isDark ? '#e5e7eb' : '#1f2937');
@@ -55,7 +63,7 @@ export function getCyStyle(isDark) {
     const serviceColor = isDark ? '#c084fc' : '#9333ea';
     const actionColor = isDark ? '#f472b6' : '#db2777';
 
-    const nsShade = (ele) => {
+    const nsShade = (/** @type {import('../types').GraphElement} */ ele) => {
         const depth = ele.data('depth') || 0;
         if (isDark) {
             const v = Math.min(30 + depth * 8, 62);
@@ -116,7 +124,7 @@ export function getCyStyle(isDark) {
                 'height': 'data(h)',
                 'background-color': nodeFill,
                 'border-width': 2.5,
-                'border-color': (ele) => stateColor(ele.data('state'), isDark),
+                'border-color': (/** @type {import('../types').GraphElement} */ ele) => stateColor(ele.data('state'), isDark),
                 'label': 'data(label)',
                 'text-valign': 'center',
                 'text-halign': 'center',
@@ -158,7 +166,7 @@ export function getCyStyle(isDark) {
                 'shape': 'ellipse',
                 'width': SIZES.channel,
                 'height': SIZES.channel,
-                'background-color': (ele) => trafficColor(ele.data('status'), isDark),
+                'background-color': (/** @type {import('../types').GraphElement} */ ele) => trafficColor(ele.data('status'), isDark),
                 'border-width': 1,
                 'border-color': bg,
                 'label': '',
@@ -182,8 +190,8 @@ export function getCyStyle(isDark) {
             selector: 'edge',
             style: {
                 'curve-style': 'straight',
-                'width': (ele) => rateWidth(ele.data('rate')),
-                'line-color': (ele) => trafficColor(ele.data('status'), isDark),
+                'width': (/** @type {import('../types').GraphElement} */ ele) => rateWidth(ele.data('rate')),
+                'line-color': (/** @type {import('../types').GraphElement} */ ele) => trafficColor(ele.data('status'), isDark),
                 'target-arrow-shape': 'none',
                 'opacity': 0.85,
                 'z-compound-depth': 'top',
@@ -194,8 +202,8 @@ export function getCyStyle(isDark) {
             selector: 'edge.routed',
             style: {
                 'curve-style': 'segments',
-                'segment-weights': (ele) => ele.data('segW'),
-                'segment-distances': (ele) => ele.data('segD'),
+                'segment-weights': (/** @type {import('../types').GraphElement} */ ele) => ele.data('segW'),
+                'segment-distances': (/** @type {import('../types').GraphElement} */ ele) => ele.data('segD'),
                 'edge-distances': 'node-position',
             },
         },
@@ -203,9 +211,9 @@ export function getCyStyle(isDark) {
             // Topics between two collapsed boxes, drawn as one edge.
             selector: 'edge.bundle',
             style: {
-                'width': (ele) => Math.min(8, 1.5 + Math.log2(1 + ele.data('count'))),
+                'width': (/** @type {import('../types').GraphElement} */ ele) => Math.min(8, 1.5 + Math.log2(1 + ele.data('count'))),
                 'target-arrow-shape': 'triangle',
-                'target-arrow-color': (ele) => trafficColor(ele.data('status'), isDark),
+                'target-arrow-color': (/** @type {import('../types').GraphElement} */ ele) => trafficColor(ele.data('status'), isDark),
                 'arrow-scale': 0.8,
                 'opacity': 0.7,
             },
@@ -217,7 +225,7 @@ export function getCyStyle(isDark) {
             selector: 'edge.in',
             style: {
                 'target-arrow-shape': 'triangle',
-                'target-arrow-color': (ele) => trafficColor(ele.data('status'), isDark),
+                'target-arrow-color': (/** @type {import('../types').GraphElement} */ ele) => trafficColor(ele.data('status'), isDark),
                 'arrow-scale': 0.6,
             },
         },
