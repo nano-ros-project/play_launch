@@ -2019,7 +2019,8 @@ something else, and a cycle of messages through the executor. In
 `lidar_driver` on CPU 2 and `brake_controller` on CPU 3, `brake` is bounded at
 15.05 ms and the `lidar_to_brake` chain at 46.65 ms, against 60 ms. That needs a
 budget of 4 ms on the detector, since a node's budget is charged to each of its
-callbacks and both of the detector's are released by every scan.
+callbacks and both of the detector's are released by every scan. `just pool` in
+`examples/rt_av_demo` reproduces it.
 
 What is not analysed, and says so: the composables of a container that runs each on a thread of its own
 (`component_container_isolated`) when they share its CPU. A service
