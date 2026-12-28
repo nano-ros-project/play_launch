@@ -80,6 +80,7 @@ fn a_callback_waits_for_the_cpu_of_the_worker_that_holds_the_lock() {
     let hog = Other {
         cpu: 0,
         priority: 20,
+        section: false,
         cost: 300,
         arrival: every(1_000),
     };
@@ -109,6 +110,7 @@ fn a_free_worker_moves_to_an_idle_cpu_only_after_the_lag() {
     let hog = Other {
         cpu: 0,
         priority: 20,
+        section: false,
         cost: 300,
         arrival: Arrival {
             period: 10_000,
@@ -154,6 +156,7 @@ fn on_one_cpu_every_response_is_within_case_one_s_bound() {
             .map(|_| Other {
                 cpu: 0,
                 priority: 5 + 5 * r.below(3) as i32,
+                section: false,
                 cost: 1 + r.below(60),
                 arrival: arrival(&mut r),
             })
@@ -230,4 +233,34 @@ fn on_one_cpu_every_response_is_within_case_one_s_bound() {
         }
     }
     assert!(checked > 300, "only {checked} checked");
+}
+
+/// A section of a less urgent thread, started just before a worker wakes on
+/// its CPU, holds the worker back until it ends; an ordinary less urgent
+/// thread does not.
+#[test]
+fn a_started_section_holds_back_a_worker_that_wakes_beside_it() {
+    let work = vec![Work {
+        group: 0,
+        cost: 10,
+        arrival: Arrival {
+            period: 1_000,
+            jitter: 5,
+        },
+    }];
+    let low = |section| Other {
+        cpu: 0,
+        priority: 1,
+        section,
+        cost: 40,
+        arrival: every(1_000),
+    };
+    let response = |section| {
+        let mut s = pool(1, 1, Placement::Pinned(vec![0]), work.clone());
+        s.others = vec![low(section)];
+        run(&s).longest[0]
+    };
+    // Released at 5 while the section, started at 0, runs to 40.
+    assert_eq!(response(true), 40 - 5 + 1 + 10);
+    assert_eq!(response(false), 1 + 10);
 }

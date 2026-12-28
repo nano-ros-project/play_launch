@@ -9,6 +9,9 @@
 //! running goes on, then the one that has waited longest (a preempted thread
 //! keeps its place at the head).
 //!
+//! A thread beside the pool can be a section ([`Other::section`]) that runs to
+//! its end once started.
+//!
 //! Workers are [`Placement::Pinned`], one CPU each, or [`Placement::Free`] on
 //! every CPU, with Linux's late placement (#407): a worker that waits goes to
 //! a free CPU other than its last only once it has waited `lag`.
@@ -24,6 +27,10 @@ pub struct Other {
     pub priority: i32,
     pub cost: Ns,
     pub arrival: Arrival,
+    /// A section nothing preempts once it has started: a kernel section, or a
+    /// lock that raises its holder. It blocks a more urgent thread that wakes
+    /// on its CPU.
+    pub section: bool,
 }
 
 /// One callback the pool runs.
@@ -210,7 +217,13 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
             if !jobs.is_empty() {
                 let t = Thread::Other(i);
                 let was = running[s.others[i].cpu] == Some(t);
-                cands.push((s.others[i].priority, was, other_since[i], t));
+                // A started section goes on, whatever wakes beside it.
+                let p = if was && s.others[i].section {
+                    i32::MAX
+                } else {
+                    s.others[i].priority
+                };
+                cands.push((p, was, other_since[i], t));
             }
         }
         for (w, st) in state.iter().enumerate() {
