@@ -1,0 +1,379 @@
+//! A pool of executor workers on several CPUs (#35, case 2), simulated a
+//! time unit at a time, to attack an analysis with.
+//!
+//! The pool is rclcpp's `MultiThreadedExecutor` as [`super::Pool`] describes
+//! it, with each worker a thread of its own: one holds the executor's lock and
+//! waits for work, the others wait for the lock in turn. Beside the pool each
+//! CPU has threads of its own, scheduled by fixed priority under `SCHED_FIFO`:
+//! the most urgent thread with work runs, and among equals the one that was
+//! running goes on, then the one that has waited longest (a preempted thread
+//! keeps its place at the head).
+//!
+//! Workers are [`Placement::Pinned`], one CPU each, or [`Placement::Free`] on
+//! every CPU, with Linux's late placement (#407): a worker that waits goes to
+//! a free CPU other than its last only once it has waited `lag`.
+
+use super::Random;
+use crate::{Arrival, Ns};
+use std::collections::VecDeque;
+
+/// A thread of one CPU beside the pool, released periodically.
+#[derive(Debug, Clone)]
+pub struct Other {
+    pub cpu: usize,
+    pub priority: i32,
+    pub cost: Ns,
+    pub arrival: Arrival,
+}
+
+/// One callback the pool runs.
+#[derive(Debug, Clone)]
+pub struct Work {
+    /// Its mutually exclusive group.
+    pub group: usize,
+    pub cost: Ns,
+    pub arrival: Arrival,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Placement {
+    /// Worker `i` runs only on CPU `cpus[i]`.
+    Pinned(Vec<usize>),
+    /// Every worker on every CPU; a waiting one moves to a free CPU other than
+    /// its last only after waiting this long (#407). 0 is an ideal scheduler.
+    Free { lag: Ns },
+}
+
+#[derive(Debug, Clone)]
+pub struct System {
+    pub cpus: usize,
+    pub others: Vec<Other>,
+    /// The workers' priority.
+    pub priority: i32,
+    pub workers: usize,
+    pub placement: Placement,
+    pub work: Vec<Work>,
+    /// The steps of [`super::Pool`].
+    pub take: Ns,
+    pub release: Ns,
+    pub enter: Ns,
+}
+
+/// What a run of [`simulate`] saw.
+#[derive(Debug, Clone, Default)]
+pub struct Seen {
+    /// The longest response of each callback, from release to its end.
+    pub longest: Vec<Ns>,
+    /// The longest response of each other thread.
+    pub others: Vec<Ns>,
+    /// The most callbacks seen running at one instant.
+    pub most_at_once: usize,
+    /// Whether two runs of one group were ever seen running at once.
+    pub group_overlap: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Waiting for the lock.
+    Blocked,
+    /// Holding the lock, waiting for work.
+    Waiter,
+    Taking(Ns),
+    /// Running a run of callback `.0`, released at `.1`, `.2` left.
+    Running(usize, Ns, Ns),
+    Releasing(Ns),
+    Entering(Ns),
+}
+
+impl State {
+    fn runnable(self) -> bool {
+        !matches!(self, State::Blocked | State::Waiter)
+    }
+}
+
+/// Release times over `length`: as early as the arrival allows (`dense`), or
+/// random within it.
+fn releases(a: Arrival, dense: bool, length: Ns, r: &mut Random) -> VecDeque<Ns> {
+    let mut out = VecDeque::new();
+    let mut nominal = if dense { 0 } else { r.below(a.period) };
+    let mut last = 0;
+    while nominal < length {
+        let late = match (dense, nominal) {
+            (true, 0) => a.jitter,
+            (true, _) if nominal >= a.jitter => 0,
+            (true, _) => a.jitter - nominal,
+            (false, _) => r.below(a.jitter + 1),
+        };
+        last = last.max(nominal + late);
+        out.push_back(last);
+        nominal += a.period;
+        if !dense && r.below(4) == 0 {
+            nominal += r.below(a.period);
+        }
+    }
+    out
+}
+
+/// One schedulable thread at an instant: `(priority, was running, waiting
+/// since, which)`.
+type Candidate = (i32, bool, Ns, Thread);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Thread {
+    Other(usize),
+    Worker(usize),
+}
+
+pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
+    assert!(s.workers > 0 && s.cpus > 0);
+    // Each step takes at least the unit it is run in.
+    assert!(
+        s.take > 0 && s.release > 0 && s.enter > 0,
+        "steps of at least 1"
+    );
+    if let Placement::Pinned(cpus) = &s.placement {
+        assert_eq!(cpus.len(), s.workers);
+        assert!(cpus.iter().all(|&c| c < s.cpus));
+    }
+    let mut other_rel: Vec<VecDeque<Ns>> = s
+        .others
+        .iter()
+        .map(|o| releases(o.arrival, dense, length, r))
+        .collect();
+    let mut work_rel: Vec<VecDeque<Ns>> = s
+        .work
+        .iter()
+        .map(|w| releases(w.arrival, dense, length, r))
+        .collect();
+    // Jobs of the other threads: (release, left).
+    let mut other_jobs: Vec<VecDeque<(Ns, Ns)>> = vec![VecDeque::new(); s.others.len()];
+    // Runs of the callbacks released and not taken: (release, callback).
+    let mut waiting: Vec<(Ns, usize)> = Vec::new();
+    let mut state = vec![State::Blocked; s.workers];
+    state[0] = State::Waiter;
+    let mut lock_queue: VecDeque<usize> = (1..s.workers).collect();
+    let mut lock_held = true;
+    let mut busy = vec![0usize; s.work.iter().map(|w| w.group + 1).max().unwrap_or(0)];
+    // Where each worker last ran, and since when it has waited for a CPU.
+    let mut last_cpu: Vec<Option<usize>> = match &s.placement {
+        Placement::Pinned(c) => c.iter().map(|&c| Some(c)).collect(),
+        Placement::Free { .. } => vec![None; s.workers],
+    };
+    let mut worker_since = vec![0; s.workers];
+    // Since when each worker has had work and no CPU.
+    let mut unplaced: Vec<Option<Ns>> = vec![None; s.workers];
+    let mut other_since = vec![0; s.others.len()];
+    let mut running: Vec<Option<Thread>> = vec![None; s.cpus];
+    let mut seen = Seen {
+        longest: vec![0; s.work.len()],
+        others: vec![0; s.others.len()],
+        ..Seen::default()
+    };
+    let prefer: Vec<u64> = (0..s.workers + s.others.len())
+        .map(|_| r.below(1000))
+        .collect();
+    let mut now: Ns = 0;
+    loop {
+        // Releases.
+        for (i, rel) in other_rel.iter_mut().enumerate() {
+            while rel.front().is_some_and(|&at| at <= now) {
+                let at = rel.pop_front().unwrap();
+                if other_jobs[i].is_empty() {
+                    other_since[i] = now;
+                }
+                other_jobs[i].push_back((at, s.others[i].cost));
+            }
+        }
+        for (i, rel) in work_rel.iter_mut().enumerate() {
+            while rel.front().is_some_and(|&at| at <= now) {
+                waiting.push((rel.pop_front().unwrap(), i));
+            }
+        }
+        // The waiter wakes for a run of a free group.
+        for w in 0..s.workers {
+            if state[w] == State::Waiter && waiting.iter().any(|&(_, c)| busy[s.work[c].group] == 0)
+            {
+                state[w] = State::Taking(s.take);
+                worker_since[w] = now;
+            }
+        }
+        let done = now >= length
+            && other_jobs.iter().all(VecDeque::is_empty)
+            && waiting.is_empty()
+            && state.iter().all(|w| !matches!(w, State::Running(..)));
+        if done || now > length * 4 {
+            return seen;
+        }
+        // Who runs where.
+        let mut cands: Vec<Candidate> = Vec::new();
+        for (i, jobs) in other_jobs.iter().enumerate() {
+            if !jobs.is_empty() {
+                let t = Thread::Other(i);
+                let was = running[s.others[i].cpu] == Some(t);
+                cands.push((s.others[i].priority, was, other_since[i], t));
+            }
+        }
+        for (w, st) in state.iter().enumerate() {
+            if st.runnable() {
+                let t = Thread::Worker(w);
+                let was = running.contains(&Some(t));
+                cands.push((s.priority, was, worker_since[w], t));
+            }
+        }
+        cands.sort_by_key(|&(p, was, since, t)| {
+            let k = match t {
+                Thread::Other(i) => s.workers + i,
+                Thread::Worker(w) => w,
+            };
+            (
+                std::cmp::Reverse(p),
+                std::cmp::Reverse(was),
+                since,
+                prefer[k],
+            )
+        });
+        // In that order each takes its CPU, or a free worker a free one: its
+        // last, or after waiting `lag` for a CPU any (#407).
+        let mut on: Vec<Option<Thread>> = vec![None; s.cpus];
+        for &(_, _, _, t) in &cands {
+            let cpu = match t {
+                Thread::Other(i) => Some(s.others[i].cpu).filter(|&c| on[c].is_none()),
+                Thread::Worker(w) => match &s.placement {
+                    Placement::Pinned(c) => Some(c[w]).filter(|&c| on[c].is_none()),
+                    Placement::Free { lag } => {
+                        let waited = now - unplaced[w].unwrap_or(now) >= *lag;
+                        last_cpu[w].filter(|&c| on[c].is_none()).or_else(|| {
+                            (0..s.cpus)
+                                .find(|&c| on[c].is_none())
+                                .filter(|_| last_cpu[w].is_none() || waited)
+                        })
+                    }
+                },
+            };
+            if let Some(c) = cpu {
+                on[c] = Some(t);
+            }
+        }
+        for (w, st) in state.iter().enumerate() {
+            let placed = on.contains(&Some(Thread::Worker(w)));
+            unplaced[w] = match (st.runnable(), placed) {
+                (true, false) => Some(unplaced[w].unwrap_or(now)),
+                _ => None,
+            };
+        }
+        // One time unit of each.
+        let mut at_once = 0;
+        let mut groups_now = vec![0usize; busy.len()];
+        for (c, t) in on.iter().enumerate() {
+            match *t {
+                Some(Thread::Other(i)) => {
+                    let job = other_jobs[i].front_mut().unwrap();
+                    job.1 -= 1;
+                    if job.1 == 0 {
+                        let (at, _) = other_jobs[i].pop_front().unwrap();
+                        seen.others[i] = seen.others[i].max(now + 1 - at);
+                        other_since[i] = now + 1;
+                    }
+                }
+                Some(Thread::Worker(w)) => {
+                    last_cpu[w] = Some(c);
+                    if let State::Running(cb, ..) = state[w] {
+                        at_once += 1;
+                        groups_now[s.work[cb].group] += 1;
+                    }
+                    step(
+                        s,
+                        w,
+                        now,
+                        &mut state,
+                        &mut waiting,
+                        &mut busy,
+                        &mut lock_queue,
+                        &mut lock_held,
+                        &mut worker_since,
+                        &mut seen,
+                        r,
+                    );
+                }
+                None => {}
+            }
+        }
+        seen.most_at_once = seen.most_at_once.max(at_once);
+        seen.group_overlap |= groups_now.iter().any(|&g| g > 1);
+        running = on;
+        now += 1;
+    }
+}
+
+/// One time unit of worker `w`'s step, and what follows when it ends.
+#[allow(clippy::too_many_arguments)]
+fn step(
+    s: &System,
+    w: usize,
+    now: Ns,
+    state: &mut [State],
+    waiting: &mut Vec<(Ns, usize)>,
+    busy: &mut [usize],
+    lock_queue: &mut VecDeque<usize>,
+    lock_held: &mut bool,
+    since: &mut [Ns],
+    seen: &mut Seen,
+    r: &mut Random,
+) {
+    let end = now + 1;
+    let left = |n: Ns| n.saturating_sub(1);
+    state[w] = match state[w] {
+        State::Taking(n) => State::Taking(left(n)),
+        State::Running(cb, at, n) => State::Running(cb, at, left(n)),
+        State::Releasing(n) => State::Releasing(left(n)),
+        State::Entering(n) => State::Entering(left(n)),
+        other => other,
+    };
+    // A step that ended, and what it starts.
+    loop {
+        state[w] = match state[w] {
+            State::Taking(0) => {
+                let free: Vec<usize> = (0..waiting.len())
+                    .filter(|&i| busy[s.work[waiting[i].1].group] == 0)
+                    .collect();
+                if free.is_empty() {
+                    State::Waiter
+                } else {
+                    let (at, cb) = waiting.swap_remove(free[r.below(free.len() as u64) as usize]);
+                    busy[s.work[cb].group] += 1;
+                    // The lock goes to the next worker waiting for it.
+                    match lock_queue.pop_front() {
+                        Some(next) => {
+                            state[next] = State::Entering(s.enter);
+                            since[next] = end;
+                        }
+                        None => *lock_held = false,
+                    }
+                    State::Running(cb, at, s.work[cb].cost)
+                }
+            }
+            State::Running(cb, at, 0) => {
+                seen.longest[cb] = seen.longest[cb].max(end - at);
+                busy[s.work[cb].group] -= 1;
+                State::Releasing(s.release)
+            }
+            State::Releasing(0) => {
+                if *lock_held {
+                    lock_queue.push_back(w);
+                    State::Blocked
+                } else {
+                    *lock_held = true;
+                    State::Entering(s.enter)
+                }
+            }
+            State::Entering(0) => State::Waiter,
+            other => {
+                state[w] = other;
+                return;
+            }
+        };
+        if !state[w].runnable() {
+            return;
+        }
+    }
+}
