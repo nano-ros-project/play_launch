@@ -11,6 +11,7 @@ pub mod lifecycle_autostart;
 pub mod memory_lock;
 pub mod node_cmdline;
 pub mod partition;
+pub mod pinned_workers;
 pub mod rt_helper_client;
 pub mod sched_apply;
 pub mod sched_audit;

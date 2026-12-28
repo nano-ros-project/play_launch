@@ -1574,6 +1574,37 @@ pub(crate) async fn play(
                         env.insert(callback_order::ENV.into(), path.display().to_string());
                     }
                 }
+                // #522: a real-time multi-threaded container on several
+                // CPUs runs each worker alone on one of them.
+                use crate::execution::pinned_workers;
+                for ctx in &mut container_contexts {
+                    let Some(fqn) = ctx.node_context.model_fqn.clone() else {
+                        continue;
+                    };
+                    let cmdline = &ctx.node_context.cmdline;
+                    let args: Vec<String> = cmdline
+                        .command
+                        .iter()
+                        .chain(&cmdline.user_args)
+                        .cloned()
+                        .collect();
+                    let Some(cpus) = pinned_workers::cpus_for(
+                        plan.for_fqn(&fqn),
+                        &args,
+                        forking.get(fqn.as_str()).copied().unwrap_or(false),
+                        container_mode,
+                        runtime_config.realtime.executor,
+                    ) else {
+                        continue;
+                    };
+                    let value = pinned_workers::value(&cpus);
+                    info!("{fqn} runs one executor worker on each of CPUs {value}, pinned");
+                    ctx.node_context
+                        .cmdline
+                        .env
+                        .insert(pinned_workers::ENV.into(), value);
+                    plan.pin_workers(&fqn);
+                }
             }
             // Only the real-time processes pay for reading their callbacks.
             if !interception_consumers.is_empty() {

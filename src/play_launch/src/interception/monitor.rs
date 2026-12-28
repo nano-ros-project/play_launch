@@ -331,6 +331,7 @@ pub fn placement(
         uclamp: None,
         reservation: None,
         task_name: "monitor".into(),
+        workers_pinned: false,
     }
 }
 

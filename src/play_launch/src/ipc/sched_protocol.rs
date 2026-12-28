@@ -69,6 +69,7 @@ mod tests {
                 uclamp: Some(Uclamp { min: 0, max: 1024 }),
                 reservation: None,
                 task_name: "rt-critical".to_string(),
+                workers_pinned: false,
             },
         });
     }

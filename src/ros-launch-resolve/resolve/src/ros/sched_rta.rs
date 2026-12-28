@@ -2199,8 +2199,34 @@ impl<'a> Builder<'a> {
                     ));
                 }
                 let wake = self.pool_wake(&t.name, set, &mut thread.missing);
+                // #522: a pinned container's workers run one per CPU. Each
+                // composable's callbacks are one group: sound whatever its
+                // own groups, since a group is counted in full.
+                let pinned = self.containers.pinned(&t.name, self.index).then(|| {
+                    let nodes: Vec<&str> = self
+                        .index
+                        .executor_of
+                        .iter()
+                        .filter(|(_, c)| **c == t.name)
+                        .map(|(n, _)| n.as_str())
+                        .collect();
+                    thread
+                        .callbacks
+                        .iter()
+                        .map(|c| {
+                            nodes
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, n)| {
+                                    c.name.strip_prefix(**n).is_some_and(|r| r.starts_with('/'))
+                                })
+                                .max_by_key(|(_, n)| n.len())
+                                .map_or(nodes.len(), |(i, _)| i)
+                        })
+                        .collect()
+                });
                 pool::Pool {
-                    pinned: None,
+                    pinned,
                     set: cpus
                         .iter()
                         .enumerate()
@@ -2465,19 +2491,23 @@ impl<'a> Builder<'a> {
             .map(|(_, t)| t)
             .zip(&pool_verdicts)
         {
+            let pinned = self.containers.pinned(&pool.name, self.index);
             let mut rows = self.rows.borrow_mut();
             for v in verdicts {
-                rows.insert(
-                    v.callback.clone(),
-                    (
-                        "R8",
-                        Some(format!(
-                            "{} is a multi-threaded executor on several CPUs, bounded serialised \
-                             onto one by standard analysis, which is not proved",
-                            pool.name
-                        )),
-                    ),
-                );
+                let why = if pinned {
+                    format!(
+                        "{} is a multi-threaded executor whose workers are pinned one per CPU, \
+                         bounded by standard analysis, which is not proved",
+                        pool.name
+                    )
+                } else {
+                    format!(
+                        "{} is a multi-threaded executor on several CPUs, bounded serialised \
+                         onto one by standard analysis, which is not proved",
+                        pool.name
+                    )
+                };
+                rows.insert(v.callback.clone(), ("R8", Some(why)));
             }
         }
         out.extend(
@@ -7708,6 +7738,59 @@ topics:
             Some(13.1),
             "its 3 ms, lidar's 2, detect's 8.1"
         );
+    }
+
+    /// #522: play_launch's multi-threaded container on CPUs 2 and 3 pins
+    /// its workers, one per CPU, and its composables are bounded with the
+    /// CPUs credited; in rclcpp's own container (stock) they are free and
+    /// bounded serialised. Two composables, each a 20 ms timer of 8 ms:
+    /// serialised, each waits for the other (16 ms and its hand-offs);
+    /// pinned, the other counts half (4 ms). A composable is a group of its
+    /// own, so with one composable nothing is gained.
+    #[test]
+    fn a_pinned_containers_composables_are_bounded_with_its_cpus() {
+        let launch = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container_mt" name="box" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+</launch>"#;
+        let contract = r#"
+nodes:
+  a:
+    pub: { x: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }
+  b:
+    pub: { y: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [y], max_latency: 20ms }
+topics:
+  /x: { type: std_msgs/msg/Header, pub: [a/x] }
+  /y: { type: std_msgs/msg/Header, pub: [b/y] }
+"#;
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 10, max: 40 } }
+overrides:
+  box: { sched_class: SCHED_FIFO, priority: 20, cpus: [2, 3], sleep_setup: 0us }
+  a: { budget: 8ms, sleep_setup: 0us }
+  b: { budget: 8ms, sleep_setup: 0us }
+";
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let pinned = run_in(launch, contract, plan, &host, false, false);
+        let stock = run_in(launch, contract, plan, &host, false, true);
+        for n in ["/a", "/b"] {
+            assert_eq!(ms(&stock, n), Some(16.2), "{n}: serialised");
+            assert_eq!(ms(&pinned, n), Some(12.2), "{n}: the other's 8 ms counts 4");
+            assert!(
+                matches!(kind(&pinned, n), Kind::Bounded { row: "R8", why } if why.contains("pinned one per CPU")),
+                "{:?}",
+                kind(&pinned, n)
+            );
+        }
     }
 
     #[test]
