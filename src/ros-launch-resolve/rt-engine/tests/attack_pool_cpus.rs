@@ -326,3 +326,87 @@ fn the_attack_notices_each_term_left_out() {
         assert!(over > 0, "leaving out {what} went unnoticed");
     }
 }
+
+/// How pessimistic the bound is on an Autoware-like pool (#35): 8 groups on 4
+/// CPUs, each callback 5 ms every 100 ms, and on each CPU a more urgent
+/// thread every 10 ms. One unit is 10 us. Prints, for the PR, the bound
+/// against the worst response the simulator finds, for several costs of the
+/// more urgent threads.
+#[test]
+#[ignore]
+fn pessimism_on_an_autoware_like_pool() {
+    let us = |x: Ns| x / 10;
+    for hp in [2_000, 1_000, 500, 0] {
+        let s = |placement, jitter| System {
+            cpus: 4,
+            others: (0..4)
+                .filter(|_| hp > 0)
+                .map(|cpu| Other {
+                    cpu,
+                    priority: 20,
+                    section: false,
+                    cost: us(hp),
+                    arrival: Arrival {
+                        period: us(10_000),
+                        jitter: 0,
+                    },
+                })
+                .collect(),
+            priority: POOL,
+            workers: 4,
+            placement,
+            work: (0..8)
+                .map(|g| Work {
+                    group: g,
+                    cost: us(5_000),
+                    arrival: Arrival {
+                        period: us(100_000),
+                        jitter,
+                    },
+                })
+                .collect(),
+            take: us(40),
+            look: us(40),
+            release: us(20),
+            enter: us(40),
+        };
+        let base = s(Placement::Pinned(vec![0, 1, 2, 3]), 0);
+        let (cpus, longest) = cores(&base);
+        let handoff = base.take + base.look + base.release + base.enter;
+        let core = serialized(&pool_thread(&base, handoff), &cpus, Fact::Known(longest));
+        let bound = match analyse(&[core]).verdicts[0][0].outcome {
+            Outcome::Bounded(b) => format!("{} ms", b as f64 / 100.0),
+            ref o => format!("{o:?}"),
+        };
+        let mut worst = 0;
+        let mut by: Vec<String> = Vec::new();
+        for placement in [
+            Placement::Pinned(vec![0, 1, 2, 3]),
+            Placement::Pinned(vec![0, 0, 0, 0]),
+            Placement::Free { lag: 0 },
+            Placement::Free { lag: us(5_000) },
+        ] {
+            let mut here = 0;
+            for jitter in [0, us(50_000)] {
+                for seed in 1..10 {
+                    for dense in [true, false] {
+                        let seen = simulate(
+                            &s(placement.clone(), jitter),
+                            dense,
+                            us(1_000_000),
+                            &mut Random::new(seed),
+                        );
+                        here = here.max(*seen.longest.iter().max().unwrap());
+                    }
+                }
+            }
+            worst = worst.max(here);
+            by.push(format!("{placement:?} {} ms", here as f64 / 100.0));
+        }
+        eprintln!(
+            "PESSIMISM more urgent {hp} us per 10 ms on each CPU: bound {bound}, worst seen {} ms ({})",
+            worst as f64 / 100.0,
+            by.join(", ")
+        );
+    }
+}
