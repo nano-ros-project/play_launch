@@ -108,12 +108,19 @@ $ play_launch check bringup.launch.xml --against play_log/<run>
 info[recovery-credited]: hazard 'drive_blind': a restart of
 /safety/lidar_driver restores /safety/lidar_driver's output in detection
 100.00ms + respawn_delay 100.00ms + startup 150.00ms = 350.00ms, inside the
-FTTI 500.00ms
+FTTI 500.00ms (the startup is the one the run timed)
 ```
 
 A slower startup in another run gives `warning[recovery-unfit]` (`600.00ms,
 past the FTTI 500.00ms -- the hazard degrades before the restart
-completes. Shorten the restart, or add a redundant member`). A composable
+completes. Shorten the restart, or add a redundant member`).
+
+The startup is the slowest the run timed. A node that respawned during the
+run has a startup for each spawn (`startup_timeline.json`, a row's
+`respawns`), and a restart on a busy host can take longer than the first
+start. The credit says how many startups it saw: `(the startup is the
+slowest of 2 the run timed)`. One startup is a sample, not a bound, so a
+credit close to the FTTI that rests on one startup is optimistic. A composable
 restarts with its container, so its container's `respawn` is what counts.
 At run time `hazard-recovered` says whether the guard came back inside the
 FTTI or past it.
