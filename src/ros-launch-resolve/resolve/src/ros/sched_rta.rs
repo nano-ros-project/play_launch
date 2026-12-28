@@ -7793,6 +7793,54 @@ overrides:
         }
     }
 
+    /// #236: a thread released by two of a pool's callbacks, as rt_av_demo's
+    /// brake by the detector's `detect` and its watchdog timer path (#532),
+    /// is released by each stream. It was named, NOT BOUNDED. detect is a
+    /// pool on CPUs 2 and 3, brake alone on CPU 5.
+    #[test]
+    fn a_thread_two_of_a_pools_callbacks_release_is_bounded() {
+        let contract = CONTRACT.replace(
+            "  detect:\n",
+            "  detect:\n    concurrency: { exclusive: [] }\n",
+        );
+        let watch = contract.replace(
+            "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }\n",
+            "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }\n      \
+             watch: { trigger: { timer: { rate: 100Hz } }, output: [obstacles], max_latency: 1ms }\n",
+        );
+        assert_ne!(watch, contract);
+        let place = |budgets: &str| {
+            let p = PLAN
+                .replace(
+                    "priority: 20, core: 2, budget: 8ms",
+                    &format!("priority: 20, cpus: [2, 3], budgets: {{ {budgets} }}"),
+                )
+                .replace("priority: 25, core: 2,", "priority: 25, core: 5,");
+            assert_ne!(p, PLAN);
+            p
+        };
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let one = run(LAUNCH, &contract, &place("detect: 8ms"), &host, false);
+        let two = run(
+            LAUNCH,
+            &watch,
+            &place("detect: 8ms, watch: 100us"),
+            &host,
+            false,
+        );
+        assert_eq!(ms(&one, "/brake"), Some(3.0));
+        // Five of its runs can be pending at once: the 100 Hz watch's and
+        // detect's messages, each late by its producer's window and jitter.
+        assert_eq!(ms(&two, "/brake"), Some(15.0));
+        assert!(
+            matches!(kind(&two, "/brake"), Kind::Bounded { .. }),
+            "{:?}",
+            kind(&two, "/brake")
+        );
+    }
+
     #[test]
     fn composables_of_a_container_share_its_thread() {
         let launch = |exec: &str| {

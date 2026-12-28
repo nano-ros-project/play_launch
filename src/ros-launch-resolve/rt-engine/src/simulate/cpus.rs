@@ -34,6 +34,9 @@ pub struct Other {
     /// Released by each end of the pool's callback `.0`, at most `.1` after it
     /// (a message, #525), instead of by `arrival`.
     pub after: Option<(usize, Ns)>,
+    /// Released too by each end of these pool callbacks, at most `.1` after
+    /// it: several streams (#236), beside `after` or beside `arrival`.
+    pub also: Vec<(usize, Ns)>,
 }
 
 /// One callback the pool runs.
@@ -360,12 +363,11 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
         }
         for cb in ended.drain(..) {
             for (i, o) in s.others.iter().enumerate() {
-                if let Some((from, most)) = o.after
-                    && from == cb
-                    && now < length
-                {
-                    let at = now + 1 + transit(most, r);
-                    send(&mut other_rel[i], at);
+                for &(from, most) in o.after.iter().chain(&o.also) {
+                    if from == cb && now < length {
+                        let at = now + 1 + transit(most, r);
+                        send(&mut other_rel[i], at);
+                    }
                 }
             }
         }

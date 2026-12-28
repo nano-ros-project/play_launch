@@ -2012,9 +2012,12 @@ messages between CPUs. Each message is released as often as its sender, and
 late by the sender's own jitter, its response time and the link's
 `max_transport`. Every response time starts at 0, and both analyses run again
 until the releases stop changing. Releases that keep growing past a hundred
-periods, or that do not settle, leave the callbacks NOT BOUNDED. Two things are
-still named and not counted: a callback released both by such an executor and by
-something else, and a cycle of messages through the executor.
+periods, or that do not settle, leave the callbacks NOT BOUNDED. A callback
+that several streams release, one or more of them such an executor's messages,
+is released by each, as on one CPU, and the rounds settle only when those
+releases repeat too. Two things are still named and not counted: what such a
+callback's own message releases in turn, and a cycle of messages through the
+executor.
 A thread that such an executor's own message releases, on a CPU of its set, is
 counted in the executor's window by the executor's runs there, as any message
 whose sender is analysed with it, and not by a jitter that holds the executor's

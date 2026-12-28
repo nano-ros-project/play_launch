@@ -88,6 +88,7 @@ fn a_callback_waits_for_the_cpu_of_the_worker_that_holds_the_lock() {
         cost: 300,
         arrival: every(1_000),
         after: None,
+        also: Vec::new(),
     };
     let mut s = pool(2, 2, Placement::Pinned(vec![0, 1]), work.clone());
     s.others = vec![hog.clone()];
@@ -123,6 +124,7 @@ fn a_free_worker_moves_to_an_idle_cpu_only_after_the_lag() {
             jitter: 100,
         },
         after: None,
+        also: Vec::new(),
     };
     let response = |lag| {
         let mut s = pool(2, 1, Placement::Free { lag }, work.clone());
@@ -168,6 +170,7 @@ fn on_one_cpu_every_response_is_within_case_one_s_bound() {
                 cost: 1 + r.below(60),
                 arrival: arrival(&mut r),
                 after: None,
+                also: Vec::new(),
             })
             .collect();
         let s = System {
@@ -266,6 +269,7 @@ fn a_started_section_holds_back_a_worker_that_wakes_beside_it() {
         cost: 40,
         arrival: every(1_000),
         after: None,
+        also: Vec::new(),
     };
     let response = |section| {
         let mut s = pool(1, 1, Placement::Pinned(vec![0]), work.clone());

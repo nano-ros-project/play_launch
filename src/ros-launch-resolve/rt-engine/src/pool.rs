@@ -324,8 +324,10 @@ const RUNAWAY: Ns = 100;
 ///
 /// `analyse_cpus` analyses the cores, and `view` gives the analysis and the
 /// cores it ran on (which may hold more than it was given, such as a
-/// kernel's limit). A callback released by several streams one of which is a
-/// pool's, a jitter that runs away, and rounds that do not settle are named.
+/// kernel's limit). A callback released by several streams, of which one or
+/// more are a pool's messages, is released by each, as on one CPU; what it
+/// releases in turn, a jitter that runs away, and rounds that do not settle
+/// are named.
 /// Nothing here is proved.
 pub fn settle<T>(
     cores: &[Core],
@@ -371,7 +373,13 @@ pub fn settle_within<T>(
     let mut windows: BTreeMap<String, Fact<Ns>> = BTreeMap::new();
     // Each round's releases of the pools' callbacks and of what their messages
     // release, and the releases the CPUs' analysis states.
-    let mut last: Option<BTreeMap<String, Fact<Arrival>>> = None;
+    // With the releases of the callbacks several streams release, which are
+    // in no arrival of their own (#236).
+    type Round = (
+        BTreeMap<String, Fact<Arrival>>,
+        BTreeMap<String, Vec<Release>>,
+    );
+    let mut last: Option<Round> = None;
     // The CPUs' own releases, before any pool's message is stated: what a
     // CPU thread's message into a pool starts from.
     let mut stated = stated_of(&analyse_cpus(cores), &view);
@@ -391,6 +399,7 @@ pub fn settle_within<T>(
         let mut patched = cores.to_vec();
         // The callbacks a pool's message releases.
         let mut fed: BTreeSet<String> = BTreeSet::new();
+        let mut several: BTreeMap<String, Vec<Release>> = BTreeMap::new();
         for core in &mut patched {
             for cb in core.threads.iter_mut().flat_map(|t| &mut t.callbacks) {
                 let from_pool = cb.releases.iter().any(|r| {
@@ -399,19 +408,25 @@ pub fn settle_within<T>(
                 if !from_pool {
                     continue;
                 }
-                let a = match cb.releases.as_slice() {
-                    [Release::After { callback, transit }] => {
-                        message(callback, transit, &arrivals, &windows)
-                    }
-                    _ => Fact::Missing(format!(
-                        "how often {} runs: several streams release it, one of them a message \
-                         from a multi-threaded executor on several CPUs",
-                        cb.name
-                    )),
-                };
-                arrivals.insert(cb.name.clone(), a.clone());
                 fed.insert(cb.name.clone());
-                cb.releases = vec![Release::Every(a)];
+                if let [Release::After { callback, transit }] = cb.releases.as_slice() {
+                    let a = message(callback, transit, &arrivals, &windows);
+                    arrivals.insert(cb.name.clone(), a.clone());
+                    cb.releases = vec![Release::Every(a)];
+                    continue;
+                }
+                // Several streams: each pool's message is a stream of its
+                // own, counted as the CPU's analysis counts several streams
+                // (#236). What the callback releases in turn is no one
+                // stream's, so it is not stated, and is named where read.
+                for r in &mut cb.releases {
+                    if let Release::After { callback, transit } = r
+                        && in_pool.contains_key(callback.as_str())
+                    {
+                        *r = Release::Every(message(callback, transit, &arrivals, &windows));
+                    }
+                }
+                several.insert(cb.name.clone(), cb.releases.clone());
             }
         }
         for pool in pools {
@@ -420,8 +435,11 @@ pub fn settle_within<T>(
             }
         }
         // Settled once the releases repeat.
-        if last.as_ref() == Some(&arrivals) || round > rounds {
-            let unsettled = last.as_ref() != Some(&arrivals);
+        let this = (arrivals, several);
+        let repeated = last.as_ref() == Some(&this);
+        let (arrivals, several) = this;
+        if repeated || round > rounds {
+            let unsettled = !repeated;
             let mut cpus = analyse_cpus(&patched);
             let mut verdicts = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
             if unsettled {
@@ -465,7 +483,7 @@ pub fn settle_within<T>(
             })
             .collect();
         stated = stated_of(&cpus, &view);
-        last = Some(arrivals);
+        last = Some((arrivals, several));
     }
 }
 
@@ -653,10 +671,15 @@ fn pool_verdicts<T>(
                             .flat_map(|t| &t.callbacks)
                             .find(|o| o.name == cb.name);
                         if let Some(o) = original
-                            && let [Release::After { callback, .. }] = o.releases.as_slice()
-                            && mine.contains(callback.as_str())
+                            && o.releases.len() == cb.releases.len()
                         {
-                            cb.releases = o.releases.clone();
+                            for (r, o) in cb.releases.iter_mut().zip(&o.releases) {
+                                if let Release::After { callback, .. } = o
+                                    && mine.contains(callback.as_str())
+                                {
+                                    *r = o.clone();
+                                }
+                            }
                         }
                     }
                     k
