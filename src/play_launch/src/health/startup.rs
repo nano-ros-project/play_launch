@@ -47,6 +47,8 @@ fn now_ns() -> u64 {
 #[derive(Debug, Clone, Default)]
 struct Milestones {
     spawned_ns: Option<u64>,
+    /// Every spawn after the first: the member respawned (#55 E4).
+    respawned_ns: Vec<u64>,
     load_started_ns: Option<u64>,
     loaded_ns: Option<u64>,
     failed_ns: Option<u64>,
@@ -91,7 +93,14 @@ impl StartupBook {
 
     fn observe_at(&mut self, event: &StateEvent, at: u64) {
         let (name, slot): (&str, fn(&mut Milestones) -> &mut Option<u64>) = match event {
-            StateEvent::Started { name, .. } => (name, |m| &mut m.spawned_ns),
+            StateEvent::Started { name, .. } => {
+                let m = self.members.entry(name.clone()).or_default();
+                match m.spawned_ns {
+                    None => m.spawned_ns = Some(at),
+                    Some(_) => m.respawned_ns.push(at),
+                }
+                return;
+            }
             StateEvent::LoadStarted { name } => (name, |m| &mut m.load_started_ns),
             StateEvent::LoadSucceeded { name, .. } => (name, |m| &mut m.loaded_ns),
             StateEvent::Failed { name, error } | StateEvent::LoadFailed { name, error } => {
@@ -174,6 +183,8 @@ impl StartupBook {
             .map(|(id, f)| (f.as_str(), id.as_str()))
             .collect();
         let mut node_marks: HashMap<&str, (u64, Option<u64>)> = HashMap::new();
+        // Every endpoint of each owner, to split by spawn.
+        let mut owner_endpoints: HashMap<&str, Vec<(u64, Option<u64>)>> = HashMap::new();
         for m in marks {
             let owner = m
                 .node
@@ -192,6 +203,10 @@ impl StartupBook {
                         .map(|s| s.id.as_str())
                 });
             let Some(owner) = owner else { continue };
+            owner_endpoints
+                .entry(owner)
+                .or_default()
+                .extend(m.endpoints.iter().copied());
             let e = node_marks
                 .entry(owner)
                 .or_insert((m.first_endpoint_ns, m.first_publish_ns));
@@ -228,6 +243,34 @@ impl StartupBook {
                     "node" if intercepting => endpoint,
                     _ => ms.spawned_ns,
                 };
+                // Each respawn, timed like the first spawn from what the
+                // new process did before the next spawn (#55 E4).
+                let respawns: Vec<StartupRespawn> = ms
+                    .respawned_ns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &at)| {
+                        let until = ms.respawned_ns.get(i + 1).copied().unwrap_or(u64::MAX);
+                        let within = owner_endpoints
+                            .get(s.id.as_str())
+                            .into_iter()
+                            .flatten()
+                            .filter(|(c, _)| (at..until).contains(c));
+                        let endpoint = within.clone().map(|(c, _)| *c).min();
+                        let publish = within.filter_map(|(_, p)| *p).min();
+                        let ready = match kind {
+                            "node" if intercepting => endpoint,
+                            "node" | "executable" | "container" => Some(at),
+                            _ => None,
+                        };
+                        StartupRespawn {
+                            spawned_ms: self.ms(Some(at)),
+                            first_endpoint_ms: self.ms(endpoint),
+                            first_publish_ms: self.ms(publish),
+                            ready_ms: if activates { None } else { self.ms(ready) },
+                        }
+                    })
+                    .collect();
                 let row = StartupRow {
                     id: s.id.clone(),
                     name: s.name.clone(),
@@ -252,6 +295,7 @@ impl StartupBook {
                         state_word(&s.state)
                     },
                     recent_exits: s.recent_exits,
+                    respawns,
                 };
                 let start = match kind {
                     "composable" => ms.load_started_ns,
@@ -330,6 +374,25 @@ pub struct StartupRow {
     /// Exits in the last five minutes: a member that keeps dying is not
     /// slow to start, and the crash-loop rule reports it.
     pub recent_exits: u32,
+    /// Every spawn after the first, timed as the first (#55 E4): a restart's
+    /// startup can be slower than the first one, and `check --against`
+    /// credits a restart from the slowest seen. Empty when it never
+    /// respawned; a file written before this field has none.
+    pub respawns: Vec<StartupRespawn>,
+}
+
+/// One respawn of a member, in ms since play_launch started. Its first
+/// endpoint and first publish are the new process's, before any later
+/// spawn. A lifecycle node's activation is not timed per respawn, so such a
+/// node's `ready_ms` is absent here.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(all(test, feature = "bindings"), ts(export))]
+pub struct StartupRespawn {
+    pub spawned_ms: Option<u64>,
+    pub first_endpoint_ms: Option<u64>,
+    pub first_publish_ms: Option<u64>,
+    pub ready_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -439,6 +502,68 @@ mod tests {
         }
     }
 
+    /// #55 E4: each respawn is timed from its own process's endpoints, the
+    /// ones created after it and before the next spawn, so a slow restart
+    /// shows as slow even when the first start was fast.
+    #[test]
+    fn a_respawn_is_timed_by_what_its_own_process_did() {
+        let mut b = StartupBook::starting_at(1_000 * MS);
+        b.observe_at(&started("n"), 1_010 * MS);
+        b.observe_at(&started("n"), 9_000 * MS);
+        b.observe_at(&started("n"), 20_000 * MS);
+        let members = [member(
+            "n",
+            MemberType::Node,
+            true,
+            MemberState::Running { pid: 3 },
+        )];
+        let fqns: HashMap<String, String> = [("n".to_string(), "/n".to_string())].into();
+        let marks = [StartupMark {
+            member: "n".into(),
+            node: Some("/n".into()),
+            first_endpoint_ns: 1_040 * MS,
+            first_publish_ns: Some(1_060 * MS),
+            endpoints: vec![
+                // The first process: up in 30 ms, publishing at 50 ms.
+                (1_040 * MS, Some(1_060 * MS)),
+                // The second: its endpoint 400 ms after its spawn.
+                (9_400 * MS, Some(9_500 * MS)),
+                (9_450 * MS, None),
+                // The third: never created one.
+            ],
+        }];
+        let t = b.timeline(
+            &members,
+            &fqns,
+            &marks,
+            &[],
+            &std::collections::HashSet::new(),
+            true,
+            30_000 * MS,
+        );
+        let row = &t.rows[0];
+        // The first spawn is read as before.
+        assert_eq!(row.spawned_ms, Some(10));
+        assert_eq!(row.first_publish_ms, Some(60));
+        assert_eq!(
+            row.respawns,
+            [
+                StartupRespawn {
+                    spawned_ms: Some(8_000),
+                    first_endpoint_ms: Some(8_400),
+                    first_publish_ms: Some(8_500),
+                    ready_ms: Some(8_400),
+                },
+                StartupRespawn {
+                    spawned_ms: Some(19_000),
+                    first_endpoint_ms: None,
+                    first_publish_ms: None,
+                    ready_ms: None,
+                },
+            ]
+        );
+    }
+
     #[test]
     fn the_last_member_ready_is_named_and_a_slow_one_is_reported() {
         let mut b = StartupBook::starting_at(1_000 * MS);
@@ -493,6 +618,7 @@ mod tests {
             node: Some("/n".into()),
             first_endpoint_ns: 1_150 * MS,
             first_publish_ns: Some(1_400 * MS),
+            endpoints: vec![(1_150 * MS, None), (1_200 * MS, Some(1_400 * MS))],
         }];
         let t = b.timeline(
             &members,
@@ -635,6 +761,7 @@ mod tests {
             node: Some("/s/aggregator".into()),
             first_endpoint_ns: 300 * MS,
             first_publish_ns: None,
+            endpoints: vec![(300 * MS, None)],
         }];
         let t = b.timeline(
             &members,

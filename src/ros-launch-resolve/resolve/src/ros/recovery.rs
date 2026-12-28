@@ -16,7 +16,11 @@
 //!   run (`fault-tolerance.md` §6 decision 2).
 //!
 //! The startup time is the node's first publish in the run, else its ready
-//! or loaded time, measured from its spawn (`startup_timeline.json`).
+//! or loaded time, measured from its spawn (`startup_timeline.json`). A run
+//! that respawned the node times each restart the same way (a row's
+//! `respawns`), and the credit takes the slowest startup seen, saying how
+//! many it saw (#55 E4): a startup measured once is a sample, not a bound,
+//! and a restart on a busy host can be slower than the first start.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -70,9 +74,20 @@ fn respawning(dump: &LaunchDump) -> BTreeMap<String, f64> {
     out
 }
 
-/// Member FQN to its startup time in ms, from a run's
-/// `startup_timeline.json`.
-fn startup_times(run: &Path) -> Option<BTreeMap<String, f64>> {
+/// One startup of a row, or of one of its `respawns`: its first publish,
+/// else its ready, loaded or active time, less its spawn.
+fn startup_of(row: &serde_json::Value) -> Option<f64> {
+    let spawned = row["spawned_ms"].as_f64()?;
+    let up = ["first_publish_ms", "ready_ms", "loaded_ms", "active_ms"]
+        .iter()
+        .find_map(|k| row[*k].as_f64())?;
+    Some((up - spawned).max(0.0))
+}
+
+/// Member FQN to its slowest startup in ms and how many startups the run
+/// timed, from a run's `startup_timeline.json`. A file written before
+/// `respawns` has one startup per member.
+fn startup_times(run: &Path) -> Option<BTreeMap<String, (f64, usize)>> {
     let path = run.join("startup_timeline.json");
     let text = std::fs::read_to_string(&path).ok()?;
     let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -82,14 +97,12 @@ fn startup_times(run: &Path) -> Option<BTreeMap<String, f64>> {
             continue;
         };
         let fqn = id.split_once(':').map_or(id, |(_, f)| f).to_string();
-        let Some(spawned) = row["spawned_ms"].as_f64() else {
-            continue;
-        };
-        let up = ["first_publish_ms", "ready_ms", "loaded_ms", "active_ms"]
-            .iter()
-            .find_map(|k| row[*k].as_f64());
-        if let Some(up) = up {
-            out.insert(fqn, (up - spawned).max(0.0));
+        let seen: Vec<f64> = std::iter::once(row)
+            .chain(row["respawns"].as_array().into_iter().flatten())
+            .filter_map(startup_of)
+            .collect();
+        if let Some(slowest) = seen.iter().copied().reduce(f64::max) {
+            out.insert(fqn, (slowest, seen.len()));
         }
     }
     Some(out)
@@ -143,7 +156,7 @@ pub(crate) fn check_recovery(
             let startup = startups
                 .as_ref()
                 .and_then(|s| s.get(&node).or_else(|| s.get(&unit)).copied());
-            let (Some(startup), Some(fdti)) = (startup, fdti) else {
+            let (Some((startup, seen)), Some(fdti)) = (startup, fdti) else {
                 let why = match (&startups, fdti) {
                     (_, None) => "the hazard's detection time is unknown".to_string(),
                     (None, _) => "a startup time comes only from a run (`check --against \
@@ -168,13 +181,17 @@ pub(crate) fn check_recovery(
                 "detection {fdti:.2}ms + respawn_delay {delay_ms:.2}ms + startup {startup:.2}ms \
                  = {total:.2}ms"
             );
+            let sampled = match seen {
+                1 => " (the startup is the one the run timed)".to_string(),
+                n => format!(" (the startup is the slowest of {n} the run timed)"),
+            };
             if total <= ftti {
                 diags.push(diag(
                     "recovery-credited",
                     Severity::Info,
                     format!(
                         "{where_}: hazard '{}': a restart of {unit} restores {node}'s output in \
-                         {terms}, inside the FTTI {ftti:.2}ms",
+                         {terms}, inside the FTTI {ftti:.2}ms{sampled}",
                         h.name
                     ),
                     at.clone(),
@@ -185,8 +202,8 @@ pub(crate) fn check_recovery(
                     Severity::Warning,
                     format!(
                         "{where_}: hazard '{}': a restart of {unit} takes {terms}, past the FTTI \
-                         {ftti:.2}ms -- the hazard degrades before the restart completes. \
-                         Shorten the restart, or add a redundant member",
+                         {ftti:.2}ms{sampled} -- the hazard degrades before the restart \
+                         completes. Shorten the restart, or add a redundant member",
                         h.name
                     ),
                     at.clone(),

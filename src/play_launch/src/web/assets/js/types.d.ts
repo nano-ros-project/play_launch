@@ -23,6 +23,7 @@ export type { UnifiedStatus } from '../../../../bindings/UnifiedStatus';
 export type { HealthSnapshot } from '../../../../bindings/HealthSnapshot';
 export type { StartupTimeline } from '../../../../bindings/StartupTimeline';
 export type { StartupRow } from '../../../../bindings/StartupRow';
+export type { StartupRespawn } from '../../../../bindings/StartupRespawn';
 export type { Issue } from '../../../../bindings/Issue';
 export type { Subject } from '../../../../bindings/Subject';
 export type { Link } from '../../../../bindings/Link';
