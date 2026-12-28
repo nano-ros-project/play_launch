@@ -15,14 +15,20 @@ import {
 import { clickable } from '../a11y.js';
 import { indexSnapshot, nodesOfMember, endpointsOf, endpointStatus, formatRate } from './graph-model.js';
 
+/** @typedef {ReturnType<typeof indexSnapshot>} SnapshotIndex */
+/** @typedef {'topic' | 'service' | 'action'} ChannelKind */
+
 /** QoS badge — short label with tooltip. */
+/** @param {{ label: string, title: string, variant: string }} props */
 function QosBadge({ label, title, variant }) {
     return html`<span class="qos-badge qos-${variant}" title=${title}>${label}</span>`;
 }
 
 /** Render QoS badges from a QosSummary object. */
+/** @param {{ qos?: import('../types').QosSummary | null }} props */
 export function QosBadges({ qos }) {
     if (!qos) return null;
+    /** @type {unknown[]} */
     const badges = [];
     if (qos.reliability === 'reliable') {
         badges.push(html`<${QosBadge} label="REL" title="Reliable" variant="reliable" />`);
@@ -46,10 +52,11 @@ export function QosBadges({ qos }) {
 }
 
 /** One endpoint's measured traffic, compact. */
+/** @param {{ traffic?: import('../types').EndpointTraffic | null, measured: boolean }} props */
 export function TrafficBadge({ traffic, measured }) {
     const status = endpointStatus(traffic, measured);
     if (status === 'unmeasured') return null;
-    const flags = (traffic?.flags || []).map(f => f.kind + ': ' + f.message).join('\n');
+    const flags = (traffic?.flags || []).map((/** @type {import('../types').TrafficFlag} */ f) => f.kind + ': ' + f.message).join('\n');
     const title = [
         traffic?.messages != null ? traffic.messages + ' messages' : null,
         traffic?.since_last_s != null ? 'last ' + traffic.since_last_s.toFixed(1) + ' s ago' : null,
@@ -62,7 +69,9 @@ export function TrafficBadge({ traffic, measured }) {
     </span>`;
 }
 
-/** Go to a node: on the graph page, select it there; elsewhere its member. */
+/** Go to a node: on the graph page, select it there; elsewhere its member.
+ * @param {string} fqn
+ * @param {string | null | undefined} memberId */
 export function jumpTo(fqn, memberId) {
     if (currentView.value === 'graph') {
         document.dispatchEvent(new CustomEvent('graph-jump', { detail: fqn }));
@@ -83,37 +92,42 @@ export function jumpTo(fqn, memberId) {
 }
 
 /** A row naming another node at the far end of an endpoint. */
+/** @param {{ fqn: string, idx: SnapshotIndex, qos?: import('../types').QosSummary | null, traffic?: import('../types').EndpointTraffic | null, measured?: boolean }} props */
 export function PeerRow({ fqn, idx, qos, traffic, measured }) {
     const node = idx.nodes.get(fqn);
     return html`
         <div class="topic-endpoint">
             <span class="endpoint-fqn" title=${node?.member_id || 'not started by this run'}>${fqn}</span>
             <${QosBadges} qos=${qos} />
-            <${TrafficBadge} traffic=${traffic} measured=${measured} />
+            <${TrafficBadge} traffic=${traffic} measured=${!!measured} />
             ${(node?.member_id || currentView.value === 'graph') && html`
-                <button class="btn-jump" onClick=${(e) => { e.stopPropagation(); jumpTo(fqn, node?.member_id); }}>Jump</button>
+                <button class="btn-jump" onClick=${(/** @type {Event} */ e) => { e.stopPropagation(); jumpTo(fqn, node?.member_id); }}>Jump</button>
             `}
         </div>
     `;
 }
 
 /** One topic, service or action of the node, expandable to its far side. */
+/** @param {{ kind: ChannelKind, name: string, side: string, mine: Set<string>, idx: SnapshotIndex, snap: import('../types').GraphSnapshot }} props */
 function EndpointRow({ kind, name, side, mine, idx, snap }) {
     const [expanded, setExpanded] = useState(false);
+    /** @type {import('../types').TopicGraph | import('../types').ServiceGraph | import('../types').ActionGraph | undefined} */
     const entry = idx[kind].get(name);
     if (!entry) return null;
     const types = (entry.types || []).join(', ');
     const measured = !!snap.traffic && kind === 'topic';
 
+    /** @type {import('../types').Endpoint | null} */
     let own = null;
+    /** @type {{ fqn: string, qos?: import('../types').QosSummary | null, traffic?: import('../types').EndpointTraffic | null }[]} */
     let peers;
-    if (kind === 'topic') {
+    if ('publishers' in entry) {
         const ownSide = side === 'out' ? entry.publishers : entry.subscribers;
         own = ownSide.find(e => mine.has(e.node)) || null;
         peers = (side === 'out' ? entry.subscribers : entry.publishers)
             .map(e => ({ fqn: e.node, qos: e.qos, traffic: e.traffic }));
     } else {
-        peers = (side === 'out' ? entry.servers : entry.clients).map(fqn => ({ fqn }));
+        peers = (side === 'out' ? entry.servers : entry.clients).map((fqn) => ({ fqn }));
     }
     const peerLabel = {
         topic: side === 'out' ? 'Subscribers' : 'Publishers',
@@ -145,6 +159,7 @@ function EndpointRow({ kind, name, side, mine, idx, snap }) {
     `;
 }
 
+/** @param {{ title: string, count: number, collapsed: boolean, onToggle: () => void, dotClass?: string }} props */
 function SectionHeader({ title, count, collapsed, onToggle, dotClass }) {
     return html`
         <div class="topics-section-header" ...${clickable(onToggle)}>
@@ -156,6 +171,7 @@ function SectionHeader({ title, count, collapsed, onToggle, dotClass }) {
     `;
 }
 
+/** @type {{ key: 'publishers' | 'subscribers' | 'servers' | 'clients' | 'action_servers' | 'action_clients', title: string, kind: ChannelKind, side: string, dot?: string }[]} */
 const SECTIONS = [
     { key: 'publishers', title: 'PUBLISHERS', kind: 'topic', side: 'out', dot: 'endpoint-dot-output' },
     { key: 'subscribers', title: 'SUBSCRIBERS', kind: 'topic', side: 'in', dot: 'endpoint-dot-input' },
@@ -166,20 +182,23 @@ const SECTIONS = [
 ];
 
 /** A set of graph nodes' endpoints, sectioned as `ros2 node info`. */
+/** @param {{ fqns: string[] }} props */
 export function EndpointSections({ fqns }) {
     const snap = graphSnapshot.value;
     const [showInfra, setShowInfra] = useState(false);
     const [showHidden, setShowHidden] = useState(false);
+    /** @type {[Set<string>, (f: (prev: Set<string>) => Set<string>) => void]} */
     const [collapsedSections, setCollapsedSections] = useState(new Set());
     const idx = useMemo(() => indexSnapshot(snap), [snap]);
     const mine = useMemo(() => new Set(fqns), [fqns.join('\n')]);
+    /** @type {Record<(typeof SECTIONS)[number]['key'], string[]>} */
     const lists = useMemo(
         () => endpointsOf(fqns.map(f => idx.nodes.get(f)).filter(Boolean)),
         [idx, mine],
     );
 
-    const toggleSection = useCallback((section) => {
-        setCollapsedSections(prev => {
+    const toggleSection = useCallback((/** @type {string} */ section) => {
+        setCollapsedSections((prev) => {
             const next = new Set(prev);
             if (next.has(section)) next.delete(section); else next.add(section);
             return next;
@@ -188,7 +207,7 @@ export function EndpointSections({ fqns }) {
 
     if (!snap) return html`<div class="topics-tab-message">No graph data yet</div>`;
 
-    const shown = (kind, name) => {
+    const shown = (/** @type {ChannelKind} */ kind, /** @type {string} */ name) => {
         const e = idx[kind].get(name);
         if (!e) return false;
         if (e.hidden && !showHidden) return false;
@@ -201,12 +220,12 @@ export function EndpointSections({ fqns }) {
             <div class="topics-toolbar">
                 <label class="topics-infra-toggle" title="rosout, parameter events, tf, clock, diagnostics, parameter services">
                     <input type="checkbox" checked=${showInfra}
-                        onChange=${(e) => setShowInfra(e.target.checked)} />
+                        onChange=${(/** @type {Event} */ e) => setShowInfra(/** @type {HTMLInputElement} */ (e.target).checked)} />
                     Infrastructure
                 </label>
                 <label class="topics-infra-toggle" title="Names with a segment starting with _ (ros2 node info --include-hidden)">
                     <input type="checkbox" checked=${showHidden}
-                        onChange=${(e) => setShowHidden(e.target.checked)} />
+                        onChange=${(/** @type {Event} */ e) => setShowHidden(/** @type {HTMLInputElement} */ (e.target).checked)} />
                     Hidden
                 </label>
                 ${fqns.length > 1 && html`<span class="topics-note">${fqns.length} nodes: ${fqns.join(', ')}</span>`}
@@ -231,6 +250,7 @@ export function EndpointSections({ fqns }) {
 }
 
 /** The Topics tab of a member: the node(s) it is on the graph. */
+/** @param {{ nodeName: string }} props */
 export function TopicsTab({ nodeName }) {
     // While shown, keep the graph snapshot refreshing (store.js).
     useEffect(() => {
@@ -242,7 +262,8 @@ export function TopicsTab({ nodeName }) {
     const storeNode = nodes.value.get(nodeName);
     const statusStr = getStatusString(storeNode?.status);
     const isRunning = statusStr === 'running' || statusStr === 'loaded';
-    const fqns = useMemo(() => nodesOfMember(snap, nodeName).map(n => n.fqn), [snap, nodeName]);
+    /** @type {string[]} */
+    const fqns = useMemo(() => nodesOfMember(snap, nodeName).map((/** @type {{ fqn: string }} */ n) => n.fqn), [snap, nodeName]);
 
     if (!isRunning) {
         const msg = statusStr === 'pending' || statusStr === 'loading'

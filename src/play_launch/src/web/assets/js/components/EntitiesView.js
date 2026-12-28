@@ -12,6 +12,9 @@ import { selectedNode, nodePanelOpen, activeTab, nodes, getNodeByKey, memberFqn,
 import { useSnapshotStream } from '../hooks.js';
 import { clickable } from '../a11y.js';
 
+/** @typedef {import('../types').LiveRow} Row */
+/** @typedef {{ topic: string, msgType: string | null, rows: Row[] }} Group */
+
 const INTERCEPTION_OFF =
     'No live traffic: interception is off for this run (start with --interception on)';
 
@@ -28,9 +31,14 @@ const prefs = {
     groupByTopic: false,
 };
 
+/**
+ * @template {keyof typeof prefs} K
+ * @param {K} key
+ * @returns {[(typeof prefs)[K], (v: (typeof prefs)[K]) => void]}
+ */
 function usePref(key) {
     const [v, setV] = useState(prefs[key]);
-    const set = useCallback((nv) => { prefs[key] = nv; setV(nv); }, [key]);
+    const set = useCallback((/** @type {(typeof prefs)[K]} */ nv) => { prefs[key] = nv; setV(nv); }, [key]);
     return [v, set];
 }
 
@@ -38,7 +46,8 @@ function usePref(key) {
 
 const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
 
-/** Human-readable byte count; "—" when unknown. */
+/** Human-readable byte count; "—" when unknown.
+ * @param {number | null | undefined} b */
 function fmtBytes(b) {
     if (b == null || !isFinite(b)) return '—';
     let i = 0;
@@ -47,6 +56,7 @@ function fmtBytes(b) {
     return (i === 0 ? Math.round(v) : v.toFixed(v < 10 ? 2 : 1)) + ' ' + UNITS[i];
 }
 
+/** @param {number | null | undefined} r */
 function fmtRate(r) {
     if (r == null || !isFinite(r)) return '—';
     if (r === 0) return '0';
@@ -56,7 +66,8 @@ function fmtRate(r) {
 }
 
 /** Time since the last message. A null with zero messages means "never",
- * which is a different statement from "unknown". */
+ * which is a different statement from "unknown".
+ * @param {Row} row */
 function fmtLast(row) {
     const s = row.since_last_message_s;
     if (s == null) return row.messages === 0 ? 'never' : '—';
@@ -66,6 +77,7 @@ function fmtLast(row) {
     return (s / 3600).toFixed(1) + 'h';
 }
 
+/** @param {number | null | undefined} ms */
 function fmtMs(ms) {
     if (ms == null || !isFinite(ms)) return '—';
     if (ms < 1) return ms.toFixed(2);
@@ -74,7 +86,8 @@ function fmtMs(ms) {
 }
 
 /** Delivery latency cell: p99 over p50, in ms. A subscription that took no
- * stamped message has none, which is not the same as zero. */
+ * stamped message has none, which is not the same as zero.
+ * @param {Row} row */
 function latencyCell(row) {
     const l = row.latency;
     if (!l) return html`<td class="ent-num ent-muted" title=${row.direction === 'sub' ? 'No stamped traffic: nothing to match a take to its publish' : ''}>—</td>`;
@@ -83,9 +96,12 @@ function latencyCell(row) {
     return html`<td class="ent-num" title=${title}>${fmtMs(l.p99_ms)}<span class="ent-sub">${fmtMs(l.p50_ms)}</span></td>`;
 }
 
+/** @type {Record<string, string>} */
 const REL = { reliable: 'R', best_effort: 'B', system_default: 'D', best_available: 'A' };
+/** @type {Record<string, string>} */
 const DUR = { volatile: 'V', transient_local: 'T', system_default: 'D', best_available: 'A' };
 
+/** @param {import('../types').QosView | null} q */
 function qosCompact(q) {
     if (!q) return '?';
     const r = REL[q.reliability] || '?';
@@ -97,9 +113,10 @@ function qosCompact(q) {
     return `${r} ${d} ${hst}`;
 }
 
+/** @param {import('../types').QosView | null} q */
 function qosTitle(q) {
     if (!q) return 'QoS unknown';
-    const ms = (v) => (v == null ? 'none' : v + ' ms');
+    const ms = (/** @type {number | null | undefined} */ v) => (v == null ? 'none' : v + ' ms');
     return [
         `reliability: ${q.reliability}`,
         `durability: ${q.durability}`,
@@ -112,23 +129,31 @@ function qosTitle(q) {
 
 // --- flags ----------------------------------------------------------------
 
+/** @type {Record<string, number>} */
 const FLAG_WEIGHT = { incompatible: 100, advisory: 10, stale: 5, silent: 1, confirmed: 0 };
 
+/** @param {Row} row */
 function flagScore(row) {
     let s = 0;
     for (const f of row.flags || []) s += FLAG_WEIGHT[f.kind] || 0;
     return s;
 }
 
+/**
+ * @param {Row} row
+ * @param {string} kind
+ */
 function hasFlag(row, kind) {
     return (row.flags || []).some(f => f.kind === kind);
 }
 
-/** "Flagged" means something worth a look; a DDS confirmation is not. */
+/** "Flagged" means something worth a look; a DDS confirmation is not.
+ * @param {Row} row */
 function isFlagged(row) {
     return (row.flags || []).some(f => f.kind !== 'confirmed');
 }
 
+/** @param {{ flag: import('../types').Flag }} props */
 function FlagBadge({ flag }) {
     let cls = 'ent-flag';
     let label = flag.code;
@@ -145,7 +170,8 @@ function FlagBadge({ flag }) {
 // --- sorting --------------------------------------------------------------
 
 /** Numeric/string value of a row for a column. Unknown numbers sort as the
- * smallest value so they sink under desc, the default direction. */
+ * smallest value so they sink under desc, the default direction.
+ * @type {Record<string, (r: Row) => string | number>} */
 const SORT_VALUE = {
     dir: r => r.direction,
     topic: r => r.topic || '',
@@ -161,11 +187,21 @@ const SORT_VALUE = {
 
 const STRING_COLS = new Set(['dir', 'topic', 'node', 'qos']);
 
+/**
+ * @param {string | number} a
+ * @param {string | number} b
+ */
 function cmpVal(a, b) {
-    if (typeof a === 'string') return a.localeCompare(b);
+    // Both values come from one column, so both are strings or both numbers.
+    if (typeof a === 'string' || typeof b === 'string') return String(a).localeCompare(String(b));
     return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/**
+ * @param {string} col
+ * @param {string} dir
+ * @returns {(a: Row, b: Row) => number}
+ */
 function rowComparator(col, dir) {
     const get = SORT_VALUE[col] || SORT_VALUE.bytes;
     const sign = dir === 'asc' ? 1 : -1;
@@ -180,12 +216,17 @@ function rowComparator(col, dir) {
 }
 
 /** A group's sort value: the max over members (string columns use the
- * topic name, which is the group's identity). */
+ * topic name, which is the group's identity).
+ * @param {Group} g
+ * @param {string} col
+ * @returns {string | number}
+ */
 function groupValue(g, col) {
     if (STRING_COLS.has(col)) return g.topic;
     const get = SORT_VALUE[col] || SORT_VALUE.bytes;
     let m = -Infinity;
-    for (const r of g.rows) { const v = get(r); if (v > m) m = v; }
+    // Only a numeric column gets here (string columns returned above).
+    for (const r of g.rows) { const v = Number(get(r)); if (v > m) m = v; }
     return m;
 }
 
@@ -193,7 +234,8 @@ function groupValue(g, col) {
 
 /** Resolve a row to a member key in the node store, or null. The ROS node
  * FQN wins (it singles out a composable inside a container); the member key
- * is the fallback. */
+ * is the fallback.
+ * @param {Row} row */
 function resolveMember(row) {
     if (row.node) {
         for (const n of nodes.value.values()) {
@@ -210,6 +252,7 @@ function resolveMember(row) {
 
 // --- rows -----------------------------------------------------------------
 
+/** @param {{ row: Row, selected: boolean, onSelect: (row: Row) => void }} props */
 function EntityRow({ row, selected, onSelect }) {
     const flags = row.flags || [];
     const silent = hasFlag(row, 'silent');
@@ -232,6 +275,7 @@ function EntityRow({ row, selected, onSelect }) {
     `;
 }
 
+/** @param {{ group: Group }} props */
 function GroupRow({ group }) {
     let pubRate = 0, pubs = 0, subs = 0;
     for (const r of group.rows) {
@@ -260,6 +304,7 @@ export function EntitiesView() {
         entitiesFilterRequest.value = null;
     }
 
+    /** @type {[string | null, (id: string | null) => void]} */
     const [selectedRow, setSelectedRow] = useState(null);
 
     const [sortCol, setSortCol] = usePref('sortCol');
@@ -280,7 +325,7 @@ export function EntitiesView() {
     const offMsg = stream.off ? (stream.offText || INTERCEPTION_OFF) : null;
     const disconnected = stream.disconnected;
 
-    const toggleSort = useCallback((col) => {
+    const toggleSort = useCallback((/** @type {string} */ col) => {
         if (prefs.sortCol === col) {
             setSortDir(prefs.sortDir === 'asc' ? 'desc' : 'asc');
         } else {
@@ -289,7 +334,7 @@ export function EntitiesView() {
         }
     }, []);
 
-    const onSelect = useCallback((row) => {
+    const onSelect = useCallback((/** @type {Row} */ row) => {
         setSelectedRow(row.id);
         const key = resolveMember(row);
         if (!key) return;
@@ -299,9 +344,11 @@ export function EntitiesView() {
     }, []);
 
     // Filter + sort (+ group). Plain loops; this runs once per tick.
+    /** @type {{ rows: Row[], groups: null, count: number } | { rows: null, groups: Group[], count: number }} */
     const body = useMemo(() => {
         const rows = (snap && snap.rows) || [];
         const term = filterTerm.trim().toLowerCase();
+        /** @type {Row[]} */
         const kept = [];
         for (const r of rows) {
             if (direction !== 'all' && r.direction !== direction) continue;
@@ -318,6 +365,7 @@ export function EntitiesView() {
             kept.sort(cmp);
             return { rows: kept, groups: null, count: kept.length };
         }
+        /** @type {Map<string, Group>} */
         const byTopic = new Map();
         for (const r of kept) {
             const t = r.topic || '(unknown topic)';
@@ -345,12 +393,12 @@ export function EntitiesView() {
     }
 
     const t = snap && snap.totals;
-    const sortClass = (col) => sortCol !== col ? 'sortable' : (sortDir === 'asc' ? 'sorted-asc' : 'sorted-desc');
-    const th = (col, label, cls = '', title = '') => html`
+    const sortClass = (/** @type {string} */ col) => sortCol !== col ? 'sortable' : (sortDir === 'asc' ? 'sorted-asc' : 'sorted-desc');
+    const th = (/** @type {string} */ col, /** @type {string} */ label, cls = '', title = '') => html`
         <th class=${sortClass(col) + (cls ? ' ' + cls : '')} title=${title} ...${clickable(() => toggleSort(col), null)}>${label}</th>
     `;
 
-    const renderRow = (r) => html`<${EntityRow} key=${r.id} row=${r} selected=${selectedRow === r.id} onSelect=${onSelect} />`;
+    const renderRow = (/** @type {Row} */ r) => html`<${EntityRow} key=${r.id} row=${r} selected=${selectedRow === r.id} onSelect=${onSelect} />`;
 
     return html`
         <div class="entities-view">
@@ -373,21 +421,21 @@ export function EntitiesView() {
             </div>
             <div class="ent-controls">
                 <input type="text" class="ent-search" placeholder="Filter topic / node..."
-                    value=${filterTerm} onInput=${(e) => setFilterTerm(e.target.value)} />
-                <select class="ent-select" value=${direction} onChange=${(e) => setDirection(e.target.value)}>
+                    value=${filterTerm} onInput=${(/** @type {Event} */ e) => setFilterTerm(/** @type {HTMLInputElement} */ (e.target).value)} />
+                <select class="ent-select" value=${direction} onChange=${(/** @type {Event} */ e) => setDirection(/** @type {HTMLSelectElement} */ (e.target).value)}>
                     <option value="all">pub + sub</option>
                     <option value="pub">pub</option>
                     <option value="sub">sub</option>
                 </select>
                 <label><input type="checkbox" checked=${hideSilent}
-                    onChange=${(e) => setHideSilent(e.target.checked)} /> hide silent</label>
+                    onChange=${(/** @type {Event} */ e) => setHideSilent(/** @type {HTMLInputElement} */ (e.target).checked)} /> hide silent</label>
                 <label><input type="checkbox" checked=${onlyFlagged}
-                    onChange=${(e) => setOnlyFlagged(e.target.checked)} /> only flagged</label>
+                    onChange=${(/** @type {Event} */ e) => setOnlyFlagged(/** @type {HTMLInputElement} */ (e.target).checked)} /> only flagged</label>
                 <label><input type="checkbox" checked=${groupByTopic}
-                    onChange=${(e) => setGroupByTopic(e.target.checked)} /> group by topic</label>
+                    onChange=${(/** @type {Event} */ e) => setGroupByTopic(/** @type {HTMLInputElement} */ (e.target).checked)} /> group by topic</label>
                 <label title="The server sends only the busiest rows; uncheck to receive every entity">
                     <input type="checkbox" checked=${topOnly}
-                        onChange=${(e) => setTopOnly(e.target.checked)} /> top rows only</label>
+                        onChange=${(/** @type {Event} */ e) => setTopOnly(/** @type {HTMLInputElement} */ (e.target).checked)} /> top rows only</label>
                 <span class="ent-muted ent-count">${body.count} shown</span>
             </div>
             <table class="ent-table">

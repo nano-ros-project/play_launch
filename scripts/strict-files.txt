@@ -8,6 +8,7 @@ components/ChainsView.js
 components/column-resize.js
 components/diagnostics-model.js
 components/DiagnosticsView.js
+components/EntitiesView.js
 components/graph-layout.js
 components/graph-styles.js
 components/GraphPanel.js
@@ -24,6 +25,7 @@ components/ParametersTab.js
 components/RightPanel.js
 components/StderrIcon.js
 components/Toasts.js
+components/TopicsTab.js
 elk-worker.js
 hooks.js
 html.js
