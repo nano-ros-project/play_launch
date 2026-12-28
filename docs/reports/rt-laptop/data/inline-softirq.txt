@@ -1,0 +1,5 @@
+# play_launch #471, 2026-12-28, 6.8.1-1069-realtime, CPU 4, 12 s each: inline_softirq 12 <udp|spin> 4
+spin: 6000 jobs, 0 with a switch; clock behind the wall by over 30 us in 0, over 100 us in 0, at most 6.0 us; 0 messages sent
+udp: 6000 jobs, 0 with a switch; clock behind the wall by over 30 us in 1546, over 100 us in 1545, at most 209.1 us; 1810003 messages sent
+spin: 6000 jobs, 0 with a switch; clock behind the wall by over 30 us in 0, over 100 us in 0, at most 0.3 us; 0 messages sent
+udp: 6000 jobs, 0 with a switch; clock behind the wall by over 30 us in 1477, over 100 us in 1477, at most 207.1 us; 1808869 messages sent

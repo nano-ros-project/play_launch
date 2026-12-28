@@ -2,7 +2,10 @@
 //! `JobEnd` events: premises N1 (a stated execution time holds) and N2 (no
 //! callback blocks) of `docs/design/linux-guarantee-chain.md`.
 
-use super::InterceptionEvent;
+use super::{
+    InterceptionEvent,
+    cpu_gap::{self, CpuGap},
+};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -109,6 +112,11 @@ pub struct CallbackUse {
     /// Runs whose cost was more than `budget_us`: CPU time, so a wait on the
     /// executor's lock is no part of it.
     pub over_budget: u64,
+    /// Runs not in `over_budget` that may belong there (#471): with what the
+    /// thread's CPU clock may have missed (`cpu_gap`), their cost was more than
+    /// `budget_us`. Every other run was within it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub may_be_over: u64,
     /// Runs in which the thread gave up the CPU by itself; `None` when the
     /// node's executor has several threads, where that cannot be told.
     pub blocked: Option<u64>,
@@ -162,6 +170,8 @@ struct Totals {
     /// Runs whose cost was more than each of the node's figures, by figure
     /// (ns): which one is this callback's is decided when it is named.
     over: BTreeMap<u64, u64>,
+    /// As `over`: runs that may have been over the figure ([`CallbackUse::may_be_over`]).
+    unsure: BTreeMap<u64, u64>,
     blocked: u64,
     blocked_longest: (u64, u64),
     /// By topic hash: runs that sent several messages, and the most in one.
@@ -229,7 +239,7 @@ impl JobBook {
             .and_then(|x| node_of(x, member, node))
             .map(|n| n.1.all_ns().into_iter().collect())
             .unwrap_or_default();
-        self.add(ring, e, &figures);
+        self.add(ring, e, &figures, cpu_gap::of_host());
     }
 
     /// A thread of `ring` published a message.
@@ -250,7 +260,7 @@ impl JobBook {
         t.cpu_max = t.cpu_max.max(e.cpu_ns);
     }
 
-    fn add(&mut self, ring: usize, e: &InterceptionEvent, figures: &[u64]) {
+    fn add(&mut self, ring: usize, e: &InterceptionEvent, figures: &[u64], gap: Option<CpuGap>) {
         let elapsed = e.topic_hash;
         let start = e.monotonic_ns.saturating_sub(elapsed);
         let mut each: BTreeMap<u64, u32> = BTreeMap::new();
@@ -269,8 +279,11 @@ impl JobBook {
         t.elapsed_max = t.elapsed_max.max(elapsed);
         let cost = e.cpu_ns + u64::from(e.stamp_nanosec);
         t.cost_max = t.cost_max.max(cost);
+        let shortfall = gap.map_or(0, |g| g.shortfall(e));
         for &f in figures {
             *t.over.entry(f).or_default() += u64::from(cost > f);
+            let unsure = cost.saturating_add(shortfall) > f;
+            *t.unsure.entry(f).or_default() += u64::from(cost <= f && unsure);
         }
         for (topic, n) in each.into_iter().filter(|(_, n)| *n > 1) {
             let (runs, most) = t.several.entry(topic).or_default();
@@ -283,7 +296,7 @@ impl JobBook {
             t.blocked += 1;
             t.blocked_longest = t.blocked_longest.max((elapsed, e.cpu_ns));
         }
-        if e._pad[1] != 0 {
+        if e._pad[1] & 1 != 0 {
             self.shared.insert(ring);
         }
     }
@@ -333,7 +346,6 @@ impl JobBook {
                         .and_then(|f| t.over.get(&f.ns))
                         .copied()
                         .unwrap_or(0),
-                    budget_from: figure.map(|f| f.from),
                     sent_several: t
                         .several
                         .iter()
@@ -347,6 +359,12 @@ impl JobBook {
                     order_unjudged: e.order.unjudged,
                     order_forgotten: e.order.forgotten,
                     order_lost: e.order.lost,
+                    may_be_over: figure
+                        .as_ref()
+                        .and_then(|f| t.unsure.get(&f.ns))
+                        .copied()
+                        .unwrap_or(0),
+                    budget_from: figure.map(|f| f.from),
                     blocked: own.then_some(t.blocked),
                     blocked_longest_us: own.then(|| us(t.blocked_longest.0)),
                     blocked_longest_cpu_us: own.then(|| us(t.blocked_longest.1)),
@@ -450,6 +468,36 @@ mod tests {
         }
     }
 
+    /// #471: a run may have been over its budget when what its clock may have
+    /// missed takes it there, and only on a host whose clock misses time.
+    #[test]
+    fn a_run_that_may_have_been_over_its_budget_is_counted() {
+        let entity = |_: usize, _: u64| Entity {
+            member: "/n".into(),
+            ..Default::default()
+        };
+        let row = |gap| {
+            let mut book = JobBook::default();
+            // No switch; two stretches past the budget by the ticks, but not
+            // by the wall; past it by both; over it by the CPU time itself.
+            for (cpu, elapsed, flags) in
+                [(200, 300, 0), (200, 249, 4), (200, 300, 4), (260, 300, 4)]
+            {
+                book.add(0, &job(7, 2, cpu, elapsed, 0, flags), &[250], gap);
+            }
+            let r = book.rows(
+                &HashMap::from([("/n".to_string(), one(250))]),
+                &entity,
+                &|_| None,
+            );
+            assert!(r[0].blocked.is_some(), "not a multi-threaded process");
+            (r[0].runs, r[0].over_budget, r[0].may_be_over)
+        };
+        let tick_ns = Some(40);
+        assert_eq!(row(Some(CpuGap { tick_ns })), (4, 1, 1));
+        assert_eq!(row(None), (4, 1, 0));
+    }
+
     /// #393: messages count for the run they were published in, by thread and
     /// by topic, and only on topics that release a real-time callback.
     #[test]
@@ -475,27 +523,27 @@ mod tests {
         // Before the thread's first callback, as a node starts.
         b.published(0, &sent(1, 5, 10));
         b.published(0, &sent(1, 5, 20));
-        b.add(0, &ends(100, 50), &[]);
+        b.add(0, &ends(100, 50), &[], None);
         // Between callbacks, then one message on each of two topics.
         b.published(0, &sent(1, 5, 110));
         b.published(0, &sent(1, 5, 160));
         b.published(0, &sent(1, 6, 170));
-        b.add(0, &ends(200, 50), &[]);
+        b.add(0, &ends(200, 50), &[], None);
         assert_eq!(b.rows(&expected, &entity, &topics)[0].sent_several, []);
         // Another thread's message is not this callback's.
         b.published(0, &sent(1, 5, 260));
         b.published(0, &sent(2, 5, 265));
-        b.add(0, &ends(300, 50), &[]);
+        b.add(0, &ends(300, 50), &[], None);
         assert_eq!(b.rows(&expected, &entity, &topics)[0].sent_several, []);
         // Three, then two, and a topic nothing real-time reads.
         for at in [360, 370, 380] {
             b.published(0, &sent(1, 5, at));
             b.published(0, &sent(1, 99, at));
         }
-        b.add(0, &ends(400, 50), &[]);
+        b.add(0, &ends(400, 50), &[], None);
         b.published(0, &sent(1, 5, 460));
         b.published(0, &sent(1, 5, 470));
-        b.add(0, &ends(500, 50), &[]);
+        b.add(0, &ends(500, 50), &[], None);
         let rows = b.rows(&expected, &entity, &topics);
         assert_eq!(rows[0].runs, 5);
         assert_eq!(
@@ -542,6 +590,7 @@ mod tests {
                 0,
                 &job(id_trigger.0, id_trigger.1, 500_000, 500_000, 0, 0),
                 &figures,
+                None,
             );
         }
         let rows = b.rows(&expected, &entity, &|_| None);
@@ -581,15 +630,15 @@ mod tests {
             order: Default::default(),
         };
         let mut b = JobBook::default();
-        b.add(0, &job(7, 1, 4_000, 4_000, 0, 0), &[5_000]);
-        b.add(0, &job(7, 1, 6_000, 90_000, 2, 0), &[5_000]);
+        b.add(0, &job(7, 1, 4_000, 4_000, 0, 0), &[5_000], None);
+        b.add(0, &job(7, 1, 6_000, 90_000, 2, 0), &[5_000], None);
         // #234: a pick in the high 16 bits is no giving up of the CPU.
-        b.add(0, &job(7, 1, 1_000, 1_000, 5 << 16, 0), &[5_000]);
+        b.add(0, &job(7, 1, 1_000, 1_000, 5 << 16, 0), &[5_000], None);
         // Not real-time, and a timer whose node is unknown.
-        b.add(0, &job(8, 1, 1, 1, 0, 0), &[]);
-        b.add(0, &job(9, 2, 1, 1, 0, 0), &[]);
+        b.add(0, &job(8, 1, 1, 1, 0, 0), &[], None);
+        b.add(0, &job(9, 2, 1, 1, 0, 0), &[], None);
         // A plain node: its timer is its own; several threads.
-        b.add(1, &job(9, 2, 1_000, 2_000, 1, 1), &[]);
+        b.add(1, &job(9, 2, 1_000, 2_000, 1, 1), &[], None);
         // #280: a wake-up with no callback is listed under its process, and
         // is no run of any callback.
         for cpu in [3_000, 9_000] {

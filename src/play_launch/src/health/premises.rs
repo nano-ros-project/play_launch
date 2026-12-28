@@ -214,8 +214,9 @@ pub const CALLBACK_COSTS: &str = "callback_costs";
 ///   ran over it;
 /// - unknown: a callback was judged against another figure (`budget_exact`
 ///   false), a callback the model names did not run (the node's timer, a
-///   subscription of a path), no callback of the node ran, or the run lost
-///   events;
+///   subscription of a path), no callback of the node ran, the run lost
+///   events, or a callback may have been over it for time the kernel's clock
+///   missed (`interception::cpu_gap`, #471);
 /// - held: otherwise.
 ///
 /// `figures` is the real-time nodes and their figures, `None` when the
@@ -275,6 +276,16 @@ pub fn callback_costs(
         }
         if rows.is_empty() {
             unknown.push("no callback ran".to_string());
+        }
+        for r in rows.iter().filter(|r| r.may_be_over > 0) {
+            unknown.push(format!(
+                "{}: {} of {} runs may have been over {:.0} us: this kernel's CPU clock can miss \
+                 time (the host's \"CPU clock\" weakness names the remedy)",
+                r.callback,
+                r.may_be_over,
+                r.runs,
+                r.budget_us.unwrap_or_default()
+            ));
         }
         if rows.iter().any(|r| r.order_lost) {
             unknown.push("the run lost events, so not every run was counted".to_string());
@@ -1146,6 +1157,19 @@ mod callback_costs_tests {
         );
         assert_eq!(p.status, Status::Held);
         assert_eq!(status(&p, "/a"), Status::Held);
+        // #471: a run the clock cannot vouch for leaves it open, for its node.
+        let mut unsure = row("/a", "timer", 0, true);
+        unsure.may_be_over = 2;
+        let p = callback_costs(&[unsure, row("/b", "timer", 0, true)], Some(&figures()));
+        assert_eq!(
+            (status(&p, "/a"), status(&p, "/b")),
+            (Status::Unknown, Status::Held)
+        );
+        assert!(
+            p.detail.contains("2 of 20 runs may have been over"),
+            "{}",
+            p.detail
+        );
     }
 
     /// A callback judged against another figure, a callback the model names

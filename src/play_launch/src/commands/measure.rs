@@ -1403,6 +1403,7 @@ fn render(
                     }
                 });
                 body.push_str(&positions(s, work));
+                body.push_str(&may_be_low(s));
                 body.push_str(&format!(
                     "    #   response min {} p50 {} p99 {} max {} ms (cost + preemption + wakeup)\n",
                     ms(s.response.min),
@@ -1509,6 +1510,26 @@ fn render(
     out
 }
 
+/// What the figure of a path may be short of (#471).
+fn may_be_low(s: &measure::PathStats) -> String {
+    let Some((callbacks, most)) = s.may_be_low else {
+        return String::new();
+    };
+    let most = if most == u64::MAX {
+        "nothing in the run limits how much".to_string()
+    } else {
+        format!(
+            "one may have taken up to {} ms with its executor's work",
+            ms(most)
+        )
+    };
+    format!(
+        "    #   MAY BE TOO LOW: this kernel's CPU clock can miss up to a tick for each stretch a \
+         thread runs.\n    #   {callbacks} of them ran in more than one, and {most}. No margin is \
+         added (rt-scheduling.md, 2.8)\n"
+    )
+}
+
 fn explain(why: &NotMeasured) -> String {
     match why {
         NotMeasured::NoInputTrigger => "timer-triggered, and the run recorded no timer callbacks \
@@ -1588,7 +1609,9 @@ fn header(run: &Run, events_path: &Path, model_path: &Path) -> String {
          # invocations into a full-period stall.\n\
          #\n\
          # This is what this machine did on this run, under this load. It is NOT a WCET.\n\
-         # Thread-CPU time also misses work a node hands to another thread.\n",
+         # Thread-CPU time also misses work a node hands to another thread. It includes interrupts\n\
+         # on a kernel started with `tsc=noirqtime` (x86) or `irqtime=0` (arm64), and leaves most\n\
+         # of them out on others: do not compare figures across the two.\n",
     );
     h
 }
@@ -2012,10 +2035,28 @@ mod tests {
                 impossible_rejected: 0,
                 timer_published: None,
                 until_publish: None,
+                may_be_low: None,
                 between: None,
                 callback: None,
             }),
         }
+    }
+
+    /// #471: the most a callback may have taken stands beside its figure.
+    #[test]
+    fn a_figure_that_may_be_too_low_says_by_how_much() {
+        let mut r = measured("/n", "p", 1_000_000);
+        assert!(!render_of(std::slice::from_ref(&r)).contains("MAY BE TOO LOW"));
+        let mut with = |low| {
+            if let Outcome::Measured(s) = &mut r.outcome {
+                s.may_be_low = Some(low);
+            }
+            render_of(std::slice::from_ref(&r))
+        };
+        let text = with((4, 3_000_000));
+        assert!(text.contains("4 of them ran in more than one"), "{text}");
+        assert!(text.contains("up to 3.00 ms"), "{text}");
+        assert!(with((1, u64::MAX)).contains("nothing in the run limits"));
     }
 
     fn render_of(results: &[PathResult]) -> String {
@@ -2064,6 +2105,7 @@ mod tests {
                 l: None,
                 w: Some(20_000),
                 p: None,
+                s: None,
             }],
             ..Run::default()
         };

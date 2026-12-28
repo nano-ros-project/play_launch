@@ -1301,7 +1301,7 @@ one. No privilege is needed. The Health page reports:
 
 - `rt_budget_exceeded`: a callback used more CPU time than the node's `budget`
   in the platform file. A budget on a `SCHED_FIFO` node schedules nothing; it is
-  only compared.
+  only compared. On a PREEMPT_RT kernel see "The CPU clock can miss time" below.
 - `rt_callback_blocked`: a callback gave up the CPU, for a sleep, a lock, a file
   or a device. This is information: the middleware's own locks count too.
 - `rt_sent_several`: a callback published more than one message in a run on a topic
@@ -1331,6 +1331,27 @@ again with no callback to run, and the most CPU time one of them took (`no callb
 executor woke up and waited again)`, #280). That time is in no callback's cost and in no
 budget. The cost is about 0.5 us before and after each callback, in
 real-time processes only.
+
+**The CPU clock can miss time** (#471). A PREEMPT_RT kernel can take time that a
+thread ran off its CPU clock: up to one tick (1 ms at `CONFIG_HZ=1000`) for each
+stretch it runs. It happens when a more urgent thread preempts a soft interrupt, for
+example while an ordinary thread sends a UDP message. In a test made to provoke it,
+one callback-like job in four lost all of its 0.2 ms.
+
+- A callback that kept the CPU is charged the time on the wall, interrupts
+  included, so its figure is never too low.
+- For any other, the possible loss is counted. `interception/callbacks.json` counts
+  the runs that may have been over their budget (`may_be_over`). The
+  `callback_costs` premise then reads as unknown for that node, so it backs no
+  proved bound. `measure` prints `MAY BE TOO LOW` and the most such a callback may
+  have taken; it adds no margin to the budget.
+- A boot option switches the accounting off: `tsc=noirqtime` on x86, `irqtime=0` on
+  arm64. A kernel built without `CONFIG_IRQ_TIME_ACCOUNTING` does not have it. This
+  is by the kernel's source; we have not tested it. The Health page and `play_launch
+  verify` name the option for your host.
+- With the accounting off, a thread's clock includes the interrupts that came while
+  it ran, so measured budgets are higher. That is the safe side. Do not compare
+  figures measured with it on and off.
 
 ### 2.9 The contract is judged above your nodes
 

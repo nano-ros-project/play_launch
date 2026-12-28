@@ -102,6 +102,11 @@ pub struct JobRecord {
     /// it was at least [`PICK_CARRIED_MAX_NS`], and how much more is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p: Option<u32>,
+    /// How many nanoseconds `c` and `w` together may be too low by, on a kernel
+    /// whose clock misses time (`cpu_gap`, #471); `u64::MAX` when nothing limits
+    /// it. Absent when they are not, and in a run recorded before it was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s: Option<u64>,
 }
 
 /// `JobRecord::p` of a pick longer than a `JobEnd` event can carry.
@@ -236,6 +241,10 @@ pub struct PathStats {
     /// take to the publish alone, which `cost` was before. `None` for a timer
     /// path, and for an input path whose `cost` is still that.
     pub until_publish: Option<Dist>,
+    /// Of the callbacks in `cost`, those whose CPU time may be too low (#471),
+    /// and the most one of them may have taken with the executor's work
+    /// before it. `None` when there is none.
+    pub may_be_low: Option<(usize, u64)>,
     /// The one callback the path runs in, when the run shows exactly one: its
     /// process, what starts it, and its timer or subscription. `None` when it
     /// shows several or none.
@@ -500,6 +509,7 @@ fn measure_one(run: &Run, spec: &PathSpec, by_name: &HashMap<&str, u64>) -> Outc
     let callbacks = message_callbacks(run, spec, &in_hashes);
     let between = between(callbacks.iter().copied());
     let callback = only_callback(callbacks.iter().copied());
+    let may_be_low = may_be_low(callbacks.iter().copied());
     let mut whole: Vec<u64> = callbacks
         .into_iter()
         .filter(|j| j.c <= j.e + CLOCK_SKEW_TOLERANCE_NS)
@@ -521,9 +531,19 @@ fn measure_one(run: &Run, spec: &PathSpec, by_name: &HashMap<&str, u64>) -> Outc
         impossible_rejected: impossible,
         timer_published: None,
         until_publish: recorded.then_some(until_publish),
+        may_be_low,
         between,
         callback,
     })
+}
+
+fn may_be_low<'a>(jobs: impl Iterator<Item = &'a JobRecord>) -> Option<(usize, u64)> {
+    jobs.filter_map(|j| Some((j, j.s?)))
+        .fold(None, |all, (j, s)| {
+            let (n, most) = all.unwrap_or((0, 0));
+            let took = (j.c + u64::from(j.w.unwrap_or(0))).saturating_add(s);
+            Some((n + 1, most.max(took)))
+        })
 }
 
 fn only_callback<'a>(jobs: impl Iterator<Item = &'a JobRecord>) -> Option<Box<Callback>> {
@@ -807,6 +827,7 @@ fn measure_timer(run: &Run, spec: &PathSpec, by_name: &HashMap<&str, u64>) -> Ou
         impossible_rejected: impossible,
         timer_published: Some(published),
         until_publish: None,
+        may_be_low: may_be_low(callbacks.iter().map(|(j, _)| *j)),
         between: between(callbacks.iter().map(|(j, _)| *j)),
         callback: only_callback(callbacks.iter().map(|(j, _)| *j)),
     })
@@ -1301,6 +1322,7 @@ mod tests {
             l: None,
             w: None,
             p: None,
+            s: None,
         }
     }
 
@@ -1586,6 +1608,7 @@ mod tests {
                 impossible_rejected: 0,
                 timer_published: None,
                 until_publish: None,
+                may_be_low: None,
                 between: None,
                 callback: None,
             }),
@@ -1622,6 +1645,7 @@ mod tests {
                 impossible_rejected: 0,
                 timer_published: None,
                 until_publish: Some(d(70_000)),
+                may_be_low: None,
                 between: Some(d(40_000)),
                 callback: None,
             }),
@@ -1682,6 +1706,7 @@ mod tests {
                 impossible_rejected: 0,
                 timer_published: None,
                 until_publish: None,
+                may_be_low: None,
                 between: None,
                 callback: None,
             }),
