@@ -38,7 +38,8 @@
 //! states it ([`crate::certificate::Unfit::Pooled`]).
 
 use crate::{
-    Analysis, Arrival, Blocking, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Thread, Verdict,
+    Analysis, Arrival, Blocking, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release,
+    Thread, Verdict,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -212,6 +213,7 @@ pub fn pinned(
                     },
                 )),
                 also: Vec::new(),
+                after: None,
             });
         }
     }
@@ -378,6 +380,7 @@ pub fn settle_within<T>(
     type Round = (
         BTreeMap<String, Fact<Arrival>>,
         BTreeMap<String, Vec<Release>>,
+        BTreeMap<String, u64>,
     );
     let mut last: Option<Round> = None;
     // The CPUs' own releases, before any pool's message is stated: what a
@@ -429,15 +432,24 @@ pub fn settle_within<T>(
                 several.insert(cb.name.clone(), cb.releases.clone());
             }
         }
+        // How many of a callback's releases are left over as a window of its
+        // producer starts, which turns on the callback's window (P15).
+        let mut left: BTreeMap<String, u64> = BTreeMap::new();
         for pool in pools {
+            let work = work_of(pool, &arrivals, &windows, &in_pool);
+            for l in &work {
+                if let Some((_, n)) = &l.after {
+                    left.insert(l.name.clone(), *n);
+                }
+            }
             for &c in &pool.set {
-                patched[c].loads.extend(work_of(pool, &arrivals));
+                patched[c].loads.extend(work.iter().cloned());
             }
         }
         // Settled once the releases repeat.
-        let this = (arrivals, several);
+        let this = (arrivals, several, left);
         let repeated = last.as_ref() == Some(&this);
-        let (arrivals, several) = this;
+        let (arrivals, several, left) = this;
         if repeated || round > rounds {
             let unsettled = !repeated;
             let mut cpus = analyse_cpus(&patched);
@@ -469,21 +481,44 @@ pub fn settle_within<T>(
         let cpus = analyse_cpus(&patched);
         let verdicts = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
         let (analysis, _) = view(&cpus);
+        // A CPU callback's window is the least it has: the busy window, or its
+        // runs counted one by one, which is what counts a pool's work by its
+        // own runs (P15).
         windows = analysis
             .verdicts
             .iter()
             .flatten()
-            .chain(verdicts.iter().flatten())
             .map(|v| {
+                let w = match &v.outcome {
+                    Outcome::Bounded(x) => {
+                        Fact::Known(analysis.shorter(v).map_or(*x, |run| run.end))
+                    }
+                    _ => Fact::Missing(format!("a response time for {}", v.callback)),
+                };
+                (v.callback.clone(), w)
+            })
+            .chain(verdicts.iter().flatten().map(|v| {
                 let w = match &v.outcome {
                     Outcome::Bounded(x) => Fact::Known(*x),
                     _ => Fact::Missing(format!("a response time for {}", v.callback)),
                 };
                 (v.callback.clone(), w)
-            })
+            }))
             .collect();
+        if std::env::var_os("DBG_SETTLE").is_some() {
+            eprintln!(
+                "DBG round {round} left {left:?} arrivals {arrivals:?} o0 {:?} w {:?}",
+                analysis
+                    .verdicts
+                    .iter()
+                    .flatten()
+                    .find(|v| v.callback == "o0")
+                    .map(|v| (&v.outcome, analysis.shorter(v).map(|e| e.end))),
+                windows.get("w0")
+            );
+        }
         stated = stated_of(&cpus, &view);
-        last = Some((arrivals, several));
+        last = Some((arrivals, several, left));
     }
 }
 
@@ -593,8 +628,37 @@ fn pool_arrival(
 /// A pool's work on each CPU of its set: all of it can run there, at its
 /// priority, each run with its hand-off. Where the pool lacks a fact, so does
 /// its work, since a load without the hand-off would be too light.
-pub fn work_of(pool: &Pool, arrivals: &BTreeMap<String, Fact<Arrival>>) -> Vec<Load> {
+///
+/// A callback one CPU callback's message releases is also counted by that
+/// callback's runs in its own windows ([`Load::after`], #236, P15): once for
+/// each of its runs before the one counted, and for those left over as a
+/// window of it starts. Those were released less than the callback's window
+/// `R` before (else done), or are on their way from a run that ended less
+/// than the transit `t` before: all released in an interval of `R + t`, at
+/// most `eta(R + t + 1)` of them by its arrival. Without the run counting, its
+/// jitter holds the producer's window and counts the producer's runs again,
+/// and the two raise each other where their load is far below one CPU.
+pub fn work_of(
+    pool: &Pool,
+    arrivals: &BTreeMap<String, Fact<Arrival>>,
+    windows: &BTreeMap<String, Fact<Ns>>,
+    in_pool: &BTreeMap<&str, usize>,
+) -> Vec<Load> {
     let t = &pool.thread;
+    let after = |cb: &Callback| -> Option<(String, u64)> {
+        let [Release::After { callback, transit }] = cb.releases.as_slice() else {
+            return None;
+        };
+        if in_pool.contains_key(callback.as_str()) {
+            return None;
+        }
+        let (Fact::Known(t), Some(Fact::Known(r)), Some(Fact::Known(a))) =
+            (transit, windows.get(&cb.name), arrivals.get(&cb.name))
+        else {
+            return None;
+        };
+        Some((callback.clone(), a.eta(r.checked_add(*t)?.checked_add(1)?)?))
+    };
     t.callbacks
         .iter()
         .map(|cb| Load {
@@ -612,6 +676,7 @@ pub fn work_of(pool: &Pool, arrivals: &BTreeMap<String, Fact<Arrival>>) -> Vec<L
                     Fact::Missing(format!("how often {} is released", cb.name))
                 }
             },
+            after: after(cb),
         })
         .collect()
 }
@@ -716,7 +781,6 @@ fn pool_verdicts<T>(
 mod tests {
     //! The edges the attacks do not reach (#34, mutation testing of this file).
     use super::*;
-    use crate::Callback;
 
     fn every(period: Ns, jitter: Ns) -> Release {
         Release::Every(Fact::Known(Arrival { period, jitter }))
@@ -826,6 +890,7 @@ mod tests {
                     jitter: 0,
                 },
             )),
+            after: None,
         });
         let s = run(&cores, &[p], 64);
         assert_eq!(

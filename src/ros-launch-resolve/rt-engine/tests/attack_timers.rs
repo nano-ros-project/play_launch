@@ -335,6 +335,7 @@ fn bounds(s: &System, told: Told) -> Vec<Vec<Option<Ns>>> {
                 above: Some(above),
                 work: Fact::Known((cost, Arrival { period, jitter: 0 })),
                 also: vec![],
+                after: None,
             })
             .collect(),
         blocking: vec![],
@@ -594,6 +595,7 @@ fn a_chain_below_a_rare_node_that_outlasts_its_period() {
                     },
                 )),
                 also: vec![],
+                after: None,
             })
             .into_iter()
             .collect(),

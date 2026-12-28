@@ -331,6 +331,13 @@ pub struct Load {
     /// so their minimum is too; a short window's pair keeps a rare burst
     /// counted while a long window's keeps the long-term rate low.
     pub also: Vec<(Ns, Arrival)>,
+    /// Released by the messages of the callback named, one per run of it,
+    /// with at most that many of its releases left over from before a window
+    /// of that callback starts: those released before and not done, and those
+    /// on their way. In that callback's windows counted run by run, so its
+    /// runs are counted for what they release, and not again in a jitter that
+    /// holds its own window (#236, P15). Elsewhere `work` counts it.
+    pub after: Option<(String, u64)>,
 }
 
 /// Pairs `(cost, arrival)` that each bound the same work (#161).
@@ -905,6 +912,7 @@ impl<'a> System<'a> {
         (name, cost): (&str, Ns),
         before: Ns,
         outside: &HashMap<&'a str, Seen>,
+        by_runs: bool,
     ) -> Option<Counted> {
         let here = &self.cores[core];
         let me = &here.threads[thread];
@@ -936,8 +944,16 @@ impl<'a> System<'a> {
             if let (true, Fact::Known((cost, a))) =
                 (l.above.is_none_or(|p| p >= me.priority), &l.work)
             {
-                out.sources
-                    .push(source(&l.name, 0, *cost, Some(*a), l.also.clone()));
+                match &l.after {
+                    // Released by this callback's runs: once for each before
+                    // the one counted, and what was left over as it began.
+                    Some((by, left)) if by_runs && by == name => {
+                        out.push(l.name.clone(), *cost, false, *left)
+                    }
+                    _ => out
+                        .sources
+                        .push(source(&l.name, 0, *cost, Some(*a), l.also.clone())),
+                }
             }
         }
         for (_, t) in here
@@ -1004,6 +1020,25 @@ impl<'a> System<'a> {
         limit: Ns,
         outside: &HashMap<&'a str, Seen>,
     ) -> Option<End> {
+        // A load its messages release is counted by its runs, or by its own
+        // arrival: each is a bound alone, so the lesser is kept. Its runs count
+        // what is left over by that load's own window, which can be the longer.
+        let by =
+            |by_runs| self.run_by_run_counted(core, thread, late, other, limit, outside, by_runs);
+        least(by(true), by(false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_by_run_counted(
+        &self,
+        core: usize,
+        thread: usize,
+        late: Ns,
+        other: Option<Ns>,
+        limit: Ns,
+        outside: &HashMap<&'a str, Seen>,
+        by_runs: bool,
+    ) -> Option<End> {
         let [c] = self.cores[core].threads[thread].callbacks.as_slice() else {
             return None;
         };
@@ -1012,7 +1047,7 @@ impl<'a> System<'a> {
             return None;
         };
         let other = other.unwrap_or(a.jitter);
-        let mut runs = self.runs(core, thread, (&c.name, *cost), 0, outside)?;
+        let mut runs = self.runs(core, thread, (&c.name, *cost), 0, outside, by_runs)?;
         let mut longest = (0, 0, 0);
         let mut from = 1;
         for q in 0..RUNS {
@@ -1230,7 +1265,7 @@ impl<'a> System<'a> {
         }
         // The timer it sleeps for is at most a period away as it reads the clock.
         let before = a.period.checked_add(other)?;
-        let mut runs = self.runs(core, thread, (&c.name, *cost), before, outside)?;
+        let mut runs = self.runs(core, thread, (&c.name, *cost), before, outside, false)?;
         runs.sources.push(Source {
             name: c.name.clone(),
             once: section,
@@ -1277,6 +1312,14 @@ impl<'a> System<'a> {
             },
             shares,
         )
+    }
+}
+
+/// The lesser of two ends, either of which may be missing.
+fn least(a: Option<End>, b: Option<End>) -> Option<End> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.end < a.end { b } else { a }),
+        (a, b) => a.or(b),
     }
 }
 
@@ -1433,7 +1476,7 @@ pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Ti
                     return 0;
                 }
                 let w = system
-                    .runs(c, t, ("", s), 0, &outside)
+                    .runs(c, t, ("", s), 0, &outside, false)
                     .and_then(|mut r| r.window(1, 0, 1));
                 w.map_or(*before, |w| w.max(*before))
             })
@@ -1959,6 +2002,7 @@ mod tests {
                         jitter: 0,
                     },
                 )),
+                after: None,
             }],
             ..Default::default()
         };
@@ -2154,6 +2198,7 @@ mod tests {
             above: None,
             work: Fact::Known(pair(&pairs[0])),
             also: pairs[1..].iter().map(pair).collect(),
+            after: None,
         }
     }
 

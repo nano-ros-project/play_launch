@@ -144,6 +144,7 @@ fn a_load_of_several_windows_is_a_case_the_lean_checker_accepts() {
             above: None,
             work: Fact::Known(pair(1_666, 10_000)),
             also: vec![pair(3_882, 100_000)],
+            after: None,
         }],
         ..Default::default()
     };

@@ -193,6 +193,102 @@ fn tight(r: &mut Random) -> System {
     }
 }
 
+/// A thread on one of the pool's CPUs, below it, releases a long callback of
+/// the pool, which is counted by that thread's runs in its own window (P15);
+/// the pool has short timers of its own, and sometimes a thread above it
+/// takes one of its CPUs, so that its callbacks are left over as a window of
+/// the producer starts.
+fn feeding(r: &mut Random) -> System {
+    let period = [400, 700, 1000, 1500, 2000][r.below(5) as usize];
+    let cpus = 2 + r.below(2) as usize;
+    let workers = 1 + r.below(3) as usize;
+    let mut others = vec![Other {
+        cpu: 0,
+        priority: 5,
+        section: r.below(2) == 0,
+        cost: period / 10 + r.below(period / 6),
+        arrival: Arrival {
+            period,
+            jitter: if r.below(2) == 0 {
+                0
+            } else {
+                r.below(period / 2)
+            },
+        },
+        after: None,
+        also: Vec::new(),
+    }];
+    if r.below(2) == 0 {
+        let a = arrival(r);
+        others.push(Other {
+            cpu: r.below(cpus as u64) as usize,
+            priority: 20,
+            section: false,
+            cost: 1 + r.below(a.period / 6),
+            arrival: a,
+            after: None,
+            also: Vec::new(),
+        });
+    }
+    let mut work = vec![Work {
+        group: 0,
+        cost: period / 5 + r.below(period / 4),
+        arrival: Arrival { period, jitter: 0 },
+        after: Some((0, r.below(60))),
+    }];
+    for _ in 0..r.below(3) {
+        let tick = period / [2, 4, 5][r.below(3) as usize];
+        work.push(Work {
+            group: r.below(2) as usize,
+            cost: 1 + r.below(tick / 6),
+            arrival: Arrival {
+                period: tick,
+                jitter: 0,
+            },
+            after: None,
+        });
+    }
+    // Sometimes a thread the long callback's message releases.
+    if r.below(2) == 0 {
+        others.push(Other {
+            cpu: r.below(cpus as u64) as usize,
+            priority: [5, 15][r.below(2) as usize],
+            section: false,
+            cost: 1 + r.below(period / 10),
+            arrival: Arrival {
+                period: 1,
+                jitter: 0,
+            },
+            after: Some((0, r.below(60))),
+            also: Vec::new(),
+        });
+    }
+    let placement = if r.below(2) == 0 {
+        Placement::Pinned(
+            (0..workers)
+                .map(|_| r.below(cpus as u64) as usize)
+                .collect(),
+        )
+    } else {
+        Placement::Free {
+            lag: [0, 100, 1000][r.below(3) as usize],
+        }
+    };
+    let step = |r: &mut Random| 1 + r.below(20);
+    System {
+        cpus,
+        others,
+        priority: POOL,
+        workers,
+        placement,
+        work,
+        take: step(r),
+        look: step(r),
+        release: step(r),
+        enter: step(r),
+    }
+}
+
 /// What the attack is given to leave out of a message's jitter.
 #[derive(Clone, Copy, PartialEq)]
 enum Leave {
@@ -203,6 +299,9 @@ enum Leave {
     /// A CPU thread's window, from its messages to the pool.
     WindowIn,
     Transit,
+    /// The pool's callbacks left over as a window of their producer starts:
+    /// its runs alone count them (P15).
+    Left,
 }
 
 fn callback(name: String, cost: Ns, releases: Vec<Release>, tail: Ns) -> Callback {
@@ -300,19 +399,37 @@ fn model(s: &System, leave: Leave) -> (Vec<Core>, Pool) {
 /// bound.
 fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
     let (mut checked, mut over, mut close) = (0, 0, 0);
-    for seed in seeds {
+    // Each seed's system, and one of the shape `feeding` makes (P15).
+    let systems = seeds.flat_map(|seed| {
         let mut r = Random::new(seed);
         let s = random_system(&mut r);
+        let mut f = Random::new(seed + 1_000_000);
+        let fed = feeding(&mut f);
+        [(s, r), (fed, f)]
+    });
+    for (s, mut r) in systems {
         let (cores, pool) = model(&s, leave);
         let found = settle(
             &cores,
             std::slice::from_ref(&pool),
-            |c| (analyse(c), c.to_vec()),
+            |c| {
+                let mut c = c.to_vec();
+                if leave == Leave::Left {
+                    for l in c.iter_mut().flat_map(|c| &mut c.loads) {
+                        if let Some((_, n)) = &mut l.after {
+                            *n = 0;
+                        }
+                    }
+                }
+                (analyse(&c), c)
+            },
             |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
             |(a, _): &mut (Analysis, Vec<Core>)| a,
         );
+        // A thread's least bound: its window, or its runs counted one by one.
+        let analysis = &found.cpus.0;
         let bound = |v: &ros_launch_rt_engine::Verdict| match v.outcome {
-            Outcome::Bounded(b) => Some(b),
+            Outcome::Bounded(b) => Some(analysis.shorter(v).map_or(b, |run| run.end)),
             _ => None,
         };
         let work: Vec<Option<Ns>> = found.pools[0].iter().map(bound).collect();
@@ -367,6 +484,10 @@ fn the_attack_notices_a_message_s_window_or_transit_left_out() {
             Leave::WindowIn,
         ),
         ("the transit", Leave::Transit),
+        (
+            "the pool's callbacks left over as their producer's window starts",
+            Leave::Left,
+        ),
     ] {
         let (_, over, _) = attack(1..1500, leave);
         assert!(over > 0, "leaving out {what} went unnoticed");
@@ -401,8 +522,9 @@ fn a_message_across_a_pool_carries_the_propagated_jitter() {
                 .chain(found.pools[0].iter())
                 .find(|v| v.callback == name)
                 .unwrap();
+            // The least it has, as the rounds take it (P15).
             match v.outcome {
-                Outcome::Bounded(b) => Some(b),
+                Outcome::Bounded(b) => Some(analysis.shorter(v).map_or(b, |run| run.end)),
                 _ => None,
             }
         };
@@ -534,4 +656,147 @@ fn rounds_that_run_out_leave_no_consumer_bounded() {
         }
     }
     assert!(cut > 50, "only {cut} cut short ({converged} converged)");
+}
+
+/// The demo's shape (#532 at a 500 us tick): a thread below the pool on one of
+/// its CPUs releases the pool's long callback; the pool's own timer is short.
+fn lidar_like(tick: Ns) -> System {
+    System {
+        cpus: 2,
+        others: vec![Other {
+            cpu: 0,
+            priority: 5,
+            section: false,
+            cost: 2_000,
+            arrival: Arrival {
+                period: 20_000,
+                jitter: 0,
+            },
+            after: None,
+            also: vec![],
+        }],
+        priority: POOL,
+        workers: 2,
+        placement: Placement::Free { lag: 0 },
+        work: vec![
+            Work {
+                group: 0,
+                cost: 8_000,
+                arrival: Arrival {
+                    period: 20_000,
+                    jitter: 0,
+                },
+                after: Some((0, 1_000)),
+            },
+            Work {
+                group: 0,
+                cost: tick,
+                arrival: Arrival {
+                    period: 5_000,
+                    jitter: 0,
+                },
+                after: None,
+            },
+        ],
+        take: 10,
+        look: 10,
+        release: 10,
+        enter: 10,
+    }
+}
+
+/// The demo's shape at a 500 us tick (#532) settles: the thread's bound
+/// counts the pool's callback its messages release by its own runs. Before
+/// (P15) the rounds ran away: its window raised the callback's jitter, which
+/// raised its window. At 50 us both ways settle, and the bound is no higher.
+#[test]
+fn a_thread_below_a_pool_it_releases_settles() {
+    let bound = |s: &System| {
+        let (cores, pool) = model(s, Leave::Nothing);
+        let found = settle(
+            &cores,
+            std::slice::from_ref(&pool),
+            |c| (analyse(c), c.to_vec()),
+            |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+            |(a, _): &mut (Analysis, Vec<Core>)| a,
+        );
+        let a = &found.cpus.0;
+        let v = a
+            .verdicts
+            .iter()
+            .flatten()
+            .find(|v| v.callback == "o0")
+            .unwrap();
+        match v.outcome {
+            Outcome::Bounded(b) => Some(a.shorter(v).map_or(b, |run| run.end)),
+            _ => None,
+        }
+    };
+    for (tick, want) in [(50, 18_440), (500, 29_360)] {
+        let s = lidar_like(tick);
+        assert_eq!(bound(&s), Some(want), "tick {tick}");
+        let mut r = Random::new(1);
+        for dense in [true, false] {
+            let seen = simulate(&s, dense, 15_000, &mut r);
+            assert!(
+                seen.others[0] <= want,
+                "tick {tick}: {} over {want}",
+                seen.others[0]
+            );
+        }
+    }
+}
+
+/// Counting the load by the producer's runs gives a bound to more systems
+/// of `feeding`'s shape and a lower one to some, and never loses one, since
+/// the lesser of the two counts is kept.
+#[test]
+fn counting_by_the_producer_s_runs_only_lowers_a_bound() {
+    let (mut with, mut without, mut lower) = (0, 0, 0);
+    for seed in 1..1500 {
+        let mut f = Random::new(seed + 1_000_000);
+        let s = feeding(&mut f);
+        let (cores, pool) = model(&s, Leave::Nothing);
+        let run = |off: bool| {
+            let found = settle(
+                &cores,
+                std::slice::from_ref(&pool),
+                |c| {
+                    let mut c = c.to_vec();
+                    if off {
+                        for l in c.iter_mut().flat_map(|c| &mut c.loads) {
+                            l.after = None;
+                        }
+                    }
+                    (analyse(&c), c)
+                },
+                |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+                |(a, _): &mut (Analysis, Vec<Core>)| a,
+            );
+            let a = &found.cpus.0;
+            let v = a
+                .verdicts
+                .iter()
+                .flatten()
+                .find(|v| v.callback == "o0")
+                .unwrap();
+            match v.outcome {
+                Outcome::Bounded(b) => Some(a.shorter(v).map_or(b, |run| run.end)),
+                _ => None,
+            }
+        };
+        let (a, b) = (run(false), run(true));
+        assert!(
+            b.is_none() || a.is_some(),
+            "seed {seed}: bounded only without"
+        );
+        if let (Some(a), Some(b)) = (a, b) {
+            assert!(a <= b, "seed {seed}: {a} over {b}");
+            lower += usize::from(a < b);
+        }
+        with += usize::from(a.is_some());
+        without += usize::from(b.is_some());
+    }
+    eprintln!("bounded {with} with, {without} without; {lower} lower");
+    assert!(with > without && lower > 100, "{with} {without} {lower}");
 }

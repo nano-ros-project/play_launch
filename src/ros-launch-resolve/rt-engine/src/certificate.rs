@@ -1023,6 +1023,7 @@ mod tests {
             above: None,
             work: Fact::Known(pair(1_666, 10_000)),
             also: vec![pair(3_882, 100_000)],
+            after: None,
         };
         let one = Core {
             threads: vec![thread("long", 1, 30_000, 200_000, 0)],

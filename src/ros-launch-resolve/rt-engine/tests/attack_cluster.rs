@@ -264,6 +264,7 @@ fn random_partition(r: &mut Random) -> Partition {
             },
         )),
         also: vec![],
+        after: None,
     };
     Partition {
         cpus,
@@ -309,6 +310,7 @@ fn handed_over(p: &Partition) -> Option<Partition> {
                 },
             )),
             also: vec![],
+            after: None,
         })
         .collect();
     let mut wait = 0;
@@ -332,6 +334,7 @@ fn handed_over(p: &Partition) -> Option<Partition> {
                         },
                     )),
                     also: vec![],
+                    after: None,
                 })
             })
             .collect();
