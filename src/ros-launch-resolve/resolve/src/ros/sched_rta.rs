@@ -22,7 +22,7 @@ use super::{
     callback_ranks::{self, CallbackRanks, UNRANKED},
     host_terms::{FAIR_SERVER_NAME, Host},
     manifest_graph::{
-        GlobalDataflowGraph, build_global_graph, critical_path, subgraph_for_scope_path,
+        GlobalDataflowGraph, build_global_graph, route_graph, subgraph_for_scope_path,
         subtree_scope_ids,
     },
     manifest_loader::ManifestIndex,
@@ -30,14 +30,12 @@ use super::{
 };
 use ros_launch_manifest_check::{Diagnostic, Severity};
 use ros_launch_manifest_sched::{ResolvedTask, ResolvedTaskTable, posix::PosixAffinity};
-use ros_launch_manifest_types::{
-    CallMode, ChainRoute, EffectiveTrigger, bound::spelled, field_table::Context,
-};
+use ros_launch_manifest_types::{CallMode, EffectiveTrigger, bound::spelled, field_table::Context};
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
     certificate::{self, Case, Premises, Producer},
-    cluster,
+    chains, cluster,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -2677,88 +2675,75 @@ fn chains(
             &sp.input_topics,
             &sp.output_topics,
         );
-        let Some(cp) = critical_path(&subgraph, sp.path.chain_route()) else {
+        let Some(g) = route_graph(&subgraph, sp.path.chain_route()) else {
             continue;
         };
-        let mut missing = BTreeSet::new();
-        let mut any = false;
-        // Every branch the total was decided over, not the route alone: the
-        // search reads an unstated step as 0, so its branch loses to a stated
-        // one and can still be the longer.
-        for (node, path) in &cp.decided.vertices {
-            match path.as_deref().and_then(|p| of.get(&(node.as_str(), p))) {
-                Some(p) => {
-                    any = true;
-                    match &p.outcome {
-                        Outcome::Bounded(_) => {}
-                        Outcome::Unbounded { missing: m, .. } => missing.extend(m.iter().cloned()),
-                        Outcome::Overloaded => {
-                            missing.insert(format!("a free CPU for {node}: it is overloaded"));
-                        }
-                        Outcome::Unsettled => {
-                            missing.insert(format!("{UNSETTLED} for {node}"));
-                        }
-                    }
+        // What the analysis says of each vertex: rt_engine::chains judges
+        // the route and every branch it was decided over.
+        let hops: Vec<chains::Hop> = g
+            .vertices
+            .iter()
+            .map(|v| {
+                let analysed = v
+                    .path
+                    .as_deref()
+                    .and_then(|p| of.get(&(v.node.as_str(), p)));
+                let best = match (v.path.as_deref(), analysed) {
+                    (None, _) => 0,
+                    (Some(_), Some(p)) => p.best,
+                    (Some(path), None) => graph
+                        .nodes
+                        .get(&v.node)
+                        .and_then(|n| n.paths.get(path))
+                        .and_then(|d| d.min_latency.as_ref()?.ms())
+                        .map_or(0, down),
+                };
+                chains::Hop {
+                    outcome: analysed.map(|p| p.outcome.clone()),
+                    best,
                 }
-                None => {
-                    missing.insert(format!(
-                        "a response time for {node}: it is not a real-time node"
-                    ));
-                }
+            })
+            .collect();
+        let transport_missing = g
+            .edges
+            .iter()
+            .filter_map(|e| {
+                let (from, to) = (&g.vertices[e.from].node, &g.vertices[e.to].node);
+                let m = transport(&moded, from, to, None).1?;
+                Some(((from.clone(), to.clone()), m))
+            })
+            .collect();
+        let composed = match chains::compose(&chains::Chain {
+            graph: g,
+            hops,
+            transport_missing,
+        }) {
+            Ok(c) => c,
+            // No route, or no hop was analysed: `chain-latency` says all
+            // there is.
+            Err(_) => continue,
+        };
+        let found = composed.found;
+        let mut route: Vec<String> = Vec::new();
+        for (node, _) in &found.vertices {
+            if route.last() != Some(node) {
+                route.push(node.clone());
             }
         }
-        for (from, to) in &cp.decided.hops {
-            missing.extend(transport(&moded, from, to, None).1);
-        }
-        // No hop was analysed: `chain-latency` says all there is.
-        if !any {
-            continue;
-        }
-        missing.extend(
-            cp.decided
-                .unknown_reads
-                .iter()
-                .map(|r| format!("how long {r} waits for its trigger")),
-        );
-        // The best case on the route: a hop's best case, nothing for the
-        // stimulus (the chain starts at its publication), a link or a clock.
-        // On an earliest route another branch may deliver sooner.
-        let best_ms = (sp.path.chain_route() == ChainRoute::Latest).then(|| {
-            let ns: Ns = cp
-                .vertices
-                .iter()
-                .filter(|v| !subgraph.stimulus_paths.contains(*v))
-                .map(|(node, path)| {
-                    let Some(path) = path.as_deref() else {
-                        return 0;
-                    };
-                    match of.get(&(node.as_str(), path)) {
-                        Some(p) => p.best,
-                        None => graph
-                            .nodes
-                            .get(node)
-                            .and_then(|n| n.paths.get(path))
-                            .and_then(|d| d.min_latency.as_ref()?.ms())
-                            .map_or(0, down),
-                    }
-                })
-                .sum();
-            ns as f64 / MS
-        });
         out.push(ChainResponse {
             scope_id: sp.scope_id,
             name: sp.path_name.clone(),
             max_latency_ms,
-            hops: cp
+            hops: found
                 .vertices
                 .iter()
                 .filter(|v| !subgraph.stimulus_paths.contains(*v))
                 .filter_map(|(node, path)| Some((node.clone(), path.clone()?)))
                 .collect(),
-            route: cp.nodes,
-            total_ms: cp.total_ms,
-            missing: missing.into_iter().collect(),
-            best_ms,
+            route,
+            total_ms: found.total_ms,
+            missing: composed.missing,
+            best_ms: composed.best_ms,
             max_jitter_ms: sp.path.max_jitter.as_ref().and_then(|b| b.ms()),
             assumes: Vec::new(),
         });
