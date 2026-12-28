@@ -41,8 +41,14 @@ pub fn domain_lock_dir() -> PathBuf {
 ///
 /// Each id is claimed with an exclusive `flock` on
 /// `<id>.lock` in [`domain_lock_dir`], shared by every checkout, held until this
-/// process exits — the kernel drops it then, crash or not, so nothing goes
-/// stale. Ids range over [`safe_domains`]: those whose ports lie below the
+/// process and every process it started have exited: the lock's descriptor
+/// is inherited (no `FD_CLOEXEC`) by each child, play_launch and its nodes
+/// included, and the kernel drops an `flock` only when the last descriptor
+/// of it closes, crash or not, so nothing goes stale. A test killed while its
+/// launch runs (a nextest timeout, or a child spawned without
+/// [`ManagedProcess`](crate::process::ManagedProcess)) used to free its
+/// domain at once, and a later test met the orphaned launch's nodes on it
+/// (#502). Ids range over [`safe_domains`]: those whose ports lie below the
 /// kernel's ephemeral range; the search starts at a pid-derived offset so
 /// concurrent processes rarely contend for the same file.
 ///
@@ -77,6 +83,10 @@ pub fn next_domain_id() -> u32 {
         };
         // SAFETY: flock on a descriptor this function owns.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // Inherited by every child (#502): the domain stays claimed while
+            // anything this test started still runs on it.
+            // SAFETY: fcntl on a descriptor this function owns.
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
             HELD.lock().unwrap().push(file);
             return id;
         }
@@ -1114,6 +1124,27 @@ fn describe_pid(pid: &str) -> String {
 #[cfg(test)]
 mod domain_tests {
     use super::*;
+
+    /// #502: every process a test starts holds its domain's lock too, so the
+    /// domain is not handed out again while one of them runs, whatever
+    /// became of the test.
+    #[test]
+    fn a_child_holds_its_tests_domain_lock() {
+        let id = next_domain_id();
+        let lock = domain_lock_dir().join(format!("{id}.lock"));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let held = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+            .unwrap()
+            .flatten()
+            .filter_map(|e| std::fs::read_link(e.path()).ok())
+            .any(|target| target == lock);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(held, "the child does not hold {}", lock.display());
+    }
 
     /// #330: every domain a test takes has its ports below the ephemeral
     /// range, so no outgoing socket can hold its discovery port.
