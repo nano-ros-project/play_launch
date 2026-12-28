@@ -111,6 +111,23 @@ pub fn compose(chain: &Chain) -> Result<Composed, NotComposed> {
             vertex.exec_ms = Some(ms);
         }
     }
+    // Rule 1, on a vertex no declared path accounts for: it is charged the
+    // longest of its node's paths, each now with its response time.
+    for v in 0..g.vertices.len() {
+        if g.vertices[v].path.is_some() {
+            continue;
+        }
+        let node = &g.vertices[v].node;
+        let longest = g
+            .vertices
+            .iter()
+            .filter(|w| w.path.is_some() && &w.node == node)
+            .filter_map(|w| w.exec_ms)
+            .reduce(f64::max);
+        if let Some(ms) = longest {
+            g.vertices[v].exec_ms = Some(ms.max(0.0));
+        }
+    }
     let found = search::longest_or_first(&g).map_err(NotComposed::Route)?;
     let index: BTreeMap<(&str, Option<&str>), usize> = g
         .vertices
@@ -355,5 +372,32 @@ mod tests {
         assert_eq!(c.best_ms, Some(3.0));
         chain.graph.route = Route::Earliest;
         assert_eq!(compose(&chain).unwrap().best_ms, None);
+    }
+
+    /// Rule 1 on a vertex no declared path accounts for: it is charged the
+    /// longest of its node's paths, response times in place.
+    #[test]
+    fn a_vertex_without_a_path_takes_its_nodes_longest_response_time() {
+        let mut chain = series([bounded(3, 1), bounded(4, 2)]);
+        // /b has a second path, declared at 2 ms, analysed at 6 ms, and a
+        // hop no path of /b accounts for, from /a.
+        chain.graph.vertices.push(Vertex {
+            path: Some("q".into()),
+            ..vertex("/b", Some(2.0))
+        });
+        chain.hops.push(bounded(6, 0));
+        chain.graph.vertices.push(Vertex {
+            path: None,
+            ..vertex("/b", Some(10.0))
+        });
+        chain.hops.push(Hop {
+            outcome: None,
+            best: 0,
+        });
+        chain.graph.edges = vec![edge(0, 1), edge(1, 4)];
+        chain.graph.ends = vec![4];
+        let c = compose(&chain).unwrap();
+        // 1 + 3 + 1 + max(4, 6), not the 10 declared.
+        assert_eq!(c.found.total_ms, 11.0);
     }
 }
