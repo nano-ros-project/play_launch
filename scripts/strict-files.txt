@@ -16,6 +16,7 @@ components/GraphPanel.js
 components/GraphView.js
 components/Header.js
 components/HealthOverview.js
+components/HealthView.js
 components/InfoTab.js
 components/LaunchPanel.js
 components/LaunchTreeView.js
