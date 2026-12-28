@@ -264,7 +264,7 @@ pub fn settle_within<T>(
         if last.as_ref() == Some(&arrivals) || round > rounds {
             let unsettled = last.as_ref() != Some(&arrivals);
             let mut cpus = analyse_cpus(&patched);
-            let mut verdicts = pool_verdicts(pools, &arrivals, &cpus, &view);
+            let mut verdicts = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
             if unsettled {
                 let why = "response times that settle: a multi-threaded executor on several \
                            CPUs and the threads it exchanges messages with keep raising each \
@@ -290,7 +290,7 @@ pub fn settle_within<T>(
             };
         }
         let cpus = analyse_cpus(&patched);
-        let verdicts = pool_verdicts(pools, &arrivals, &cpus, &view);
+        let verdicts = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
         let (analysis, _) = view(&cpus);
         windows = analysis
             .verdicts
@@ -453,6 +453,7 @@ pub const WORK: &str = ", a multi-threaded executor free on ";
 /// Each pool serialised onto one CPU, its releases stated, over the CPUs of
 /// its set as the analysis states them less its own work.
 fn pool_verdicts<T>(
+    given: &[Core],
     pools: &[Pool],
     arrivals: &BTreeMap<String, Fact<Arrival>>,
     cpus: &T,
@@ -484,6 +485,24 @@ fn pool_verdicts<T>(
                     let mut k = analysis.stated(&ran[c]);
                     k.loads
                         .retain(|l| !mine.iter().any(|n| l.name == format!("{n}{own}")));
+                    // A thread this pool's own message releases is counted by
+                    // the runs of the pool's callback in the serialised
+                    // window, as the engine counts any message whose sender
+                    // it analyses with it, not by a jitter that holds the
+                    // pool's whole window (#528).
+                    for cb in k.threads.iter_mut().flat_map(|t| &mut t.callbacks) {
+                        let original = given
+                            .iter()
+                            .flat_map(|g| &g.threads)
+                            .flat_map(|t| &t.callbacks)
+                            .find(|o| o.name == cb.name);
+                        if let Some(o) = original
+                            && let [Release::After { callback, .. }] = o.releases.as_slice()
+                            && mine.contains(callback.as_str())
+                        {
+                            cb.releases = o.releases.clone();
+                        }
+                    }
                     k
                 })
                 .collect();
