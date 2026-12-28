@@ -14,25 +14,34 @@
 // A collapsed group is drawn as one box; edges from inside it attach to the
 // box, and a channel whose every endpoint is inside it is not drawn.
 
-/** Kinds of channel, with the endpoint lists on each side. */
+/** @typedef {import('../types').ChannelKind} ChannelKind */
+/** @typedef {import('../types').GraphSnapshot} GraphSnapshot */
+/** @typedef {GraphSnapshot['nodes'][number]} GraphNode */
+/** @typedef {ReturnType<typeof indexSnapshot>} SnapshotIndex */
+
+/** Kinds of channel, with the endpoint lists on each side.
+ * @type {Record<ChannelKind, { out: keyof GraphNode['endpoints'], in: keyof GraphNode['endpoints'] }>} */
 const CHANNEL_KINDS = {
     topic: { out: 'publishers', in: 'subscribers' },
     service: { out: 'clients', in: 'servers' },
     action: { out: 'action_clients', in: 'action_servers' },
 };
 
-/** Namespace of a FQN: "/a/b/node" → "/a/b". */
+/** Namespace of a FQN: "/a/b/node" → "/a/b".
+ * @param {string} fqn */
 export function getNamespace(fqn) {
     const idx = fqn.lastIndexOf('/');
     return idx <= 0 ? '/' : fqn.substring(0, idx);
 }
 
-/** Last segment of a name: "/a/b/node" → "node". */
+/** Last segment of a name: "/a/b/node" → "node".
+ * @param {string} fqn */
 export function getShortName(fqn) {
     return fqn.substring(fqn.lastIndexOf('/') + 1);
 }
 
-/** "/a/b" → ["/", "/a", "/a/b"]. */
+/** "/a/b" → ["/", "/a", "/a/b"].
+ * @param {string} ns */
 export function namespaceLevels(ns) {
     const levels = ['/'];
     let acc = '';
@@ -43,10 +52,16 @@ export function namespaceLevels(ns) {
     return levels;
 }
 
-export const nsGroupId = (ns) => 'g:ns:' + ns;
-export const containerGroupId = (fqn) => 'g:c:' + fqn;
-export const nodeId = (fqn) => 'n:' + fqn;
-export const channelId = (kind, name) => 'ch:' + kind + ':' + name;
+export const nsGroupId = (/** @type {string} */ ns) => 'g:ns:' + ns;
+export const containerGroupId = (/** @type {string} */ fqn) => 'g:c:' + fqn;
+export const nodeId = (/** @type {string} */ fqn) => 'n:' + fqn;
+export const channelId = (/** @type {string} */ kind, /** @type {string} */ name) => 'ch:' + kind + ':' + name;
+/**
+ * @param {string} fqn
+ * @param {string} side
+ * @param {string} kind
+ * @param {string} name
+ */
 const portId = (fqn, side, kind, name) => 'p:' + side + ':' + kind + ':' + name + '|' + fqn;
 
 /** Index the snapshot's lists by name.
@@ -66,7 +81,10 @@ export function indexSnapshot(snap) {
     };
 }
 
-/** Whether a channel is shown under the given options. */
+/** Whether a channel is shown under the given options.
+ * @param {ChannelKind} kind
+ * @param {{ hidden: boolean, infra?: boolean } | null | undefined} entry
+ * @param {import('../types').GraphOpts} opts */
 export function channelVisible(kind, entry, opts) {
     if (!entry) return false;
     if (kind === 'service' && !opts.services) return false;
@@ -77,7 +95,9 @@ export function channelVisible(kind, entry, opts) {
 }
 
 /** Whether a node is shown: play_launch's own node and helper nodes (tf2's
- *  transform listeners) only with infra on. */
+ *  transform listeners) only with infra on.
+ * @param {GraphNode} node
+ * @param {import('../types').GraphOpts} opts */
 export function nodeVisible(node, opts) {
     return (node.role !== 'own' && node.role !== 'helper') || opts.infra;
 }
@@ -85,6 +105,8 @@ export function nodeVisible(node, opts) {
 /**
  * The group a node sits in: its container's box when it is a composable
  * whose container is on the graph, else its namespace.
+ * @param {GraphNode} node
+ * @param {SnapshotIndex} idx
  */
 function homeGroup(node, idx) {
     if (node.container && idx.nodes.has(node.container)) {
@@ -95,16 +117,25 @@ function homeGroup(node, idx) {
 
 /**
  * Build the scene.
- * @param {object} snap      GraphSnapshot v2
- * @param {object} opts      { hidden, infra, services, actions, unused }
+ * @param {GraphSnapshot | null | undefined} snap  the v2 snapshot
+ * @param {import('../types').GraphOpts} opts
  * @param {Set<string>} collapsed  group ids drawn as one box
+ * @returns {import('../types').Scene}
  */
 export function buildScene(snap, opts, collapsed) {
     const idx = indexSnapshot(snap);
-    const groups = new Map();   // id -> group
-    const nodes = new Map();    // id -> node
-    const channels = new Map(); // id -> channel
-    const edges = new Map();    // id -> edge
+    /** @type {Map<string, import('../types').SceneGroup>} */
+    const groups = new Map();
+    /** @type {Map<string, import('../types').SceneNode>} */
+    const nodes = new Map();
+    /** @type {Map<string, import('../types').SceneChannel>} */
+    const channels = new Map();
+    /** @type {Map<string, import('../types').SceneEdge>} */
+    const edges = new Map();
+    // A group or scene node looked up by an id the build itself made: present
+    // by construction (a missing one throws, as it always did).
+    const groupOf = (/** @type {string} */ id) => /** @type {import('../types').SceneGroup} */ (groups.get(id));
+    const nodeOf = (/** @type {string} */ id) => /** @type {import('../types').SceneNode} */ (nodes.get(id));
 
     const visibleNodes = (snap?.nodes || []).filter(n => nodeVisible(n, opts));
     const containerFqns = new Set();
@@ -116,7 +147,7 @@ export function buildScene(snap, opts, collapsed) {
     }
 
     // Groups: every namespace level of every node, and container boxes.
-    const ensureNs = (ns) => {
+    const ensureNs = (/** @type {string} */ ns) => {
         for (const level of namespaceLevels(ns)) {
             const id = nsGroupId(level);
             if (groups.has(id)) continue;
@@ -141,6 +172,7 @@ export function buildScene(snap, opts, collapsed) {
     }
 
     // The outermost collapsed ancestor of a group (itself included), or null.
+    /** @type {(gid: string | null | undefined) => string | null} */
     const collapsedAncestor = (gid) => {
         let found = null;
         for (let g = gid; g; g = groups.get(g)?.parent) {
@@ -151,14 +183,15 @@ export function buildScene(snap, opts, collapsed) {
 
     // Where a node's endpoints attach: its port, the container box (a
     // container's own endpoints), or the collapsed box hiding it.
-    const ownerOf = new Map(); // fqn -> { vertex, group, collapsedInto }
+    /** @type {Map<string, { node: GraphNode, isContainer: boolean, group: string, hiddenIn: string | null }>} */
+    const ownerOf = new Map();
     for (const n of visibleNodes) {
         const isContainer = containerFqns.has(n.fqn);
         const group = isContainer ? containerGroupId(n.fqn) : homeGroup(n, idx);
-        const hiddenIn = collapsedAncestor(isContainer ? groups.get(group).parent : group)
+        const hiddenIn = collapsedAncestor(isContainer ? groupOf(group).parent : group)
             || (isContainer && collapsed.has(group) ? group : null);
         ownerOf.set(n.fqn, { node: n, isContainer, group, hiddenIn });
-        for (let g = group; g; g = groups.get(g)?.parent) groups.get(g).members++;
+        for (let g = /** @type {string | null | undefined} */ (group); g; g = groups.get(g)?.parent) groupOf(g).members++;
     }
 
     // Nodes (not containers: a container is its box).
@@ -172,29 +205,37 @@ export function buildScene(snap, opts, collapsed) {
     }
 
     // Where an endpoint of `fqn` attaches, creating its port when needed.
+    /**
+     * @param {string} fqn
+     * @param {'in' | 'out'} side
+     * @param {ChannelKind} kind
+     * @param {string} name
+     * @returns {{ vertex: string, group: string | null, port?: import('../types').ScenePort } | null}
+     */
     const attach = (fqn, side, kind, name) => {
         const o = ownerOf.get(fqn);
         if (!o) return null;
-        if (o.hiddenIn) return { vertex: o.hiddenIn, group: groups.get(o.hiddenIn).parent };
-        if (o.isContainer) return { vertex: o.group, group: groups.get(o.group).parent };
-        const node = nodes.get(nodeId(fqn));
+        if (o.hiddenIn) return { vertex: o.hiddenIn, group: groupOf(o.hiddenIn).parent };
+        if (o.isContainer) return { vertex: o.group, group: groupOf(o.group).parent };
+        const node = nodeOf(nodeId(fqn));
         const id = portId(fqn, side, kind, name);
         // The port is made when an edge to it is kept (`addPort`).
         return { vertex: id, group: node.parent, port: { id, side, kind, name, node: node.id, parent: node.parent } };
     };
-    const addPort = (port) => {
+    const addPort = (/** @type {import('../types').ScenePort | undefined} */ port) => {
         if (!port) return;
-        const node = nodes.get(port.node);
+        const node = nodeOf(port.node);
         if (!node.ports.some(p => p.id === port.id)) node.ports.push(port);
     };
 
     // Lowest common ancestor of two groups.
-    const ancestors = (gid) => {
+    const ancestors = (/** @type {string | null} */ gid) => {
+        /** @type {string[]} */
         const out = [];
-        for (let g = gid; g; g = groups.get(g)?.parent) out.push(g);
+        for (let g = /** @type {string | null | undefined} */ (gid); g; g = groups.get(g)?.parent) out.push(g);
         return out;
     };
-    const lca = (gids) => {
+    const lca = (/** @type {(string | null)[]} */ gids) => {
         if (gids.length === 0) return nsGroupId('/');
         let common = ancestors(gids[0]);
         for (const g of gids.slice(1)) {
@@ -204,15 +245,22 @@ export function buildScene(snap, opts, collapsed) {
         return common[0] || nsGroupId('/');
     };
 
-    for (const kind of Object.keys(CHANNEL_KINDS)) {
+    for (const kind of /** @type {ChannelKind[]} */ (Object.keys(CHANNEL_KINDS))) {
+        /** @type {(import('../types').TopicGraph | import('../types').ServiceGraph | import('../types').ActionGraph)[] | undefined} */
         const list = kind === 'topic' ? snap?.topics : kind === 'service' ? snap?.services : snap?.actions;
         for (const entry of list || []) {
             if (!channelVisible(kind, entry, opts)) continue;
-            const listOf = (side) => kind === 'topic'
-                ? (side === 'out' ? entry.publishers : entry.subscribers).map(e => ({ fqn: e.node, ep: e }))
-                : (side === 'out' ? entry.clients : entry.servers).map(fqn => ({ fqn, ep: null }));
+            // The topic entry, or null for a service or action: only a topic
+            // has publishers (the same test as `kind === 'topic'`).
+            const topic = 'publishers' in entry ? entry : null;
+            /** @type {(side: 'in' | 'out') => { fqn: string, ep: import('../types').Endpoint | null }[]} */
+            const listOf = (side) => topic
+                ? (side === 'out' ? topic.publishers : topic.subscribers).map(e => ({ fqn: e.node, ep: e }))
+                : (side === 'out' ? /** @type {import('../types').ServiceGraph | import('../types').ActionGraph} */ (entry).clients
+                    : /** @type {import('../types').ServiceGraph | import('../types').ActionGraph} */ (entry).servers).map(fqn => ({ fqn, ep: null }));
+            /** @type {{ side: 'in' | 'out', fqn: string, ep: import('../types').Endpoint | null, vertex: string, group: string | null, port?: import('../types').ScenePort }[]} */
             const ends = [];
-            for (const side of ['out', 'in']) {
+            for (const side of /** @type {const} */ (['out', 'in'])) {
                 for (const { fqn, ep } of listOf(side)) {
                     const at = attach(fqn, side, kind, entry.name);
                     if (at) ends.push({ side, fqn, ep, ...at });
@@ -230,12 +278,12 @@ export function buildScene(snap, opts, collapsed) {
             if (ends.every(e => collapsed.has(e.vertex))) {
                 const outs = ends.filter(e => e.side === 'out');
                 const ins = ends.filter(e => e.side === 'in');
-                const status = kind === 'topic' ? (entry.traffic?.status || null) : null;
+                const status = topic ? (topic.traffic?.status || null) : null;
                 for (const o of new Set(outs.map(e => e.vertex))) {
                     for (const i of new Set(ins.map(e => e.vertex))) {
                         if (o === i) continue;
                         const id = 'b:' + o + '>' + i;
-                        const b = edges.get(id) || {
+                        const b = /** @type {import('../types').SceneBundleEdge | undefined} */ (edges.get(id)) || {
                             id, kind: 'bundle', channel: null, side: 'bundle', source: o, target: i,
                             node: null, traffic: null, measured: !!snap?.traffic, count: 0,
                             names: [], rate: 0, status: null,
@@ -244,7 +292,7 @@ export function buildScene(snap, opts, collapsed) {
                         b.names.push(entry.name);
                         b.rate += outs.filter(e => e.vertex === o)
                             .reduce((a, e) => a + (e.ep?.traffic?.rate_hz || 0), 0);
-                        b.status = worstStatus(b.status, status);
+                        b.status = worstStatus(b.status, status) ?? null;
                         edges.set(id, b);
                     }
                 }
@@ -255,15 +303,16 @@ export function buildScene(snap, opts, collapsed) {
             const cid = channelId(kind, entry.name);
             channels.set(cid, {
                 id: cid, kind, name: entry.name, label: getShortName(entry.name), parent,
-                status: kind === 'topic' ? (entry.traffic?.status || null) : null,
-                rate: entry.traffic?.publish_rate_hz ?? null,
+                status: topic ? (topic.traffic?.status || null) : null,
+                rate: topic?.traffic?.publish_rate_hz ?? null,
                 outs: ends.filter(e => e.side === 'out').length,
                 ins: ends.filter(e => e.side === 'in').length,
             });
             for (const e of ends) {
                 addPort(e.port);
                 const id = 'e:' + e.side + ':' + e.vertex + '|' + cid;
-                const existing = edges.get(id);
+                // An endpoint edge's id ('e:...') never names a bundle ('b:...').
+                const existing = /** @type {import('../types').SceneChannelEdge | undefined} */ (edges.get(id));
                 if (existing) {
                     // Several endpoints folded into one collapsed box.
                     existing.count++;
@@ -285,8 +334,9 @@ export function buildScene(snap, opts, collapsed) {
 
     // A namespace with nothing to show (all its nodes hidden) is dropped,
     // innermost first.
+    /** @type {Set<string>} */
     const used = new Set();
-    const mark = (gid) => { for (let g = gid; g; g = groups.get(g)?.parent) used.add(g); };
+    const mark = (/** @type {string | null | undefined} */ gid) => { for (let g = gid; g; g = groups.get(g)?.parent) used.add(g); };
     for (const n of nodes.values()) mark(n.parent);
     for (const c of channels.values()) mark(c.parent);
     for (const g of groups.values()) if (g.kind === 'container') mark(g.id);
@@ -295,6 +345,7 @@ export function buildScene(snap, opts, collapsed) {
 
     // Children of a collapsed group are not drawn. Decided before deleting
     // any, since the walk up the parents reads the groups being deleted.
+    /** @type {string[]} */
     const inside = [];
     for (const [id, g] of groups) {
         g.collapsed = collapsed.has(id);
@@ -302,7 +353,7 @@ export function buildScene(snap, opts, collapsed) {
     }
     for (const id of inside) groups.delete(id);
     for (const [id, c] of channels) {
-        if (!groups.has(c.parent)) channels.delete(id);
+        if (c.parent === null || !groups.has(c.parent)) channels.delete(id);
     }
     for (const [id, e] of edges) {
         if (e.kind === 'bundle') {
@@ -316,7 +367,7 @@ export function buildScene(snap, opts, collapsed) {
     const root = nsGroupId('/');
     if (groups.has(root) && !collapsed.has(root)) {
         groups.delete(root);
-        const lift = (x) => { if (x.parent === root) x.parent = null; };
+        const lift = (/** @type {{ parent: string | null }} */ x) => { if (x.parent === root) x.parent = null; };
         for (const g of groups.values()) lift(g);
         for (const n of nodes.values()) {
             lift(n);
@@ -331,15 +382,25 @@ export function buildScene(snap, opts, collapsed) {
     return { groups, nodes, channels, edges };
 }
 
+/** @type {Record<string, number>} */
 const STATUS_RANK = { flowing: 1, silent: 0, warning: 2, incompatible: 3 };
 
-/** The worse of two traffic states; `null` is unmeasured. */
+/** The worse of two traffic states; `null` is unmeasured.
+ * @template {string} S
+ * @param {S | null | undefined} a
+ * @param {S | null | undefined} b
+ * @returns {S | null | undefined} */
 export function worstStatus(a, b) {
     if (a == null) return b;
     if (b == null) return a;
     return (STATUS_RANK[b] ?? 0) > (STATUS_RANK[a] ?? 0) ? b : a;
 }
 
+/**
+ * @param {import('../types').EndpointTraffic | null} a
+ * @param {import('../types').EndpointTraffic | null | undefined} b
+ * @returns {import('../types').EndpointTraffic | null}
+ */
 function mergeTraffic(a, b) {
     if (!a) return b || null;
     if (!b) return a;
@@ -354,12 +415,15 @@ function mergeTraffic(a, b) {
 
 /** A flag that colours an edge. A take deficit does not: on a big system it
  *  is mostly a depth-1 subscriber polling the latest value (the Entities
- *  page says so), and it would colour most edges. It stays in the panel. */
+ *  page says so), and it would colour most edges. It stays in the panel.
+ * @param {import('../types').TrafficFlag} flag */
 export function isWarning(flag) {
     return flag.code !== 'take_deficit';
 }
 
-/** The traffic state of one endpoint, for its edge's colour. */
+/** The traffic state of one endpoint, for its edge's colour.
+ * @param {import('../types').EndpointTraffic | null | undefined} traffic
+ * @param {boolean | undefined} measured */
 export function endpointStatus(traffic, measured) {
     if (!measured) return 'unmeasured';
     if (!traffic) return 'unmeasured';
@@ -370,7 +434,8 @@ export function endpointStatus(traffic, measured) {
     return 'silent';
 }
 
-/** "12.3 Hz", "0.5 Hz", "—". */
+/** "12.3 Hz", "0.5 Hz", "—".
+ * @param {number | null | undefined} hz */
 export function formatRate(hz) {
     if (hz == null) return '—';
     if (hz >= 100) return hz.toFixed(0) + ' Hz';
@@ -378,26 +443,32 @@ export function formatRate(hz) {
     return hz.toFixed(2) + ' Hz';
 }
 
-/** The nodes a member is (normally one). */
+/** The nodes a member is (normally one).
+ * @param {GraphSnapshot | null | undefined} snap
+ * @param {string} memberId */
 export function nodesOfMember(snap, memberId) {
     return (snap?.nodes || []).filter(n => n.member_id === memberId && n.role !== 'helper');
 }
 
-/** Endpoint names of a set of nodes, grouped as `ros2 node info` groups them. */
+/** Endpoint names of a set of nodes, grouped as `ros2 node info` groups them.
+ * @param {GraphNode[]} nodes
+ * @returns {Record<keyof GraphNode['endpoints'], string[]>} */
 export function endpointsOf(nodes) {
+    /** @type {Record<keyof GraphNode['endpoints'], Set<string>>} */
     const sections = {
         publishers: new Set(), subscribers: new Set(),
         servers: new Set(), clients: new Set(),
         action_servers: new Set(), action_clients: new Set(),
     };
     for (const n of nodes) {
-        for (const key of Object.keys(sections)) {
+        for (const key of /** @type {(keyof GraphNode['endpoints'])[]} */ (Object.keys(sections))) {
             for (const name of n.endpoints[key] || []) sections[key].add(name);
         }
     }
+    /** @type {Record<string, string[]>} */
     const out = {};
     for (const [k, v] of Object.entries(sections)) out[k] = [...v].sort();
-    return out;
+    return /** @type {Record<keyof GraphNode['endpoints'], string[]>} */ (out);
 }
 
 /**
@@ -406,19 +477,27 @@ export function endpointsOf(nodes) {
  * services, tf, clock, diagnostics) are not counted, as the Topics tab does
  * not show them by default, nor are helper nodes. `dangling`: a topic of the
  * node with nobody on the other side.
+ * @param {GraphSnapshot | null | undefined} snap
  * @returns {Map<string, {pub: number, sub: number, srv: number, dangling: number}>}
  */
 export function endpointCounts(snap) {
     if (!snap || !snap.nodes) return new Map();
     const topics = new Map((snap.topics || []).map(t => [t.name, t]));
     const services = new Map((snap.services || []).map(s => [s.name, s]));
-    const plain = (e) => e && !e.hidden && !e.infra;
+    /**
+     * A channel the node cards count: known, not hidden, not infrastructure.
+     * @template {{ hidden: boolean, infra: boolean }} E
+     * @param {E | undefined} e
+     * @returns {e is E}
+     */
+    const plain = (e) => !!e && !e.hidden && !e.infra;
 
+    /** @type {Map<string, {pub: number, sub: number, srv: number, dangling: number}>} */
     const counts = new Map();
     for (const node of snap.nodes) {
         if (!node.member_id || node.role === 'helper') continue;
         if (!counts.has(node.member_id)) counts.set(node.member_id, { pub: 0, sub: 0, srv: 0, dangling: 0 });
-        const c = counts.get(node.member_id);
+        const c = /** @type {{pub: number, sub: number, srv: number, dangling: number}} */ (counts.get(node.member_id));
         for (const name of node.endpoints.publishers) {
             const t = topics.get(name);
             if (!plain(t)) continue;

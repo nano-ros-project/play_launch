@@ -700,6 +700,13 @@ impl<'a> Builder<'a> {
         // by rank on a priority of the thread's own.
         let several = |t: &Thread| t.callbacks.len() > 1;
         let unfit = core.threads.iter().find_map(|t| {
+            if t.dispatch == Dispatch::Pooled {
+                return Some(format!(
+                    "{} is a multi-threaded executor, which is analysed by standard \
+                     analysis and not proved",
+                    t.name
+                ));
+            }
             if several(t) && t.dispatch != Dispatch::Ranked {
                 return Some(format!(
                     "{} runs several callbacks in rclcpp's order, and the certificate states \
@@ -1366,12 +1373,23 @@ impl<'a> Builder<'a> {
             // `shared` already means the node runs on its container's
             // thread; a container runs composables unless every one is a
             // process of its own.
+            // A pool of threads (#35): a composable of a multi-threaded
+            // container, or a node that states `concurrency:`, whose executor
+            // can only be one with several threads.
+            let concurrent = self
+                .graph
+                .nodes
+                .get(node)
+                .is_some_and(|n| n.concurrency.is_some());
+            let pooled = self.containers.pooled(node, self.index) || concurrent;
             if (shared || (is_container && !self.index.composable_processes.all()))
                 && !self.containers.single_threaded.contains(&executor)
+                && !self.containers.multi_threaded.contains(&executor)
             {
                 missing.insert(format!(
-                    "a single thread for the composables of {executor}: only \
-                     `component_container` has one"
+                    "a single thread or a pool for the composables of {executor}: \
+                     `component_container` runs them on one thread and \
+                     `component_container_mt` on a pool"
                 ));
             }
             if place.reserved {
@@ -1380,17 +1398,18 @@ impl<'a> Builder<'a> {
                      only a reservation of its own process is analysed"
                 ));
             }
-            if self
-                .graph
-                .nodes
-                .get(node)
-                .is_some_and(|n| n.concurrency.is_some())
-            {
-                missing.insert(format!(
-                    "the threads of {node}: it states `concurrency:`, and an executor with \
-                     several is not analysed"
-                ));
-            }
+            // Its workers' hand-off is each callback's tail: stated, or named.
+            let handoff = if pooled {
+                match self.host.executor_handoff().0 {
+                    Fact::Known(ns) => ns,
+                    Fact::Missing(why) => {
+                        missing.insert(format!("{why}, for {executor}"));
+                        0
+                    }
+                }
+            } else {
+                0
+            };
             missing.extend(self.waits(node));
             if callbacks.is_empty() && !is_container {
                 missing.insert(format!(
@@ -1475,6 +1494,10 @@ impl<'a> Builder<'a> {
             });
             for c in &mut mine {
                 self.woken_late(&mut c.releases);
+                c.tail += handoff;
+            }
+            if pooled {
+                entry.1.dispatch = Dispatch::Pooled;
             }
             entry.1.callbacks.extend(mine);
             entry.1.missing.extend(missing);
@@ -1482,6 +1505,28 @@ impl<'a> Builder<'a> {
         let timers = self.timers();
         for (key, (cpu, mut t)) in threads {
             let alarms = self.alarms(&t, &timers);
+            // A pool runs one callback at a time on one CPU because a started
+            // worker keeps the CPU against its siblings, which have its
+            // priority: true under SCHED_FIFO only. Under SCHED_RR a slice that
+            // expires requeues it behind a sibling, which can start another
+            // callback, and neither the analysis nor its simulator models that.
+            if t.dispatch == Dispatch::Pooled && self.class_of(&t.name) == Some("SCHED_RR") {
+                t.missing.push(format!(
+                    "a response time for {} under SCHED_RR: its executor has several \
+                     threads, and a slice that expires lets another of them start a \
+                     callback, which is not analysed; give it SCHED_FIFO",
+                    t.name
+                ));
+            }
+            // On several CPUs a pool runs several callbacks at once, which no
+            // analysis here bounds (#35).
+            if t.dispatch == Dispatch::Pooled && self.cluster_of(&key).is_some() {
+                t.missing.push(format!(
+                    "a response time for {} on several CPUs: its executor has several \
+                     threads, analysed only on one CPU",
+                    t.name
+                ));
+            }
             if let Some(set) = self.cluster_of(&key) {
                 self.alarms_on_a_cluster(&mut t, alarms, &set);
                 self.clustered.borrow_mut().push((set, t));
@@ -7238,6 +7283,61 @@ topics:
         assert_eq!(ms(&r, "/brake"), Some(19.07));
     }
 
+    /// #35: a node that states `concurrency:` can only run on an executor with
+    /// several threads, so on its CPU it is a pool: bounded with the workers'
+    /// hand-off stated, NOT BOUNDED naming the term without it, and never in
+    /// a certificate. It used to be refused outright.
+    #[test]
+    fn a_node_that_states_concurrency_is_a_pool() {
+        let contract = CONTRACT.replace(
+            "  detect:\n",
+            "  detect:\n    concurrency: { exclusive: [] }\n",
+        );
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        let r = run(LAUNCH, &contract, PLAN, &host, false);
+        assert!(
+            missing(&r, "/detect")
+                .iter()
+                .any(|m| m.contains("terms.executor_handoff") && m.contains("/detect")),
+            "{:?}",
+            missing(&r, "/detect")
+        );
+        let handoff = "terms:\n  executor_handoff: { longest: 100us, source: test }\n";
+        host.push(handoff);
+        let r = run(LAUNCH, &contract, PLAN, &host, false);
+        let plain = run(LAUNCH, CONTRACT, PLAN, &host, false);
+        let (pooled, single) = (ms(&r, "/detect").unwrap(), ms(&plain, "/detect").unwrap());
+        assert!(
+            pooled > single && pooled <= single + 0.5,
+            "a hand-off on each run in the window: {pooled} against {single}"
+        );
+        // Nothing else on CPU 2 is certified either: the pool's work delays it.
+        assert!(r.cases.is_empty(), "{}", r.certificates());
+        assert!(
+            !plain.cases.is_empty(),
+            "the same plan without a pool is stated"
+        );
+        // Under SCHED_RR a worker's slice can expire mid-callback and a
+        // sibling start another: NOT BOUNDED, naming that, with the hand-off
+        // stated. One thread under SCHED_RR is still bounded.
+        let rr = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO,",
+            "detect: { sched_class: SCHED_RR,",
+        );
+        assert_ne!(rr, PLAN);
+        let r = run(LAUNCH, &contract, &rr, &host, false);
+        assert!(
+            missing(&r, "/detect")
+                .iter()
+                .any(|m| m.contains("SCHED_RR")),
+            "{:?}",
+            missing(&r, "/detect")
+        );
+        let plain = run(LAUNCH, CONTRACT, &rr, &host, false);
+        assert!(ms(&plain, "/detect").is_some(), "one thread has no sibling");
+    }
+
     #[test]
     fn composables_of_a_container_share_its_thread() {
         let launch = |exec: &str| {
@@ -7261,13 +7361,50 @@ topics:
         let r = of("component_container", false, true);
         assert_eq!(ms(&r, "/detect"), ms(&r, "/brake"), "one thread");
         assert_eq!(ms(&r, "/brake"), Some(15.0));
+        // #35: a multi-threaded container's executor is a pool of threads on
+        // CPU 2, bounded as one thread once its hand-off is stated, and
+        // never with a default for it.
         let r = of("component_container_mt", false, false);
-        assert!(missing(&r, "/brake")[0].contains("a single thread"));
+        assert!(
+            missing(&r, "/brake")
+                .iter()
+                .any(|m| m.contains("terms.executor_handoff") && m.contains("/box")),
+            "{:?}",
+            missing(&r, "/brake")
+        );
+        let handoff = "terms:\n  executor_handoff: { longest: 100us, source: test }\n";
+        let mut with: Vec<&str> = q.clone();
+        with.push(handoff);
+        let mt = |isolated| {
+            run_in(
+                &launch("component_container_mt"),
+                CONTRACT,
+                &plan,
+                &with,
+                isolated,
+                false,
+            )
+        };
+        let r = mt(false);
+        assert_eq!(ms(&r, "/detect"), ms(&r, "/brake"), "one pool");
+        assert_eq!(
+            ms(&r, "/brake"),
+            Some(15.2),
+            "15 ms, and 100 us for each of two runs"
+        );
+        assert!(
+            r.cases.is_empty(),
+            "no certificate states a pool: {}",
+            r.certificates()
+        );
+        // In a process of its own, `component_node` runs a pool too.
         let r = of("component_container_mt", true, false);
-        assert_eq!(ms(&r, "/brake"), Some(5.0), "a process of its own");
+        assert!(missing(&r, "/brake")[0].contains("terms.executor_handoff"));
+        let r = mt(true);
+        assert_eq!(ms(&r, "/brake"), Some(5.1), "a process of its own");
         // #49: brake alone in a process of its own; detect stays on the
-        // container's executor. With a multi-threaded container detect is
-        // not bounded, and neither is brake, which shares CPU 2 with it.
+        // container's executor. With a multi-threaded container and no
+        // hand-off stated, detect is not bounded.
         let only_brake = || {
             crate::ros::composable_processes::ComposableProcesses::Only(std::sync::Arc::new(
                 |n: &str| n == "/brake",
@@ -7281,7 +7418,7 @@ topics:
             only_brake(),
             false,
         );
-        assert!(missing(&r, "/detect")[0].contains("a single thread"));
+        assert!(missing(&r, "/detect")[0].contains("terms.executor_handoff"));
         // With one thread, both are bounded, and no longer as one thread.
         let r = run_with(
             &launch("component_container"),

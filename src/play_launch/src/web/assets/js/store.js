@@ -126,7 +126,8 @@ export const graphSelectedElement = signal(null);
 
 /** The graph's collapsed boxes (group ids), or null until the first
  *  snapshot decides them. A signal, not the view's own state, so Back
- *  restores an expand or a collapse (`router.js`). */
+ *  restores an expand or a collapse (`router.js`).
+ * @type {{ value: Set<string> | null, peek(): Set<string> | null }} */
 export const graphCollapsed = signal(null);
 
 // --- Computed values ---

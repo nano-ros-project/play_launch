@@ -22,6 +22,21 @@ export type { UnifiedStatus } from '../../../../bindings/UnifiedStatus';
 // Phase 105 W2: the payloads added after phase 20.
 export type { HealthSnapshot } from '../../../../bindings/HealthSnapshot';
 export type { StartupTimeline } from '../../../../bindings/StartupTimeline';
+export type { StartupRow } from '../../../../bindings/StartupRow';
+export type { Issue } from '../../../../bindings/Issue';
+export type { Subject } from '../../../../bindings/Subject';
+export type { Link } from '../../../../bindings/Link';
+export type { MemberLogView } from '../../../../bindings/MemberLogView';
+export type { ResourceSnapshot } from '../../../../bindings/ResourceSnapshot';
+export type { MemberResources } from '../../../../bindings/MemberResources';
+export type { ParamsReport } from '../../../../bindings/ParamsReport';
+export type { TfSnapshot } from '../../../../bindings/TfSnapshot';
+export type { DiscoveryView } from '../../../../bindings/DiscoveryView';
+export type { HostFacts } from '../../../../bindings/HostFacts';
+export type { Usage } from '../../../../bindings/Usage';
+export type { Pressure } from '../../../../bindings/Pressure';
+export type { Stall } from '../../../../bindings/Stall';
+export type { Fit } from '../../../../bindings/Fit';
 export type { EntitySnapshot } from '../../../../bindings/EntitySnapshot';
 export type { LiveRow } from '../../../../bindings/LiveRow';
 export type { QosView } from '../../../../bindings/QosView';
@@ -101,4 +116,141 @@ export type ChainPathsResponse = {
     truncated: boolean,
     sink_age: import('../../../../bindings/TopicAge').TopicAge | null,
     budget: { name: string, max_latency_ms: number } | null,
+};
+
+// The scene graph-model.js's `buildScene` makes from a graph snapshot, and
+// GraphView draws. The layout reads part of it (`LayoutScene` above).
+export type ChannelKind = 'topic' | 'service' | 'action';
+
+/** What the graph page shows (its toolbar's switches). */
+export type GraphOpts = { hidden: boolean, infra: boolean, services: boolean, actions: boolean, unused: boolean };
+
+export type SceneGroup = {
+    id: string,
+    kind: 'namespace' | 'container',
+    /** A namespace, or a container's FQN. */
+    name: string,
+    label: string,
+    parent: string | null,
+    /** Visible nodes inside, at any depth. */
+    members: number,
+    /** A container box's own node. */
+    node?: import('../../../../bindings/GraphNode').GraphNode | null,
+    collapsed?: boolean,
+};
+
+export type ScenePort = {
+    id: string,
+    side: 'in' | 'out',
+    kind: ChannelKind,
+    name: string,
+    /** The scene node it is on. */
+    node: string,
+    parent: string | null,
+};
+
+export type SceneNode = {
+    id: string,
+    fqn: string,
+    label: string,
+    parent: string | null,
+    role: import('../../../../bindings/NodeRole').NodeRole,
+    memberId: string | null,
+    matchedBy: import('../../../../bindings/MatchedBy').MatchedBy,
+    duplicate: boolean,
+    ports: ScenePort[],
+};
+
+export type SceneChannel = {
+    id: string,
+    kind: ChannelKind,
+    name: string,
+    label: string,
+    parent: string | null,
+    status: import('../../../../bindings/TrafficStatus').TrafficStatus | null,
+    rate: number | null,
+    outs: number,
+    ins: number,
+};
+
+/** An endpoint's edge: an output port to its channel, or a channel to an
+ *  input port. */
+export type SceneChannelEdge = {
+    id: string,
+    kind: ChannelKind,
+    channel: string,
+    side: 'in' | 'out',
+    source: string,
+    target: string,
+    /** The FQN of the node the endpoint belongs to. */
+    node: string,
+    traffic: import('../../../../bindings/EndpointTraffic').EndpointTraffic | null,
+    measured: boolean,
+    /** Endpoints folded into it (several, inside a collapsed box). */
+    count: number,
+};
+
+/** The topics between two collapsed boxes, as one edge. */
+export type SceneBundleEdge = {
+    id: string,
+    kind: 'bundle',
+    channel: null,
+    side: 'bundle',
+    source: string,
+    target: string,
+    node: null,
+    traffic: null,
+    measured: boolean,
+    count: number,
+    names: string[],
+    rate: number,
+    status: import('../../../../bindings/TrafficStatus').TrafficStatus | null,
+};
+
+export type SceneEdge = SceneChannelEdge | SceneBundleEdge;
+
+export type Scene = {
+    groups: Map<string, SceneGroup>,
+    nodes: Map<string, SceneNode>,
+    channels: Map<string, SceneChannel>,
+    edges: Map<string, SceneEdge>,
+};
+
+// The Launch page's selection endpoints (web/selection.rs builds them with
+// `json!`, so they have no generated binding).
+
+/** `GET /api/selection`. */
+export type SelectionInfo = {
+    reload: boolean,
+    export: boolean,
+    excluded: string[],
+    /** Members whose resolution changed at the last Reload. */
+    changed: string[],
+    flags: string[],
+    command: string,
+};
+
+/** `POST /api/selection/check`: what Apply would do, or why it cannot. */
+export type SelectionReport = SelectionPlan | { error: string };
+export type SelectionPlan = {
+    error?: undefined,
+    start: string[],
+    stop: string[],
+    restart: string[],
+    added: { container: string, needed_by: number }[],
+    cut_inputs: { topic: string, subscribers: number, publishers: string[] }[],
+    warnings: string[],
+};
+
+/** `POST /api/selection/export`, while it runs, or its error. */
+export type ExportResult = ExportDone | { busy: true, error?: undefined, file?: undefined } | { error: string, busy?: undefined, file?: undefined };
+export type ExportDone = {
+    busy?: undefined,
+    error?: undefined,
+    file: string,
+    run: string[],
+    lost: string[],
+    opened: string[],
+    differences: string[],
+    zip: string,
 };

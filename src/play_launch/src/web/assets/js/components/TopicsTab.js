@@ -16,7 +16,7 @@ import { clickable } from '../a11y.js';
 import { indexSnapshot, nodesOfMember, endpointsOf, endpointStatus, formatRate } from './graph-model.js';
 
 /** @typedef {ReturnType<typeof indexSnapshot>} SnapshotIndex */
-/** @typedef {'topic' | 'service' | 'action'} ChannelKind */
+/** @typedef {import('../types').ChannelKind} ChannelKind */
 
 /** QoS badge — short label with tooltip. */
 /** @param {{ label: string, title: string, variant: string }} props */
