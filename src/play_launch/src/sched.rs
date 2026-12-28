@@ -364,6 +364,13 @@ pub struct AppliedTask {
     pub reservation: Option<Reservation>,
     /// Diagnostics only (task name from the resolved spec).
     pub task_name: String,
+    /// The process is a container whose executor pins each worker alone to
+    /// one CPU of `cpus` (`PLAY_LAUNCH_EXECUTOR_CPUS`, #522): a thread
+    /// already confined to one CPU of the set keeps it, both when applied
+    /// and when audited. A thread on one CPU outside the set is still a
+    /// deviation.
+    #[serde(default)]
+    pub workers_pinned: bool,
 }
 
 /// A CBS reservation: `runtime` every `period`, to be completed within
@@ -703,7 +710,15 @@ fn affinity_deviation(held: &CpuSet, task: &AppliedTask) -> Option<(String, Stri
         return None;
     }
     let planned = task.cpus.as_ref()?;
+    if task.workers_pinned && pinned_inside(held, planned) {
+        return None;
+    }
     (held != planned).then(|| (format!("cpus {held}"), format!("cpus {planned}")))
+}
+
+/// One CPU, and one of `set`: a worker the container pinned (#522).
+fn pinned_inside(held: &CpuSet, set: &CpuSet) -> bool {
+    matches!(held.cpus(), [c] if set.cpus().contains(c))
 }
 
 /// All thread IDs of a process, from `/proc/<pid>/task/`. Empty if the
@@ -1064,6 +1079,9 @@ fn apply_to_tid(tid: u32, task: &AppliedTask) -> Result<(), SchedApplyError> {
 /// Apply just the CPU affinity part of a task to one TID.
 fn affinity_only(tid: u32, task: &AppliedTask) -> Result<(), SchedApplyError> {
     if let Some(cpus) = &task.cpus {
+        if task.workers_pinned && read_affinity(tid).is_ok_and(|held| pinned_inside(&held, cpus)) {
+            return Ok(());
+        }
         let Some(set) = cpus.to_cpu_set_t() else {
             return Err(SchedApplyError::InvalidCpuSet {
                 pid: tid,
@@ -1310,6 +1328,7 @@ mod tests {
             uclamp: None,
             reservation: None,
             task_name: "test".to_string(),
+            workers_pinned: false,
         }
     }
 
@@ -1322,11 +1341,33 @@ mod tests {
             uclamp: None,
             reservation: None,
             task_name: "test".to_string(),
+            workers_pinned: false,
         }
     }
 
     fn read_attr(pid: u32) -> Option<SchedAttr> {
         super::read_attr(pid).ok()
+    }
+
+    /// #522: in a container whose executor pins its workers, a thread on one
+    /// CPU of the set is no deviation; one on a CPU outside it still is, and
+    /// so is one on two CPUs that are not the set. Without the flag a
+    /// thread on one CPU of the set is a deviation, as before.
+    #[test]
+    fn a_pinned_worker_is_audited_inside_its_set() {
+        let mut t = fifo_task(20);
+        t.cpus = Some(CpuSet::new([2, 3]));
+        t.workers_pinned = true;
+        let dev = |held: &[u32], t: &AppliedTask| {
+            affinity_deviation(&CpuSet::new(held.iter().copied()), t).is_some()
+        };
+        assert!(!dev(&[3], &t));
+        assert!(!dev(&[2], &t));
+        assert!(!dev(&[2, 3], &t), "the container's other threads");
+        assert!(dev(&[5], &t), "a worker outside the set");
+        assert!(dev(&[2, 5], &t));
+        t.workers_pinned = false;
+        assert!(dev(&[3], &t));
     }
 
     /// Each kind of difference is seen, and what was not set is not compared.
@@ -1503,6 +1544,7 @@ mod tests {
                 uclamp: None,
                 reservation: None,
                 task_name: "test".to_string(),
+                workers_pinned: false,
             };
             apply_task(pid, &task).expect("batch apply should succeed");
             let attr = read_attr(pid).expect("getattr");
@@ -1527,6 +1569,7 @@ mod tests {
                 overrun: false,
             }),
             task_name: "test".to_string(),
+            workers_pinned: false,
         }
     }
 
@@ -1628,6 +1671,7 @@ mod tests {
                 overrun: false,
             }),
             task_name: "respawn".to_string(),
+            workers_pinned: false,
         };
 
         let mut first = Command::new("sleep").arg("30").spawn().expect("spawn");
@@ -1903,6 +1947,7 @@ mod tests {
                 uclamp: None,
                 reservation: None,
                 task_name: "test".to_string(),
+                workers_pinned: false,
             };
 
             let err = apply_task(pid, &task)

@@ -744,6 +744,7 @@ mod tests {
                 overrun: false,
             }),
             task_name: "t".into(),
+            workers_pinned: false,
         };
         let differ = later_threads_differ(pid, &task).expect("this process runs");
         assert!(!differ.is_empty());
@@ -774,6 +775,7 @@ mod tests {
             uclamp: None,
             reservation: None,
             task_name: "test".to_string(),
+            workers_pinned: false,
         }
     }
 

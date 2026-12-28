@@ -125,8 +125,10 @@ pub fn serialized(pool: &Thread, cpus: &[Core], wake: Fact<Ns>) -> Core {
 /// whole tail per run: while `k` waits with every worker busy, the workers'
 /// busy time is at most the other runs' cost and every CPU's interference,
 /// spread over `m` CPUs, and the executor's lock hands each run out one at a
-/// time. Its release is late by `carry[j]`, a bound on `j`'s response, so
-/// that a run started before `k`'s window is counted. Every CPU's work at
+/// time. Its release is late by `carry[j] - C_j`, with `carry[j]` a bound
+/// on `j`'s response, so that a run started before `k`'s window is counted
+/// (Bertogna and Cirinei's carry-in: the last run before the window ends by
+/// its bound, and started at least its cost before). Every CPU's work at
 /// the pool's priority or above is charged in full, as [`serialized`]
 /// charges it: an instant of it either finds every worker busy, or delays
 /// the worker that holds the lock, or the worker that runs `k`.
@@ -147,7 +149,44 @@ pub fn pinned(
     let mut core = serialized(pool, cpus, wake);
     let mut loads = Vec::new();
     let mut mine = Vec::new();
-    let all = std::mem::take(&mut core.threads[0].callbacks);
+    let mut all = std::mem::take(&mut core.threads[0].callbacks);
+    // A message from another of the pool's callbacks releases as often as
+    // its producer, late by the producer's jitter, its bound (its carry) and
+    // the transit: the producer may run on any worker, so no run of it is
+    // counted with this one.
+    let index: std::collections::BTreeMap<&str, usize> = pool
+        .callbacks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+    let every: Vec<Option<Arrival>> = pool
+        .callbacks
+        .iter()
+        .map(|c| match c.releases.as_slice() {
+            [Release::Every(Fact::Known(a))] => Some(*a),
+            _ => None,
+        })
+        .collect();
+    for cb in &mut all {
+        for r in &mut cb.releases {
+            if let Release::After { callback, transit } = r
+                && let Some(&p) = index.get(callback.as_str())
+            {
+                let (a, t) = (
+                    every[p]?,
+                    match transit {
+                        Fact::Known(t) => *t,
+                        Fact::Missing(_) => return None,
+                    },
+                );
+                *r = Release::Every(Fact::Known(Arrival {
+                    period: a.period,
+                    jitter: a.jitter.saturating_add(carry[p]?).saturating_add(t),
+                }));
+            }
+        }
+    }
     for (j, cb) in all.into_iter().enumerate() {
         if j == k {
             mine.insert(0, cb);
@@ -169,7 +208,7 @@ pub fn pinned(
                     cost.div_ceil(m as Ns) + cb.tail,
                     Arrival {
                         period: a.period,
-                        jitter: a.jitter.saturating_add(carry[j]?),
+                        jitter: a.jitter.saturating_add(carry[j]?.saturating_sub(cost)),
                     },
                 )),
                 also: Vec::new(),
@@ -1034,22 +1073,27 @@ mod tests {
 
     /// [`pinned_all`] returns its fixed point: each bound, given the others'
     /// as carries, gives itself again, and is above the bound the costs alone
-    /// as carries give where a carried run reaches a window: a, 1 every 10,
-    /// is 4 with b's cost as b's carry and 7 at the fixed point.
+    /// as carries give where a carried run reaches a window: c, 5 every 10
+    /// beside a and b of 1, is 7 with their costs as carries and 9 at the
+    /// fixed point.
     #[test]
     fn the_pinned_bounds_are_their_own_carries() {
         let p = pool(
             vec![0, 1],
-            vec![("a", 1, every(10, 0)), ("b", 6, every(10, 0))],
+            vec![
+                ("a", 1, every(10, 0)),
+                ("b", 1, every(10, 0)),
+                ("c", 5, every(10, 0)),
+            ],
         );
         let cpus = vec![Core::default(), Core::default()];
-        let groups = [0, 1];
+        let groups = [0, 1, 2];
         let found: Vec<Ns> = pinned_all(&p.thread, &groups, 2, &cpus, Fact::Known(0), 50)
             .into_iter()
             .map(|v| bounded(&v.unwrap()).unwrap())
             .collect();
         let again = |carry: &[Option<Ns>]| -> Vec<Ns> {
-            (0..2)
+            (0..3)
                 .map(|k| {
                     let core =
                         pinned(&p.thread, k, &groups, 2, &cpus, Fact::Known(0), carry).unwrap();
@@ -1059,7 +1103,7 @@ mod tests {
         };
         let carry: Vec<Option<Ns>> = found.iter().copied().map(Some).collect();
         assert_eq!(again(&carry), found);
-        assert_eq!(found, [7, 8]);
-        assert_eq!(again(&[Some(1), Some(6)]), [4, 7]);
+        assert_eq!(found, [5, 5, 9]);
+        assert_eq!(again(&[Some(1), Some(1), Some(5)]), [5, 5, 7]);
     }
 }

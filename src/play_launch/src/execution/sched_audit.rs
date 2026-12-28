@@ -364,6 +364,7 @@ mod tests {
             uclamp: None,
             reservation: None,
             task_name: "bg".into(),
+            workers_pinned: false,
         }
     }
 

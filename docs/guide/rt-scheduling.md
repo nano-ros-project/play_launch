@@ -2042,8 +2042,24 @@ bounded. `play_launch measure` on a run of the demo prints what each path
 took, and while a run goes Health reports `rt_budget_exceeded` for a callback
 past its budget. With `brake_controller` on
 CPU 3, brake and its 100 Hz watchdog are charged to the detector too, as if all
-three shared one CPU: the bound holds, but the chain's is 188 ms. Crediting the
-two CPUs is #522.
+three shared one CPU: the bound holds, but the chain's is 188 ms. That
+detector is a plain node, whose executor play_launch does not start, so its
+workers stay free.
+
+A real-time `component_container_mt` that the plan places on a set of several
+CPUs runs one executor worker on each, pinned, under `--container-mode
+observable` (the default) with `realtime.executor: auto` (#522). play_launch
+sets `PLAY_LAUNCH_EXECUTOR_CPUS` for it, and `check` then credits the CPUs:
+while a callback waits with every worker busy, the other composables' runs
+count spread over the workers, and each composable's own callbacks in full.
+Two composables each running 8 ms every 20 ms on two CPUs are bounded at
+12.2 ms, where free workers are bounded at 16.2 ms. A worker's run started
+before a callback's window is counted from its own bound (carry-in, as in
+global analysis). The least of that and the serialised bound is reported, so
+pinning never makes a bound worse. The audit accepts a worker alone on one
+CPU of the set and reports one on any other CPU. A container that forks some
+of its composables, `component_container_isolated`, stock containers and
+`realtime.executor: stock` keep their workers free.
 
 What is not analysed, and says so: the composables of a container that runs each on a thread of its own
 (`component_container_isolated`) when they share its CPU. A service

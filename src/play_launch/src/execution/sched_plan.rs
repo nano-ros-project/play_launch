@@ -76,6 +76,7 @@ fn applied_from_task(
             uclamp: None,
             reservation: None,
             task_name: task.name.clone(),
+            workers_pinned: false,
         };
     };
 
@@ -126,6 +127,7 @@ fn applied_from_task(
         uclamp: placement.uclamp.map(|(min, max)| Uclamp { min, max }),
         reservation,
         task_name: task.name.clone(),
+        workers_pinned: false,
     }
 }
 
@@ -254,6 +256,14 @@ impl SchedPlan {
     /// Look up the resolved scheduling knobs for a fully-qualified node name.
     pub fn for_fqn(&self, fqn: &str) -> Option<&AppliedTask> {
         self.by_fqn.get(fqn)
+    }
+
+    /// `fqn` is a container whose executor pins its workers (#522): the
+    /// apply keeps each worker's own CPU and the audit accepts it.
+    pub fn pin_workers(&mut self, fqn: &str) {
+        if let Some(t) = self.by_fqn.get_mut(fqn) {
+            t.workers_pinned = true;
+        }
     }
 
     /// The execution time stated for `fqn` (`budget`), in ns.
@@ -469,6 +479,7 @@ impl SchedPlan {
                     }),
                     reservation,
                     task_name: task_name.clone(),
+                    workers_pinned: false,
                 },
             );
         }

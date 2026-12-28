@@ -303,6 +303,10 @@ pub struct Containers {
     /// composable of one that runs in a process of its own runs
     /// `component_node` with one too.
     pub multi_threaded: std::collections::BTreeSet<String>,
+    /// Multi-threaded ones in play_launch's own container whose composables
+    /// share its executor: placed on several CPUs, its workers are pinned,
+    /// one per CPU (#522), unless it forks some ([`Self::pinned`]).
+    pub pinnable: std::collections::BTreeSet<String>,
 }
 
 impl Containers {
@@ -314,6 +318,11 @@ impl Containers {
             let ns = effective_ns(Some(c.namespace.as_str()), c.scope, &by_id);
             let fqn = join_fqn(&ns, &c.name);
             if is_multi_threaded(&c.executable, c.args.as_deref()) {
+                // `component_container_isolated` gives each composable an
+                // executor of its own (`--dedicated-executors`).
+                if !stock && c.executable != "component_container_isolated" {
+                    out.pinnable.insert(fqn.clone());
+                }
                 out.multi_threaded.insert(fqn);
                 continue;
             }
@@ -338,6 +347,19 @@ impl Containers {
             .executor_of
             .get(node)
             .is_some_and(|c| self.multi_threaded.contains(c))
+    }
+
+    /// Whether the container `executor`'s workers are pinned one per CPU of
+    /// its set, where the plan gives it one (#522): play_launch's
+    /// multi-threaded container, running every composable on its own
+    /// executor. play_launch sets `PLAY_LAUNCH_EXECUTOR_CPUS` for the same
+    /// containers.
+    pub fn pinned(&self, executor: &str, index: &super::manifest_loader::ManifestIndex) -> bool {
+        self.pinnable.contains(executor)
+            && !index
+                .executor_of
+                .iter()
+                .any(|(n, c)| c == executor && index.composable_processes.own_process(n))
     }
 
     pub fn run_by_rank(&self, node: &str, index: &super::manifest_loader::ManifestIndex) -> bool {
@@ -1985,11 +2007,29 @@ mod run_by_rank_tests {
     /// the isolated manager's, which is not ranked; a thread of one that
     /// forks nothing runs the container's.
     #[test]
+    fn a_container_that_forks_one_composable_is_not_pinned() {
+        let containers = Containers {
+            pinnable: ["/box".to_string()].into(),
+            ..Default::default()
+        };
+        let mut index = super::super::manifest_loader::ManifestIndex::default();
+        index.executor_of.insert("/detect".into(), "/box".into());
+        index.executor_of.insert("/brake".into(), "/box".into());
+        assert!(containers.pinned("/box", &index));
+        index.composable_processes = crate::ros::composable_processes::ComposableProcesses::Only(
+            std::sync::Arc::new(|n: &str| n == "/brake"),
+        );
+        assert!(!containers.pinned("/box", &index));
+        assert!(!containers.pinned("/other", &index));
+    }
+
+    #[test]
     fn a_process_of_its_own_is_ranked_and_a_thread_of_a_forking_container_is_not() {
         let containers = Containers {
             single_threaded: ["/box".to_string()].into(),
             ranked: ["/box".to_string()].into(),
             multi_threaded: Default::default(),
+            pinnable: Default::default(),
         };
         let index = |processes| {
             let mut i = super::super::manifest_loader::ManifestIndex::default();

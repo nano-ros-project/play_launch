@@ -163,6 +163,7 @@ mod tests {
             uclamp: None,
             reservation: None,
             task_name: "bg".into(),
+            workers_pinned: false,
         };
         let dir = tempfile::tempdir().unwrap();
         let mut record = Record::new(dir.path());
