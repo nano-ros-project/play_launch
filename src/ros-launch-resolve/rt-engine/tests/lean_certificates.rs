@@ -554,6 +554,7 @@ fn a_claim_above_every_message_is_judged_and_one_beside_a_message_is_not() {
         cut += given.as_ref().map_or(0, |g| g.claims.len());
         split.push(serde_json::to_string(&proof).unwrap());
         if let Some(g) = given {
+            assert_eq!(g.id, format!("rel-{n}-given"), "the twin says it is given");
             split.push(serde_json::to_string(&g).unwrap());
         }
         // The control: every claim in the format-5 case.

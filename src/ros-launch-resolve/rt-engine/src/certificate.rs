@@ -711,6 +711,43 @@ mod tests {
         assert!(!solves(&below.facts.tasks, 1, &claim.found, per_run - 1));
     }
 
+    /// The busy period of a level and rank, by hand: the task `me` (level 1,
+    /// rank 1) waits for level 0, for its level's ranks 0 and 1, its tie
+    /// included, and once for the longest of its level's lower ranks. Not for
+    /// a lower level, nor a lower rank of another level.
+    #[test]
+    fn the_busy_period_is_the_levels_and_ranks() {
+        let task = |level, rank, cost| Task {
+            level,
+            rank,
+            threshold: level,
+            cost,
+            period: 20,
+            jitter: 0,
+            budgeted: false,
+            suspends: false,
+            waits: false,
+            bursts: false,
+            releases: None,
+        };
+        let tasks = [
+            Task {
+                period: 10,
+                ..task(0, 5, 2)
+            },
+            task(1, 0, 1),
+            task(1, 1, 3),
+            task(1, 1, 2),
+            task(1, 2, 4),
+            task(2, 0, 5),
+        ];
+        // 4 once, then 2 per 10 and 1 + 3 + 2 per 20: 4 + 4 + 6 = 14.
+        assert_eq!(busy(&tasks, 2, 0), Some(14));
+        assert!(is_busy(&tasks, 2, 0, 14));
+        assert!(!is_busy(&tasks, 2, 0, 13));
+        assert_eq!(busy(&tasks, 2, 1), Some(15), "a section blocks once more");
+    }
+
     /// Over a small domain of three threads at three priorities, every claim
     /// written meets the inequalities: what `lake exe rta-check` will test.
     #[test]

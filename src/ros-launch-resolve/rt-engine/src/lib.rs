@@ -2073,6 +2073,10 @@ mod tests {
         assert_eq!(bounds(&core), [Some(2), Some(16)], "the window");
         core.threads[1].dispatch = Dispatch::Ranked;
         assert_eq!(bounds(&core), [Some(2), Some(7)]);
+        // What makes it: two of its runs and two of `hi`'s in 8 ms.
+        let shares = &one(&core)[1].shares;
+        let times = |n: &str| shares.iter().find(|s| s.name == n).map(|s| s.times);
+        assert_eq!((times("lo"), times("hi")), (Some(2), Some(2)), "{shares:?}");
         let mut r = simulate::Random::new(7);
         for picks in [simulate::Picks::Snapshot, simulate::Picks::Random] {
             for dense in [true, false] {
