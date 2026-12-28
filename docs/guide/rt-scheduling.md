@@ -1455,6 +1455,8 @@ terms:
   parameter_services: { cost: 100us, period: 100ms, source: "measured on the target" }
   # What waking play_launch's own executor for a timer costs; `measure` prints it:
   release_overhead:   { longest: 46us, source: "play_launch measure" }
+  # What one callback run costs a multi-threaded executor's workers besides it:
+  executor_handoff:   { longest: 40us, source: "measured on the target" }
   # Only where the host model does not say (a run started outside the partition):
   reservation_partition: { cpus: 2, source: "provision_rt_cpuset.sh" }
 ```
@@ -1954,8 +1956,29 @@ time the analysis gave (#407). The table still prints that time as `over ... ms`
 `priority_assignment: response_time` choose the CPUs: it places every node on one.
 (Until 2026-12-28 `check` gave a bound here, which was not safe.)
 
-What is not analysed, and says so: a node with `concurrency:` or a container
-with several threads. A service
+**Executors with several threads.** rclcpp's `MultiThreadedExecutor` runs a
+`component_container_mt` (or a container given `--use_multi_threaded_executor`),
+each of its composables that has a process of its own under
+`--container-mode isolated`, and, as `check` takes it, any node that states
+`concurrency:`. Such an executor is analysed on one CPU and under `SCHED_FIFO` only. There a
+worker that has started a callback keeps the CPU against the other workers, which
+share its priority, until the callback ends, so the executor still runs one callback at
+a time, whatever its callback groups. What the workers do between callbacks is
+charged on every run: the waiting worker takes the run and lets the executor's
+lock go, the worker that ran it signals the executor and asks for the lock, and a
+worker that gets the lock goes back to waiting. State that as
+`terms.executor_handoff` in a `--host` file. Without it, such a node is NOT
+BOUNDED, naming the term. Its bounds are never proved, and nothing else on its
+CPU is proved either, since no certificate states such an executor. On several
+CPUs it is NOT BOUNDED: the workers then run callbacks at once, which nothing
+here analyses yet (#35). Under `SCHED_RR` it is NOT BOUNDED too: a slice that
+expires puts the running worker behind another, which can start a callback. Until 2026-12-28, an isolated composable of a
+multi-threaded container was analysed as one thread with nothing charged for
+the hand-off, and could read as proved (#520).
+
+What is not analysed, and says so: an executor with several threads on several
+CPUs, and the composables of a container that runs each on a thread of its own
+(`component_container_isolated`) when they share its CPU. A service
 client's response callback runs on its node's thread, released by each run of
 a server of its service and the client's link's `max_transport` after it, so
 a server outside the launch tree or a client with no link leaves it without a

@@ -30,6 +30,58 @@ struct Job {
     thread: usize,
     callback: usize,
     started: bool,
+    /// What the job is: a run of a callback, or a step of a [`Pool`]'s workers.
+    step: Step,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// A callback's run; for a pooled thread `released` is set once its
+    /// callback has ended and the worker goes on with [`Pool::release`].
+    Run { releasing: bool },
+    /// The worker that waits wakes, rebuilds its wait set and takes a run.
+    Take,
+    /// A worker gets the executor's lock and goes back to waiting.
+    Enter,
+}
+
+/// A thread of [`crate::Dispatch::Pooled`] as rclcpp's `MultiThreadedExecutor`
+/// runs it, for [`longest_pooled`]: `workers` threads of the thread's priority
+/// on its CPU, one of which holds the executor's lock (`wait_mutex_`) and waits
+/// for work while the others wait for the lock. Each run of a callback costs
+/// the pool three steps besides the callback: the waiting worker takes it
+/// (`take`, then lets the lock go), the worker that ran it signals the
+/// executor and asks for the lock (`release`), and a worker that gets the
+/// lock goes back to waiting (`enter`). A callback is taken only while no run
+/// of its group is in flight.
+///
+/// The simulator charges these steps and not the callback's `tail`: the tail
+/// is what the analysis charges for them, so the two are compared.
+#[derive(Debug, Clone)]
+pub struct Pool {
+    pub workers: u32,
+    /// Each callback's mutually exclusive group, in the thread's order.
+    pub groups: Vec<usize>,
+    pub take: Ns,
+    pub release: Ns,
+    pub enter: Ns,
+}
+
+/// A pool's state while it runs.
+#[derive(Default)]
+struct Workers {
+    /// A worker holds the lock and waits for work.
+    waiter: bool,
+    /// A worker got the lock and is on its way back to waiting.
+    entering: bool,
+    /// Workers waiting for the lock.
+    blocked: u32,
+    /// Groups with a run taken and not ended.
+    busy: std::collections::BTreeSet<usize>,
+    /// Runs released and not taken.
+    waiting: Vec<Job>,
+    /// The waiting worker is awake and on its way to take a run.
+    taking: bool,
 }
 
 /// How the executor inside a thread picks, where [`Dispatch::AnyOrder`] leaves
@@ -108,6 +160,39 @@ pub fn longest_from_arrival(
     length: Ns,
     random: &mut Random,
 ) -> Seen {
+    simulate(
+        core,
+        receivers,
+        &BTreeMap::new(),
+        picks,
+        dense,
+        length,
+        random,
+    )
+}
+
+/// [`longest_responses`], where the threads named by index in `pools` are
+/// pools of workers ([`Pool`]) and their callbacks' tails are not run.
+pub fn longest_pooled(
+    core: &Core,
+    pools: &BTreeMap<usize, Pool>,
+    picks: Picks,
+    dense: bool,
+    length: Ns,
+    random: &mut Random,
+) -> Seen {
+    simulate(core, &[], pools, picks, dense, length, random)
+}
+
+fn simulate(
+    core: &Core,
+    receivers: &[String],
+    pools: &BTreeMap<usize, Pool>,
+    picks: Picks,
+    dense: bool,
+    length: Ns,
+    random: &mut Random,
+) -> Seen {
     let known = |f: &Fact<Ns>| match f {
         Fact::Known(v) => *v,
         Fact::Missing(what) => panic!("the simulator needs {what}"),
@@ -141,6 +226,7 @@ pub fn longest_from_arrival(
                 thread,
                 callback,
                 started: false,
+                step: Step::Run { releasing: false },
             };
             pending.insert((last, pending.len()), job);
             nominal += a.period;
@@ -156,7 +242,8 @@ pub fn longest_from_arrival(
                 match r {
                     Release::Every(Fact::Known(a)) => {
                         // A run is its callback and then its tail (#234).
-                        stream(i, j, known(&c.cost) + c.tail, a, random)
+                        let tail = if pools.contains_key(&i) { 0 } else { c.tail };
+                        stream(i, j, known(&c.cost) + tail, a, random)
                     }
                     Release::Every(Fact::Missing(what)) => panic!("the simulator needs {what}"),
                     Release::After { callback, transit } => {
@@ -193,6 +280,18 @@ pub fn longest_from_arrival(
     // When each message stream's last one arrived.
     let mut arrived = vec![0; follows.len()];
     let mut now: Ns = 0;
+    let mut workers: BTreeMap<usize, Workers> = pools
+        .iter()
+        .map(|(&t, p)| {
+            assert!(p.workers > 0, "a pool has a worker");
+            let w = Workers {
+                waiter: true,
+                blocked: p.workers - 1,
+                ..Workers::default()
+            };
+            (t, w)
+        })
+        .collect();
     let arrive = |pending: &mut BTreeMap<(Ns, usize), Job>, ready: &mut Vec<Job>, now: Ns| {
         while let Some(e) = pending.first_entry()
             && e.key().0 <= now
@@ -217,6 +316,36 @@ pub fn longest_from_arrival(
             }
             coming = arrive(&mut pending, &mut ready, now);
         }
+        // A pooled thread's runs wait to be taken by a worker.
+        if !pools.is_empty() {
+            let mut i = 0;
+            while i < ready.len() {
+                let j = &ready[i];
+                if pools.contains_key(&j.thread)
+                    && j.step == (Step::Run { releasing: false })
+                    && !j.started
+                {
+                    let j = ready.swap_remove(i);
+                    workers.get_mut(&j.thread).unwrap().waiting.push(j);
+                } else {
+                    i += 1;
+                }
+            }
+            for (&t, pool) in pools {
+                take(
+                    workers.get_mut(&t).unwrap(),
+                    pool,
+                    t,
+                    &mut ready,
+                    now,
+                    picks,
+                    random,
+                );
+            }
+            if ready.is_empty() {
+                continue;
+            }
+        }
         // The most urgent thread with work. At equal priority the one that was
         // running goes on, else the longest waiting.
         let thread = ready
@@ -232,6 +361,10 @@ pub fn longest_from_arrival(
             let mine: Vec<usize> = (0..ready.len())
                 .filter(|&i| ready[i].thread == thread)
                 .collect();
+            if pools.contains_key(&thread) {
+                // Workers of one priority: the one that waited longest.
+                return *mine.iter().min_by_key(|&&i| ready[i].released).unwrap();
+            }
             if core
                 .threads
                 .get(thread)
@@ -273,7 +406,68 @@ pub fn longest_from_arrival(
         now += until;
         ready[at].left -= until;
         if ready[at].left == 0 {
-            let done = ready.swap_remove(at);
+            let done = match (pools.get(&ready[at].thread), ready[at].step) {
+                (None, _) => ready.swap_remove(at),
+                (Some(pool), Step::Run { releasing: false }) => {
+                    // The callback ended: its group is free, and the same
+                    // worker goes on to signal the executor.
+                    let t = ready[at].thread;
+                    let group = pool.groups[ready[at].callback];
+                    workers.get_mut(&t).unwrap().busy.remove(&group);
+                    ready[at].step = Step::Run { releasing: true };
+                    ready[at].left = pool.release;
+                    ready[at].clone()
+                }
+                (Some(pool), step) => {
+                    let job = ready.swap_remove(at);
+                    let t = job.thread;
+                    let w = workers.get_mut(&t).unwrap();
+                    let step_job = |step, started| Job {
+                        released: now,
+                        since: now,
+                        left: pool.enter,
+                        thread: t,
+                        callback: 0,
+                        started,
+                        step,
+                    };
+                    match step {
+                        Step::Run { .. } => {
+                            // It asks for the lock: it waits for it while
+                            // another worker holds it, else it takes it.
+                            if w.waiter || w.entering {
+                                w.blocked += 1;
+                            } else {
+                                w.entering = true;
+                                ready.push(step_job(Step::Enter, true));
+                            }
+                        }
+                        Step::Take => {
+                            w.taking = false;
+                            // It picks now, from what it finds: a run of a
+                            // free group, or nothing, and it waits again.
+                            if let Some(mut run) = pick(w, pool, picks, random) {
+                                w.busy.insert(pool.groups[run.callback]);
+                                w.waiter = false;
+                                run.started = true;
+                                ready.push(run);
+                                // The lock goes to a worker waiting for it.
+                                if w.blocked > 0 {
+                                    w.blocked -= 1;
+                                    w.entering = true;
+                                    ready.push(step_job(Step::Enter, false));
+                                }
+                            }
+                        }
+                        Step::Enter => {
+                            w.entering = false;
+                            w.waiter = true;
+                        }
+                    }
+                    take(w, pool, t, &mut ready, now, picks, random);
+                    continue;
+                }
+            };
             if done.thread >= n {
                 continue;
             }
@@ -306,15 +500,82 @@ pub fn longest_from_arrival(
                     },
                     left: {
                         let c = &core.threads[thread].callbacks[callback];
-                        known(&c.cost) + c.tail
+                        let tail = if pools.contains_key(&thread) {
+                            0
+                        } else {
+                            c.tail
+                        };
+                        known(&c.cost) + tail
                     },
                     thread,
                     callback,
                     started: false,
+                    step: Step::Run { releasing: false },
                 };
                 count += 1;
                 pending.insert((job.released, count), job);
             }
         }
     }
+}
+
+/// The waiting worker wakes to take a run, if one of a free group waits.
+fn take(
+    w: &mut Workers,
+    pool: &Pool,
+    thread: usize,
+    ready: &mut Vec<Job>,
+    now: Ns,
+    _picks: Picks,
+    _random: &mut Random,
+) {
+    let free = |j: &Job| !w.busy.contains(&pool.groups[j.callback]);
+    if !w.waiter || w.taking || !w.waiting.iter().any(free) {
+        return;
+    }
+    w.taking = true;
+    // It was woken when the oldest of them came, and waits for the CPU from
+    // then among the threads of its priority.
+    let woken = w
+        .waiting
+        .iter()
+        .filter(|j| free(j))
+        .map(|j| j.released)
+        .min();
+    ready.push(Job {
+        released: woken.unwrap_or(now).min(now),
+        since: now,
+        left: pool.take,
+        thread,
+        callback: 0,
+        started: false,
+        step: Step::Take,
+    });
+}
+
+/// The run the waking worker takes: one of a free group, in `picks`' order.
+fn pick(w: &mut Workers, pool: &Pool, picks: Picks, random: &mut Random) -> Option<Job> {
+    let free: Vec<usize> = (0..w.waiting.len())
+        .filter(|&i| !w.busy.contains(&pool.groups[w.waiting[i].callback]))
+        .collect();
+    if free.is_empty() {
+        return None;
+    }
+    let oldest_of = |c: usize| {
+        let of_it = free.iter().copied().filter(|&i| w.waiting[i].callback == c);
+        of_it.min_by_key(|&i| w.waiting[i].released).unwrap()
+    };
+    let at = match picks {
+        Picks::Random => free[random.below(free.len() as u64) as usize],
+        Picks::Newest => *free.iter().max_by_key(|&&i| w.waiting[i].released).unwrap(),
+        Picks::NewestCallback => {
+            let last = *free.iter().max_by_key(|&&i| w.waiting[i].released).unwrap();
+            oldest_of(w.waiting[last].callback)
+        }
+        Picks::AnyCallback | Picks::Snapshot => {
+            let any = free[random.below(free.len() as u64) as usize];
+            oldest_of(w.waiting[any].callback)
+        }
+    };
+    Some(w.waiting.swap_remove(at))
 }
