@@ -92,6 +92,7 @@ export const entitiesFilterRequest = signal(null);
 // --- Launch tree state (Phase 30) ---
 
 /** @type {{ value: object|null }} Launch tree from GET /api/launch-tree */
+/** @type {{ value: import('./types').LaunchTree | null }} */
 export const launchTree = signal(null);
 
 /** Currently selected scope or node in the launch tree view. */
@@ -104,6 +105,7 @@ export const launchTreeExpanded = signal(new Set([0]));
 // --- Graph state (Phase 25) ---
 
 /** @type {{ value: import('./types').GraphSnapshot|null }} Full graph snapshot from GET /api/graph */
+/** @type {{ value: import('./types').GraphSnapshot | null }} */
 export const graphSnapshot = signal(null);
 
 /** Currently focused graph element, or null.

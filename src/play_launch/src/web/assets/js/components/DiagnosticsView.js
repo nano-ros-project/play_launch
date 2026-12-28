@@ -8,10 +8,12 @@ import { clickable } from '../a11y.js';
 import { orderDiagnostics, LEVEL_FILTER_OPTIONS } from './diagnostics-model.js';
 import { nextSnapshot } from '../patch.js';
 
+/** @type {Record<string, string>} */
 const LEVEL_FILTER_LABEL = {
     ALL: 'All levels', STALE: 'Stale and worse', WARNING: 'Warning and worse', ERROR: 'Errors only',
 };
 
+/** @param {string} timestamp */
 function formatRelativeTime(timestamp) {
     const now = new Date();
     const date = new Date(timestamp);
@@ -27,6 +29,7 @@ function formatRelativeTime(timestamp) {
     return Math.floor(days / 7) + 'w ago';
 }
 
+/** @param {{ values?: Record<string, string> | null }} props */
 function DiagValues({ values }) {
     if (!values || Object.keys(values).length === 0) return html`<span>-</span>`;
     const entries = Object.entries(values);
@@ -77,6 +80,7 @@ function DiagValues({ values }) {
  *
  * When `dropped` is non-zero the buffer truncated and the strip says so — a
  * silently truncated strip implies a quiet period that never happened.
+ * @param {{ history?: import('../types').LevelHistory }} props
  */
 function LevelStrip({ history }) {
     if (!history || !history.transitions || history.transitions.length === 0) {
@@ -119,8 +123,8 @@ export function DiagnosticsView() {
     // Rows whose values are shown. On a phone a row is a card and its values
     // are folded until tapped; on a wide screen they are always shown.
     const [open, setOpen] = useState(() => new Set());
-    const toggleOpen = useCallback((key) => {
-        setOpen(prev => {
+    const toggleOpen = useCallback((/** @type {string} */ key) => {
+        setOpen((/** @type {Set<string>} */ prev) => {
             const next = new Set(prev);
             if (next.has(key)) next.delete(key); else next.add(key);
             return next;
@@ -145,15 +149,18 @@ export function DiagnosticsView() {
         // (#272); `current` is the table the patches apply to. A patch that
         // does not apply reopens the stream for a full table, so the page
         // never stays stale in silence.
+        /** @type {{ diagnostics?: import('../types').DiagnosticStatus[] } | null} */
         let current = null;
+        /** @type {EventSource | null} */
         let es = null;
         const open = () => {
             es = new EventSource('/api/diagnostics/stream');
             es.onmessage = (e) => {
                 if (e.data === 'keep-alive') return;
                 try {
-                    current = JSON.parse(e.data);
-                    diagnostics.value = current.diagnostics || [];
+                    const table = JSON.parse(e.data);
+                    current = table;
+                    diagnostics.value = table.diagnostics || [];
                 } catch (err) {
                     console.error('Error parsing diagnostics event:', err);
                 }
@@ -163,31 +170,33 @@ export function DiagnosticsView() {
                 if (next === null) {
                     console.warn('[diagnostics] a patch did not apply; reopening for the full table');
                     current = null;
-                    es.close();
+                    es?.close();
                     open();
                     return;
                 }
                 current = next;
-                diagnostics.value = current.diagnostics || [];
+                diagnostics.value = next.diagnostics || [];
             });
             // EventSource reconnects on its own; log once rather than per retry.
             es.onerror = () => console.debug('[diagnostics] stream interrupted, reconnecting');
         };
         open();
 
-        return () => es.close();
+        return () => es?.close();
     }, [view, visible]);
 
     // Level history for the strips. Polled at 2 s rather than streamed: it
     // changes only when a level changes, the stream already fires then, and a
     // second SSE channel for a few hundred transitions would be more moving
     // parts than the thing is worth.
-    const history = usePoll(view === 'diagnostics' ? '/api/diagnostics/history' : null, 2000).data || {};
+    /** @type {import('../hooks.js').PollState<Record<string, import('../types').LevelHistory>>} */
+    const historyPoll = usePoll(view === 'diagnostics' ? '/api/diagnostics/history' : null, 2000);
+    const history = historyPoll.data || {};
 
-    const toggleSort = useCallback((col) => {
-        setSortCol(prev => {
+    const toggleSort = useCallback((/** @type {string} */ col) => {
+        setSortCol((/** @type {string} */ prev) => {
             if (prev === col) {
-                setSortDir(d => d === 'asc' ? 'desc' : 'asc');
+                setSortDir((/** @type {string} */ d) => d === 'asc' ? 'desc' : 'asc');
                 return col;
             }
             setSortDir(col === 'level' ? 'desc' : 'asc');
@@ -200,7 +209,7 @@ export function DiagnosticsView() {
         [diags, sortCol, sortDir, levelFilter, filterTerm],
     );
 
-    const sortClass = (col) => {
+    const sortClass = (/** @type {string} */ col) => {
         if (sortCol !== col) return 'sortable';
         return sortDir === 'asc' ? 'sorted-asc' : 'sorted-desc';
     };
@@ -210,11 +219,11 @@ export function DiagnosticsView() {
             <div class="diagnostics-header">
                 <h2 style="margin:0;">System Diagnostics</h2>
                 <select class="diag-level-select" value=${levelFilter}
-                    onChange=${(e) => setLevelFilter(e.target.value)}>
+                    onChange=${(/** @type {Event} */ e) => setLevelFilter(/** @type {HTMLSelectElement} */ (e.target).value)}>
                     ${LEVEL_FILTER_OPTIONS.map(l => html`<option key=${l} value=${l}>${LEVEL_FILTER_LABEL[l]}</option>`)}
                 </select>
                 <input type="text" class="diagnostics-search" placeholder="Filter diagnostics..."
-                    value=${filterTerm} onInput=${(e) => setFilterTerm(e.target.value)} />
+                    value=${filterTerm} onInput=${(/** @type {Event} */ e) => setFilterTerm(/** @type {HTMLInputElement} */ (e.target).value)} />
             </div>
             <table class="diagnostics-table">
                 <thead>
@@ -232,7 +241,7 @@ export function DiagnosticsView() {
                     ${sorted.length === 0 && html`
                         <tr><td colspan="7" class="no-diagnostics">No diagnostics available</td></tr>
                     `}
-                    ${sorted.map(diag => {
+                    ${sorted.map((/** @type {import('../types').DiagnosticStatus} */ diag) => {
                         const key = diag.hardware_id + '/' + diag.name;
                         const nValues = diag.values ? Object.keys(diag.values).length : 0;
                         return html`

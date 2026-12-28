@@ -49,8 +49,14 @@ export const nodeId = (fqn) => 'n:' + fqn;
 export const channelId = (kind, name) => 'ch:' + kind + ':' + name;
 const portId = (fqn, side, kind, name) => 'p:' + side + ':' + kind + ':' + name + '|' + fqn;
 
-/** Index the snapshot's lists by name. */
+/** Index the snapshot's lists by name.
+ * @param {import('../types').GraphSnapshot | null | undefined} snap */
 export function indexSnapshot(snap) {
+    /**
+     * @template {{ name: string }} T
+     * @param {T[] | undefined} list
+     * @returns {Map<string, T>}
+     */
     const byName = (list) => new Map((list || []).map(x => [x.name, x]));
     return {
         nodes: new Map((snap?.nodes || []).map(n => [n.fqn, n])),

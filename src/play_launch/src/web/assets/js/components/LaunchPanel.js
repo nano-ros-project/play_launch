@@ -16,10 +16,13 @@ import { useEscape, useNodeDetails } from '../hooks.js';
 
 // ── Scope tabs ──
 
+/** @param {{ scope: import('../types').LaunchScope, scopes: import('../types').LaunchScope[], nodeScopes: Record<string, number> }} props */
 function ScopeInfoTab({ scope, scopes, nodeScopes }) {
     // Walk parent chain (with cycle protection)
+    /** @type {import('../types').LaunchScope[]} */
     const chain = [];
     const visited = new Set();
+    /** @type {number | null} */
     let current = scope.id;
     while (current !== null && current !== undefined && current < scopes.length && !visited.has(current)) {
         visited.add(current);
@@ -28,6 +31,7 @@ function ScopeInfoTab({ scope, scopes, nodeScopes }) {
     }
 
     // Entities in this scope
+    /** @type {string[]} */
     const entities = [];
     for (const [name, sid] of Object.entries(nodeScopes)) {
         if (sid === scope.id) entities.push(name);
@@ -134,6 +138,7 @@ function ScopeInfoTab({ scope, scopes, nodeScopes }) {
     `;
 }
 
+/** @param {{ scope: import('../types').LaunchScope }} props */
 function ScopeArgsTab({ scope }) {
     const args = scope.args
         ? Object.entries(scope.args).sort((a, b) => a[0].localeCompare(b[0]))
@@ -157,7 +162,8 @@ function ScopeArgsTab({ scope }) {
     `;
 }
 
-/** Scope detail view with tabs. */
+/** Scope detail view with tabs.
+ * @param {{ scopeId: number }} props */
 function ScopeDetail({ scopeId }) {
     const [tab, setTab] = useState('info');
     const tree = launchTree.value;
@@ -192,6 +198,7 @@ function ScopeDetail({ scopeId }) {
 
 // ── Node detail ──
 
+/** @param {{ name: string, tab: string, setTab: (tab: string) => void }} props */
 function NodeDetail({ name, tab, setTab }) {
     const nodeData = useNodeDetails(name);
 
