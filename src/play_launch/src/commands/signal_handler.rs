@@ -56,6 +56,9 @@ pub(crate) fn initiate_shutdown(
     shutdown_tx: &tokio::sync::watch::Sender<bool>,
     member_handle: &crate::member_actor::MemberHandle,
 ) {
+    // First, and by a futex: under real-time overload this is the one step
+    // that does not wait for a timer on an ordinary thread (#482).
+    crate::execution::stop_ladder::begin();
     crate::util::teardown::begin_shutdown();
     debug!("Sending shutdown signal to background tasks...");
     let _ = shutdown_tx.send(true);

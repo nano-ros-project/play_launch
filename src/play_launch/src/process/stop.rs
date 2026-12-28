@@ -20,7 +20,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an actor waits for the group's SIGINT before sending its own:
 /// longer than leaving the ROS graph (2 s) plus the stagger (1 s per scan)
 /// normally take, so it is only reached when nothing signals the group.
-const GROUP_SIGNAL_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const GROUP_SIGNAL_WAIT: Duration = Duration::from_secs(5);
 
 /// The two waits of the ladder, from the process's launch record.
 #[derive(Debug, Clone, Copy, PartialEq)]

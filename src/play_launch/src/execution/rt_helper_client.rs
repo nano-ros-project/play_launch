@@ -484,6 +484,9 @@ pub async fn apply_sched(
     // Outside the CPU partition its CPUs cannot be set.
     if let Err(e) = crate::execution::partition::wait_inside(pid, task.cpus.as_ref()).await {
         crate::execution::sched_audit::register(member, pid, task, false);
+        if task.policy.is_real_time() {
+            crate::execution::stop_ladder::register(pid);
+        }
         return Err(e);
     }
     let started = std::time::Instant::now();
@@ -526,6 +529,11 @@ pub async fn apply_sched(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     crate::execution::sched_audit::register(member, pid, task, result.is_ok());
+    // Planned real-time, whether or not it held: an apply that half-succeeded
+    // can still leave real-time threads behind.
+    if task.policy.is_real_time() {
+        crate::execution::stop_ladder::register(pid);
+    }
     if result.is_ok() && matches!(task.policy, SchedPolicy::Deadline) {
         tokio::spawn(settle_reservation(
             helper.cloned(),
