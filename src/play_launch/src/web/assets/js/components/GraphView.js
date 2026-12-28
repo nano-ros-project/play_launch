@@ -26,11 +26,20 @@ import {
 import { layoutScene, nodeSize, collapsedSize } from './graph-layout.js';
 import { getCyStyle } from './graph-styles.js';
 
+/** @typedef {import('../vendor/cytoscape.esm.min.js').Core} Core */
+/** @typedef {import('../vendor/cytoscape.esm.min.js').Collection} Collection */
+/** @typedef {import('../vendor/cytoscape.esm.min.js').ElementDefinition} ElementDefinition */
+/** @typedef {import('../types').GraphOpts & { labels: boolean }} ViewOpts */
+/** @typedef {Awaited<ReturnType<typeof layoutScene>>} Layout */
+/** @typedef {ReturnType<typeof indexSnapshot>} SnapshotIndex */
+
 const OPTS_KEY = 'graph.options';
+/** @type {ViewOpts} */
 const DEFAULT_OPTS = { hidden: false, infra: false, services: false, actions: true, unused: false, labels: true };
 /** Above this many nodes, the first view starts with top-level namespaces collapsed. */
 const COLLAPSE_ABOVE = 60;
 
+/** @returns {ViewOpts} */
 function loadOpts() {
     try {
         return { ...DEFAULT_OPTS, ...JSON.parse(localStorage.getItem(OPTS_KEY) || '{}') };
@@ -41,24 +50,33 @@ function loadOpts() {
 
 const isDarkTheme = () => document.documentElement.getAttribute('data-theme') === 'dark';
 
-/** The member state of each node FQN, from the live member store. */
+/** The member state of each node FQN, from the live member store.
+ * @param {{ role: string, memberId: string | null }} node
+ * @param {Map<string, import('../types').NodeSummary>} nodesMap */
 function stateOf(node, nodesMap) {
     if (node.role === 'foreign' || node.role === 'own') return node.role;
     if (!node.memberId) return 'unknown';
     return getStatusString(nodesMap.get(node.memberId)?.status);
 }
 
-/** Cytoscape elements for a scene; positions from the layout. */
+/** Cytoscape elements for a scene; positions from the layout.
+ * @param {import('../types').Scene} scene
+ * @param {Layout} layout
+ * @param {Map<string, import('../types').NodeSummary>} nodesMap
+ * @param {ViewOpts} opts
+ * @returns {ElementDefinition[]} */
 function toElements(scene, layout, nodesMap, opts) {
     const positions = layout.pos;
+    /** @type {ElementDefinition[]} */
     const els = [];
-    const depthOf = (g) => {
+    const depthOf = (/** @type {import('../types').SceneGroup} */ g) => {
         let d = 0;
-        for (let p = g.parent; p; p = scene.groups.get(p)?.parent) d++;
+        for (let p = /** @type {string | null | undefined} */ (g.parent); p; p = scene.groups.get(p)?.parent) d++;
         return d;
     };
     for (const g of scene.groups.values()) {
         const pos = positions.get(g.id);
+        /** @type {ElementDefinition['data']} */
         const data = {
             id: g.id, kind: g.kind, name: g.name, depth: depthOf(g),
             title: g.collapsed ? '▸ ' + g.label + ' (' + g.members + ')' : g.label,
@@ -74,7 +92,7 @@ function toElements(scene, layout, nodesMap, opts) {
     for (const n of scene.nodes.values()) {
         const pos = positions.get(n.id);
         const state = stateOf(n, nodesMap);
-        /** @type {Record<string, unknown>} */
+        /** @type {ElementDefinition['data']} */
         const data = { id: n.id, fqn: n.fqn, label: n.label, memberId: n.memberId, role: n.role, state, ...nodeSize(n) };
         if (n.parent) data.parent = n.parent;
         els.push({
@@ -83,6 +101,7 @@ function toElements(scene, layout, nodesMap, opts) {
         });
         for (const p of n.ports) {
             const pp = positions.get(p.id);
+            /** @type {ElementDefinition['data']} */
             const pdata = { id: p.id, kind: p.kind, name: p.name, side: p.side, node: n.id, fqn: n.fqn };
             if (p.parent) pdata.parent = p.parent;
             els.push({
@@ -93,6 +112,7 @@ function toElements(scene, layout, nodesMap, opts) {
     }
     for (const c of scene.channels.values()) {
         const pos = positions.get(c.id);
+        /** @type {ElementDefinition['data']} */
         const data = { id: c.id, kind: c.kind, name: c.name, label: c.label, status: c.status };
         if (c.parent) data.parent = c.parent;
         els.push({
@@ -112,7 +132,10 @@ function toElements(scene, layout, nodesMap, opts) {
 }
 
 /** ELK's route as Cytoscape segment weights and distances, relative to the
- *  line between the two ends' centres. `null` for a straight route. */
+ *  line between the two ends' centres. `null` for a straight route.
+ * @param {{ x: number, y: number }[] | undefined} route
+ * @param {{ x: number, y: number, w: number, h: number } | undefined} s
+ * @param {{ x: number, y: number, w: number, h: number } | undefined} t */
 function segments(route, s, t) {
     if (!route || route.length <= 2 || !s || !t) return null;
     const dx = t.x - s.x;
@@ -120,11 +143,13 @@ function segments(route, s, t) {
     const len2 = dx * dx + dy * dy;
     if (len2 < 1) return null;
     const len = Math.sqrt(len2);
+    /** @type {string[]} */
     const w = [];
+    /** @type {string[]} */
     const d = [];
     // A bend on an end's own box (ELK routes from the border) would put the
     // edge's endpoint inside the node, which Cytoscape cannot draw.
-    const inside = (p, b) => Math.abs(p.x - b.x) <= b.w / 2 + 1 && Math.abs(p.y - b.y) <= b.h / 2 + 1;
+    const inside = (/** @type {{ x: number, y: number }} */ p, /** @type {{ x: number, y: number, w: number, h: number }} */ b) => Math.abs(p.x - b.x) <= b.w / 2 + 1 && Math.abs(p.y - b.y) <= b.h / 2 + 1;
     const bends = route.slice(1, -1).filter(p => !inside(p, s) && !inside(p, t));
     if (bends.length === 0) return null;
     for (const p of bends) {
@@ -136,6 +161,7 @@ function segments(route, s, t) {
     return { segW: w.join(' '), segD: d.join(' ') };
 }
 
+/** @param {import('../types').SceneEdge} e */
 function edgeData(e) {
     if (e.kind === 'bundle') {
         return {
@@ -152,14 +178,17 @@ function edgeData(e) {
     };
 }
 
+/** @param {import('../types').SceneEdge} e */
 function edgeClasses(e) {
     if (e.kind === 'bundle') return 'bundle' + (e.measured ? ' ' + (e.status || 'silent') : ' unmeasured');
     const status = e.kind === 'topic' ? endpointStatus(e.traffic, e.measured) : '';
     return [e.kind, e.side, status].join(' ');
 }
 
-/** A key that changes only when what is drawn changes shape. */
+/** A key that changes only when what is drawn changes shape.
+ * @param {import('../types').Scene} scene */
 function structureKey(scene) {
+    /** @type {string[]} */
     const parts = [];
     for (const g of scene.groups.values()) parts.push(g.id + (g.collapsed ? '+' : '') + '<' + g.parent);
     for (const n of scene.nodes.values()) parts.push(n.id + '<' + n.parent + ':' + n.ports.map(p => p.id).join(','));
@@ -169,7 +198,10 @@ function structureKey(scene) {
 }
 
 /** Everything one hop around an element: a node's ports, their edges, the
- *  channels they reach and those channels' other ends. */
+ *  channels they reach and those channels' other ends.
+ * @param {Core} cy
+ * @param {Collection} ele
+ * @returns {Collection} */
 function neighbourhood(cy, ele) {
     let core = ele;
     if (ele.hasClass('ros')) {
@@ -195,6 +227,7 @@ function neighbourhood(cy, ele) {
         .union(core.ancestors()).union(owners.ancestors()).union(channels.ancestors());
 }
 
+/** @param {{ text: string, x: number, y: number }} props */
 function Tooltip({ text, x, y }) {
     if (!text) return null;
     return html`
@@ -204,6 +237,7 @@ function Tooltip({ text, x, y }) {
     `;
 }
 
+/** @param {import('../types').EndpointTraffic | null} t */
 function trafficLines(t) {
     if (!t) return ['not measured'];
     const lines = [formatRate(t.rate_hz) + ', ' + t.messages + ' messages'];
@@ -213,7 +247,14 @@ function trafficLines(t) {
     return lines;
 }
 
+/**
+ * @param {Collection} ele
+ * @param {SnapshotIndex} idx
+ * @returns {string | null}
+ */
 function tooltipFor(ele, idx) {
+    // A port's or a channel's kind is its channel's (`toElements`).
+    const kind = () => /** @type {import('../types').ChannelKind} */ (ele.data('kind'));
     if (ele.isEdge() && ele.data('kind') === 'bundle') {
         const d = ele.data();
         const names = d.names.slice(0, 12);
@@ -229,18 +270,20 @@ function tooltipFor(ele, idx) {
     }
     if (ele.hasClass('port')) {
         const verb = { topic: ['subscribes', 'publishes'], service: ['serves', 'calls'], action: ['serves action', 'calls action'] };
-        const v = verb[ele.data('kind')][ele.data('side') === 'in' ? 0 : 1];
-        const entry = idx[ele.data('kind')].get(ele.data('name'));
+        const v = verb[kind()][ele.data('side') === 'in' ? 0 : 1];
+        const entry = idx[kind()].get(ele.data('name'));
         return v + ' ' + ele.data('name') + (entry?.types?.length ? '\n' + entry.types.join(', ') : '');
     }
     if (ele.hasClass('channel')) {
-        const entry = idx[ele.data('kind')].get(ele.data('name'));
+        const entry = idx[kind()].get(ele.data('name'));
         const lines = [ele.data('name'), ...(entry?.types || [])];
-        if (ele.data('kind') === 'topic') {
-            const t = entry?.traffic;
+        if (kind() === 'topic') {
+            // Only a topic entry has publishers.
+            const topic = entry && 'publishers' in entry ? entry : undefined;
+            const t = topic?.traffic;
             lines.push(t ? t.status + ', ' + formatRate(t.publish_rate_hz) : 'not measured');
-            lines.push((entry?.publishers.length || 0) + ' publishers, ' + (entry?.subscribers.length || 0) + ' subscribers');
-        } else if (entry) {
+            lines.push((topic?.publishers.length || 0) + ' publishers, ' + (topic?.subscribers.length || 0) + ' subscribers');
+        } else if (entry && 'servers' in entry) {
             lines.push(entry.servers.length + ' servers, ' + entry.clients.length + ' clients');
         }
         return lines.join('\n');
@@ -259,7 +302,8 @@ function tooltipFor(ele, idx) {
     return null;
 }
 
-/** Fit the graph, but zoom a small graph in no further than 1.5. */
+/** Fit the graph, but zoom a small graph in no further than 1.5.
+ * @param {Core} cy */
 function fitCapped(cy) {
     cy.fit(undefined, 30);
     if (cy.zoom() > 1.5) {
@@ -268,7 +312,9 @@ function fitCapped(cy) {
     }
 }
 
-/** Zoom by `factor` about the canvas centre. */
+/** Zoom by `factor` about the canvas centre.
+ * @param {Core} cy
+ * @param {number} factor */
 function zoomBy(cy, factor) {
     const level = Math.min(cy.maxZoom(), Math.max(cy.minZoom(), cy.zoom() * factor));
     cy.zoom({ level, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } });
@@ -292,18 +338,23 @@ const DOUBLE_TAP_MS = 350;
  * double tap. `onSecond` is called when a second touch starts in time,
  * `onZoomed` when it zoomed, so the tap and double tap Cytoscape then
  * reports are ignored.
+ * @param {Core} cy
+ * @param {{ onSecond: () => void, onZoomed: () => void }} handlers
  */
 function installDragZoom(cy, { onSecond, onZoomed }) {
     const el = cy.container();
-    let lastTap = null; // { t, x, y } of the last one-finger touch that ended without moving
-    let start = null; // { x, y, z, moved, zooming } while a second touch is down
-    let first = null; // the first touch's start, to tell a tap from a drag
-    const pt = (e) => {
+    /** @type {{ t: number, x: number, y: number } | null} the last one-finger touch that ended without moving */
+    let lastTap = null;
+    /** @type {{ x: number, y: number, z: number, zooming: boolean } | null} while a second touch is down */
+    let start = null;
+    /** @type {{ x: number, y: number, t: number } | null} the first touch's start, to tell a tap from a drag */
+    let first = null;
+    const pt = (/** @type {TouchEvent} */ e) => {
         const r = el.getBoundingClientRect();
         const t = e.touches[0] || e.changedTouches[0];
         return { x: t.clientX - r.left, y: t.clientY - r.top };
     };
-    const onStart = (e) => {
+    const onStart = (/** @type {TouchEvent} */ e) => {
         if (e.touches.length !== 1) { start = null; first = null; return; }
         const p = pt(e);
         if (lastTap && Date.now() - lastTap.t < DOUBLE_TAP_MS && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 40) {
@@ -314,7 +365,7 @@ function installDragZoom(cy, { onSecond, onZoomed }) {
             first = { x: p.x, y: p.y, t: Date.now() };
         }
     };
-    const onMove = (e) => {
+    const onMove = (/** @type {TouchEvent} */ e) => {
         if (!start) {
             if (first && e.touches.length === 1) {
                 const p = pt(e);
@@ -332,7 +383,7 @@ function installDragZoom(cy, { onSecond, onZoomed }) {
         const level = Math.min(cy.maxZoom(), Math.max(cy.minZoom(), start.z * Math.pow(2, dy / DRAG_ZOOM_PX)));
         cy.zoom({ level, renderedPosition: { x: start.x, y: start.y } });
     };
-    const onEnd = (e) => {
+    const onEnd = (/** @type {TouchEvent} */ e) => {
         if (start) {
             if (start.zooming) onZoomed();
             start = null;
@@ -356,6 +407,8 @@ function installDragZoom(cy, { onSecond, onZoomed }) {
     };
 }
 
+/** @param {Collection} ele
+ * @returns {import('../types').GraphSelection} */
 function selectionOf(ele) {
     if (ele.hasClass('ros')) {
         return { type: 'node', id: ele.data('fqn'), data: { fqn: ele.data('fqn'), memberId: ele.data('memberId') } };
@@ -378,30 +431,39 @@ function selectionOf(ele) {
 }
 
 export function GraphView() {
+    /** @type {{ current: HTMLDivElement | null }} */
     const containerRef = useRef(null);
+    /** @type {{ current: Core | null }} */
     const cyRef = useRef(null);
     // The instance as state too, so the effects that need it run once it exists.
+    /** @type {[Core | null, (cy: Core | null) => void]} */
     const [cyInst, setCyInst] = useState(null);
+    /** @type {{ current: string | null }} */
     const keyRef = useRef(null);
     const layoutSeq = useRef(0);
     const firstLayout = useRef(true);
+    /** @type {[ViewOpts, (o: ViewOpts) => void]} */
     const [opts, setOpts] = useState(loadOpts);
     // null until the first snapshot; a store signal so Back restores it.
     const collapsed = graphCollapsed.value;
-    const setCollapsed = useCallback((v) => {
+    const setCollapsed = useCallback((/** @type {Set<string> | ((prev: Set<string> | null) => Set<string>)} */ v) => {
         graphCollapsed.value = typeof v === 'function' ? v(graphCollapsed.peek()) : v;
     }, []);
+    /** @type {[{ text: string, x: number, y: number } | null, (t: { text: string, x: number, y: number } | null) => void]} */
     const [tooltip, setTooltip] = useState(null);
     const [search, setSearch] = useState('');
     const [laying, setLaying] = useState(false);
     const snap = graphSnapshot.value;
     const nodesMap = nodes.value;
     const view = currentView.value;
+    /** @type {{ current: import('../types').GraphSelection | null }} */
     const pendingJump = useRef(null);
+    /** @type {{ current: { id: string, at: number } | null }} */
     const centreRef = useRef(null);
     // What the next layout keeps still: a box's top-left corner where it
     // was on screen (one box expanded or collapsed), or the whole graph
     // fitted (Expand all, Collapse all).
+    /** @type {{ current: { id: string, x: number, y: number } | null }} */
     const anchorRef = useRef(null);
     const fitNextRef = useRef(false);
     const suppressTapUntil = useRef(0);
@@ -410,8 +472,9 @@ export function GraphView() {
     // passed: on a phone the panel is a bottom sheet over the lower part of
     // the screen, and opened at once it would take the second touch of a
     // double tap (or of the one-finger zoom) meant for the graph.
+    /** @type {{ current: { prev: import('../types').GraphSelection | null, timer: ReturnType<typeof setTimeout> } | null }} */
     const pendingOpen = useRef(null);
-    const cancelPendingOpen = (restore) => {
+    const cancelPendingOpen = (/** @type {boolean} */ restore) => {
         const p = pendingOpen.current;
         if (!p) return;
         clearTimeout(p.timer);
@@ -425,6 +488,7 @@ export function GraphView() {
     useEffect(() => {
         if (collapsed !== null || !snap) return;
         const visible = (snap.nodes || []).filter(n => n.role !== 'own');
+        /** @type {Set<string>} */
         const initial = new Set();
         if (visible.length > COLLAPSE_ABOVE) {
             for (const n of visible) {
@@ -499,7 +563,7 @@ export function GraphView() {
         const cy = cyRef.current;
         if (!cy) return;
         const suppressed = () => Date.now() < suppressTapUntil.current;
-        const onTap = (evt) => {
+        const onTap = (/** @type {import('../vendor/cytoscape.esm.min.js').EventObject} */ evt) => {
             if (suppressed()) return;
             const ele = evt.target;
             if (ele === cy) {
@@ -507,11 +571,13 @@ export function GraphView() {
                 cy.elements().removeClass('faded');
                 return;
             }
+            // Not the core (the background returned above): an element.
+            const el = /** @type {Collection} */ (ele);
             const touch = (evt.originalEvent?.type || '').startsWith('touch');
             if (touch && !graphPanelOpen.peek()) {
                 cancelPendingOpen(false);
                 const prev = graphSelectedElement.peek();
-                graphSelectedElement.value = selectionOf(ele);
+                graphSelectedElement.value = selectionOf(el);
                 pendingOpen.current = {
                     prev,
                     timer: setTimeout(() => {
@@ -521,19 +587,23 @@ export function GraphView() {
                 };
                 return;
             }
-            graphSelectedElement.value = selectionOf(ele);
+            graphSelectedElement.value = selectionOf(el);
             graphPanelOpen.value = true;
         };
-        const onDblTap = (evt) => {
+        const onDblTap = (/** @type {import('../vendor/cytoscape.esm.min.js').EventObject} */ evt) => {
             if (suppressed()) return;
             cancelPendingOpen(false);
             const ele = evt.target;
-            if (ele !== cy && ele.hasClass && ele.hasClass('group')) toggleGroup(ele.id());
+            // The core has no `hasClass`: this is the old guard, spelled so the
+            // type follows it.
+            if (ele !== cy && 'hasClass' in ele && ele.hasClass('group')) toggleGroup(ele.id());
         };
-        const onOver = (evt) => {
-            const text = tooltipFor(evt.target, idxRef.current);
+        const onOver = (/** @type {import('../vendor/cytoscape.esm.min.js').EventObject} */ evt) => {
+            // Bound to 'node, edge': the target is an element.
+            const target = /** @type {Collection} */ (evt.target);
+            const text = tooltipFor(target, idxRef.current);
             if (!text) return;
-            const p = evt.renderedPosition || evt.target.renderedPosition?.() || { x: 0, y: 0 };
+            const p = evt.renderedPosition || target.renderedPosition?.() || { x: 0, y: 0 };
             setTooltip({ text, x: p.x, y: p.y });
         };
         const onOut = () => setTooltip(null);
@@ -634,6 +704,7 @@ export function GraphView() {
     const selected = graphSelectedElement.value;
     useEffect(() => { if (cyRef.current) applySelection(cyRef.current); }, [selected]);
 
+    /** @param {Core} cy */
     function applySelection(cy) {
         const sel = graphSelectedElement.peek();
         cy.elements().removeClass('faded').unselect();
@@ -645,6 +716,11 @@ export function GraphView() {
         cy.elements().not(keep).addClass('faded');
     }
 
+    /**
+     * @param {Core} cy
+     * @param {import('../types').GraphSelection} sel
+     * @returns {Collection}
+     */
     function elementForSelection(cy, sel) {
         if (sel.type === 'node') {
             const n = cy.getElementById(nodeId(sel.id));
@@ -656,6 +732,10 @@ export function GraphView() {
         return cy.getElementById(channelId(sel.type, sel.id));
     }
 
+    /**
+     * @param {Core} cy
+     * @param {import('../types').GraphSelection} sel
+     */
     function focusOn(cy, sel) {
         graphSelectedElement.value = sel;
         graphPanelOpen.value = true;
@@ -673,16 +753,16 @@ export function GraphView() {
     }
 
     /** Keep box `gid` where it is on screen through the next layout. */
-    const anchorOn = (gid) => {
+    const anchorOn = (/** @type {string} */ gid) => {
         const ele = cyRef.current?.getElementById(gid);
         if (!ele || !ele.length) return;
         const b = ele.renderedBoundingBox({ includeLabels: false });
         anchorRef.current = { id: gid, x: b.x1, y: b.y1 };
     };
 
-    const toggleGroup = useCallback((gid) => {
+    const toggleGroup = useCallback((/** @type {string} */ gid) => {
         anchorOn(gid);
-        setCollapsed((prev) => {
+        setCollapsed((/** @type {Set<string> | null} */ prev) => {
             const next = new Set(prev || []);
             if (next.has(gid)) next.delete(gid); else next.add(gid);
             return next;
@@ -690,7 +770,7 @@ export function GraphView() {
     }, []);
 
     /** Expand everything that hides `fqn`, then select it. */
-    const jumpToNode = useCallback((fqn) => {
+    const jumpToNode = useCallback((/** @type {string} */ fqn) => {
         const node = idxRef.current.nodes.get(fqn);
         if (!node) return;
         const hiding = new Set(namespaceLevels(getNamespace(fqn)).map(nsGroupId));
@@ -710,12 +790,12 @@ export function GraphView() {
 
     // Events from the panel.
     useEffect(() => {
-        const onJump = (e) => jumpToNode(e.detail);
-        const onGroup = (e) => {
-            const { groupId, action } = e.detail || {};
+        const onJump = (/** @type {Event} */ e) => jumpToNode(/** @type {CustomEvent<string>} */ (e).detail);
+        const onGroup = (/** @type {Event} */ e) => {
+            const { groupId, action } = /** @type {CustomEvent<{ groupId?: string, action?: string }>} */ (e).detail || {};
             if (!groupId) return;
             anchorOn(groupId);
-            setCollapsed((prev) => {
+            setCollapsed((/** @type {Set<string> | null} */ prev) => {
                 const next = new Set(prev || []);
                 if (action === 'collapse') next.add(groupId);
                 else if (action === 'expand') next.delete(groupId);
@@ -738,10 +818,12 @@ export function GraphView() {
         };
     }, [jumpToNode]);
 
-    const setOpt = (k) => (e) => setOpts({ ...opts, [k]: e.target.checked });
+    const setOpt = (/** @type {keyof ViewOpts} */ k) => (/** @type {Event} */ e) =>
+        setOpts({ ...opts, [k]: /** @type {HTMLInputElement} */ (e.target).checked });
 
     const collapseAll = () => {
         if (!snap) return;
+        /** @type {Set<string>} */
         const all = new Set();
         for (const n of snap.nodes || []) {
             const levels = namespaceLevels(getNamespace(n.fqn));
@@ -756,7 +838,7 @@ export function GraphView() {
         setCollapsed(new Set());
     };
 
-    const onSearch = (e) => {
+    const onSearch = (/** @type {Event} */ e) => {
         e.preventDefault();
         const q = search.trim();
         if (!q || !snap) return;
@@ -786,7 +868,7 @@ export function GraphView() {
             <div class="graph-toolbar">
                 <form class="graph-search" onSubmit=${onSearch}>
                     <input type="search" placeholder="Find node..." value=${search}
-                        onInput=${(e) => setSearch(e.target.value)} list="graph-node-names" />
+                        onInput=${(/** @type {Event} */ e) => setSearch(/** @type {HTMLInputElement} */ (e.target).value)} list="graph-node-names" />
                     <datalist id="graph-node-names">
                         ${(snap.nodes || []).map(n => html`<option key=${n.fqn} value=${n.fqn} />`)}
                     </datalist>
@@ -836,6 +918,7 @@ export function GraphView() {
     `;
 }
 
+/** @param {{ traffic: boolean }} props */
 function Legend({ traffic }) {
     return html`
         <div class="graph-legend">

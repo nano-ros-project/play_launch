@@ -13,6 +13,7 @@ components/graph-layout.js
 components/graph-model.js
 components/graph-styles.js
 components/GraphPanel.js
+components/GraphView.js
 components/Header.js
 components/HealthOverview.js
 components/InfoTab.js
