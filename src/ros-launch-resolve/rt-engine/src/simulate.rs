@@ -2,6 +2,8 @@
 //! attack the analysis with: no response it produces may be longer than the
 //! bound.
 
+pub mod cpus;
+
 use crate::{Core, Dispatch, Fact, Ns, Release};
 use std::{cmp::Reverse, collections::BTreeMap};
 
