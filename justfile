@@ -1014,6 +1014,9 @@ test-lean-rta:
     if [ -n "$exe" ]; then
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
+        # What the differential with messages certifies as proved (#34).
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
+            cargo test -p ros-launch-rt-engine --test differential_messages -- --nocapture
         # A plan's own certificates, through `check`'s path.
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank
     else

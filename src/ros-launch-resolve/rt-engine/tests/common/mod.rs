@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+pub mod proved;
 pub mod systems;
 
 use ros_launch_rt_engine::{
