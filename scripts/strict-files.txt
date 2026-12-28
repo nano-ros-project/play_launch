@@ -1,0 +1,13 @@
+# Web UI files checked with TypeScript `strict` (phase 105 W2, #57), relative
+# to src/play_launch/src/web/assets/js/. `npm run typecheck` fails on a strict
+# error in a listed file, and on a file not listed that has none: the list only
+# grows. Add a file once it is clean.
+a11y.js
+components/diagnostics-model.js
+components/Header.js
+components/PanelResizer.js
+components/RightPanel.js
+components/StderrIcon.js
+components/Toasts.js
+html.js
+selection.js

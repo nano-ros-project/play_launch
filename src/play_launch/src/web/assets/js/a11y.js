@@ -11,13 +11,14 @@
  *   own role (a table row or header)
  */
 export function clickable(handler, role = 'button') {
+    /** @type {{ tabIndex: number, onClick: (e: Event) => void, onKeyDown: (e: KeyboardEvent) => void, role?: string }} */
     const props = {
         tabIndex: 0,
         onClick: handler,
         onKeyDown: (e) => {
             if (e.key !== 'Enter' && e.key !== ' ') return;
             // Not for keys typed in a field inside the element.
-            const t = e.target;
+            const t = /** @type {HTMLElement | null} */ (e.target);
             if (t !== e.currentTarget && t && /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName)) return;
             e.preventDefault();
             // One activation: a clickable inside a clickable must not

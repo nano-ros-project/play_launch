@@ -25,7 +25,7 @@ export function RightPanel() {
         selectedNode.value = null;
     }, []);
 
-    const switchTab = useCallback((t) => {
+    const switchTab = useCallback((/** @type {string} */ t) => {
         activeTab.value = t;
     }, []);
 
