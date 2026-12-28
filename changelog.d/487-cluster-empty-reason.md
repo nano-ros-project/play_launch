@@ -1,0 +1,1 @@
+- **Fixed:** `check` no longer lists an empty reason among what a path misses when a thread runs several callbacks on a CPU set (a cluster). The `--explain` notes had an empty entry, and the path cited it (#487).
