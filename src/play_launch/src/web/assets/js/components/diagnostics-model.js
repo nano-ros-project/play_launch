@@ -5,6 +5,7 @@
  *  diagnostic gone quiet (stale: its last report may have been fine), then
  *  OK. The default sort is this, highest first; the level filter keeps a
  *  level and every one above it. */
+/** @type {Record<string, number>} */
 export const LEVEL_PRIORITY = {
     'OK': 0, 'Ok': 0,
     'STALE': 1, 'Stale': 1,
@@ -18,9 +19,11 @@ export const LEVEL_FILTER_OPTIONS = ['ALL', 'STALE', 'WARNING', 'ERROR'];
  * attention, ties by name), `timestamp`, or a text column; `levelFilter`
  * keeps a level and every one above it; `filterTerm` matches the hardware
  * id, name or message.
+ * @param {import('../types').DiagnosticStatus[]} diags
+ * @param {{ sortCol?: string, sortDir?: string, levelFilter?: string, filterTerm?: string }} [options]
  */
 export function orderDiagnostics(diags, { sortCol = 'level', sortDir = 'desc', levelFilter = 'ALL', filterTerm = '' } = {}) {
-    const rank = (d) => LEVEL_PRIORITY[d.level] ?? 0;
+    const rank = (/** @type {import('../types').DiagnosticStatus} */ d) => LEVEL_PRIORITY[d.level] ?? 0;
     let data = [...diags];
     if (levelFilter !== 'ALL') {
         const min = LEVEL_PRIORITY[levelFilter] ?? 0;
@@ -39,7 +42,9 @@ export function orderDiagnostics(diags, { sortCol = 'level', sortDir = 'desc', l
         } else if (sortCol === 'timestamp') {
             cmp = new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime();
         } else {
-            cmp = (a[sortCol] || '').localeCompare(b[sortCol] || '');
+            const text = (/** @type {import('../types').DiagnosticStatus} */ d) =>
+                String(/** @type {Record<string, unknown>} */ (d)[sortCol] || '');
+            cmp = text(a).localeCompare(text(b));
         }
         return sortDir === 'asc' ? cmp : -cmp;
     });

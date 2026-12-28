@@ -26,12 +26,12 @@ export function StderrIcon({ node }) {
         if (elapsed >= 60) return undefined;
         const nextBoundary = elapsed < 10 ? 10 : 60;
         const delay = (nextBoundary - elapsed) * 1000 + 200;
-        const timer = setTimeout(() => setTick((t) => t + 1), delay);
+        const timer = setTimeout(() => setTick((/** @type {number} */ t) => t + 1), delay);
         return () => clearTimeout(timer);
     }, [mtime, size]);
 
-    const onMouseEnter = useCallback((e) => {
-        const rect = e.target.getBoundingClientRect();
+    const onMouseEnter = useCallback((/** @type {MouseEvent} */ e) => {
+        const rect = /** @type {HTMLElement} */ (e.target).getBoundingClientRect();
         let top = rect.bottom + 8;
         let left = rect.left;
         if (left + 400 > window.innerWidth) { left = window.innerWidth - 410; }
@@ -62,7 +62,7 @@ export function StderrIcon({ node }) {
             <div class="stderr-tooltip" style=${{ position: 'fixed', top: tooltipPos.top + 'px', left: tooltipPos.left + 'px', zIndex: 10000 }}>
                 <div class="stderr-tooltip-header">Recent stderr:</div>
                 <div class="stderr-tooltip-content">
-                    ${preview.map((line) => html`<div class="stderr-tooltip-line">${line}</div>`)}
+                    ${preview.map((/** @type {string} */ line) => html`<div class="stderr-tooltip-line">${line}</div>`)}
                 </div>
             </div>
         `}

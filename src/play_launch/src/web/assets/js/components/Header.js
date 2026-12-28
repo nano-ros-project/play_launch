@@ -8,7 +8,7 @@ import { clickable } from '../a11y.js';
 function HealthBar() {
     const hs = healthSummary.value;
     // Clickable status strip (phase-50): jump to the node list with a facet.
-    const jump = (facet) => {
+    const jump = (/** @type {string} */ facet) => {
         statusFacet.value = facet;
         graphSelectedElement.value = null;
         currentView.value = 'nodes';
@@ -61,6 +61,7 @@ function DiagnosticBadges() {
 }
 
 /** Color class for a percentage value: green < 60%, yellow 60-85%, red >= 85%. */
+/** @param {number} pct */
 function metricColor(pct) {
     if (pct >= 85) return 'metrics-badge-critical';
     if (pct >= 60) return 'metrics-badge-warning';
@@ -158,7 +159,7 @@ function ThemeToggle() {
 }
 
 export function Header() {
-    const switchView = useCallback((view) => {
+    const switchView = useCallback((/** @type {string} */ view) => {
         // Clear graph selection when leaving graph view
         if (view !== 'graph') {
             graphSelectedElement.value = null;
