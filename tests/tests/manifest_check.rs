@@ -1799,6 +1799,48 @@ fn a_restart_is_credited_from_the_slowest_startup_the_run_saw() {
     assert!(!out.contains("recovery-credited"), "{out}");
 }
 
+/// #543, negative controls: a first start of 150 ms that fits, and a
+/// respawn that never came up in the run. Waiting 400 ms, the restart is
+/// proved unfit (100 + 100 + 400 > 500); waiting 20 ms, the run does not show
+/// whether it fits, so it is not credited. #542 credited both from the
+/// first start (350 ms).
+#[test]
+fn a_restart_that_never_came_up_is_never_credited() {
+    let run = |r: &str| {
+        fixtures::repo_root()
+            .join("tests/fixtures/contract_recovery/runs")
+            .join(r)
+            .display()
+            .to_string()
+    };
+    let (_, unfit) = check_takeover(
+        "contract_recovery",
+        &["--against", &run("respawn_never_up_unfit")],
+    );
+    assert!(
+        unfit.contains("warning[recovery-unfit]")
+            && unfit.contains(
+                "1 restart of /safety/lidar_driver did not come up before the run ended \
+                 (waiting 400.00ms when last seen)"
+            )
+            && unfit.contains("= 600.00ms, past the FTTI 500.00ms"),
+        "{unfit}"
+    );
+    let (_, short) = check_takeover(
+        "contract_recovery",
+        &["--against", &run("respawn_never_up_short")],
+    );
+    assert!(
+        short.contains("info[recovery-uncredited]")
+            && short.contains("(waiting 20.00ms when last seen)")
+            && short.contains("the run does not show whether it fits"),
+        "{short}"
+    );
+    for out in [&unfit, &short] {
+        assert!(!out.contains("recovery-credited"), "{out}");
+    }
+}
+
 /// rlm v0.3.13: the model carries every new fact, so `up` and nano-ros read
 /// what `check` read.
 #[test]

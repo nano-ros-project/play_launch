@@ -120,7 +120,15 @@ run has a startup for each spawn (`startup_timeline.json`, a row's
 `respawns`), and a restart on a busy host can take longer than the first
 start. The credit says how many startups it saw: `(the startup is the
 slowest of 2 the run timed)`. One startup is a sample, not a bound, so a
-credit close to the FTTI that rests on one startup is optimistic. A composable
+credit close to the FTTI that rests on one startup is optimistic.
+
+A respawn that never came up in the run is never credited. How long it
+had waited when the run last saw it is a lower bound on its startup. If
+detection, the delay and that wait already pass the FTTI, the restart is
+`recovery-unfit`. If not, the run does not show whether it fits, and the
+restart is `recovery-uncredited`. Either way the finding names it: `1
+restart of /safety/lidar_driver did not come up before the run ended
+(waiting 20.00ms when last seen)`. A composable
 restarts with its container, so its container's `respawn` is what counts.
 At run time `hazard-recovered` says whether the guard came back inside the
 FTTI or past it.
