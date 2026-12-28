@@ -1,0 +1,503 @@
+//! Messages between a pool on several CPUs and threads on one CPU (#525),
+//! against [`pool::settle`]: no simulated response of the pool or of a thread
+//! may pass its bound, and leaving out the producer's window or the transit
+//! from a message's jitter is noticed.
+//!
+//! A thread on a CPU released by a timer can release a pool's callback, which
+//! can release another thread on a CPU: both directions, with no cycle.
+
+use ros_launch_rt_engine::{
+    Analysis, Arrival, Blocking, Callback, Core, Dispatch, Fact, Ns, Outcome, Release, Thread,
+    analyse,
+    pool::{Pool, settle, settle_within},
+    simulate::{
+        Random,
+        cpus::{Other, Placement, System, Work, simulate},
+    },
+};
+
+const POOL: i32 = 10;
+
+fn arrival(r: &mut Random) -> Arrival {
+    let period = [400, 700, 1000, 1500, 2000][r.below(5) as usize];
+    Arrival {
+        period,
+        jitter: if r.below(2) == 0 {
+            0
+        } else {
+            r.below(period / 2)
+        },
+    }
+}
+
+fn random_system(r: &mut Random) -> System {
+    // A third are tight: the pool's callback short, and the thread its
+    // message releases long and alone above everything on its CPU, so its
+    // bound turns on the message's jitter.
+    if r.below(3) == 0 {
+        return tight(r);
+    }
+    let cpus = 2 + r.below(2) as usize;
+    let workers = 1 + r.below(4) as usize;
+    let transit = |r: &mut Random| r.below(60);
+    // Threads released by timers, on their CPUs.
+    let mut others: Vec<Other> = (0..1 + r.below(3))
+        .map(|_| {
+            let a = arrival(r);
+            let priority = [5, 15, 20][r.below(3) as usize];
+            Other {
+                cpu: r.below(cpus as u64) as usize,
+                priority,
+                section: priority < POOL && r.below(2) == 0,
+                cost: 1 + r.below(a.period / 8),
+                arrival: a,
+                after: None,
+            }
+        })
+        .collect();
+    let timed = others.len() as u64;
+    // The pool's callbacks: some released by a timer thread's message.
+    let work: Vec<Work> = (0..1 + r.below(3))
+        .map(|_| {
+            let a = arrival(r);
+            let after = (r.below(2) == 0).then(|| (r.below(timed) as usize, transit(r)));
+            Work {
+                group: r.below(3) as usize,
+                cost: 1 + r.below(a.period / 10),
+                arrival: a,
+                after,
+            }
+        })
+        .collect();
+    // Threads released by a pool callback's message, above or below it.
+    for _ in 0..1 + r.below(2) {
+        let priority = [5, 15, 20][r.below(3) as usize];
+        others.push(Other {
+            cpu: r.below(cpus as u64) as usize,
+            priority,
+            section: false,
+            cost: 1 + r.below(40),
+            // Not used: a message releases it.
+            arrival: Arrival {
+                period: 1,
+                jitter: 0,
+            },
+            after: Some((r.below(work.len() as u64) as usize, transit(r))),
+        });
+    }
+    let placement = if r.below(2) == 0 {
+        Placement::Pinned(
+            (0..workers)
+                .map(|_| r.below(cpus as u64) as usize)
+                .collect(),
+        )
+    } else {
+        Placement::Free {
+            lag: [0, 100, 1000][r.below(3) as usize],
+        }
+    };
+    let step = |r: &mut Random| 1 + r.below(20);
+    System {
+        cpus,
+        others,
+        priority: POOL,
+        workers,
+        placement,
+        work,
+        take: step(r),
+        look: step(r),
+        release: step(r),
+        enter: step(r),
+    }
+}
+
+fn tight(r: &mut Random) -> System {
+    let period = [300, 400, 500][r.below(3) as usize];
+    let workers = 1 + r.below(3) as usize;
+    let step = |r: &mut Random| 1 + r.below(3);
+    let mut others = vec![Other {
+        cpu: 1,
+        priority: 20,
+        section: false,
+        cost: period / 3 + r.below(period / 3),
+        arrival: Arrival {
+            period: 1,
+            jitter: 0,
+        },
+        after: Some((0, period / 4 + r.below(period / 2))),
+    }];
+    // Half the time a more urgent thread on the pool's CPU makes how late the
+    // pool's callback ends vary, so that its window counts.
+    let hog = r.below(2) == 0;
+    if hog {
+        others[0].after = Some((0, r.below(10)));
+        others.push(Other {
+            cpu: 0,
+            priority: 20,
+            section: false,
+            cost: period / 4 + r.below(period / 4),
+            arrival: Arrival {
+                period,
+                jitter: r.below(period),
+            },
+            after: None,
+        });
+    }
+    // Else, half the time the pool's callback is itself released by a
+    // message, so that its producer's window counts.
+    let after = (!hog && r.below(2) == 0).then(|| {
+        others.push(Other {
+            cpu: 0,
+            priority: 5,
+            section: false,
+            cost: period / 4 + r.below(period / 4),
+            arrival: Arrival { period, jitter: 0 },
+            after: None,
+        });
+        (1, r.below(period / 4))
+    });
+    System {
+        cpus: 2,
+        others,
+        priority: POOL,
+        workers,
+        placement: Placement::Pinned(vec![0; workers]),
+        work: vec![Work {
+            group: 0,
+            cost: 1 + r.below(10),
+            arrival: Arrival { period, jitter: 0 },
+            after,
+        }],
+        take: step(r),
+        look: step(r),
+        release: step(r),
+        enter: step(r),
+    }
+}
+
+/// What the attack is given to leave out of a message's jitter.
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    Nothing,
+    /// The pool's window, from its messages to threads on a CPU: each stated
+    /// as the pool callback's own release and the transit.
+    WindowOut,
+    /// A CPU thread's window, from its messages to the pool.
+    WindowIn,
+    Transit,
+}
+
+fn callback(name: String, cost: Ns, releases: Vec<Release>, tail: Ns) -> Callback {
+    Callback {
+        name,
+        cost: Fact::Known(cost),
+        best: None,
+        releases,
+        rank: 0,
+        tail,
+    }
+}
+
+/// The CPUs and the pool, as the analysis takes them.
+fn model(s: &System, leave: Leave) -> (Vec<Core>, Pool) {
+    let transit = |t: Ns| Fact::Known(if leave == Leave::Transit { 0 } else { t });
+    // With the window left out a message is released as its producer is,
+    // later by the transit only.
+    let direct = |a: Arrival, t: Ns| {
+        Release::Every(Fact::Known(Arrival {
+            period: a.period,
+            jitter: a.jitter + t,
+        }))
+    };
+    let mut cores: Vec<Core> = vec![Core::default(); s.cpus];
+    let mut longest = 0;
+    for (i, o) in s.others.iter().enumerate() {
+        let release = match o.after {
+            None => Release::Every(Fact::Known(o.arrival)),
+            // Only from a callback a timer releases, so that no other window
+            // is left out with it.
+            Some((w, t)) if leave == Leave::WindowOut && s.work[w].after.is_none() => {
+                direct(s.work[w].arrival, t)
+            }
+            Some((w, t)) => Release::After {
+                callback: format!("w{w}"),
+                transit: transit(t),
+            },
+        };
+        let name = format!("o{i}");
+        cores[o.cpu].threads.push(Thread {
+            name: name.clone(),
+            priority: o.priority,
+            dispatch: Dispatch::AnyOrder,
+            callbacks: vec![callback(name.clone(), o.cost, vec![release], 0)],
+            missing: vec![],
+        });
+        if o.section {
+            longest = longest.max(o.cost);
+            cores[o.cpu].blocking.push(Blocking {
+                name,
+                longest: Fact::Known(o.cost),
+            });
+        }
+    }
+    let handoff = s.take + s.look + s.release + s.enter;
+    let callbacks = s
+        .work
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let release = match w.after {
+                None => Release::Every(Fact::Known(w.arrival)),
+                Some((o, t)) if leave == Leave::WindowIn => direct(s.others[o].arrival, t),
+                Some((o, t)) => Release::After {
+                    callback: format!("o{o}"),
+                    transit: transit(t),
+                },
+            };
+            callback(format!("w{i}"), w.cost, vec![release], handoff)
+        })
+        .collect();
+    let pool = Pool {
+        set: (0..s.cpus).collect(),
+        label: "every CPU".into(),
+        thread: Thread {
+            name: "pool".into(),
+            priority: s.priority,
+            dispatch: Dispatch::Pooled,
+            callbacks,
+            missing: vec![],
+        },
+        wake: Fact::Known(longest),
+    };
+    (cores, pool)
+}
+
+/// Bounds checked, the largest overshoot, and responses within 25% of their
+/// bound.
+fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
+    let (mut checked, mut over, mut close) = (0, 0, 0);
+    for seed in seeds {
+        let mut r = Random::new(seed);
+        let s = random_system(&mut r);
+        let (cores, pool) = model(&s, leave);
+        let found = settle(
+            &cores,
+            std::slice::from_ref(&pool),
+            |c| (analyse(c), c.to_vec()),
+            |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+            |(a, _): &mut (Analysis, Vec<Core>)| a,
+        );
+        let bound = |v: &ros_launch_rt_engine::Verdict| match v.outcome {
+            Outcome::Bounded(b) => Some(b),
+            _ => None,
+        };
+        let work: Vec<Option<Ns>> = found.pools[0].iter().map(bound).collect();
+        let others: Vec<Option<Ns>> = (0..s.others.len())
+            .map(|i| {
+                let name = format!("o{i}");
+                found
+                    .cpus
+                    .0
+                    .verdicts
+                    .iter()
+                    .flatten()
+                    .find(|v| v.callback == name)
+                    .and_then(bound)
+            })
+            .collect();
+        for dense in [true, false] {
+            let seen = simulate(&s, dense, 15_000, &mut r);
+            let pairs = seen
+                .longest
+                .iter()
+                .zip(&work)
+                .chain(seen.others.iter().zip(&others));
+            for (&got, bound) in pairs {
+                let Some(bound) = *bound else { continue };
+                checked += 1;
+                over = over.max(got.saturating_sub(bound));
+                close += usize::from(got * 4 >= bound * 3);
+            }
+        }
+    }
+    (checked, over, close)
+}
+
+#[test]
+fn no_response_across_a_pool_s_messages_passes_its_bound() {
+    let (checked, over, close) = attack(1..1500, Leave::Nothing);
+    assert_eq!(over, 0, "a response passed its bound by {over}");
+    assert!(checked > 3000, "only {checked} bounds were checked");
+    assert!(
+        close * 25 > checked,
+        "only {close} of {checked} came within 25%"
+    );
+}
+
+#[test]
+fn the_attack_notices_a_message_s_window_or_transit_left_out() {
+    for (what, leave) in [
+        ("the pool's window, in its messages out", Leave::WindowOut),
+        (
+            "a CPU thread's window, in its messages into the pool",
+            Leave::WindowIn,
+        ),
+        ("the transit", Leave::Transit),
+    ] {
+        let (_, over, _) = attack(1..1500, leave);
+        assert!(over > 0, "leaving out {what} went unnoticed");
+    }
+}
+
+/// A message from a pool carries the propagation's jitter (#499's
+/// `Streams.propagate`), with the pool's bound as its producer's response:
+/// the producer's own jitter, its bound and the transit. And the reverse:
+/// a callback a CPU thread's message releases into the pool is released with
+/// that thread's jitter, its window and the transit.
+#[test]
+fn a_message_across_a_pool_carries_the_propagated_jitter() {
+    let (mut out, mut into) = (0, 0);
+    for seed in 1..300 {
+        let mut r = Random::new(seed);
+        let s = random_system(&mut r);
+        let (cores, pool) = model(&s, Leave::Nothing);
+        let found = settle(
+            &cores,
+            std::slice::from_ref(&pool),
+            |c| (analyse(c), c.to_vec()),
+            |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+            |(a, _): &mut (Analysis, Vec<Core>)| a,
+        );
+        let (analysis, ran) = &found.cpus;
+        let window = |name: &str| {
+            let v = analysis
+                .verdicts
+                .iter()
+                .flatten()
+                .chain(found.pools[0].iter())
+                .find(|v| v.callback == name)
+                .unwrap();
+            match v.outcome {
+                Outcome::Bounded(b) => Some(b),
+                _ => None,
+            }
+        };
+        let release = |name: &str| {
+            ran.iter()
+                .flat_map(|c| &c.threads)
+                .flat_map(|t| &t.callbacks)
+                .find(|c| c.name == name)
+                .map(|c| c.releases.clone())
+        };
+        // Out of the pool, from a callback a timer releases.
+        for (i, o) in s.others.iter().enumerate() {
+            let Some((w, t)) = o.after else { continue };
+            if s.work[w].after.is_some() {
+                continue;
+            }
+            let Some(b) = window(&format!("w{w}")) else {
+                continue;
+            };
+            let want = Arrival {
+                period: s.work[w].arrival.period,
+                jitter: s.work[w].arrival.jitter + b + t,
+            };
+            assert_eq!(
+                release(&format!("o{i}")),
+                Some(vec![Release::Every(Fact::Known(want))]),
+                "seed {seed}"
+            );
+            out += 1;
+        }
+        // Into the pool: its work on a CPU carries the arrival.
+        for (w, work) in s.work.iter().enumerate() {
+            let Some((o, t)) = work.after else { continue };
+            let Some(b) = window(&format!("o{o}")) else {
+                continue;
+            };
+            let want = Arrival {
+                period: s.others[o].arrival.period,
+                jitter: s.others[o].arrival.jitter + b + t,
+            };
+            let load = ran[0]
+                .loads
+                .iter()
+                .find(|l| l.name.starts_with(&format!("w{w},")))
+                .unwrap();
+            if let Fact::Known((_, a)) = load.work {
+                assert_eq!(a, want, "seed {seed}");
+                into += 1;
+            }
+        }
+    }
+    assert!(out > 50 && into > 50, "only {out} out and {into} in");
+}
+
+/// Rounds that run out before the releases repeat leave nothing bounded:
+/// a callback a pool's message releases was analysed on a jitter below the
+/// fixed point, so its figure is no bound (#527 review). Forced here with one
+/// round, against the same system settled in full.
+#[test]
+fn rounds_that_run_out_leave_no_consumer_bounded() {
+    let (mut cut, mut converged) = (0, 0);
+    for seed in 1..400 {
+        let mut r = Random::new(seed);
+        let s = random_system(&mut r);
+        let (cores, pool) = model(&s, Leave::Nothing);
+        let run = |rounds| {
+            settle_within(
+                rounds,
+                &cores,
+                std::slice::from_ref(&pool),
+                |c| (analyse(c), c.to_vec()),
+                |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
+                |(a, _): &mut (Analysis, Vec<Core>)| a,
+            )
+        };
+        let (full, one) = (run(64), run(1));
+        let outcome = |f: &ros_launch_rt_engine::pool::Settled<(Analysis, Vec<Core>)>,
+                       name: &str| {
+            f.cpus
+                .0
+                .verdicts
+                .iter()
+                .flatten()
+                .chain(f.pools.iter().flatten())
+                .find(|v| v.callback == name)
+                .map(|v| v.outcome.clone())
+                .unwrap()
+        };
+        for (i, o) in s.others.iter().enumerate() {
+            if o.after.is_none() {
+                continue;
+            }
+            let name = format!("o{i}");
+            match (outcome(&one, &name), outcome(&full, &name)) {
+                // It settled within the one round: the same bound.
+                (Outcome::Bounded(a), Outcome::Bounded(b)) => {
+                    assert_eq!(a, b, "seed {seed}: a bound from rounds that ran out");
+                    converged += 1;
+                }
+                (Outcome::Bounded(a), b) => {
+                    panic!("seed {seed}: {name} bounded at {a} after one round, {b:?} settled")
+                }
+                (Outcome::Unsettled, _) => {
+                    cut += 1;
+                    // And nothing else on the CPUs keeps a bound.
+                    assert!(
+                        one.cpus
+                            .0
+                            .verdicts
+                            .iter()
+                            .flatten()
+                            .chain(one.pools.iter().flatten())
+                            .all(|v| !matches!(v.outcome, Outcome::Bounded(_))),
+                        "seed {seed}"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(cut > 50, "only {cut} cut short ({converged} converged)");
+}

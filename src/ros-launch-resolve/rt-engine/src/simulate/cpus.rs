@@ -31,6 +31,9 @@ pub struct Other {
     /// lock that raises its holder. It blocks a more urgent thread that wakes
     /// on its CPU.
     pub section: bool,
+    /// Released by each end of the pool's callback `.0`, at most `.1` after it
+    /// (a message, #525), instead of by `arrival`.
+    pub after: Option<(usize, Ns)>,
 }
 
 /// One callback the pool runs.
@@ -40,6 +43,9 @@ pub struct Work {
     pub group: usize,
     pub cost: Ns,
     pub arrival: Arrival,
+    /// Released by each end of a job of other thread `.0`, at most `.1` after
+    /// it (a message, #525), instead of by `arrival`.
+    pub after: Option<(usize, Ns)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,13 +158,32 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
     let mut other_rel: Vec<VecDeque<Ns>> = s
         .others
         .iter()
-        .map(|o| releases(o.arrival, dense, length, r))
+        .map(|o| match o.after {
+            Some(_) => VecDeque::new(),
+            None => releases(o.arrival, dense, length, r),
+        })
         .collect();
     let mut work_rel: Vec<VecDeque<Ns>> = s
         .work
         .iter()
-        .map(|w| releases(w.arrival, dense, length, r))
+        .map(|w| match w.after {
+            Some(_) => VecDeque::new(),
+            None => releases(w.arrival, dense, length, r),
+        })
         .collect();
+    // A message arrives within its transit of its sender's end: at once, at
+    // the latest, or anywhere between.
+    let transit = |most: Ns, r: &mut Random| match r.below(3) {
+        0 => 0,
+        1 => most,
+        _ => r.below(most + 1),
+    };
+    let send = |rel: &mut VecDeque<Ns>, at: Ns| {
+        let i = rel.partition_point(|&x| x <= at);
+        rel.insert(i, at);
+    };
+    // The pool's callbacks that ended in the last unit.
+    let mut ended: Vec<usize> = Vec::new();
     // Jobs of the other threads: (release, left).
     let mut other_jobs: Vec<VecDeque<(Ns, Ns)>> = vec![VecDeque::new(); s.others.len()];
     // Runs of the callbacks released and not taken: (release, callback).
@@ -297,6 +322,15 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
                         let (at, _) = other_jobs[i].pop_front().unwrap();
                         seen.others[i] = seen.others[i].max(now + 1 - at);
                         other_since[i] = now + 1;
+                        for (w, work) in s.work.iter().enumerate() {
+                            if let Some((from, most)) = work.after
+                                && from == i
+                                && now < length
+                            {
+                                let at = now + 1 + transit(most, r);
+                                send(&mut work_rel[w], at);
+                            }
+                        }
                     }
                 }
                 Some(Thread::Worker(w)) => {
@@ -317,10 +351,22 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
                         &mut guard,
                         &mut worker_since,
                         &mut seen,
+                        &mut ended,
                         r,
                     );
                 }
                 None => {}
+            }
+        }
+        for cb in ended.drain(..) {
+            for (i, o) in s.others.iter().enumerate() {
+                if let Some((from, most)) = o.after
+                    && from == cb
+                    && now < length
+                {
+                    let at = now + 1 + transit(most, r);
+                    send(&mut other_rel[i], at);
+                }
             }
         }
         seen.most_at_once = seen.most_at_once.max(at_once);
@@ -344,6 +390,7 @@ fn step(
     guard: &mut bool,
     since: &mut [Ns],
     seen: &mut Seen,
+    ended: &mut Vec<usize>,
     r: &mut Random,
 ) {
     let end = now + 1;
@@ -382,6 +429,7 @@ fn step(
             State::Running(cb, at, 0) => {
                 seen.longest[cb] = seen.longest[cb].max(end - at);
                 busy[s.work[cb].group] -= 1;
+                ended.push(cb);
                 // The guard condition wakes the waiting worker to look, or
                 // stays triggered for the next to wait.
                 match state.iter().position(|&x| x == State::Waiter) {
