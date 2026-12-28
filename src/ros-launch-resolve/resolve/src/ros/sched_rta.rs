@@ -4541,13 +4541,15 @@ overrides:
             ["/lidar", "/detect", "/brake"]
                 .map(|n| r.paths.iter().find(|p| p.node == n).unwrap().message)
         };
+        // lidar, above every callback a message releases, is proved
+        // (format 5, #484), so no message is claimed beside it.
         assert_eq!(
             messages(QUIET),
-            [
-                Some(Message::Claimed),
-                Some(Message::Unstated),
-                Some(Message::Claimed)
-            ]
+            [None, Some(Message::Unstated), Some(Message::Claimed)]
+        );
+        assert_eq!(
+            kind(&on_quiet(CONTRACT, PLAN), "/lidar"),
+            Kind::Proved { row: "R1" }
         );
         assert_eq!(messages(&windows), [None, None, None]);
     }
