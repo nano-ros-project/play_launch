@@ -26,10 +26,22 @@ static CALL_COUNTER: AtomicU32 = AtomicU32::new(0);
 /// tests), take no lock and can still be on the same domain;
 /// `record_discovery` lists them when a test's participants never match.
 pub fn domain_lock_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("PLAY_LAUNCH_TEST_DOMAIN_LOCKS") {
+    lock_dir_from(
+        std::env::var_os("PLAY_LAUNCH_TEST_DOMAIN_LOCKS"),
+        std::env::var_os("XDG_RUNTIME_DIR"),
+    )
+}
+
+/// [`domain_lock_dir`] from its two variables. Nothing here reads the
+/// checkout: that is what makes the directory one for every checkout.
+fn lock_dir_from(
+    explicit: Option<std::ffi::OsString>,
+    runtime: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if let Some(dir) = explicit {
         return PathBuf::from(dir);
     }
-    match std::env::var_os("XDG_RUNTIME_DIR") {
+    match runtime {
         Some(run) if Path::new(&run).is_dir() => Path::new(&run).join("play_launch/ros_domains"),
         _ => std::env::temp_dir()
             .join(format!("play_launch-{}", unsafe { libc::getuid() }))
@@ -62,15 +74,30 @@ pub fn domain_lock_dir() -> PathBuf {
 /// constant — see issue 0014, where a hard-coded 199 made the test fail
 /// against a stale `ros2-daemon` left on that domain by an earlier run.
 pub fn next_domain_id() -> u32 {
-    use std::os::fd::AsRawFd;
     let domains = safe_domains();
     static HELD: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
 
     let dir = domain_lock_dir();
-    let _ = std::fs::create_dir_all(&dir);
     let pid = std::process::id();
     let seq = CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
     let start = pid.wrapping_mul(7).wrapping_add(seq) % domains;
+    if let Some((id, file)) = claim_in(&dir, start, domains) {
+        HELD.lock().unwrap().push(file);
+        return id;
+    }
+    // Every domain claimed (or the directory unwritable): fall back to the
+    // unclaimed spread rather than fail the test.
+    start + 1
+}
+
+/// Claim the first free id of `1..=domains` in `dir`, searching from
+/// `start`: an exclusive `flock` on `<id>.lock`, its descriptor made
+/// inheritable (#502). The lock is held while the returned file, or any
+/// child's copy of it, is open. `None` when every id is taken or `dir` is
+/// unwritable.
+fn claim_in(dir: &Path, start: u32, domains: u32) -> Option<(u32, std::fs::File)> {
+    use std::os::fd::AsRawFd;
+    let _ = std::fs::create_dir_all(dir);
     for i in 0..domains {
         let id = (start + i) % domains + 1;
         let Ok(file) = std::fs::OpenOptions::new()
@@ -87,13 +114,10 @@ pub fn next_domain_id() -> u32 {
             // anything this test started still runs on it.
             // SAFETY: fcntl on a descriptor this function owns.
             unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) };
-            HELD.lock().unwrap().push(file);
-            return id;
+            return Some((id, file));
         }
     }
-    // Every domain claimed (or the directory unwritable): fall back to the
-    // unclaimed spread rather than fail the test.
-    start + 1
+    None
 }
 
 /// How many domains, from 1, a test may take: those whose every port lies
@@ -1124,6 +1148,44 @@ fn describe_pid(pid: &str) -> String {
 #[cfg(test)]
 mod domain_tests {
     use super::*;
+
+    /// Two suites run from two checkouts must never share a domain (#356):
+    /// the lock directory comes from the environment alone, never from the
+    /// checkout, and a claim taken there keeps every other process off that
+    /// id, whichever checkout it runs from.
+    #[test]
+    fn two_checkouts_never_get_the_same_domain() {
+        let runtime = repo_root().join(format!("tmp/domain_lock_test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&runtime);
+        std::fs::create_dir_all(&runtime).unwrap();
+        let dir = lock_dir_from(None, Some(runtime.clone().into_os_string()));
+        assert_eq!(dir, runtime.join("play_launch/ros_domains"));
+        // The explicit directory still wins, and is used as given.
+        assert_eq!(
+            lock_dir_from(
+                Some("/x/locks".into()),
+                Some(runtime.clone().into_os_string())
+            ),
+            PathBuf::from("/x/locks")
+        );
+
+        // Two checkouts whose processes start their search at the same id
+        // (the pid-derived start of each can coincide).
+        let (a, _held_a) = claim_in(&dir, 4, 8).unwrap();
+        let (b, _held_b) = claim_in(&dir, 4, 8).unwrap();
+        assert_ne!(a, b);
+
+        // And another process, as a suite from another checkout is, cannot
+        // take the id while it is held.
+        let other = Command::new("flock")
+            .args(["-n", "-x"])
+            .arg(dir.join(format!("{a}.lock")))
+            .arg("true")
+            .status()
+            .unwrap();
+        assert!(!other.success(), "another process took held domain {a}");
+        let _ = std::fs::remove_dir_all(&runtime);
+    }
 
     /// #502: every process a test starts holds its domain's lock too, so the
     /// domain is not handed out again while one of them runs, whatever
