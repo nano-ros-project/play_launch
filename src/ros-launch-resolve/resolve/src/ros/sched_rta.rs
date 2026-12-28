@@ -37,7 +37,7 @@ use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
     certificate::{self, Case, Premises, Producer},
-    cluster,
+    cluster, pool,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1568,11 +1568,6 @@ impl<'a> Builder<'a> {
                     also: Vec::new(),
                     work: Fact::Missing(no_cpu(&t.name)),
                 }));
-                // A pool free on a set holding this CPU can run all its work
-                // here, at its priority (#35).
-                for (set, t) in self.pools.borrow().iter().filter(|(s, _)| s.contains(c)) {
-                    core.loads.extend(pool_loads(t, set));
-                }
                 // A thread free on a set holding this CPU can run here too;
                 // global analysis does not tell how much (#98).
                 core.loads.extend(
@@ -2157,58 +2152,6 @@ impl<'a> Builder<'a> {
     /// Before 6.12 the kernel stops the real-time work that used its share of
     /// a period on a CPU. That is charged only where the work can reach it,
     /// which the response times without it tell.
-    /// Each pool free on several CPUs (#35, case 2), serialised onto one CPU
-    /// that takes the interference of its whole set, as the CPUs' analysis
-    /// states their threads (`cpus`, `cores`, `found`). Standard analysis,
-    /// never proved.
-    fn solve_pools(
-        &self,
-        cpus: &[Option<u32>],
-        cores: &[Core],
-        found: &ros_launch_rt_engine::Analysis,
-    ) -> Vec<(String, (Option<u32>, Verdict))> {
-        let mut out = Vec::new();
-        for (set, t) in self.pools.borrow().iter() {
-            let mut t = t.clone();
-            let mine = format!("{POOL_LOAD}{set:?}");
-            let set_cores: Vec<Core> = cpus
-                .iter()
-                .zip(cores)
-                .filter(|(c, _)| c.is_some_and(|c| set.contains(&c)))
-                .map(|(_, core)| {
-                    let mut k = found.stated(core);
-                    // Its own work, charged here for the others.
-                    k.loads.retain(|l| {
-                        !(l.name.ends_with(&mine)
-                            && t.callbacks.iter().any(|cb| l.name.starts_with(&cb.name)))
-                    });
-                    k
-                })
-                .collect();
-            if let Some((other, _)) = self
-                .clustered
-                .borrow()
-                .iter()
-                .find(|(s, _)| s.iter().any(|c| set.contains(c)))
-            {
-                t.missing.push(format!(
-                    "how much of CPUs {set:?} the threads free on CPUs {other:?} take: global \
-                     analysis does not tell"
-                ));
-            }
-            let wake = self.pool_wake(&t.name, set, &mut t.missing);
-            let core = ros_launch_rt_engine::pool::serialized(&t, &set_cores, wake);
-            let a = ros_launch_rt_engine::analyse(&[core]);
-            out.extend(
-                a.verdicts[0]
-                    .iter()
-                    .take(t.callbacks.len())
-                    .map(|v| (v.callback.clone(), (None, v.clone()))),
-            );
-        }
-        out
-    }
-
     /// What one wake-up of a pool's worker can wait for besides more urgent
     /// work: the longest section of the host and the kernel's latency. A
     /// middleware lock held on another CPU is a multiprocessor lock, which is
@@ -2237,11 +2180,61 @@ impl<'a> Builder<'a> {
     }
 
     fn solve(&self) -> BTreeMap<String, (Option<u32>, Verdict)> {
-        let (cpus, mut cores): (Vec<_>, Vec<_>) = self.cores().into_iter().unzip();
-        let mut limited = BTreeSet::new();
+        let (cpus, base): (Vec<_>, Vec<_>) = self.cores().into_iter().unzip();
         let timers = self.timers();
+        // The pools free on several CPUs, analysed with the CPUs (#35, #525).
+        let pools: Vec<pool::Pool> = self
+            .pools
+            .borrow()
+            .iter()
+            .map(|(set, t)| {
+                let mut thread = t.clone();
+                if let Some((other, _)) = self
+                    .clustered
+                    .borrow()
+                    .iter()
+                    .find(|(s, _)| s.iter().any(|c| set.contains(c)))
+                {
+                    thread.missing.push(format!(
+                        "how much of CPUs {set:?} the threads free on CPUs {other:?} take: \
+                         global analysis does not tell"
+                    ));
+                }
+                let wake = self.pool_wake(&t.name, set, &mut thread.missing);
+                pool::Pool {
+                    set: cpus
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.is_some_and(|c| set.contains(&c)))
+                        .map(|(i, _)| i)
+                        .collect(),
+                    label: format!("CPUs {set:?}"),
+                    thread,
+                    wake,
+                }
+            })
+            .collect();
+        let settled = pool::settle(
+            &base,
+            &pools,
+            |given| self.analyse_cpus(given, &timers),
+            |(timed, _)| (&timed.analysis, timed.cores.as_slice()),
+        );
+        let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        self.solve_on(&cpus, timed, limited, pool_verdicts)
+    }
+
+    /// The CPUs' analysis, with each core that reaches the kernel's limit on
+    /// real-time work limited, and the cores so limited.
+    fn analyse_cpus(
+        &self,
+        given: &[Core],
+        timers: &BTreeMap<String, Fact<Ns>>,
+    ) -> (ros_launch_rt_engine::Timed, BTreeSet<usize>) {
+        let mut cores = given.to_vec();
+        let mut limited = BTreeSet::new();
         let timed = loop {
-            let timed = analyse_timers(&cores, &timers);
+            let timed = analyse_timers(&cores, timers);
             let found = &timed.analysis;
             let Some((runtime, period)) = self.host.throttle() else {
                 break timed;
@@ -2263,6 +2256,18 @@ impl<'a> Builder<'a> {
                 });
             }
         };
+        (timed, limited)
+    }
+
+    /// What follows the CPUs' analysis: the rows, the certificates, the
+    /// clusters, the wake-up and the reservations.
+    fn solve_on(
+        &self,
+        cpus: &[Option<u32>],
+        timed: ros_launch_rt_engine::Timed,
+        limited: BTreeSet<usize>,
+        pool_verdicts: Vec<Vec<Verdict>>,
+    ) -> BTreeMap<String, (Option<u32>, Verdict)> {
         // From here on with each timer as late as its executor can set it.
         let (cores, found) = (&timed.cores, &timed.analysis);
         for (c, core) in cores.iter().enumerate() {
@@ -2348,7 +2353,7 @@ impl<'a> Builder<'a> {
             }
             // A pool's work on this CPU is charged by standard analysis (#35),
             // so nothing on it is proved.
-            if let Some(pool) = core.loads.iter().find(|l| l.name.contains(POOL_LOAD)) {
+            if let Some(pool) = core.loads.iter().find(|l| l.name.contains(pool::WORK)) {
                 let mut rows = self.rows.borrow_mut();
                 for cb in core.threads.iter().flat_map(|t| &t.callbacks) {
                     if let Some((_, why)) = rows.get_mut(&cb.name)
@@ -2413,7 +2418,7 @@ impl<'a> Builder<'a> {
                 });
             }
         }
-        *self.shares.borrow_mut() = self.shares_of(&cpus, cores, found, &limited);
+        *self.shares.borrow_mut() = self.shares_of(cpus, cores, found, &limited);
         let mut out: BTreeMap<String, (Option<u32>, Verdict)> = cpus
             .iter()
             .zip(&found.verdicts)
@@ -2463,7 +2468,36 @@ impl<'a> Builder<'a> {
             }
         }
         let pinned: BTreeSet<u32> = cpus.iter().flatten().copied().collect();
-        out.extend(self.solve_pools(&cpus, cores, found));
+        // A pool on several CPUs is bounded serialised onto one CPU, by
+        // standard analysis: never proved.
+        for (pool, verdicts) in self
+            .pools
+            .borrow()
+            .iter()
+            .map(|(_, t)| t)
+            .zip(&pool_verdicts)
+        {
+            let mut rows = self.rows.borrow_mut();
+            for v in verdicts {
+                rows.insert(
+                    v.callback.clone(),
+                    (
+                        "R8",
+                        Some(format!(
+                            "{} is a multi-threaded executor on several CPUs, bounded serialised \
+                             onto one by standard analysis, which is not proved",
+                            pool.name
+                        )),
+                    ),
+                );
+            }
+        }
+        out.extend(
+            pool_verdicts
+                .into_iter()
+                .flatten()
+                .map(|v| (v.callback.clone(), (None, v))),
+        );
         out.extend(
             self.solve_clusters(&pinned, cores, &out)
                 .into_iter()
@@ -2496,36 +2530,6 @@ impl<'a> Builder<'a> {
         );
         out
     }
-}
-
-/// What names a pool's work on a CPU of its set.
-const POOL_LOAD: &str = ", a multi-threaded executor free on CPUs ";
-
-/// A pool's work on one CPU of its set: all of it can run there, at its
-/// priority, each run with its hand-off. Where the pool lacks a fact, so does
-/// its work, since a load without the hand-off would be too light.
-fn pool_loads(t: &Thread, set: &[u32]) -> Vec<Load> {
-    t.callbacks
-        .iter()
-        .map(|cb| Load {
-            name: format!("{}{POOL_LOAD}{set:?}", cb.name),
-            above: Some(t.priority),
-            also: Vec::new(),
-            work: match (t.missing.first(), &cb.cost, cb.releases.as_slice()) {
-                (Some(m), ..) => Fact::Missing(m.clone()),
-                (None, Fact::Known(c), [Release::Every(Fact::Known(a))]) => {
-                    Fact::Known((c.saturating_add(cb.tail), *a))
-                }
-                (None, Fact::Missing(m), _) => Fact::Missing(m.clone()),
-                (None, _, [Release::Every(Fact::Missing(m))]) => Fact::Missing(m.clone()),
-                _ => Fact::Missing(format!(
-                    "how often {} runs on the CPUs {set:?} of its executor: a message \
-                     releases it, which is not counted as work on another CPU yet",
-                    cb.name
-                )),
-            },
-        })
-        .collect()
 }
 
 fn no_cpu(executor: &str) -> String {
@@ -7520,19 +7524,15 @@ topics:
         let handoff = "terms:\n  executor_handoff: { longest: 100us, source: test }\n";
         host.push(handoff);
         let r = run(LAUNCH, &contract, &plan, &host, false);
-        // 8 ms and its hand-off of 100 us, lidar's 2 ms, and brake's 3 ms,
-        // which detect's message releases, for each of its two runs.
-        assert_eq!(ms(&r, "/detect"), Some(15.1));
+        // The pool and the threads it exchanges messages with settle
+        // together (#525). detect, released by lidar's message (lidar's 2 ms
+        // and 1 ms of transit as jitter): 8 ms and its hand-off of 100 us,
+        // lidar's 2 ms, and brake's 3 ms twice, since detect's message gives
+        // brake detect's window and the transit as jitter, past its period.
+        assert_eq!(ms(&r, "/detect"), Some(16.1));
         assert_eq!(ms(&r, "/lidar"), Some(2.0), "above the pool");
-        // Released by a message of the pool's, which is on no one CPU: not
-        // counted yet, and named.
-        assert!(
-            missing(&r, "/brake")
-                .iter()
-                .any(|m| m.contains("/detect/scan")),
-            "{:?}",
-            missing(&r, "/brake")
-        );
+        // brake: two runs back to back, as that jitter lets them, and lidar.
+        assert_eq!(ms(&r, "/brake"), Some(8.0));
         // Nothing on CPU 2, which carries the pool's work, is certified.
         assert!(r.cases.is_empty(), "{}", r.certificates());
         // Under SCHED_RR, not bounded, as on one CPU.
@@ -7547,22 +7547,20 @@ topics:
                 .iter()
                 .any(|m| m.contains("SCHED_RR"))
         );
-        // brake below the pool on CPU 2: the pool's work is charged to it, and
-        // since a message releases the pool's callback, that work is named.
+        // brake below the pool on CPU 2: the pool's work, released by lidar's
+        // message, is charged to it.
         let low = plan.replace("priority: 25, core: 2,", "priority: 15, core: 2,");
         assert_ne!(low, plan);
         let r = run(LAUNCH, &contract, &low, &host, false);
-        assert!(
-            missing(&r, "/brake")
-                .iter()
-                .any(|m| m.contains("a message releases it") && m.contains("[2, 3]")),
-            "{:?}",
-            missing(&r, "/brake")
-        );
         assert_eq!(
             ms(&r, "/detect"),
             Some(10.1),
             "lidar's 2 ms and its own 8.1"
+        );
+        assert_eq!(
+            ms(&r, "/brake"),
+            Some(13.1),
+            "its 3 ms, lidar's 2, detect's 8.1"
         );
     }
 
