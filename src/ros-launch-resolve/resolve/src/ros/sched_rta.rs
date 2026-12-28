@@ -984,16 +984,19 @@ impl<'a> Builder<'a> {
                 match b.longest {
                     Fact::Known(0) => {}
                     Fact::Known(x) if is_section => sections = sections.saturating_add(x),
-                    Fact::Known(_) if b.name == lock.name => shared.push(format!(
-                        "{} under global scheduling: a thread can wait for it while another \
-                         CPU holds it, which needs a multiprocessor locking protocol's \
-                         analysis, not a section's",
-                        b.name
-                    )),
-                    Fact::Known(_) => shared.push(format!(
-                        "{} under global scheduling: not analysed on a cluster",
-                        b.name
-                    )),
+                    // `Host::blocking()` is the release latency (only where it
+                    // is missing), the middleware lock and the platform's
+                    // sections, so a known term that is not a section is the
+                    // lock (#488). A new kind of term must be named here.
+                    Fact::Known(_) => {
+                        debug_assert_eq!(b.name, lock.name, "a blocking term not named here");
+                        shared.push(format!(
+                            "{} under global scheduling: a thread can wait for it while \
+                             another CPU holds it, which needs a multiprocessor locking \
+                             protocol's analysis, not a section's",
+                            b.name
+                        ))
+                    }
                     Fact::Missing(m) => shared.push(m),
                 }
             }
@@ -2545,12 +2548,10 @@ pub(super) fn responses_of(
                           a density test"
                         .into(),
                 },
-                Outcome::Bounded(_) if place.cluster.is_some() => Kind::Bounded {
-                    row: "R7",
-                    why: "free on several CPUs, bounded by global fixed priority \
-                          (Bertogna-Cirinei), standard analysis"
-                        .into(),
-                },
+                // No callback free on several CPUs is bounded: every cluster
+                // verdict misses `cluster::NOT_PLACED` (#407), so R7 has no arm
+                // here (#488). One that were bounded would find no row and read
+                // "-", never proved.
                 Outcome::Bounded(_) => {
                     let rows = builder.rows.borrow();
                     let mine: Vec<&(&'static str, Option<String>)> = callbacks
