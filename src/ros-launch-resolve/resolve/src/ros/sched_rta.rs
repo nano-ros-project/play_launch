@@ -1375,33 +1375,29 @@ impl<'a> Builder<'a> {
             // `shared` already means the node runs on its container's
             // thread; a container runs composables unless every one is a
             // process of its own.
-            // A pool of threads (#520): a composable of a multi-threaded
-            // container in a process of its own runs `component_node` with a
-            // `MultiThreadedExecutor`.
-            let pooled = self.containers.pooled(node, self.index) && !shared;
+            // A pool of threads (#35): a composable of a multi-threaded
+            // container, or a node that states `concurrency:`, whose executor
+            // can only be one with several threads.
+            let concurrent = self
+                .graph
+                .nodes
+                .get(node)
+                .is_some_and(|n| n.concurrency.is_some());
+            let pooled = self.containers.pooled(node, self.index) || concurrent;
             if (shared || (is_container && !self.index.composable_processes.all()))
                 && !self.containers.single_threaded.contains(&executor)
+                && !self.containers.multi_threaded.contains(&executor)
             {
                 missing.insert(format!(
-                    "a single thread for the composables of {executor}: only \
-                     `component_container` has one"
+                    "a single thread or a pool for the composables of {executor}: \
+                     `component_container` runs them on one thread and \
+                     `component_container_mt` on a pool"
                 ));
             }
             if place.reserved {
                 missing.insert(format!(
                     "a response time for {node} under SCHED_DEADLINE in a shared container: \
                      only a reservation of its own process is analysed"
-                ));
-            }
-            if self
-                .graph
-                .nodes
-                .get(node)
-                .is_some_and(|n| n.concurrency.is_some())
-            {
-                missing.insert(format!(
-                    "the threads of {node}: it states `concurrency:`, and an executor with \
-                     several is not analysed"
                 ));
             }
             // Its workers' hand-off is each callback's tail: stated, or named.
@@ -7289,6 +7285,43 @@ topics:
         assert_eq!(ms(&r, "/brake"), Some(19.07));
     }
 
+    /// #35: a node that states `concurrency:` can only run on an executor with
+    /// several threads, so on its CPU it is a pool: bounded with the workers'
+    /// hand-off stated, NOT BOUNDED naming the term without it, and never in
+    /// a certificate. It used to be refused outright.
+    #[test]
+    fn a_node_that_states_concurrency_is_a_pool() {
+        let contract = CONTRACT.replace(
+            "  detect:\n",
+            "  detect:\n    concurrency: { exclusive: [] }\n",
+        );
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        let r = run(LAUNCH, &contract, PLAN, &host, false);
+        assert!(
+            missing(&r, "/detect")
+                .iter()
+                .any(|m| m.contains("terms.executor_handoff") && m.contains("/detect")),
+            "{:?}",
+            missing(&r, "/detect")
+        );
+        let handoff = "terms:\n  executor_handoff: { longest: 100us, source: test }\n";
+        host.push(handoff);
+        let r = run(LAUNCH, &contract, PLAN, &host, false);
+        let plain = run(LAUNCH, CONTRACT, PLAN, &host, false);
+        let (pooled, single) = (ms(&r, "/detect").unwrap(), ms(&plain, "/detect").unwrap());
+        assert!(
+            pooled > single && pooled <= single + 0.5,
+            "a hand-off on each run in the window: {pooled} against {single}"
+        );
+        // Nothing else on CPU 2 is certified either: the pool's work delays it.
+        assert!(r.cases.is_empty(), "{}", r.certificates());
+        assert!(
+            !plain.cases.is_empty(),
+            "the same plan without a pool is stated"
+        );
+    }
+
     #[test]
     fn composables_of_a_container_share_its_thread() {
         let launch = |exec: &str| {
@@ -7312,8 +7345,17 @@ topics:
         let r = of("component_container", false, true);
         assert_eq!(ms(&r, "/detect"), ms(&r, "/brake"), "one thread");
         assert_eq!(ms(&r, "/brake"), Some(15.0));
+        // #35: a multi-threaded container's executor is a pool of threads on
+        // CPU 2, bounded as one thread once its hand-off is stated, and
+        // never with a default for it.
         let r = of("component_container_mt", false, false);
-        assert!(missing(&r, "/brake")[0].contains("a single thread"));
+        assert!(
+            missing(&r, "/brake")
+                .iter()
+                .any(|m| m.contains("terms.executor_handoff") && m.contains("/box")),
+            "{:?}",
+            missing(&r, "/brake")
+        );
         let handoff = "terms:\n  executor_handoff: { longest: 100us, source: test }\n";
         let mut with: Vec<&str> = q.clone();
         with.push(handoff);
@@ -7327,31 +7369,26 @@ topics:
                 false,
             )
         };
-        // #520: in a process of its own, `component_node` runs a pool of
-        // threads, bounded only with its hand-off stated, never with a
-        // default for it, and never proved.
-        let r = of("component_container_mt", true, false);
-        assert!(
-            missing(&r, "/brake")
-                .iter()
-                .any(|m| m.contains("terms.executor_handoff") && m.contains("/brake")),
-            "{:?}",
-            missing(&r, "/brake")
-        );
-        let r = mt(true);
+        let r = mt(false);
+        assert_eq!(ms(&r, "/detect"), ms(&r, "/brake"), "one pool");
         assert_eq!(
             ms(&r, "/brake"),
-            Some(5.1),
-            "5 ms, and 100 us for its one run"
+            Some(15.2),
+            "15 ms, and 100 us for each of two runs"
         );
         assert!(
             r.cases.is_empty(),
             "no certificate states a pool: {}",
             r.certificates()
         );
+        // In a process of its own, `component_node` runs a pool too.
+        let r = of("component_container_mt", true, false);
+        assert!(missing(&r, "/brake")[0].contains("terms.executor_handoff"));
+        let r = mt(true);
+        assert_eq!(ms(&r, "/brake"), Some(5.1), "a process of its own");
         // #49: brake alone in a process of its own; detect stays on the
-        // container's executor. With a multi-threaded container detect is
-        // not bounded, and neither is brake, which shares CPU 2 with it.
+        // container's executor. With a multi-threaded container and no
+        // hand-off stated, detect is not bounded.
         let only_brake = || {
             crate::ros::composable_processes::ComposableProcesses::Only(std::sync::Arc::new(
                 |n: &str| n == "/brake",
@@ -7365,7 +7402,7 @@ topics:
             only_brake(),
             false,
         );
-        assert!(missing(&r, "/detect")[0].contains("a single thread"));
+        assert!(missing(&r, "/detect")[0].contains("terms.executor_handoff"));
         // With one thread, both are bounded, and no longer as one thread.
         let r = run_with(
             &launch("component_container"),
