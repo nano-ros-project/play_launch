@@ -30,7 +30,7 @@ use super::{
 };
 use ros_launch_manifest_check::{Diagnostic, Severity};
 use ros_launch_manifest_sched::{ResolvedTask, ResolvedTaskTable, posix::PosixAffinity};
-use ros_launch_manifest_types::{CallMode, EffectiveTrigger, bound::spelled, field_table::Context};
+use ros_launch_manifest_types::{CallMode, EffectiveTrigger};
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
@@ -2846,7 +2846,8 @@ pub(super) fn responses_of(
 }
 
 /// Each event chain on the route its budget is judged on, with every path's
-/// declared `max_latency` replaced by its response time.
+/// declared `max_latency` replaced by its response time
+/// (`rt_engine::chains::compose`, rule 1).
 fn chains(
     index: &ManifestIndex,
     graph: &GlobalDataflowGraph,
@@ -2856,28 +2857,12 @@ fn chains(
         .iter()
         .map(|p| ((p.node.as_str(), p.path.as_str()), p))
         .collect();
-    let mut analysed = graph.clone();
-    for (fqn, n) in &mut analysed.nodes {
-        for (name, decl) in &mut n.paths {
-            let window = of
-                .get(&(fqn.as_str(), name.as_str()))
-                .and_then(|p| match &p.outcome {
-                    Outcome::Bounded(x) => Some(*x),
-                    Outcome::Unbounded { known, .. } => *known,
-                    Outcome::Overloaded | Outcome::Unsettled => None,
-                });
-            if let Some(x) = window {
-                let value = ros_launch_manifest_types::duration::Duration::from_nanos(x as i64);
-                decl.max_latency = Some(spelled(Context::Path, "max_latency", value));
-            }
-        }
-    }
     let mut out = Vec::new();
     for sp in &index.scope_paths {
         let Some(max_latency_ms) = sp.path.max_latency.as_ref().and_then(|b| b.ms()) else {
             continue;
         };
-        let moded = analysed.running_in(&sp.path.in_mode);
+        let moded = graph.running_in(&sp.path.in_mode);
         let subgraph = subgraph_for_scope_path(
             &moded,
             subtree_scope_ids(index, sp.scope_id),
@@ -2907,9 +2892,27 @@ fn chains(
                         .and_then(|d| d.min_latency.as_ref()?.ms())
                         .map_or(0, down),
                 };
+                // A vertex no declared path accounts for: the longest of
+                // all its node's paths, response times in place.
+                let node_ms = v.path.is_none().then(|| {
+                    moded.nodes.get(&v.node).and_then(|n| {
+                        n.paths
+                            .iter()
+                            .filter_map(|(name, decl)| {
+                                of.get(&(v.node.as_str(), name.as_str()))
+                                    .and_then(|p| chains::window_ms(&p.outcome))
+                                    .or_else(|| {
+                                        ros_launch_manifest_types::OptBound::ms(&decl.max_latency)
+                                    })
+                            })
+                            .reduce(f64::max)
+                            .map(|m| m.max(0.0))
+                    })
+                });
                 chains::Hop {
                     outcome: analysed.map(|p| p.outcome.clone()),
                     best,
+                    node_ms: node_ms.flatten(),
                 }
             })
             .collect();
