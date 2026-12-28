@@ -7,7 +7,19 @@ import { NodeCard } from './NodeCard.js';
 import { clickable } from '../a11y.js';
 import { postAction } from './Toasts.js';
 
-/** Status priority for sorting. */
+/** @typedef {import('../types').NodeSummary} Node */
+/**
+ * A top-level entry of the tree: a node, or a container with its composables.
+ * @typedef {{ node: Node, type: 'regular' } | { node: Node, type: 'container', children: Node[], containerMatches: boolean, matchingChildren: Node[] }} TopEntry
+ */
+/**
+ * A row of the list: a card, or a namespace header in tree mode.
+ * @typedef {{ node: Node, isChild: boolean, depth?: number } | { nsHeader: string, seg: string, depth: number, count: number }} Row
+ */
+/** @typedef {{ path: string, children: Map<string, NsLevel>, entries: TopEntry[] }} NsLevel */
+
+/** Status priority for sorting.
+ * @param {Node} node */
 function statusPriority(node) {
     const val = getStatusString(node.status);
     if (val === 'running' || val === 'loaded') return 0;
@@ -17,7 +29,9 @@ function statusPriority(node) {
     return 4;
 }
 
-/** Sort comparator factory. */
+/** Sort comparator factory.
+ * @param {string} sortBy
+ * @returns {(a: Node, b: Node) => number} */
 function makeSorter(sortBy) {
     return (a, b) => {
         if (sortBy === 'name') return a.name.localeCompare(b.name);
@@ -40,7 +54,9 @@ function makeSorter(sortBy) {
     };
 }
 
-/** Map a node's status string onto a facet bucket (phase-50). */
+/** Map a node's status string onto a facet bucket (phase-50).
+ * @param {Node} node
+ * @returns {'active' | 'transitioning' | 'failed' | 'blocked' | 'inactive'} */
 function facetOf(node) {
     const val = getStatusString(node.status);
     if (val === 'running' || val === 'loaded') return 'active';
@@ -50,7 +66,11 @@ function facetOf(node) {
     return 'inactive'; // stopped, unloaded, unknown
 }
 
-/** Check if a node matches the search term + facet + kind. */
+/** Check if a node matches the search term + facet + kind.
+ * @param {Node} node
+ * @param {string} term
+ * @param {string} facet
+ * @param {string} kind */
 function matchesFilter(node, term, facet, kind) {
     if (facet && facet !== 'all' && facetOf(node) !== facet) return false;
     if (kind && kind !== 'all' && node.node_type !== kind) return false;
@@ -64,6 +84,7 @@ function matchesFilter(node, term, facet, kind) {
         || pkg.includes(lower) || exec.includes(lower);
 }
 
+/** @param {Node} node */
 function buildRosName(node) {
     const ns = node.namespace;
     const nn = node.node_name;
@@ -74,8 +95,13 @@ function buildRosName(node) {
 }
 
 /** Facet chip strips with live counts: status (phase-50) + kind (phase-53). */
+/**
+ * @param {{ nodes: Node[], facet: string, setFacet: (f: string) => void, kind: string, setKind: (k: string) => void }} props
+ */
 function FacetBar({ nodes, facet, setFacet, kind, setKind }) {
+    /** @type {Record<string, number>} */
     const counts = { all: nodes.length, active: 0, transitioning: 0, failed: 0, inactive: 0, blocked: 0 };
+    /** @type {Record<string, number>} */
     const kindCounts = { all: nodes.length, node: 0, container: 0, composable_node: 0 };
     for (const n of nodes) {
         counts[facetOf(n)]++;
@@ -117,7 +143,7 @@ export function NodeList() {
     const [collapsedNs, setCollapsedNs] = useState(new Set());
     const [kindFacet, setKindFacet] = useState('all');
     const facet = statusFacet.value;
-    const setFacet = useCallback((f) => { statusFacet.value = f; }, []);
+    const setFacet = useCallback((/** @type {string} */ f) => { statusFacet.value = f; }, []);
 
     // Activity times arrive on `/api/activity/stream`, open while this page
     // or the Launch page is shown (store.js, #272); this used to poll
@@ -125,9 +151,10 @@ export function NodeList() {
 
     const allNodes = nodeList.value;
 
+    /** @type {Row[]} */
     const grouped = useMemo(() => {
         const sorter = makeSorter(sortBy);
-        const matches = (n) => matchesFilter(n, filterTerm, facet, kindFacet);
+        const matches = (/** @type {Node} */ n) => matchesFilter(n, filterTerm, facet, kindFacet);
 
         if (!treeView) {
             // Flat mode: all nodes sorted together, no parent-child grouping
@@ -138,8 +165,11 @@ export function NodeList() {
 
         // Tree mode: namespace groups; containers with their composable
         // children grouped together. All keying by canonical id (phase-50).
+        /** @type {Map<string, Node[]>} */
         const containerChildren = new Map();
+        /** @type {Node[]} */
         const containers = [];
+        /** @type {Node[]} */
         const regularNodes = [];
 
         for (const node of allNodes) {
@@ -152,7 +182,7 @@ export function NodeList() {
                 if (!containerChildren.has(node.container_id)) {
                     containerChildren.set(node.container_id, []);
                 }
-                containerChildren.get(node.container_id).push(node);
+                containerChildren.get(node.container_id)?.push(node);
             } else {
                 regularNodes.push(node);
             }
@@ -163,7 +193,8 @@ export function NodeList() {
         // Build top-level entries: regular nodes + container groups.
         // For activity sort, compute effective activity per container group
         // (max of container + children) so groups interleave with regular nodes.
-        const topLevel = []; // { node, type: 'regular'|'container' }
+        /** @type {TopEntry[]} */
+        const topLevel = [];
 
         for (const node of regularNodes) {
             if (matches(node)) {
@@ -181,7 +212,7 @@ export function NodeList() {
 
         if (sortBy === 'activity') {
             // Effective activity: for containers, max across group members
-            const effectiveActivity = (entry) => {
+            const effectiveActivity = (/** @type {TopEntry} */ entry) => {
                 let t = entry.node.stderr_last_modified || 0;
                 if (entry.type === 'container') {
                     for (const child of (containerChildren.get(entry.node.id) || [])) {
@@ -204,6 +235,11 @@ export function NodeList() {
         // preserving the chosen sort inside each group. Skipped under
         // activity sort — interleaving matters more there.
         const useNsGroups = sortBy !== 'activity';
+        /**
+         * @param {Row[]} result
+         * @param {TopEntry} entry
+         * @param {number} depth
+         */
         const emit = (result, entry, depth) => {
             result.push({ node: entry.node, isChild: false, depth });
             if (entry.type === 'container') {
@@ -214,6 +250,7 @@ export function NodeList() {
             }
         };
 
+        /** @type {Row[]} */
         const result = [];
         if (!useNsGroups) {
             for (const entry of topLevel) emit(result, entry, 0);
@@ -223,6 +260,7 @@ export function NodeList() {
         // Phase-53.4: TRUE nested namespace tree — one level per namespace
         // segment, collapsible at any level. Entries render before child
         // namespaces; the chosen sort is preserved within each level.
+        /** @type {NsLevel} */
         const root = { path: '/', children: new Map(), entries: [] };
         for (const entry of topLevel) {
             const ns = entry.node.namespace || '/';
@@ -234,12 +272,13 @@ export function NodeList() {
                 if (!cur.children.has(seg)) {
                     cur.children.set(seg, { path, children: new Map(), entries: [] });
                 }
-                cur = cur.children.get(seg);
+                cur = /** @type {NsLevel} */ (cur.children.get(seg));
             }
             cur.entries.push(entry);
         }
 
         // Cards in a subtree = entries + their visible composable children
+        /** @type {(n: NsLevel) => number} */
         const cardCount = (n) => {
             let c = 0;
             for (const e of n.entries) {
@@ -252,10 +291,11 @@ export function NodeList() {
             return c;
         };
 
+        /** @type {(n: NsLevel, depth: number) => void} */
         const walk = (n, depth) => {
             for (const entry of n.entries) emit(result, entry, depth);
             for (const seg of Array.from(n.children.keys()).sort()) {
-                const child = n.children.get(seg);
+                const child = /** @type {NsLevel} */ (n.children.get(seg));
                 result.push({ nsHeader: child.path, seg, depth, count: cardCount(child) });
                 if (collapsedNs.has(child.path)) continue;
                 walk(child, depth + 1);
@@ -265,11 +305,11 @@ export function NodeList() {
         return result;
     }, [allNodes, sortBy, filterTerm, facet, kindFacet, treeView, collapsedNs]);
 
-    const onFilterNamespace = useCallback((ns) => {
+    const onFilterNamespace = useCallback((/** @type {string} */ ns) => {
         setFilterTerm(ns);
     }, []);
 
-    const onViewNode = useCallback((name) => {
+    const onViewNode = useCallback((/** @type {string} */ name) => {
         selectedNode.value = name;
         nodePanelOpen.value = true;
         activeTab.value = activeTab.peek() || 'stderr';
@@ -280,7 +320,7 @@ export function NodeList() {
             <div class="view-header">
                 <div class="sort-controls">
                     <label for="sort-by">Sort by:</label>
-                    <select id="sort-by" value=${sortBy} onChange=${(e) => setSortBy(e.target.value)}>
+                    <select id="sort-by" value=${sortBy} onChange=${(/** @type {Event} */ e) => setSortBy(/** @type {HTMLSelectElement} */ (e.target).value)}>
                         <option value="name">Name (A-Z)</option>
                         <option value="name-desc">Name (Z-A)</option>
                         <option value="type">Type</option>
@@ -289,18 +329,18 @@ export function NodeList() {
                     </select>
                     <label class="toggle-checkbox tree-toggle">
                         <input type="checkbox" checked=${treeView}
-                            onChange=${(e) => setTreeView(e.target.checked)} />
+                            onChange=${(/** @type {Event} */ e) => setTreeView(/** @type {HTMLInputElement} */ (e.target).checked)} />
                         <span class="toggle-label">Tree</span>
                     </label>
                 </div>
                 <input type="text" class="search-box" id="search" placeholder="Filter nodes (name, ns, package, exec)..."
-                    value=${filterTerm} onInput=${(e) => setFilterTerm(e.target.value)} />
+                    value=${filterTerm} onInput=${(/** @type {Event} */ e) => setFilterTerm(/** @type {HTMLInputElement} */ (e.target).value)} />
                 <${BulkOperations} />
             </div>
             <${FacetBar} nodes=${allNodes} facet=${facet} setFacet=${setFacet} kind=${kindFacet} setKind=${setKindFacet} />
             <div class="node-list">
                 ${grouped.length === 0 && html`<div class="no-nodes">No nodes found</div>`}
-                ${grouped.map((entry) => entry.nsHeader !== undefined ? html`
+                ${grouped.map((/** @type {Row} */ entry) => 'nsHeader' in entry ? html`
                     <div key=${'ns:' + entry.nsHeader} class="ns-group-header"
                         style=${{ marginLeft: (entry.depth || 0) * 16 + 'px' }}
                         title=${entry.nsHeader}

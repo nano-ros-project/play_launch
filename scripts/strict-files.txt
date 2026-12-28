@@ -4,6 +4,8 @@
 # grows. Add a file once it is clean.
 a11y.js
 app.js
+components/ChainsView.js
+components/column-resize.js
 components/diagnostics-model.js
 components/DiagnosticsView.js
 components/graph-layout.js
@@ -14,7 +16,11 @@ components/HealthOverview.js
 components/InfoTab.js
 components/LaunchPanel.js
 components/LogTab.js
+components/MetricsTab.js
+components/NodeCard.js
+components/NodeList.js
 components/PanelResizer.js
+components/ParametersTab.js
 components/RightPanel.js
 components/StderrIcon.js
 components/Toasts.js

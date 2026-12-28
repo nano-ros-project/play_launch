@@ -7,14 +7,22 @@ import { nodes } from '../store.js';
 // --- Ring buffer ---
 
 class RingBuffer {
+    /** @param {number} capacity */
     constructor(capacity) {
         this.capacity = capacity;
+        /** @type {number[]} */
         this.data = [];
-        this.timestamps = []; // parallel array of epoch-ms
+        /** @type {number[]} parallel array of epoch-ms */
+        this.timestamps = [];
     }
+    /**
+     * @param {number} val
+     * @param {number | null} tsMs a row with no timestamp is kept at 0, where
+     *   the arithmetic on its `null` used to place it
+     */
     push(val, tsMs) {
         this.data.push(val);
-        this.timestamps.push(tsMs);
+        this.timestamps.push(tsMs ?? 0);
         if (this.data.length > this.capacity) {
             this.data.shift();
             this.timestamps.shift();
@@ -27,7 +35,8 @@ class RingBuffer {
     lastTs() { return this.timestamps.length > 0 ? this.timestamps[this.timestamps.length - 1] : null; }
     clear() { this.data = []; this.timestamps = []; }
 
-    /** Return a view trimmed to the last `windowMs` milliseconds. */
+    /** Return a view trimmed to the last `windowMs` milliseconds.
+     * @param {number} windowMs */
     window(windowMs) {
         if (this.data.length === 0) return { values: [], timestamps: [] };
         const cutoff = this.timestamps[this.timestamps.length - 1] - windowMs;
@@ -60,7 +69,9 @@ const TIME_RANGES = [
 
 // --- Resolve CSS colours for canvas ---
 
-/** Read a CSS custom property as a resolved color string. */
+/** Read a CSS custom property as a resolved color string.
+ * @param {string} varName
+ * @param {string} fallback */
 function cssColor(varName, fallback) {
     try {
         const val = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
@@ -72,7 +83,8 @@ function cssColor(varName, fallback) {
 
 // --- Chart drawing ---
 
-/** Format a relative time offset in seconds as a short label. */
+/** Format a relative time offset in seconds as a short label.
+ * @param {number} offsetSec */
 function formatRelative(offsetSec) {
     const abs = Math.abs(Math.round(offsetSec));
     if (abs === 0) return 'now';
@@ -82,7 +94,15 @@ function formatRelative(offsetSec) {
     return s === 0 ? '-' + m + 'm' : '-' + m + 'm' + s + 's';
 }
 
-/** Draw a chart with grid, Y-axis max label, relative-time X-axis, and filled line. */
+/** Draw a chart with grid, Y-axis max label, relative-time X-axis, and filled line.
+ * @param {HTMLCanvasElement | null} canvas
+ * @param {number[]} values
+ * @param {number[]} timestamps
+ * @param {string} color
+ * @param {{ min?: number, max?: number }} opts
+ * @param {(v: number) => string} formatFn
+ * @param {number} windowMs
+ */
 function drawChart(canvas, values, timestamps, color, opts, formatFn, windowMs) {
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
@@ -98,6 +118,7 @@ function drawChart(canvas, values, timestamps, color, opts, formatFn, windowMs) 
     }
 
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cssWidth, cssHeight);
 
@@ -187,7 +208,9 @@ function drawChart(canvas, values, timestamps, color, opts, formatFn, windowMs) 
     const tMin = nowMs - windowMs;
     const tMax = nowMs;
 
+    /** @param {number} tsMs */
     function xOf(tsMs) { return plotL + ((tsMs - tMin) / (tMax - tMin)) * plotW; }
+    /** @param {number} v */
     function yOf(v) { return plotB - ((v - min) / (max - min)) * plotH; }
 
     // --- Filled area ---
@@ -216,6 +239,7 @@ function drawChart(canvas, values, timestamps, color, opts, formatFn, windowMs) 
 
 // --- Formatting helpers ---
 
+/** @param {number | string | null | undefined} bytes */
 function formatBytes(bytes) {
     if (bytes == null || bytes === '') return '\u2014';
     const b = Number(bytes);
@@ -225,6 +249,7 @@ function formatBytes(bytes) {
     return (b / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
 
+/** @param {number | string | null | undefined} bps */
 function formatRate(bps) {
     if (bps == null || bps === '') return '\u2014';
     const b = Number(bps);
@@ -233,6 +258,7 @@ function formatRate(bps) {
     return (b / (1024 * 1024)).toFixed(2) + ' MB/s';
 }
 
+/** @param {number | string | null | undefined} v */
 function formatPercent(v) {
     if (v == null) return '\u2014';
     return Number(v).toFixed(1) + '%';
@@ -253,7 +279,11 @@ const ALL_BUFFER_KEYS = [...CHART_METRICS.map(m => m.key), ...NUMBER_KEYS];
 
 // --- ChartRow sub-component ---
 
+/**
+ * @param {{ metric: (typeof CHART_METRICS)[number], buffer: RingBuffer, showChart: boolean, windowMs: number }} props
+ */
 function ChartRow({ metric, buffer, showChart, windowMs }) {
+    /** @type {{ current: HTMLCanvasElement | null }} */
     const canvasRef = useRef(null);
     const { values, timestamps } = buffer.window(windowMs);
     const lastVal = buffer.last();
@@ -281,6 +311,7 @@ function ChartRow({ metric, buffer, showChart, windowMs }) {
 
 // --- TimeRangeSelector ---
 
+/** @param {{ value: number, onChange: (seconds: number) => void }} props */
 function TimeRangeSelector({ value, onChange }) {
     return html`
         <div class="time-range-selector">
@@ -297,15 +328,25 @@ function TimeRangeSelector({ value, onChange }) {
 
 // --- Main MetricsTab ---
 
+/** @typedef {Record<string, number>} ColMap CSV column name to index */
+/** @typedef {{ state?: string | null, tcp?: string | null, udp?: string | null }} TextMetrics */
+
+/** @param {{ nodeName: string }} props */
 export function MetricsTab({ nodeName }) {
+    /** @type {[ColMap | null, (v: ColMap | null | ((prev: ColMap | null) => ColMap | null)) => void]} */
     const [, setColMap] = useState(null);
+    /** @type {[Record<string, RingBuffer> | null, (v: Record<string, RingBuffer>) => void]} */
     const [buffers, setBuffers] = useState(null);
+    /** @type {[TextMetrics, (v: TextMetrics) => void]} */
     const [textMetrics, setTextMetrics] = useState({});
     // Bumped to re-render when a buffer changes in place.
+    /** @type {[number, (f: (t: number) => number) => void]} */
     const [, setTick] = useState(0);
     const [showChart, setShowChart] = useState(true);
     const [rangeSec, setRangeSec] = useState(120); // default 2 min
+    /** @type {{ current: EventSource | null }} */
     const esRef = useRef(null);
+    /** @type {{ current: HTMLDivElement | null }} */
     const containerRef = useRef(null);
 
     const storeNode = nodes.value.get(nodeName);
@@ -329,6 +370,7 @@ export function MetricsTab({ nodeName }) {
 
     // Initialize buffers
     useEffect(() => {
+        /** @type {Record<string, RingBuffer>} */
         const bufs = {};
         for (const key of ALL_BUFFER_KEYS) {
             bufs[key] = new RingBuffer(RING_CAPACITY);
@@ -348,11 +390,12 @@ export function MetricsTab({ nodeName }) {
         es.onmessage = (e) => {
             if (e.data === 'keep-alive' || e.data === 'Metrics file not yet created') return;
 
-            const line = e.data;
+            const line = /** @type {string} */ (e.data);
 
             // Detect header row
             if (line.startsWith('timestamp,') || line.startsWith('"timestamp"')) {
                 const cols = line.split(',').map(c => c.replace(/"/g, ''));
+                /** @type {ColMap} */
                 const map = {};
                 cols.forEach((col, i) => { map[col] = i; });
                 setColMap(map);
@@ -360,7 +403,7 @@ export function MetricsTab({ nodeName }) {
             }
 
             // Parse data row using current colMap
-            setColMap(prev => {
+            setColMap((/** @type {ColMap | null} */ prev) => {
                 if (!prev) return prev;
                 const fields = line.split(',');
 
@@ -396,7 +439,7 @@ export function MetricsTab({ nodeName }) {
                     udp: udpIdx != null ? fields[udpIdx] : null,
                 });
 
-                setTick(t => t + 1);
+                setTick((/** @type {number} */ t) => t + 1);
                 return prev;
             });
         };
