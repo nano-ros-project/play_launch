@@ -297,7 +297,9 @@ impl ContainerActor {
         // Unregister from process registry
         self.unregister_process(pid);
 
-        // Drain load queue (container crashed)
+        // The load in flight fails as `container-gone` whichever observer of
+        // the exit comes first (#498), then the queue drains.
+        self.supervisor.fail_load_in_flight_on_exit().await;
         self.supervisor.drain_queue("Container crashed");
 
         self.clear_ros_clients();

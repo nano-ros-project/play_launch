@@ -1,0 +1,1 @@
+- **Fixed:** when our container exits while a load waits for its LoadNode service, the load now always fails as `container-gone` before the composables are blocked. Under load the process exit could be seen before the control channel closed. The load then ended only as blocked, with no load failure in the log or the startup summary (#498).
