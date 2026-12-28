@@ -97,6 +97,54 @@ pub struct SubTransport {
 /// release jitter (rlm `consequence::topic_timer_producers`, over the whole
 /// launch tree rather than one manifest, since the producer is often in
 /// another launch file).
+/// The topics only a node-internal mode publishes (#328): every publisher
+/// the model wires is an output of at least one node path, and one
+/// assignment (`<mode>=<value>`) is in every such path's `in_mode`, so while
+/// that mode has another value nothing publishes. Paths that need different
+/// values of a mode (a gate forwarding in AUTO and in EXTERNAL) may between
+/// them cover every value, so such a topic is judged as before, as is one
+/// with a publisher no path names (it may publish in any mode) or an
+/// external side. Each entry is the common assignments, `<mode>=<value>`.
+pub(crate) fn moded_only_topics(m: &model::SystemModel) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (fqn, wiring) in &m.structure.topics {
+        if wiring.publishers.is_empty() || m.contracts.externals.contains_key(fqn) {
+            continue;
+        }
+        let mut common: Option<BTreeMap<&String, &String>> = None;
+        let mut every = true;
+        for publisher in &wiring.publishers {
+            let paths: Vec<&model::PathContract> = m
+                .contracts
+                .node_paths
+                .values()
+                .filter(|p| p.output.iter().any(|o| o == publisher))
+                .collect();
+            if paths.is_empty() {
+                every = false;
+                break;
+            }
+            for p in paths {
+                let held: BTreeMap<&String, &String> = p.in_mode.iter().collect();
+                common = Some(match common {
+                    None => held,
+                    Some(c) => c
+                        .into_iter()
+                        .filter(|(k, v)| held.get(k) == Some(v))
+                        .collect(),
+                });
+            }
+        }
+        if let Some(c) = common.filter(|c| every && !c.is_empty()) {
+            out.insert(
+                fqn.clone(),
+                c.iter().map(|(k, v)| format!("{k}={v}")).collect(),
+            );
+        }
+    }
+    out
+}
+
 fn model_timer_producers(m: &model::SystemModel, sub_ref: &str) -> Vec<TimerProducer> {
     let Some(topic) = m
         .structure
@@ -222,6 +270,12 @@ pub struct ContractView {
     pub depends_on: BTreeMap<String, String>,
     /// Externally-provided topic FQNs (side irrelevant to runtime checks).
     pub externals: BTreeSet<String>,
+    /// Topic FQN -> the node-internal modes its publishers run in, where
+    /// every path that publishes it states `in_mode` (#328): it is expected
+    /// only while one of those modes holds, which play_launch cannot observe.
+    /// Each entry is an assignment, `<mode>=<value>`, every publishing path
+    /// needs. Built from the model only.
+    pub moded_only: BTreeMap<String, Vec<String>>,
     /// `"<node FQN>/<endpoint>"` → declared publisher `min_rate_hz`.
     pub pub_min_rate: HashMap<String, f64>,
     /// `"<node FQN>/<endpoint>"` → declared publisher `max_rate`, Hz: at
@@ -1134,7 +1188,10 @@ impl ContractView {
     /// Model keys are already launch-side FQNs (reconciled at resolve
     /// time), so no bare-name fallback is needed here.
     pub fn from_model(m: &model::SystemModel) -> Self {
-        let mut view = ContractView::default();
+        let mut view = ContractView {
+            moded_only: moded_only_topics(m),
+            ..Default::default()
+        };
         let m_modes = m.contracts.modes.clone();
         let m_functions = m.contracts.functions.clone();
 
@@ -1949,6 +2006,85 @@ mod tests {
             detector_silence_ms(Some(20.0), None, None, M::Diagnostics),
             Some(20.0)
         );
+    }
+
+    /// #328: a topic counts as published only in node-internal modes where
+    /// every publisher is a path's output and every such path states
+    /// `in_mode`; a mixed topic, a publisher no path names and an external
+    /// producer each leave it judged as before.
+    #[test]
+    fn a_topic_is_moded_only_where_every_publishing_path_states_its_mode() {
+        let mut m = model::SystemModel::default();
+        let wire = |pubs: &[&str]| model::TopicWiring {
+            publishers: pubs.iter().map(|p| p.to_string()).collect(),
+            subscribers: vec!["/sink/in".into()],
+            ..Default::default()
+        };
+        let path = |out: &str, mode: Option<&str>| model::PathContract {
+            output: vec![out.to_string()],
+            in_mode: mode
+                .map(|v| [("gate_mode".to_string(), v.to_string())].into())
+                .unwrap_or_default(),
+            ..Default::default()
+        };
+        fn t_insert(m: &mut model::SystemModel, fqn: &str, pubs: &[&str]) {
+            m.structure.topics.insert(
+                fqn.into(),
+                model::TopicWiring {
+                    publishers: pubs.iter().map(|p| p.to_string()).collect(),
+                    subscribers: vec!["/sink/in".into()],
+                    ..Default::default()
+                },
+            );
+        }
+        let t = &mut m.structure.topics;
+        t.insert("/ext_cmd".into(), wire(&["/gate/ext_out"]));
+        t.insert("/cmd".into(), wire(&["/gate/auto_out", "/gate/ext_out2"]));
+        t.insert("/raw".into(), wire(&["/driver/raw"]));
+        t.insert("/outside".into(), wire(&["/gate/out3"]));
+        let p = &mut m.contracts.node_paths;
+        p.insert(
+            "/gate/forward_external".into(),
+            path("/gate/ext_out", Some("EXTERNAL")),
+        );
+        p.insert("/gate/forward_auto".into(), path("/gate/auto_out", None));
+        p.insert(
+            "/gate/forward_ext2".into(),
+            path("/gate/ext_out2", Some("EXTERNAL")),
+        );
+        p.insert(
+            "/gate/forward_out".into(),
+            path("/gate/out3", Some("EXTERNAL")),
+        );
+        m.contracts
+            .externals
+            .insert("/outside".into(), model::ExternalSide::Pub);
+        // Both values of one mode publish /both: they may cover every value.
+        t_insert(&mut m, "/both", &["/gate/b_auto", "/gate/b_ext"]);
+        m.contracts.node_paths.insert(
+            "/gate/b_fwd_auto".into(),
+            path("/gate/b_auto", Some("AUTO")),
+        );
+        m.contracts.node_paths.insert(
+            "/gate/b_fwd_ext".into(),
+            path("/gate/b_ext", Some("EXTERNAL")),
+        );
+        // Two paths, both in EXTERNAL: one assignment in common.
+        t_insert(&mut m, "/ext_two", &["/gate/e1", "/gate/e2"]);
+        m.contracts
+            .node_paths
+            .insert("/gate/e1_fwd".into(), path("/gate/e1", Some("EXTERNAL")));
+        m.contracts
+            .node_paths
+            .insert("/gate/e2_fwd".into(), path("/gate/e2", Some("EXTERNAL")));
+        let found = moded_only_topics(&m);
+        assert_eq!(
+            found.keys().collect::<Vec<_>>(),
+            vec!["/ext_cmd", "/ext_two"],
+            "{found:?}"
+        );
+        assert_eq!(found["/ext_cmd"], vec!["gate_mode=EXTERNAL".to_string()]);
+        assert_eq!(ContractView::from_model(&m).moded_only, found);
     }
 
     #[test]

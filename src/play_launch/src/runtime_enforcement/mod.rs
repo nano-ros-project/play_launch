@@ -737,6 +737,22 @@ impl RuleEngine {
             .map(|f| (f.clone(), true))
             .collect();
 
+        // #328: a topic only node-internal modes publish is expected only
+        // while one holds, which no event tells; it accrues no `min_rate`
+        // gap from the start (its outage monitors follow at creation).
+        let state: HashMap<u64, TopicRuntimeState> = view
+            .moded_only
+            .keys()
+            .map(|fqn| {
+                (
+                    fnv1a(fqn.as_bytes()),
+                    TopicRuntimeState {
+                        unexpected: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
         let creations = creation::Creations::new(&view);
         let contracted_node_hashes = view
             .contracted_nodes
@@ -757,7 +773,7 @@ impl RuleEngine {
             view,
             mode,
             topic_hash_to_fqn,
-            state: HashMap::new(),
+            state,
             lifecycle_nodes,
             lifecycle_state: HashMap::new(),
             sink: Sink::Here(sink::Writer::new(log_dir)),
@@ -2331,15 +2347,41 @@ impl RuleEngine {
             timed: t.synced || t.clock_offset_ms.is_some(),
             offset_ns: t.clock_offset_ms.map_or(0, ns),
         });
+        // #328: expected only while a node-internal mode holds, which
+        // play_launch cannot observe, so this subscriber's outage time does
+        // not accrue and its outage bounds are not judged. Said once. A
+        // hazard watching the topic still judges its silence: that does not
+        // read this expectation.
+        let moded = self.view.moded_only.get(&fqn).cloned();
+        if let Some(modes) = &moded {
+            let key = ("outage-unverified".to_string(), sub_ref.clone());
+            if self.seen.insert(key, ts).is_none() {
+                self.sink.note(Note::Warn(format!(
+                    "[runtime] subscriber '{sub_ref}' on '{fqn}': every path that publishes \
+                     the topic runs only while {} (`in_mode`), and which value a node-internal \
+                     mode has is not observable, so its `max_outage`, `availability`, \
+                     `outages` and `min_rate` are not judged (outage-unverified)",
+                    modes.join(" and ")
+                )));
+            }
+        }
+        let mut monitor = outage::OutageMonitor::new(bound, ts);
+        let mut pessimistic = late
+            .filter(|b| b.timed && b.offset_ns > 0)
+            .map(|_| outage::OutageMonitor::new(bound, ts));
+        if moded.is_some() {
+            let _ = monitor.set_expected(false, ts);
+            if let Some(p) = &mut pessimistic {
+                let _ = p.set_expected(false, ts);
+            }
+        }
         self.outages.insert(
             (topic_hash, handle),
             SubOutage {
                 sub_ref,
                 topic: fqn,
-                pessimistic: late
-                    .filter(|b| b.timed && b.offset_ns > 0)
-                    .map(|_| outage::OutageMonitor::new(bound, ts)),
-                monitor: outage::OutageMonitor::new(bound, ts),
+                pessimistic,
+                monitor,
                 undecided_findings: Default::default(),
                 reported_findings: Default::default(),
                 undecided_takes: 0,
@@ -2859,10 +2901,12 @@ impl RuleEngine {
     /// The publisher of `topic` is (or is no longer) expected to send: the
     /// current mode's contract has a path publishing it active (contract-
     /// semantics.md 4.3). Outside such a time no outage accrues, and no
-    /// publisher's or subscriber's `min_rate` gap (rlm 7a41e50). Nothing
-    /// derives this from the model yet, which names no mode's paths, so every
-    /// subscriber is expected from its creation; the conformance traces
-    /// drive it directly.
+    /// publisher's or subscriber's `min_rate` gap (rlm 7a41e50). System
+    /// modes take no path away, so a topic is expected from its
+    /// subscribers' creation, except one only node-internal modes publish
+    /// (`ContractView::moded_only`, #328), which is never expected, since
+    /// which mode holds is not observable. The conformance traces drive
+    /// this directly.
     #[allow(dead_code)]
     pub(crate) fn set_expected(&mut self, topic: &str, expected: bool, now_ns: u64) {
         // min_rate gaps accrue only while the topic is expected (4.3).
@@ -7016,8 +7060,10 @@ mod tests {
         assert!(!contents.contains("consistency-runtime"), "{contents}");
     }
 
-    #[test]
-    fn outage_runtime_fires_from_a_contract_on_a_silent_subscription() {
+    /// A subscription with `max_outage: 10ms` that never takes; `moded`
+    /// marks its topic as published only in a node-internal mode (#328).
+    /// Returns the violation count and the violations file.
+    fn silent_subscription(moded: bool) -> (u64, String) {
         use crate::interception::{EventKind, InterceptionEvent};
         use ros_launch_manifest_types::{Manifest, NodeDecl};
         use ros_launch_resolve::ros::manifest_loader::{ResolvedManifest, ResolvedTopic};
@@ -7074,14 +7120,17 @@ mod tests {
             },
         );
 
-        let tmp =
-            std::env::temp_dir().join(format!("play_launch_outage_test_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!(
+            "play_launch_outage_test_{}_{moded}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&tmp).unwrap();
-        let mut re = RuleEngine::new(
-            Arc::new(ContractView::from_manifest_index(&index)),
-            EnforceMode::Warn,
-            &tmp,
-        );
+        let mut view = ContractView::from_manifest_index(&index);
+        if moded {
+            view.moded_only
+                .insert(fqn.clone(), vec!["gate_mode=EXTERNAL".to_string()]);
+        }
+        let mut re = RuleEngine::new(Arc::new(view), EnforceMode::Warn, &tmp);
 
         // The subscription is created at 1 ms and never takes: past its
         // 10 ms max_outage from creation (no discovery allowance stated).
@@ -7101,11 +7150,27 @@ mod tests {
         re.tick(20_000_000);
         re.flush();
 
-        assert!(re.violation_count >= 1);
-        let contents = std::fs::read_to_string(tmp.join("runtime_violations.jsonl")).unwrap();
-        assert!(contents.contains("outage-runtime"), "{contents}");
-
+        let contents =
+            std::fs::read_to_string(tmp.join("runtime_violations.jsonl")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&tmp);
+        (re.violation_count, contents)
+    }
+
+    #[test]
+    fn outage_runtime_fires_from_a_contract_on_a_silent_subscription() {
+        let (count, contents) = silent_subscription(false);
+        assert!(count >= 1);
+        assert!(contents.contains("outage-runtime"), "{contents}");
+    }
+
+    /// #328: a topic only a node-internal mode publishes is expected only
+    /// while the mode holds, which is not observable: its silence is not an
+    /// outage.
+    #[test]
+    fn a_topic_only_a_node_internal_mode_publishes_accrues_no_outage() {
+        let (count, contents) = silent_subscription(true);
+        assert_eq!(count, 0, "{contents}");
+        assert!(!contents.contains("outage-runtime"), "{contents}");
     }
 
     /// Issue #0032: strict mode trips on `Severity::Error` only. The
@@ -7334,6 +7399,63 @@ mod tests {
         assert!(!re.strict_violated_handle().load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #328: a guard topic only a node-internal mode publishes is not
+    /// judged for outages, but a hazard watching it still detects its
+    /// silence: that does not read the topic's expectation.
+    #[test]
+    fn a_hazard_still_detects_the_silence_of_a_topic_only_a_mode_publishes() {
+        use crate::{
+            interception::{EventKind, InterceptionEvent},
+            runtime_enforcement::view::{HazardWatch, TopicView},
+        };
+        let mut view = ContractView::default();
+        view.topics.insert(
+            "/safety/scan".into(),
+            TopicView {
+                msg_type: "x".into(),
+                ..Default::default()
+            },
+        );
+        view.moded_only
+            .insert("/safety/scan".into(), vec!["lidar_mode=ON".into()]);
+        view.hazards.push(HazardWatch {
+            key: "drive_blind".into(),
+            guards: vec!["/safety/scan".into()],
+            sinks: vec![],
+            ftti_ms: Some(500.0),
+            settle_ms: None,
+            silence_ms: Some(100.0),
+            via_diagnostics: false,
+            detectors: vec![],
+            off_host_sinks: vec![],
+        });
+        let tmp =
+            std::env::temp_dir().join(format!("play_launch_hazard_moded_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut re = RuleEngine::new(Arc::new(view), EnforceMode::Warn, &tmp);
+        let scan = fnv1a(b"/safety/scan");
+        for i in 0..20u64 {
+            re.observe(&InterceptionEvent {
+                kind: EventKind::Publish,
+                _pad: [0; 3],
+                topic_hash: scan,
+                stamp_sec: 1,
+                stamp_nanosec: 100 + i as u32,
+                handle: 1,
+                monotonic_ns: 1_000_000_000 + i * 20_000_000,
+                cpu_ns: 0,
+                tid: 1,
+                payload_bytes: 0,
+            });
+        }
+        re.tick(1_000_000_000 + 19 * 20_000_000 + 150_000_000);
+        re.flush();
+        let contents =
+            std::fs::read_to_string(tmp.join("runtime_violations.jsonl")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(contents.contains("hazard-detected"), "{contents}");
     }
 
     /// Phase 73: a guard that goes silent is detected on the tick, and the
