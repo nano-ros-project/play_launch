@@ -3,11 +3,21 @@
 # error in a listed file, and on a file not listed that has none: the list only
 # grows. Add a file once it is clean.
 a11y.js
+app.js
 components/diagnostics-model.js
+components/graph-styles.js
 components/Header.js
+components/HealthOverview.js
+components/InfoTab.js
+components/LogTab.js
 components/PanelResizer.js
 components/RightPanel.js
 components/StderrIcon.js
 components/Toasts.js
+hooks.js
 html.js
+patch.js
+router.js
 selection.js
+sse.js
+store.js

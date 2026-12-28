@@ -9,6 +9,7 @@ import { notify } from './Toasts.js';
  * `valgrind`, `nice -n 5`): POST /api/nodes/:id/restart-with. Empty
  * restarts it with the launch file's own prefix. A composable's prefix
  * goes on its container.
+ * @param {{ id?: string }} props
  */
 function RestartWith({ id }) {
     const [prefix, setPrefix] = useState('');
@@ -35,19 +36,24 @@ function RestartWith({ id }) {
         }
     };
     return html`
-        <form class="restart-with" onSubmit=${(e) => { e.preventDefault(); run(); }}>
+        <form class="restart-with" onSubmit=${(/** @type {Event} */ e) => { e.preventDefault(); run(); }}>
             <input type="text" value=${prefix} placeholder="gdb -ex run --args"
                 aria-label="Launch prefix"
                 title="Words put in front of the command; empty restarts with the launch file's own"
-                onInput=${(e) => setPrefix(e.target.value)} />
+                onInput=${(/** @type {Event} */ e) => setPrefix(/** @type {HTMLInputElement} */ (e.target).value)} />
             <button type="submit" disabled=${busy}>Restart with prefix</button>
         </form>`;
 }
 
+/**
+ * @param {string} key
+ * @param {unknown} value
+ */
 function shouldInclude(key, value) {
     return value !== null && value !== undefined;
 }
 
+/** @param {{ val: unknown, depth?: number }} props */
 function JsonValue({ val, depth }) {
     if (val === null || val === undefined) {
         return html`<span class="json-value null">null</span>`;
@@ -71,11 +77,12 @@ function JsonValue({ val, depth }) {
         return html`<span class="json-value">[${items}]</span>`;
     }
     if (typeof val === 'object') {
-        const keys = Object.keys(val).filter(k => shouldInclude(k, val[k]));
+        const obj = /** @type {Record<string, unknown>} */ (val);
+        const keys = Object.keys(obj).filter(k => shouldInclude(k, obj[k]));
         if (keys.length === 0) return html`<span class="json-value">{}</span>`;
         if (keys.length === 1 && (depth || 0) < 2) {
             const k = keys[0];
-            const v = val[k];
+            const v = obj[k];
             if (typeof v !== 'object') {
                 return html`<span class="json-value">${k}: <${JsonValue} val=${v} depth=${(depth || 0) + 1} /></span>`;
             }
@@ -85,6 +92,7 @@ function JsonValue({ val, depth }) {
     return html`<span class="json-value">${String(val)}</span>`;
 }
 
+/** @param {{ id?: string, nodeData: object | null | undefined }} props */
 export function InfoTab({ id, nodeData }) {
     if (!nodeData) {
         return html`<div class="content-details">
