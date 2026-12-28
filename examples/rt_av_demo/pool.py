@@ -11,14 +11,19 @@ It copies the launch directory and changes only what the analysis needs:
 - the detector states `concurrency: { exclusive: [] }`, so it is a pool;
 - the two subscriptions name a link with a `max_transport`;
 - the brake states how often `obstacles` arrives: at 50 Hz, two at once at
-  most. The detector's messages follow the scans, and its watchdog sends one
+  most, in steady state. At startup the detector works off its queued scans
+  and the run reports a breach of this curve (#537 review), so it is this
+  analysis's premise and not in the demo's contract. The detector's messages follow the scans, and its watchdog sends one
   "lost" after they stop. The contract's `declare_lost` is a 200 Hz timer
   path that outputs `obstacles` (#532), so without the curve the brake would
   be charged 200 runs a second;
 - the platform file places the detector free on CPUs 2 and 3, lidar on CPU 2
   and brake on CPU 4, with budgets: the detector's per path, 8 ms for
   `detect` (what it burns) and 50 us for `declare_lost`, a tick that
-  compares two times.
+  compares two times. That budget is stated, not measured, and the bound
+  rests on it: `play_launch measure` on a run prints what each path took,
+  and while a run goes Health reports `rt_budget_exceeded` for a callback
+  past its budget.
 
 The host is a quiet PREEMPT_RT one, stated, not measured. No node runs.
 

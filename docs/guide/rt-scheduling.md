@@ -2025,11 +2025,19 @@ In `examples/rt_av_demo`, with `obstacle_detector` free on CPUs 2 and 3,
 `budgets: { detect: 8ms, declare_lost: 50us }`, `brake` is bounded at 9.05 ms
 and the `lidar_to_brake` chain at 33.85 ms, against 60 ms. `just pool` in
 `examples/rt_av_demo` reproduces it. `detect` runs in the detector's `scan`
-callback and `declare_lost` in its 200 Hz watchdog timer. The brake states an
-`arrival_curve` of 50 Hz with a burst of 2 on `obstacles`, since the contract's
-timer path outputs `obstacles` on every tick while the code sends "lost" once.
-At 500 us a tick, lidar and the executor raise each other's windows every
-round and nothing is bounded. With `brake_controller` on
+callback and `declare_lost` in its 200 Hz watchdog timer. `just pool` states
+an `arrival_curve` of 50 Hz with a burst of 2 on the brake's `obstacles`,
+since the contract's timer path outputs `obstacles` on every tick while the
+code sends "lost" once. That curve is the analysis's premise, not the demo's
+contract: at startup the detector works off the scans queued while it was
+being discovered, up to its depth of 10, and a run judging the curve
+(`arrival-curve-runtime`) reports a breach about 265 ms in. The curve that
+holds then, a burst of 11, puts the chain at 81.85 ms. The 50 us is a stated
+budget, not a measured one, and the bound rests on it: at 500 us a tick,
+lidar and the executor raise each other's windows every round and nothing is
+bounded. `play_launch measure` on a run of the demo prints what each path
+took, and while a run goes Health reports `rt_budget_exceeded` for a callback
+past its budget. With `brake_controller` on
 CPU 3, brake and its 100 Hz watchdog are charged to the detector too, as if all
 three shared one CPU: the bound holds, but the chain's is 188 ms. Crediting the
 two CPUs is #522.
