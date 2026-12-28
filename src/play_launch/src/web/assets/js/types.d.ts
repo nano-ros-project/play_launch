@@ -200,3 +200,42 @@ export type Scene = {
     channels: Map<string, SceneChannel>,
     edges: Map<string, SceneEdge>,
 };
+
+// The Launch page's selection endpoints (web/selection.rs builds them with
+// `json!`, so they have no generated binding).
+
+/** `GET /api/selection`. */
+export type SelectionInfo = {
+    reload: boolean,
+    export: boolean,
+    excluded: string[],
+    /** Members whose resolution changed at the last Reload. */
+    changed: string[],
+    flags: string[],
+    command: string,
+};
+
+/** `POST /api/selection/check`: what Apply would do, or why it cannot. */
+export type SelectionReport = SelectionPlan | { error: string };
+export type SelectionPlan = {
+    error?: undefined,
+    start: string[],
+    stop: string[],
+    restart: string[],
+    added: { container: string, needed_by: number }[],
+    cut_inputs: { topic: string, subscribers: number, publishers: string[] }[],
+    warnings: string[],
+};
+
+/** `POST /api/selection/export`, while it runs, or its error. */
+export type ExportResult = ExportDone | { busy: true, error?: undefined, file?: undefined } | { error: string, busy?: undefined, file?: undefined };
+export type ExportDone = {
+    busy?: undefined,
+    error?: undefined,
+    file: string,
+    run: string[],
+    lost: string[],
+    opened: string[],
+    differences: string[],
+    zip: string,
+};
