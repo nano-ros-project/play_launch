@@ -1714,11 +1714,18 @@ whether its QoS took effect; every 10 minutes with
 when someone opens a node's parameters in the web UI. So does any `ros2`
 command on the same domain.
 
-A node can discover a change later than play_launch does. A lock held in
-steady state by the code that records such a change
-(`rmw_dds_common::GraphCache`) shows that happened: the lock carries
-`suspect: true`, `steady_suspects` counts them, and play_launch warns. The
-steady figures of that run then may include a graph change.
+A node can discover a change later than play_launch does, under load more
+than a second later. A second whose longest hold was taken by the code that
+records such a change (`rmw_dds_common::GraphCache`'s `add_`, `remove_`,
+`update_`, `associate_` and `dissociate_` calls) is therefore counted as
+`graph_change` by its site, whenever it falls. Only the second's longest
+hold carries a site, so its other holds go with it; that second had a graph
+change, which a `steady` figure excludes. Fast DDS's discovery code is not
+on that list: it also runs for the participants' periodic announcements,
+which are no change. If a hold is counted before its site's name has
+arrived, it stays `steady`; the lock then carries `suspect: true`,
+`steady_suspects` counts it, and play_launch warns. The steady figures of
+that run may then include a graph change.
 
 `site` is where the longest hold's lock was taken: library, offset, and the
 nearest exported symbol, so a function the library does not export carries its

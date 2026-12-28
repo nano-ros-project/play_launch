@@ -378,6 +378,13 @@ impl LockBook {
         let phase = self
             .phases
             .of(e.monotonic_ns.saturating_sub(span), e.monotonic_ns);
+        // A second whose longest hold recorded a graph change had one, however
+        // late this process saw it (#473): by its site, not by the time.
+        let phase = if phase == Phase::Steady && self.records_a_graph_change_at(ring, e.tid) {
+            Phase::GraphChange
+        } else {
+            phase
+        };
         let lock = self.by_lock.entry((ring, e.handle)).or_default();
         lock.lib = e._pad[0];
         lock.kind = e._pad[1];
@@ -390,11 +397,20 @@ impl LockBook {
         });
     }
 
+    /// Whether `site`, as far as its name has arrived, records a graph change.
+    fn records_a_graph_change_at(&self, ring: usize, site: u32) -> bool {
+        self.sites
+            .get(&(ring, site))
+            .and_then(TopicNameAssembly::assembled)
+            .is_some_and(|name| records_a_graph_change(&name))
+    }
+
+    /// A steady figure at a graph change's site: one counted before the
+    /// site's name had arrived.
     fn suspect(&self, ring: usize, lock: &Lock) -> bool {
         lock.phases
             .get(&Phase::Steady)
-            .and_then(|t| self.sites.get(&(ring, t.site))?.assembled())
-            .is_some_and(|site| records_a_graph_change(&site))
+            .is_some_and(|t| self.records_a_graph_change_at(ring, t.site))
     }
 
     /// Locks whose steady figure is a graph change's.
@@ -446,9 +462,10 @@ impl LockBook {
                    a graph change or shutdown is counted there, not as steady. A blocking term \
                    taken from `steady` holds only while no node, endpoint or participant \
                    appears or leaves, play_launch's own service clients included; otherwise \
-                   the term is max(steady, graph_change). With `steady_suspects` above 0, \
-                   `steady` itself may include a graph change. A site's symbol is the nearest \
-                   exported one.",
+                   the term is max(steady, graph_change). A second whose longest hold is \
+                   where the middleware records a graph change is counted as one, however \
+                   late the process saw it. With `steady_suspects` above 0, `steady` itself \
+                   may include a graph change. A site's symbol is the nearest exported one.",
             cpu_time,
             startup_completed: self.phases.startup_is_done(),
             graph_changes: self.phases.graph_changes(),
@@ -752,16 +769,18 @@ mod tests {
         assert_eq!(b.largest(), Some((Some(200.0), 2e6, "Fast DDS")));
     }
 
-    /// A graph change a process saw late is flagged where it was counted as
-    /// steady, and only there; a node that reads the graph is no change.
+    /// A graph change a process saw late is counted as one by the site of
+    /// its hold (#473); a node that reads the graph is no change; and a hold
+    /// counted before its site's name arrived is flagged where it was
+    /// counted as steady, and only there.
     #[test]
-    fn a_graph_change_counted_as_steady_is_flagged() {
+    fn a_graph_change_seen_late_is_counted_by_its_site() {
         let phases = Phases::new();
         phases.startup_completed(10 * S);
         phases.graph_changed(30 * S);
         let mut b = LockBook::default();
         b.watch(Some(phases));
-        let mut name = |site: u32, name: &str| {
+        let name = |b: &mut LockBook, site: u32, name: &str| {
             let parts: Vec<&[u8]> = name.as_bytes().chunks(24).collect();
             for (i, part) in parts.iter().enumerate() {
                 let mut e = named(site, std::str::from_utf8(part).unwrap());
@@ -770,22 +789,49 @@ mod tests {
                 b.observe(0, &e);
             }
         };
-        name(1, "l.so+0x1 rmw_dds_common::GraphCache::add_writer(int)");
         name(
+            &mut b,
+            1,
+            "l.so+0x1 rmw_dds_common::GraphCache::add_writer(int)",
+        );
+        name(
+            &mut b,
             2,
             "l.so+0x2 rmw_dds_common::GraphCache::get_writer_count(int)",
         );
         b.observe(0, &second(0x10, 900, 1, 30 * S));
         b.observe(0, &second(0x20, 800, 2, 20 * S));
-        b.settle_all();
-        assert_eq!(b.steady_suspects(), 0);
+        // 10 s after play_launch's event: the process saw it late.
         b.observe(0, &second(0x30, 700, 1, 40 * S));
         b.settle_all();
+        assert_eq!(b.steady_suspects(), 0);
+        let f = b.file(&|_| "m".into());
+        let phases_of = |lock: &str| {
+            f.processes[0]
+                .locks
+                .iter()
+                .find(|l| l.lock == lock)
+                .unwrap()
+                .phases
+                .keys()
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(phases_of("0x30"), [Phase::GraphChange]);
+        assert_eq!(phases_of("0x20"), [Phase::Steady], "a reading is no change");
+        // A hold counted before its site was named stays steady, flagged.
+        b.observe(0, &second(0x40, 600, 3, 50 * S));
+        b.settle_all();
+        name(
+            &mut b,
+            3,
+            "l.so+0x3 rmw_dds_common::GraphCache::remove_writer(int)",
+        );
         let f = b.file(&|_| "m".into());
         assert_eq!(f.steady_suspects, 1);
         let flagged: Vec<_> = f.processes[0].locks.iter().filter(|l| l.suspect).collect();
         assert_eq!(flagged.len(), 1);
-        assert_eq!(flagged[0].lock, "0x30");
+        assert_eq!(flagged[0].lock, "0x40");
     }
 
     /// Cyclone's wrapper is named as what hides the site, never as the site.

@@ -20,8 +20,9 @@
 //!   nodes drop it too.
 //!
 //!   The event is play_launch's own; a node can discover the same change more
-//!   than a second later. `locks.rs` looks for that afterwards
-//!   (`steady_suspects`).
+//!   than a second later. `locks.rs` counts a hold where the rmw records such
+//!   a change as a graph change whenever it falls (#473), and flags one it
+//!   could not name in time (`steady_suspects`).
 //! - **Shutdown** begins when play_launch starts stopping its nodes. It
 //!   stops reading them then, so this holds the last reading at most; it is
 //!   there to keep that reading out of the steady state.

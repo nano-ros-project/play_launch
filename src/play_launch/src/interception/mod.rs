@@ -1126,9 +1126,10 @@ pub async fn run_interception_task(
             if suspects > 0 {
                 warn!(
                     "Interception: {suspects} lock(s) in interception/{} were held in steady \
-                     state by code that records a node or an endpoint appearing or leaving: a \
-                     graph change was counted as steady, so the steady figures of this run may \
-                     be too high for a system without one",
+                     state by code that records a node or an endpoint appearing or leaving, \
+                     counted before the site's name arrived: a graph change was counted as \
+                     steady, so the steady figures of this run may be too high for a system \
+                     without one",
                     locks::FILE_NAME
                 );
             }
