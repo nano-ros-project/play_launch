@@ -7229,9 +7229,10 @@ topics:
         assert!(brake.is_some() && detect.is_some(), "{brake:?} {detect:?}");
         assert_ne!(brake, detect, "brake is not on detect's thread");
         // By rank, brake comes before detect: 3 twice, lidar 2, and detect's 8
-        // when it is running.
+        // when it is running, a window of 16. Counted run by run (#492), its
+        // second run is released at least 1 later than the first.
         let r = of("component_container", false, false);
-        assert_eq!(ms(&r, "/brake"), Some(16.0));
+        assert_eq!(ms(&r, "/brake"), Some(15.0));
         assert_eq!(ms(&r, "/detect"), Some(15.0));
 
         // The container's schedule is theirs, with none of their own.
@@ -7248,6 +7249,6 @@ topics:
             &q,
             false,
         );
-        assert_eq!(ms(&r, "/brake"), Some(16.0));
+        assert_eq!(ms(&r, "/brake"), Some(15.0));
     }
 }

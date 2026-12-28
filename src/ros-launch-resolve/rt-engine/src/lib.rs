@@ -31,6 +31,16 @@
 //! of this one at this rank or above. Less urgent callbacks of the thread are not
 //! in it, except the one that may already be running, which blocks once.
 //!
+//! Each callback is then also counted run by run in that window (#492): run `q`
+//! waits for the `q` runs of it before and none after, since the executor
+//! takes a callback's runs in the order they were released, and is released
+//! no earlier than `q * T - J` after the first. Its response is at most `w_q -
+//! max(0, q * T - J)`, with `w_q` the least window holding `q + 1` of its runs
+//! and everything else as often as it can come. The verdict is the longest of
+//! those where it is below the window. ros-contract's proof bounds each run
+//! this way (`Solves` in `RlmProofs/Rta/Response.lean`), so the certificate
+//! states it as is, over the window it was found in.
+//!
 //! **A callback released by another's message** ([`Release::After`]) is released
 //! as often as that one, and later: by its response time and the message's
 //! transit. Seen that way two callbacks that delay each other on one CPU raise
@@ -167,6 +177,13 @@ const STEPS: u32 = 1_000_000;
 /// Runs of one callback counted one by one before only the window is used.
 const RUNS: u64 = 256;
 
+/// Runs of one callback that [`System::per_run`] counts in a window (#492):
+/// every run of a window as long as the horizon at a period of half a
+/// millisecond. Each is one more search from where the last ended. Near a
+/// full CPU a window holds many runs, and the window is where the bound is
+/// furthest above each run's own.
+const PER_RUN: u64 = 1 << 17;
+
 /// Periods a timer can be set late before that is taken as never settling.
 const LATEST: Ns = 4;
 
@@ -223,7 +240,9 @@ pub enum Dispatch {
     /// one callback in the order of their releases, which holds there.
     AnyOrder,
     /// The ready callback of the highest rank, chosen again after each one:
-    /// play_launch's own executor.
+    /// play_launch's own executor. The runs of one callback start in the
+    /// order they were released (a timer has one run waiting, a subscription
+    /// takes its oldest message), which the verdict counts on (#492).
     Ranked,
 }
 
@@ -1076,6 +1095,77 @@ impl<'a> System<'a> {
         None
     }
 
+    /// The longest response of `own`, a callback of a [`Dispatch::Ranked`]
+    /// thread, counted run by run in the window of its rank (#492), where that
+    /// is below `limit`, the window.
+    ///
+    /// Run `q` of the window has at most `q` runs of `own` before it, since
+    /// one callback's runs start in the order they were released, and it is
+    /// released no earlier than `q * T - J` after the first. So it has ended
+    /// by the least `w_q` that holds `q + 1` runs of `own`, what blocks once,
+    /// and everything else of the window as often as it can be released in
+    /// `w_q`; its response is at most `w_q - max(0, q * T - J)`. The runs are
+    /// counted until one window ends before the next run can be released,
+    /// which is the busy window's end. Releases are taken as seen from outside
+    /// the window (`late`), never through a message counted with its cause.
+    fn per_run(
+        &self,
+        level: Level,
+        own: &'a Callback,
+        limit: Ns,
+        outside: &HashMap<&'a str, Seen>,
+    ) -> Option<End> {
+        let seen = outside.get(own.name.as_str())?;
+        let (Fact::Known(cost), [Fact::Known(a)]) = (&own.cost, &seen.arrivals[..]) else {
+            return None;
+        };
+        // The window holds no more runs than this, nor are more counted.
+        if a.eta(limit)? > PER_RUN {
+            return None;
+        }
+        let (sources, missing) = self.sources(level, outside, false);
+        if !missing.is_empty() {
+            return None;
+        }
+        let mut runs = Counted {
+            sources: vec![],
+            fixed: vec![],
+        };
+        let mut mine = false;
+        for s in sources {
+            if s.name == own.name && s.arrival.is_some() && !mine {
+                mine = true;
+                runs.push(s.name, *cost, true, 0);
+            } else {
+                runs.sources.push(s);
+            }
+        }
+        if !mine {
+            return None;
+        }
+        let mut longest = (0, 0, 0);
+        let mut from = 1;
+        for q in 0..PER_RUN {
+            let w = runs.window(q + 1, 0, from)?;
+            let end = w.saturating_sub(q.checked_mul(a.period)?.saturating_sub(a.jitter));
+            if end > longest.0 {
+                longest = (end, w, q);
+            }
+            // The next run is released no earlier than this after the first.
+            let next = (q + 1).checked_mul(a.period)?.saturating_sub(a.jitter);
+            if w <= next {
+                let (end, w, q) = longest;
+                return (end < limit).then_some(End {
+                    end,
+                    shares: runs.shares(q + 1, 0, w)?,
+                    holds_late: false,
+                });
+            }
+            from = w;
+        }
+        None
+    }
+
     /// The least of what the runs of a callback alone on its thread give, where
     /// that is below `limit`.
     fn by_runs(
@@ -1555,7 +1645,7 @@ pub fn analyse(cores: &[Core]) -> Analysis {
             .collect();
         if next == known && next_outside == outside {
             if settled || outside.values().all(|s| !s.arrivals.is_empty()) {
-                break verdicts;
+                break (verdicts, true);
             }
             settled = true;
             continue;
@@ -1589,11 +1679,41 @@ pub fn analyse(cores: &[Core]) -> Analysis {
                     }
                 }
             }
-            break verdicts;
+            break (verdicts, false);
         }
         known = next;
         outside = next_outside;
     };
+    let (mut verdicts, settled) = verdicts;
+    // Under `Ranked` each callback is also counted run by run, below its
+    // rank's window (#492). Once, on what the rounds settled on: how late a
+    // message is stays its sender's window.
+    if settled {
+        for (core, out) in verdicts.iter_mut().enumerate() {
+            let callbacks = cores[core]
+                .threads
+                .iter()
+                .enumerate()
+                .flat_map(|(thread, t)| t.callbacks.iter().map(move |cb| (thread, t, cb)));
+            for ((thread, t, cb), v) in callbacks.zip(out.iter_mut()) {
+                let Outcome::Bounded(window) = v.outcome else {
+                    continue;
+                };
+                if t.dispatch != Dispatch::Ranked {
+                    continue;
+                }
+                let level = Level {
+                    core,
+                    thread,
+                    rank: Some(cb.rank),
+                };
+                if let Some(run) = system.per_run(level, cb, window, &outside) {
+                    v.outcome = Outcome::Bounded(run.end);
+                    v.shares = run.shares;
+                }
+            }
+        }
+    }
     let work = cores
         .iter()
         .map(|core| {
@@ -1933,6 +2053,37 @@ mod tests {
             missing,
             ["response times that settle: some keep raising each other"]
         );
+    }
+
+    /// Under `Ranked` a callback is counted run by run (#492). `lo`'s window
+    /// is 16 ms, and holds four of its runs: run `q` is released no earlier
+    /// than `5q - 4` ms after the first, and ends by 4, 8, 12 and 16 ms. So
+    /// none responds in more than 7 ms (run 1, released at 1 ms, ends by 8).
+    /// Any order keeps the window: it does not keep one callback's runs in
+    /// order.
+    #[test]
+    fn a_ranked_callback_is_counted_run_by_run() {
+        let mut core = Core {
+            threads: vec![
+                thread("hi", 2, vec![cb("hi", 2, 4, 0)]),
+                thread("lo", 1, vec![cb("lo", 2, 5, 4)]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(bounds(&core), [Some(2), Some(16)], "the window");
+        core.threads[1].dispatch = Dispatch::Ranked;
+        assert_eq!(bounds(&core), [Some(2), Some(7)]);
+        // What makes it: two of its runs and two of `hi`'s in 8 ms.
+        let shares = &one(&core)[1].shares;
+        let times = |n: &str| shares.iter().find(|s| s.name == n).map(|s| s.times);
+        assert_eq!((times("lo"), times("hi")), (Some(2), Some(2)), "{shares:?}");
+        let mut r = simulate::Random::new(7);
+        for picks in [simulate::Picks::Snapshot, simulate::Picks::Random] {
+            for dense in [true, false] {
+                let seen = simulate::longest_responses(&core, picks, dense, 4_000 * MS, &mut r);
+                assert!(seen.longest[1] <= 7 * MS, "{:?}", seen.longest);
+            }
+        }
     }
 
     /// What makes a window, for a reader: the textbook set's lowest thread is

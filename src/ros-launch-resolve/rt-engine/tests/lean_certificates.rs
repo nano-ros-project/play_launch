@@ -367,7 +367,9 @@ fn claims_beside_messages_are_kept_exactly_where_the_lean_checker_accepts_them()
         }
     }
     eprintln!("{} claims beside messages, {dropped} dropped", kept.len());
-    assert!(dropped > 1_000 && kept.len() > 5_000, "neither is rare");
+    // Since claims are judged over the least busy period where they are not
+    // one themselves (#492), fewer are dropped: 858 of 11891 here.
+    assert!(dropped > 500 && kept.len() > 5_000, "neither is rare");
     let Ok(exe) = std::env::var("RTA_CHECK") else {
         eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable (messages)");
         return;
@@ -384,8 +386,11 @@ fn claims_beside_messages_are_kept_exactly_where_the_lean_checker_accepts_them()
 /// system of the domain with a tail of 1 on its first thread's callback:
 /// every bounded verdict is a claim the checker answers `bounded`. As a
 /// control, the claims of the same systems analysed without the tail, stated
-/// with it, are refused where the tail moves the bound: the checker charges
-/// the tail, so a bound that left it out is not backed.
+/// with it, are refused where the tail moves the bound past what the proof
+/// gives: the checker charges the tail, so a bound that left it out is not
+/// backed. Not all of them: judged over the busy period with the tail (#492),
+/// a window found without it often still holds the claimed job's end (1305
+/// of 4216 refused).
 #[test]
 fn a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused() {
     let producer = || Producer {
@@ -549,6 +554,7 @@ fn a_claim_above_every_message_is_judged_and_one_beside_a_message_is_not() {
         cut += given.as_ref().map_or(0, |g| g.claims.len());
         split.push(serde_json::to_string(&proof).unwrap());
         if let Some(g) = given {
+            assert_eq!(g.id, format!("rel-{n}-given"), "the twin says it is given");
             split.push(serde_json::to_string(&g).unwrap());
         }
         // The control: every claim in the format-5 case.
