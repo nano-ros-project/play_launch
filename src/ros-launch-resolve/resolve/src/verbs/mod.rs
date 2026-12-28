@@ -67,6 +67,19 @@ const MAX_WORKER_THREADS: usize = 8;
 ///
 /// Uses number of CPUs capped at `MAX_WORKER_THREADS` for efficiency.
 /// Automatically adapts to platform: 2-core Pi, 4-core laptop, 8-core AGX Orin, 32-core server.
+/// A path for the Python dumper's record, private to this call: the OS temp
+/// directory, the process id and a counter. The clock is not part of the name,
+/// since two parses in one process (the test suites run them on several
+/// threads) can read the same instant (#496). The caller removes it.
+pub fn scratch_record_path() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "play_launch-parse-{}-{n}.record.json",
+        std::process::id()
+    ))
+}
+
 pub fn build_tokio_runtime() -> eyre::Result<tokio::runtime::Runtime> {
     let worker_threads = std::cmp::min(num_cpus::get(), MAX_WORKER_THREADS);
     let max_blocking = worker_threads * 2;
@@ -372,14 +385,7 @@ pub async fn parse_to_launch_dump_with(
             serde_json::from_str(&json)?
         }
         ParserBackend::Python => {
-            let scratch_path = std::env::temp_dir().join(format!(
-                "play_launch-parse-{}-{}.record.json",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0),
-            ));
+            let scratch_path = scratch_record_path();
             let launcher = crate::python::dump_launcher::DumpLauncher::new()
                 .wrap_err("Failed to initialize dump_launch. Ensure ROS workspace is sourced.")?;
             launcher

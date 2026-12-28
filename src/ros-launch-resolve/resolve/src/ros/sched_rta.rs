@@ -6228,6 +6228,29 @@ overrides:
 
     /// A stand-in for `rta-check` that answers `answer` to every claim, so
     /// the mapping from answers to paths is tested where Lean is not built.
+    /// Wait until a script just written can be run (#496). Another test's
+    /// thread may fork while the write's descriptor is open; the child holds
+    /// a copy until it execs, and an exec of the script meanwhile fails with
+    /// ETXTBSY, which read as "the checker could not be run". Once one run
+    /// starts, no copy is left: the descriptor was closed before it.
+    fn executable(exe: &Path) {
+        for _ in 0..1000 {
+            match std::process::Command::new(exe)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                // ETXTBSY on Linux.
+                Err(e) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                _ => return,
+            }
+        }
+        panic!("{} stayed busy", exe.display());
+    }
+
     fn fake_checker(dir: &Path, answer: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let exe = dir.join(format!("rta-check-{answer}"));
@@ -6241,6 +6264,7 @@ overrides:
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&exe);
         exe
     }
 
@@ -6345,6 +6369,7 @@ overrides:
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&exe);
         exe
     }
 
