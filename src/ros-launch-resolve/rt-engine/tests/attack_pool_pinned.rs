@@ -50,6 +50,7 @@ fn random_system(r: &mut Random) -> System {
                 cost: 1 + r.below(a.period / if quiet { 20 } else { 8 }),
                 arrival: a,
                 after: None,
+                also: Vec::new(),
             });
         }
     }
@@ -70,6 +71,7 @@ fn random_system(r: &mut Random) -> System {
                 jitter: r.below(period),
             },
             after: None,
+            also: Vec::new(),
         });
     }
     let work = (0..2 + r.below(5))
@@ -115,6 +117,7 @@ fn relay(r: &mut Random) -> System {
                 jitter: r.below(period),
             },
             after: None,
+            also: Vec::new(),
         }
     };
     let others = vec![hog(0, r), hog(1, r)];
