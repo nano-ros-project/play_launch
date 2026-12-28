@@ -184,4 +184,138 @@ mod tests {
         assert_eq!(index.manifests[&1].diagnostics.len(), 1);
         assert_eq!(index.total_warnings, 1);
     }
+
+    /// #429: a driver's publisher wired to a subscriber in another scope.
+    /// `sl` is the driver's `source_latency`, `required` the subscriber's
+    /// `max_publish_age`, both in ms.
+    fn wired(sl: Option<f64>, required: f64) -> SystemModel {
+        use ros_launch_manifest_model::{
+            NodeInstance, PathContract, PubContract, ScopeInfo, SubContract, TopicWiring,
+        };
+        use ros_launch_manifest_sched::EffectiveTrigger;
+        let mut m = SystemModel::default();
+        for (id, parent) in [
+            ("v.launch.xml", None),
+            ("d.launch.xml", Some("v.launch.xml")),
+        ] {
+            m.structure.scopes.insert(
+                id.into(),
+                ScopeInfo {
+                    parent: parent.map(String::from),
+                    ..Default::default()
+                },
+            );
+        }
+        for fqn in ["/d/driver", "/s/n"] {
+            m.structure.nodes.insert(
+                fqn.into(),
+                NodeInstance {
+                    scope: "d.launch.xml".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        m.contracts.node_paths.insert(
+            "/d/driver/read".into(),
+            PathContract {
+                output: vec!["/d/driver/data".into()],
+                trigger: Some(EffectiveTrigger::Aperiodic),
+                ..Default::default()
+            },
+        );
+        m.contracts.pub_endpoints.insert(
+            "/d/driver/data".into(),
+            PubContract {
+                aperiodic: true,
+                source_latency_ms: sl,
+                ..Default::default()
+            },
+        );
+        m.contracts.sub_endpoints.insert(
+            "/s/n/in".into(),
+            SubContract {
+                max_publish_age_ms: Some(required),
+                max_latency_ms: Some(5.0),
+                max_outage_ms: Some(15.0),
+                ..Default::default()
+            },
+        );
+        m.structure.topics.insert(
+            "/d/data".into(),
+            TopicWiring {
+                msg_type: "std_msgs/msg/Header".into(),
+                publishers: vec!["/d/driver/data".into()],
+                subscribers: vec!["/s/n/in".into()],
+                ..Default::default()
+            },
+        );
+        m
+    }
+
+    fn with_finding() -> ManifestIndex {
+        let mut index = ManifestIndex::default();
+        index.manifests.insert(
+            1,
+            ResolvedManifest {
+                scope_id: 1,
+                pkg: None,
+                file: "x.launch.xml".into(),
+                ns: "/s".into(),
+                channel: ContractChannel::Overlay,
+                contract_path: PathBuf::from("x.contract.yaml"),
+                manifest: Manifest::default(),
+                source: String::new(),
+                diagnostics: vec![finding(
+                    "publish-age-unbounded",
+                    "nodes.n.sub.in.max_publish_age",
+                )],
+            },
+        );
+        index.total_warnings = 1;
+        index
+    }
+
+    /// #429: a subscriber the tree decides is reported once, by the tree's
+    /// judgement: past its requirement, the tree's finding replaces the
+    /// per-manifest one.
+    #[test]
+    fn a_decided_subscriber_is_judged_on_the_tree_and_reported_once() {
+        let mut index = with_finding();
+        check_publish_ages(&mut index, &wired(Some(2.0), 1.0));
+        assert!(index.manifests[&1].diagnostics.is_empty());
+        assert_eq!(index.total_warnings, 0);
+        let d: Vec<(&str, &str)> = index
+            .merge_diagnostics
+            .iter()
+            .map(|d| (d.rule_id.as_str(), d.path.as_str()))
+            .collect();
+        assert_eq!(
+            d,
+            [(
+                "publish-age-exceeds",
+                "sub_endpoints./s/n/in.max_publish_age"
+            )]
+        );
+        // Within it, nothing is said, and the per-manifest finding is still
+        // dropped.
+        let mut index = with_finding();
+        check_publish_ages(&mut index, &wired(Some(1.0), 2.0));
+        assert!(index.manifests[&1].diagnostics.is_empty());
+        assert!(index.merge_diagnostics.is_empty());
+    }
+
+    /// #429: one the tree leaves unknown keeps the per-manifest finding.
+    #[test]
+    fn an_unknown_age_keeps_the_per_manifest_finding() {
+        let mut m = wired(None, 2.0);
+        m.contracts
+            .pub_endpoints
+            .get_mut("/d/driver/data")
+            .unwrap()
+            .source_latency_unknown = true;
+        let mut index = with_finding();
+        check_publish_ages(&mut index, &m);
+        assert_eq!(index.manifests[&1].diagnostics.len(), 1);
+        assert_eq!(index.total_warnings, 1);
+    }
 }
