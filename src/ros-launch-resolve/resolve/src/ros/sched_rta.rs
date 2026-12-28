@@ -1120,7 +1120,9 @@ impl<'a> Builder<'a> {
                 let outcome = match (verdicts[k].outcome.clone(), missing.is_empty()) {
                     (o, true) => o,
                     (Outcome::Unbounded { missing: m, known }, false) => {
-                        missing.extend(m);
+                        // A cost or arrival the analysis does not read is
+                        // `Missing("")`, its reason named above (#487).
+                        missing.extend(m.into_iter().filter(|m| !m.is_empty()));
                         missing.sort();
                         missing.dedup();
                         Outcome::Unbounded { missing, known }
@@ -3974,6 +3976,38 @@ overrides:
         let r = on_quiet(&fan_in, PLAN);
         let w = why(&r, "/lidar");
         assert!(w.contains("released by several streams"), "{w}");
+    }
+
+    /// #487: a thread of several callbacks on a cluster is named, and no
+    /// empty reason joins what its paths miss.
+    #[test]
+    fn a_cluster_thread_of_several_callbacks_leaves_no_empty_reason() {
+        let contract = CONTRACT.replace(
+            "      brake: { trigger: { input: [obstacles] }, output: [cmd], max_latency: 15ms }\n",
+            "      brake: { trigger: { input: [obstacles] }, output: [cmd], max_latency: 15ms }\n      \
+             beat: { trigger: { timer: { rate: 10Hz } }, output: [cmd], max_latency: 50ms }\n",
+        );
+        let plan = PLAN
+            .replace("priority: 30, core: 2,", "priority: 30, core: 0,")
+            .replace("priority: 20, core: 2,", "priority: 20, cpus: [0, 1],")
+            .replace("priority: 25, core: 2,", "priority: 25, cpus: [2, 3],");
+        let r = on_quiet(&contract, &plan);
+        let m = missing(&r, "/brake");
+        assert!(
+            m.iter()
+                .any(|m| m.starts_with("one callback in /brake: global analysis treats")),
+            "{m:?}"
+        );
+        for p in &r.paths {
+            if let Outcome::Unbounded { missing, .. } = &p.outcome {
+                assert!(
+                    missing.iter().all(|m| !m.is_empty()),
+                    "{}: {missing:?}",
+                    p.node
+                );
+            }
+        }
+        assert!(!r.render().contains(". \n"), "{}", r.render());
     }
 
     fn quiet() -> Vec<String> {
