@@ -92,6 +92,7 @@ fn random_core(r: &mut Random) -> (Core, BTreeMap<usize, Pool>) {
                 above: (r.below(2) == 0).then(|| 1 + r.below(3) as i32),
                 also: vec![],
                 work: Fact::Known((1 + r.below(400), arrival(r))),
+                after: None,
             })
             .collect(),
         blocking: (0..r.below(2))

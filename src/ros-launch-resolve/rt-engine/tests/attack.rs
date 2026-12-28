@@ -85,6 +85,7 @@ fn random_core(r: &mut Random) -> Core {
                     above: (r.below(2) == 0).then(|| 1 + r.below(3) as i32),
                     also,
                     work: Fact::Known((cost, a)),
+                    after: None,
                 }
             })
             .collect(),
@@ -367,6 +368,7 @@ fn charged(core: &Core, cost: Ns) -> Option<Vec<Ns>> {
                 above: None,
                 work: Fact::Known((cost, stream(&names, &bounds, i))),
                 also: vec![],
+                after: None,
             })
             .collect();
         let analysis = analyse(&[loaded]);

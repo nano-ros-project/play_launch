@@ -1565,6 +1565,7 @@ impl<'a> Builder<'a> {
                     above: Some(t.priority),
                     also: Vec::new(),
                     work: Fact::Missing(no_cpu(&t.name)),
+                    after: None,
                 }));
                 // A thread free on a set holding this CPU can run here too;
                 // global analysis does not tell how much (#98).
@@ -1582,6 +1583,7 @@ impl<'a> Builder<'a> {
                                  which global analysis bounds only where nothing is pinned",
                                 t.name
                             )),
+                            after: None,
                         }),
                 );
             }
@@ -1691,6 +1693,7 @@ impl<'a> Builder<'a> {
                 above: Some(thread.priority),
                 also: Vec::new(),
                 work,
+                after: None,
             };
             Some((c.name.clone(), load))
         })
@@ -1745,6 +1748,7 @@ impl<'a> Builder<'a> {
                             Fact::Known(c) => Fact::Known((*c, *a)),
                             Fact::Missing(m) => Fact::Missing(m.clone()),
                         },
+                        after: None,
                     });
                 }
             }
@@ -1827,6 +1831,7 @@ impl<'a> Builder<'a> {
                         Fact::Missing(format!("the runtime and period of {node}'s reservation"))
                     }
                 },
+                after: None,
             })
             .collect()
     }
@@ -2142,6 +2147,7 @@ impl<'a> Builder<'a> {
                     jitter: period - cost,
                 },
             )),
+            after: None,
         })
     }
 
@@ -2279,6 +2285,7 @@ impl<'a> Builder<'a> {
                     above: None,
                     also: Vec::new(),
                     work: Fact::Known((period - runtime, Arrival { period, jitter: 0 })),
+                    after: None,
                 });
             }
         };
@@ -7839,6 +7846,55 @@ overrides:
             "{:?}",
             kind(&two, "/brake")
         );
+    }
+
+    /// P15: lidar below the detector, a pool on CPUs 2 and 3, releases the
+    /// pool's 8 ms `detect`; the pool's own 200 Hz `watch` costs 500 us. Its
+    /// bound counted `detect` with a jitter that held its own window, so the
+    /// two raised each other and lidar had none (the demo at a 500 us tick,
+    /// #532). Counted by lidar's runs in its own window, it settles.
+    #[test]
+    fn a_thread_below_a_pool_it_releases_is_bounded() {
+        let contract = CONTRACT
+            .replace("  detect:\n", "  detect:\n    concurrency: { exclusive: [] }\n")
+            .replace(
+                "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }\n",
+                "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }\n      \
+                 watch: { trigger: { timer: { rate: 200Hz } }, output: [obstacles], max_latency: 1ms }\n",
+            );
+        let plan = PLAN
+            .replace(
+                "priority: 30, core: 2, budget: 2ms",
+                "priority: 15, core: 2, budget: 2ms",
+            )
+            .replace(
+                "priority: 20, core: 2, budget: 8ms",
+                "priority: 20, cpus: [2, 3], budgets: { detect: 8ms, watch: 500us }",
+            )
+            .replace("priority: 25, core: 2,", "priority: 25, core: 5,");
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let found = run(LAUNCH, &contract, &plan, &host, false);
+        // Counted by detect's jitter alone, with the rounds taking each
+        // thread's least bound, it is 39.2 ms.
+        assert_eq!(ms(&found, "/lidar"), Some(29.9));
+        assert!(
+            matches!(kind(&found, "/lidar"), Kind::Bounded { .. }),
+            "{:?}",
+            kind(&found, "/lidar")
+        );
+        assert_eq!(ms(&found, "/detect"), Some(27.9));
+        // Not yet where lidar's timer can be set late (P15): its lateness is
+        // counted with `detect` by its arrival, whose jitter holds lidar's,
+        // and the two still raise each other.
+        let late = plan.replace(
+            "priority: 15, core: 2, budget: 2ms",
+            "priority: 15, core: 2, budget: 2ms, sleep_setup: 50us",
+        );
+        assert_ne!(late, plan);
+        let found = run(LAUNCH, &contract, &late, &host, false);
+        assert_eq!(ms(&found, "/lidar"), None, "{:?}", kind(&found, "/lidar"));
     }
 
     #[test]

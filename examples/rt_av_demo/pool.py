@@ -28,9 +28,10 @@ It copies the launch directory and changes only what the analysis needs:
 The host is a quiet PREEMPT_RT one, stated, not measured. No node runs.
 
 The detector's `detect` runs in its `scan` callback and `declare_lost` in
-its 200 Hz timer callback. At 500 us a tick the holistic loop between lidar
-and the pool does not settle (lidar's window grows each round, which raises
-the scan messages' jitter, which raises lidar's window). The brake is off the detector's CPUs: on
+its 200 Hz timer callback. At 500 us a tick lidar is bounded at 39.25 ms
+and the chain at 55.15 ms: lidar's window counts the `detect` runs its own
+scans release by its runs, not by a jitter that holds its own window, which
+raised each other without end before (P15). The brake is off the detector's CPUs: on
 CPU 3 it and its 100 Hz watchdog would be charged to the detector as well,
 since the detector is bounded as if on one CPU that each CPU of its set can
 stall, and the chain would be bounded far past its 60 ms (#522 would credit

@@ -405,6 +405,7 @@ impl Host {
                         here(&key)
                     )),
                 },
+                after: None,
             });
         }
         let mut blocking = Vec::new();
@@ -940,6 +941,7 @@ impl Host {
                         jitter: period - cost,
                     },
                 )),
+                after: None,
             });
         }
         out
@@ -1065,6 +1067,7 @@ fn load(what: &str, term: &Option<Work>, missing: &str) -> Load {
             Some(w) => Fact::Known(*w),
             None => Fact::Missing(missing.into()),
         },
+        after: None,
     }
 }
 
