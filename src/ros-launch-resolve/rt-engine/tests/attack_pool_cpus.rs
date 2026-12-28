@@ -49,6 +49,7 @@ fn random_system(r: &mut Random) -> System {
                 cost: 1 + r.below(a.period / 8),
                 arrival: a,
                 after: None,
+                also: Vec::new(),
             });
         }
     }
@@ -66,6 +67,7 @@ fn random_system(r: &mut Random) -> System {
                 jitter: r.below(period),
             },
             after: None,
+            also: Vec::new(),
         });
     }
     let placement = match r.below(3) {
@@ -119,6 +121,7 @@ fn tight(r: &mut Random) -> System {
             cost: 1 + r.below(a.period / 5),
             arrival: a,
             after: None,
+            also: Vec::new(),
         });
     }
     // A less urgent section on the workers' CPU, often enough to meet a
@@ -132,6 +135,7 @@ fn tight(r: &mut Random) -> System {
             cost: period / 3 + r.below(period / 3),
             arrival: Arrival { period, jitter: 0 },
             after: None,
+            also: Vec::new(),
         });
     }
     let work = (0..1 + r.below(4))
@@ -357,6 +361,7 @@ fn pessimism_on_an_autoware_like_pool() {
                         jitter: 0,
                     },
                     after: None,
+                    also: Vec::new(),
                 })
                 .collect(),
             priority: POOL,

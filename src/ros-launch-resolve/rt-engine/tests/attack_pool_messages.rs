@@ -52,6 +52,7 @@ fn random_system(r: &mut Random) -> System {
                 cost: 1 + r.below(a.period / 8),
                 arrival: a,
                 after: None,
+                also: Vec::new(),
             }
         })
         .collect();
@@ -83,7 +84,21 @@ fn random_system(r: &mut Random) -> System {
                 jitter: 0,
             },
             after: Some((r.below(work.len() as u64) as usize, transit(r))),
+            // A third are released by a second of the pool's callbacks
+            // too: several streams (#236).
+            also: if r.below(3) == 0 {
+                vec![(r.below(work.len() as u64) as usize, transit(r))]
+            } else {
+                Vec::new()
+            },
         });
+    }
+    // A timer thread that no pool callback reads may take a pool's message
+    // too.
+    for (i, o) in others.iter_mut().enumerate().take(timed as usize) {
+        if r.below(3) == 0 && !work.iter().any(|w| w.after.is_some_and(|(o, _)| o == i)) {
+            o.also = vec![(r.below(work.len() as u64) as usize, transit(r))];
+        }
     }
     let placement = if r.below(2) == 0 {
         Placement::Pinned(
@@ -125,6 +140,7 @@ fn tight(r: &mut Random) -> System {
             jitter: 0,
         },
         after: Some((0, period / 4 + r.below(period / 2))),
+        also: Vec::new(),
     }];
     // Half the time a more urgent thread on the pool's CPU makes how late the
     // pool's callback ends vary, so that its window counts.
@@ -141,6 +157,7 @@ fn tight(r: &mut Random) -> System {
                 jitter: r.below(period),
             },
             after: None,
+            also: Vec::new(),
         });
     }
     // Else, half the time the pool's callback is itself released by a
@@ -153,6 +170,7 @@ fn tight(r: &mut Random) -> System {
             cost: period / 4 + r.below(period / 4),
             arrival: Arrival { period, jitter: 0 },
             after: None,
+            also: Vec::new(),
         });
         (1, r.below(period / 4))
     });
@@ -212,24 +230,29 @@ fn model(s: &System, leave: Leave) -> (Vec<Core>, Pool) {
     let mut cores: Vec<Core> = vec![Core::default(); s.cpus];
     let mut longest = 0;
     for (i, o) in s.others.iter().enumerate() {
-        let release = match o.after {
-            None => Release::Every(Fact::Known(o.arrival)),
-            // Only from a callback a timer releases, so that no other window
-            // is left out with it.
-            Some((w, t)) if leave == Leave::WindowOut && s.work[w].after.is_none() => {
+        // Only from a callback a timer releases, so that no other window is
+        // left out with it.
+        let message = |(w, t): (usize, Ns)| {
+            if leave == Leave::WindowOut && s.work[w].after.is_none() {
                 direct(s.work[w].arrival, t)
+            } else {
+                Release::After {
+                    callback: format!("w{w}"),
+                    transit: transit(t),
+                }
             }
-            Some((w, t)) => Release::After {
-                callback: format!("w{w}"),
-                transit: transit(t),
-            },
         };
+        let mut releases = vec![match o.after {
+            None => Release::Every(Fact::Known(o.arrival)),
+            Some(m) => message(m),
+        }];
+        releases.extend(o.also.iter().map(|&m| message(m)));
         let name = format!("o{i}");
         cores[o.cpu].threads.push(Thread {
             name: name.clone(),
             priority: o.priority,
             dispatch: Dispatch::AnyOrder,
-            callbacks: vec![callback(name.clone(), o.cost, vec![release], 0)],
+            callbacks: vec![callback(name.clone(), o.cost, releases, 0)],
             missing: vec![],
         });
         if o.section {
@@ -357,7 +380,7 @@ fn the_attack_notices_a_message_s_window_or_transit_left_out() {
 /// that thread's jitter, its window and the transit.
 #[test]
 fn a_message_across_a_pool_carries_the_propagated_jitter() {
-    let (mut out, mut into) = (0, 0);
+    let (mut out, mut into, mut several) = (0, 0, 0);
     for seed in 1..300 {
         let mut r = Random::new(seed);
         let s = random_system(&mut r);
@@ -390,6 +413,14 @@ fn a_message_across_a_pool_carries_the_propagated_jitter() {
                 .find(|c| c.name == name)
                 .map(|c| c.releases.clone())
         };
+        // A thread several streams release, one or more of them the pool's
+        // messages, is bounded (#236).
+        several += s
+            .others
+            .iter()
+            .enumerate()
+            .filter(|(i, o)| !o.also.is_empty() && window(&format!("o{i}")).is_some())
+            .count();
         // Out of the pool, from a callback a timer releases.
         for (i, o) in s.others.iter().enumerate() {
             let Some((w, t)) = o.after else { continue };
@@ -403,11 +434,10 @@ fn a_message_across_a_pool_carries_the_propagated_jitter() {
                 period: s.work[w].arrival.period,
                 jitter: s.work[w].arrival.jitter + b + t,
             };
-            assert_eq!(
-                release(&format!("o{i}")),
-                Some(vec![Release::Every(Fact::Known(want))]),
-                "seed {seed}"
-            );
+            // Its first stream; with several (#236), one each, in order.
+            let got = release(&format!("o{i}")).unwrap();
+            assert_eq!(got.len(), 1 + o.also.len(), "seed {seed}");
+            assert_eq!(got[0], Release::Every(Fact::Known(want)), "seed {seed}");
             out += 1;
         }
         // Into the pool: its work on a CPU carries the arrival.
@@ -431,7 +461,10 @@ fn a_message_across_a_pool_carries_the_propagated_jitter() {
             }
         }
     }
-    assert!(out > 50 && into > 50, "only {out} out and {into} in");
+    assert!(
+        out > 50 && into > 50 && several > 30,
+        "only {out} out, {into} in and {several} of several streams"
+    );
 }
 
 /// Rounds that run out before the releases repeat leave nothing bounded:
