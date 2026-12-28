@@ -53,6 +53,7 @@ fn random_system(r: &mut Random) -> System {
                 arrival: a,
                 after: None,
                 also: Vec::new(),
+                setup: 0,
             }
         })
         .collect();
@@ -91,6 +92,7 @@ fn random_system(r: &mut Random) -> System {
             } else {
                 Vec::new()
             },
+            setup: 0,
         });
     }
     // A timer thread that no pool callback reads may take a pool's message
@@ -141,6 +143,7 @@ fn tight(r: &mut Random) -> System {
         },
         after: Some((0, period / 4 + r.below(period / 2))),
         also: Vec::new(),
+        setup: 0,
     }];
     // Half the time a more urgent thread on the pool's CPU makes how late the
     // pool's callback ends vary, so that its window counts.
@@ -158,6 +161,7 @@ fn tight(r: &mut Random) -> System {
             },
             after: None,
             also: Vec::new(),
+            setup: 0,
         });
     }
     // Else, half the time the pool's callback is itself released by a
@@ -171,6 +175,7 @@ fn tight(r: &mut Random) -> System {
             arrival: Arrival { period, jitter: 0 },
             after: None,
             also: Vec::new(),
+            setup: 0,
         });
         (1, r.below(period / 4))
     });
