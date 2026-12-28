@@ -10,15 +10,18 @@ releases, bounded, on this demo's own contract.
 It copies the launch directory and changes only what the analysis needs:
 - the detector states `concurrency: { exclusive: [] }`, so it is a pool;
 - the two subscriptions name a link with a `max_transport`;
-- the platform file places lidar on CPU 2, brake on CPU 3, and the detector
-  free on CPUs 2 and 3, with budgets.
+- the platform file places the detector free on CPUs 2 and 3, lidar on CPU 2
+  and brake on CPU 4, with budgets: the detector's per path, 8 ms for
+  `detect` (what it burns) and 500 us for `declare_lost`.
 
 The host is a quiet PREEMPT_RT one, stated, not measured. No node runs.
 
-The detector's budget is 4 ms, not the 8 ms it burns. A node's budget is
-charged to each of its callbacks, and both of the detector's (`detect`,
-`declare_lost`) are released by every scan: 81% of one CPU at 8 ms, which
-serialised does not fit beside the brake. A budget per path is #528.
+Both of the detector's paths run in its one `scan` callback, which is
+charged the larger budget, 8 ms. The brake is off the detector's CPUs: on
+CPU 3 it and its 100 Hz watchdog would be charged to the detector as well,
+since the detector is bounded as if on one CPU that each CPU of its set can
+stall, and the chain would be bounded far past its 60 ms (#522 would credit
+the two CPUs).
 
 usage: pool.py <play_launch> <out-dir>
 """
@@ -32,7 +35,7 @@ LAUNCH = HERE / "src/rt_av_demo/launch"
 HOST_MODEL = (
     '{"host":{"facts":{"kernel_release":{"value":"6.8.0-rt","from":"example"},'
     '"kernel_version":{"value":"#1 SMP PREEMPT_RT"},"rt_runtime_us":{"value":"-1"},'
-    '"rt_period_us":{"value":"1000000"},"cpus_online":{"value":"0-3"}}},"weaknesses":[]}'
+    '"rt_period_us":{"value":"1000000"},"cpus_online":{"value":"0-4"}}},"weaknesses":[]}'
 )
 
 TERMS = """terms:
@@ -79,8 +82,8 @@ def write(out: Path) -> None:
         "  telemetry_logger: { sched_class: SCHED_OTHER }\n",
         "  telemetry_logger: { sched_class: SCHED_OTHER }\n"
         "  lidar_driver: { core: 2, sleep_setup: 0us, budget: 2ms }\n"
-        "  brake_controller: { core: 3, sleep_setup: 0us, budget: 3ms }\n"
-        "  obstacle_detector: { cpus: [2, 3], budget: 4ms }\n",
+        "  brake_controller: { core: 4, sleep_setup: 0us, budget: 3ms }\n"
+        "  obstacle_detector: { cpus: [2, 3], budgets: { detect: 8ms, declare_lost: 500us } }\n",
         "the platform file's overrides",
     )
     p.write_text(text)

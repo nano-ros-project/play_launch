@@ -7513,14 +7513,20 @@ topics:
         host.push(handoff);
         let r = run(LAUNCH, &contract, &plan, &host, false);
         // The pool and the threads it exchanges messages with settle
-        // together (#525). detect, released by lidar's message (lidar's 2 ms
-        // and 1 ms of transit as jitter): 8 ms and its hand-off of 100 us,
-        // lidar's 2 ms, and brake's 3 ms twice, since detect's message gives
-        // brake detect's window and the transit as jitter, past its period.
-        assert_eq!(ms(&r, "/detect"), Some(16.1));
+        // together (#525). detect, released by lidar's message: 8 ms and its
+        // hand-off of 100 us, lidar's 2 ms, and brake's 3 ms once with the
+        // 1 ms its message takes. brake is released by detect's own message,
+        // so in detect's window it is counted by detect's runs there, not by
+        // a jitter that holds detect's whole window, which counted it twice
+        // (16.1 ms) (#528).
+        assert_eq!(ms(&r, "/detect"), Some(14.1));
         assert_eq!(ms(&r, "/lidar"), Some(2.0), "above the pool");
-        // brake: two runs back to back, as that jitter lets them, and lidar.
-        assert_eq!(ms(&r, "/brake"), Some(8.0));
+        // brake: released by detect's message, now with detect's jitter
+        // (3 ms), its window (14.1 ms) and the 1 ms transit, less than a
+        // period. Its window holds two of its runs and lidar's (8 ms), and
+        // counted run by run it ends by 6.1 ms (8.0 ms before #528, when
+        // detect's window was 16.1 and the jitter passed a period).
+        assert_eq!(ms(&r, "/brake"), Some(6.1));
         // Nothing on CPU 2, which carries the pool's work, is certified.
         assert!(r.cases.is_empty(), "{}", r.certificates());
         // brake on a CPU outside the pool's set: its release comes from the

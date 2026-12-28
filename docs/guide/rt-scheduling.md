@@ -2015,12 +2015,20 @@ until the releases stop changing. Releases that keep growing past a hundred
 periods, or that do not settle, leave the callbacks NOT BOUNDED. Two things are
 still named and not counted: a callback released both by such an executor and by
 something else, and a cycle of messages through the executor. In
-`examples/rt_av_demo`, with `obstacle_detector` free on CPUs 2 and 3,
-`lidar_driver` on CPU 2 and `brake_controller` on CPU 3, `brake` is bounded at
-15.05 ms and the `lidar_to_brake` chain at 46.65 ms, against 60 ms. That needs a
-budget of 4 ms on the detector, since a node's budget is charged to each of its
-callbacks and both of the detector's are released by every scan. `just pool` in
-`examples/rt_av_demo` reproduces it.
+A thread that such an executor's own message releases, on a CPU of its set, is
+counted in the executor's window by the executor's runs there, as any message
+whose sender is analysed with it, and not by a jitter that holds the executor's
+whole window. That jitter counted it once too often.
+
+In `examples/rt_av_demo`, with `obstacle_detector` free on CPUs 2 and 3,
+`lidar_driver` on CPU 2, `brake_controller` on CPU 4 and the detector's
+`budgets: { detect: 8ms, declare_lost: 500us }`, `brake` is bounded at 15.05 ms
+and the `lidar_to_brake` chain at 33.65 ms, against 60 ms. `just pool` in
+`examples/rt_av_demo` reproduces it. Both of the detector's paths run in its one
+`scan` callback, which is charged the larger budget. With `brake_controller` on
+CPU 3, brake and its 100 Hz watchdog are charged to the detector too, as if all
+three shared one CPU: the bound holds, but the chain's is 188 ms. Crediting the
+two CPUs is #522.
 
 What is not analysed, and says so: the composables of a container that runs each on a thread of its own
 (`component_container_isolated`) when they share its CPU. A service
