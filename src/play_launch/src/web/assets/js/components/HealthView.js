@@ -15,6 +15,7 @@ import {
 import { useSnapshotStream, usePoll } from '../hooks.js';
 import { clickable } from '../a11y.js';
 import { HealthOverview } from './HealthOverview.js';
+import { tfRows } from './tf-rows.js';
 
 const UNAVAILABLE = 'Health is not available for this run.';
 
@@ -425,36 +426,7 @@ function Params({ p }) {
 function TfTree({ tf }) {
     const edges = tf.edges || [];
     if (edges.length === 0) return null;
-    /** @type {Map<string, import('../types').TfEdgeView[]>} */
-    const byParent = new Map();
-    /** @type {Set<string>} */
-    const children = new Set();
-    for (const e of edges) {
-        if (!byParent.has(e.parent)) byParent.set(e.parent, []);
-        byParent.get(e.parent)?.push(e);
-        children.add(e.child);
-    }
-    const roots = [...byParent.keys()].filter(p => !children.has(p)).sort();
-    /** @type {Array<{ root: string } | { e: import('../types').TfEdgeView, depth: number }>} */
-    const rows = [];
-    /** @type {Set<string>} */
-    const seen = new Set();
-    /** @type {(frame: string, depth: number) => void} */
-    const walk = (frame, depth) => {
-        for (const e of (byParent.get(frame) || []).slice().sort((a, b) => a.child.localeCompare(b.child))) {
-            const key = e.parent + '>' + e.child + '>' + (e.publisher || '');
-            if (seen.has(key)) continue;
-            seen.add(key);
-            rows.push({ e, depth });
-            if (depth < 32) walk(e.child, depth + 1);
-        }
-    };
-    roots.forEach(r => { rows.push({ root: r }); walk(r, 1); });
-    // Cycles leave edges no root reaches; list them after.
-    for (const e of edges) {
-        const key = e.parent + '>' + e.child + '>' + (e.publisher || '');
-        if (!seen.has(key)) { seen.add(key); rows.push({ e, depth: 1 }); }
-    }
+    const { rows, roots } = tfRows(edges);
     const fmtHz = (/** @type {number} */ h) => h >= 10 ? Math.round(h) : h.toFixed(1);
     return html`
         <section class="hl-section">
@@ -462,23 +434,16 @@ function TfTree({ tf }) {
             <table class="hl-table">
                 <thead><tr><th>frame</th><th>publisher</th><th></th><th class="hl-num">rate</th><th class="hl-num">last</th><th class="hl-num">changes</th></tr></thead>
                 <tbody>
-                    ${rows.map((r, i) => {
-                        // As before: a row with a non-empty `root` is a root row,
-                        // and every other row is read as an edge.
-                        if ('root' in r && r.root) {
-                            return html`<tr class="hl-row" key=${'r' + i}><td><b>${r.root}</b></td><td></td><td></td><td></td><td></td><td></td></tr>`;
-                        }
-                        const { e, depth } = /** @type {{ e: import('../types').TfEdgeView, depth: number }} */ (r);
-                        return html`
+                    ${rows.map((r, i) => r.kind === 'root' ? html`
+                        <tr class="hl-row" key=${'r' + i}><td><b>${r.frame}</b></td><td></td><td></td><td></td><td></td><td></td></tr>` : html`
                         <tr class="hl-row" key=${'e' + i}>
-                            <td style=${{ paddingLeft: (depth * 18 + 8) + 'px' }}><span class="hl-muted">└ </span>${e.child}</td>
-                            <td class="hl-muted">${e.publisher || '?'}</td>
-                            <td>${e.is_static ? html`<span class="hl-muted">static</span>` : ''}</td>
-                            <td class="hl-num">${e.is_static && e.rate_hz < 0.5 ? '—' : fmtHz(e.rate_hz) + ' Hz'}</td>
-                            <td class="hl-num">${e.since_last_s < 10 ? e.since_last_s.toFixed(1) + ' s' : Math.round(e.since_last_s) + ' s'}</td>
-                            <td class="hl-num">${e.is_static ? '' : e.changes}</td>
-                        </tr>`;
-                    })}
+                            <td style=${{ paddingLeft: (r.depth * 18 + 8) + 'px' }}><span class="hl-muted">└ </span>${r.e.child}</td>
+                            <td class="hl-muted">${r.e.publisher || '?'}</td>
+                            <td>${r.e.is_static ? html`<span class="hl-muted">static</span>` : ''}</td>
+                            <td class="hl-num">${r.e.is_static && r.e.rate_hz < 0.5 ? '—' : fmtHz(r.e.rate_hz) + ' Hz'}</td>
+                            <td class="hl-num">${r.e.since_last_s < 10 ? r.e.since_last_s.toFixed(1) + ' s' : Math.round(r.e.since_last_s) + ' s'}</td>
+                            <td class="hl-num">${r.e.is_static ? '' : r.e.changes}</td>
+                        </tr>`)}
                 </tbody>
             </table>
         </section>

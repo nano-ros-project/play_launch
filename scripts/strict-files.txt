@@ -28,6 +28,7 @@ components/PanelResizer.js
 components/ParametersTab.js
 components/RightPanel.js
 components/StderrIcon.js
+components/tf-rows.js
 components/Toasts.js
 components/TopicsTab.js
 elk-worker.js
