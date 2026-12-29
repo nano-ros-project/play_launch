@@ -2247,8 +2247,10 @@ fn enters_not_removed_counts_the_groups_m() {
     ] {
         assert!(out.contains(needle), "expected `{needle}`:\n{out}");
     }
-    // A warning, so the contract still passes.
-    assert!(out.contains("(0 errors, 2 warnings)"), "{out}");
+    // A warning, so the contract still passes. ros-contract v0.3.78 (K57):
+    // the fixture's lower level states no way back up, a third warning.
+    assert!(out.contains("(0 errors, 3 warnings)"), "{out}");
+    assert!(out.contains("warning[recovery-unstated]"), "{out}");
 }
 
 /// #23: a cycle closed by a state edge (an acceptor samples the state
@@ -2280,7 +2282,10 @@ fn the_reaction_walk_does_not_unroll_a_state_cycle() {
         ),
         "{out}"
     );
-    assert!(out.contains("(0 errors, 1 warnings)"), "{out}");
+    // ros-contract v0.3.78 (K57): neither level below states a way back
+    // up (`recovery-unstated`), two more warnings.
+    assert!(out.contains("(0 errors, 3 warnings)"), "{out}");
+    assert_eq!(out.matches("warning[recovery-unstated]").count(), 2, "{out}");
 }
 
 /// Phase 83: `check` on a takeover fixture, with the fixture's own `.msg`
@@ -3047,8 +3052,11 @@ fn a_measured_budget_its_observations_do_not_give_is_budget_rule() {
         // (`call-unbounded-mrc`: the emergency call on both hazards; the
         // comfortable call states its timeout). rlm v0.3.37: the two
         // contract-side observations are `deprecated-spelling` (register
-        // K12: they belong in the target's platform file).
-        "(2 errors, 8 warnings)",
+        // K12: they belong in the target's platform file). ros-contract
+        // v0.3.78 (K57): the three degradation levels below `engaged` state
+        // no way back up (`recovery-unstated`).
+        "(2 errors, 11 warnings)",
+        "warning[recovery-unstated]: mode 'takeover' is a degradation level below 'engaged'",
         "warning[deprecated-spelling]",
         "warning[call-unbounded-mrc]",
         "warning[measured-unsupervised]",
