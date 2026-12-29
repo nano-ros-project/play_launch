@@ -99,6 +99,94 @@ pub(super) fn eval(pred: &model::PredicateContract, kind: u8, bits: u64) -> Opti
     }
 }
 
+/// Whether `a`'s and `b`'s `commands` can never hold together (#55 E2): on
+/// some field both command, a predicate of each excludes the other's. Only
+/// then does `a`'s holding show the system left `b`. Conservative: where
+/// that cannot be shown (no shared field, a constant the model could not
+/// resolve, a value read from the launch tree), the two may hold together.
+pub(super) fn commands_disjoint(a: &super::view::ModeWatch, b: &super::view::ModeWatch) -> bool {
+    if a.commands.is_empty() || b.commands.is_empty() {
+        return false;
+    }
+    a.commands.iter().any(|(topic, pa)| {
+        b.commands.get(topic).is_some_and(|pb| {
+            pa.iter()
+                .any(|p| pb.iter().any(|q| p.field == q.field && excludes(p, q)))
+        })
+    })
+}
+
+/// A predicate's constant as something to compare: a number, or a bool or
+/// string, which only `==` and `!=` compare.
+#[derive(Debug, Clone, PartialEq)]
+enum Lit {
+    Num(f64),
+    Other(String),
+}
+
+fn literal(v: &model::PredicateValueContract) -> Option<Lit> {
+    use model::{ConstantValue as C, PredicateValueContract as V};
+    Some(match v {
+        V::Int(i) => Lit::Num(*i as f64),
+        V::Float(f) => Lit::Num(*f),
+        V::Bool(b) => Lit::Other(format!("bool {b}")),
+        V::Str(s) => Lit::Other(format!("str {s}")),
+        V::Constant { value, .. } => match value.as_ref()? {
+            C::Int(i) => Lit::Num(*i as f64),
+            C::Float(f) => Lit::Num(*f),
+            C::Bool(b) => Lit::Other(format!("bool {b}")),
+            C::Str(s) => Lit::Other(format!("str {s}")),
+        },
+        V::Read { .. } => return None,
+    })
+}
+
+/// Whether no value satisfies both `p` and `q` (one field).
+fn excludes(p: &model::PredicateContract, q: &model::PredicateContract) -> bool {
+    use model::CompareOp as Op;
+    let (Some(a), Some(b)) = (literal(&p.value), literal(&q.value)) else {
+        return false;
+    };
+    // Does value `x` satisfy `op c`?
+    let sat = |op: Op, x: &Lit, c: &Lit| -> Option<bool> {
+        match (x, c) {
+            (Lit::Num(x), Lit::Num(c)) => Some(match op {
+                Op::Equals => x == c,
+                Op::NotEquals => x != c,
+                Op::Lt => x < c,
+                Op::Le => x <= c,
+                Op::Gt => x > c,
+                Op::Ge => x >= c,
+            }),
+            (x, c) if !matches!(x, Lit::Num(_)) && !matches!(c, Lit::Num(_)) => match op {
+                Op::Equals => Some(x == c),
+                Op::NotEquals => Some(x != c),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    match (p.op, q.op) {
+        // A point excludes what it does not satisfy.
+        (Op::Equals, _) => sat(q.op, &a, &b) == Some(false),
+        (_, Op::Equals) => sat(p.op, &b, &a) == Some(false),
+        // Two half-lines of numbers that do not meet.
+        (lo @ (Op::Gt | Op::Ge), hi @ (Op::Lt | Op::Le))
+        | (hi @ (Op::Lt | Op::Le), lo @ (Op::Gt | Op::Ge)) => {
+            let (l, h) = if matches!(p.op, Op::Gt | Op::Ge) {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
+            match (l, h) {
+                (Lit::Num(l), Lit::Num(h)) => l > h || (l == h && (lo == Op::Gt || hi == Op::Lt)),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The value as a reader would write it, for a message.
 pub(super) fn show(kind: u8, bits: u64) -> String {
     match kind {
@@ -124,6 +212,12 @@ pub(super) struct Levels {
     /// Commanded topics' last publish, and their recent gaps.
     pub last_pub: HashMap<String, u64>,
     pub gaps: HashMap<String, VecDeque<u64>>,
+    /// The latest value of each commanded `(topic, field)`, as `(kind, bits)`.
+    pub latest: HashMap<(String, String), (u8, u64)>,
+    /// Levels whose `commands` all hold on the latest values.
+    pub holding: HashSet<String>,
+    /// Pairs (above, below) whose upper level holds and lower does not.
+    pub moved: HashSet<(String, String)>,
 }
 
 impl Levels {
@@ -151,6 +245,54 @@ impl Levels {
             }
             _ => 1_000_000_000,
         }
+    }
+
+    /// Note a commanded field's value, and return the observable pairs
+    /// (above, below) that moved with it: the upper level's `commands` now
+    /// hold and the lower's do not, where before that was not so (#55 E2,
+    /// K57). A level holds when every predicate it states, on every topic it
+    /// commands, holds on the latest value of its field; a field not yet seen
+    /// does not hold.
+    pub fn moves(
+        &mut self,
+        modes: &[super::view::ModeWatch],
+        pairs: &[(String, String)],
+        topic: &str,
+        path: &str,
+        kind: u8,
+        bits: u64,
+    ) -> Vec<(String, String)> {
+        if !modes.iter().any(|m| m.commands.contains_key(topic)) {
+            return Vec::new();
+        }
+        self.latest
+            .insert((topic.to_string(), path.to_string()), (kind, bits));
+        for m in modes.iter().filter(|m| !m.commands.is_empty()) {
+            let holds = m.commands.iter().all(|(t, preds)| {
+                preds.iter().all(|p| {
+                    self.latest
+                        .get(&(t.clone(), p.field.clone()))
+                        .is_some_and(|&(k, b)| eval(p, k, b) == Some(true))
+                })
+            });
+            if holds {
+                self.holding.insert(m.key.clone());
+            } else {
+                self.holding.remove(&m.key);
+            }
+        }
+        let mut out = Vec::new();
+        for pair in pairs {
+            let now = self.holding.contains(&pair.0) && !self.holding.contains(&pair.1);
+            if now {
+                if self.moved.insert(pair.clone()) {
+                    out.push(pair.clone());
+                }
+            } else {
+                self.moved.remove(pair);
+            }
+        }
+        out
     }
 
     /// A level was entered at `now` (once; a second entry keeps the first).
@@ -229,5 +371,60 @@ mod tests {
             l.note_publish("/cmd", t * 1_000_000);
         }
         assert_eq!(l.silence_ns("/cmd"), 1_000_000_000);
+    }
+
+    /// #55 E2: two predicates on one field exclude each other only where no
+    /// value meets both.
+    #[test]
+    fn predicates_exclude_only_where_no_value_meets_both() {
+        use model::{CompareOp as Op, PredicateValueContract as V};
+        let ex = |a: (Op, V), b: (Op, V)| {
+            let p = |(op, value): (Op, V)| model::PredicateContract {
+                field: "f".into(),
+                op,
+                value,
+            };
+            (
+                excludes(&p(a.clone()), &p(b.clone())),
+                excludes(&p(b), &p(a)),
+            )
+        };
+        let both = |x: bool| (x, x);
+        assert_eq!(ex((Op::Equals, V::Int(0)), (Op::Gt, V::Int(0))), both(true));
+        assert_eq!(
+            ex((Op::Equals, V::Int(0)), (Op::Le, V::Float(1.0))),
+            both(false)
+        );
+        assert_eq!(
+            ex((Op::Equals, V::Int(0)), (Op::Equals, V::Int(1))),
+            both(true)
+        );
+        assert_eq!(
+            ex((Op::Equals, V::Int(0)), (Op::NotEquals, V::Int(0))),
+            both(true)
+        );
+        assert_eq!(ex((Op::Gt, V::Int(5)), (Op::Lt, V::Int(5))), both(true));
+        assert_eq!(ex((Op::Ge, V::Int(5)), (Op::Le, V::Int(5))), both(false));
+        assert_eq!(ex((Op::Gt, V::Int(5)), (Op::Gt, V::Int(9))), both(false));
+        assert_eq!(
+            ex((Op::NotEquals, V::Int(5)), (Op::Lt, V::Int(9))),
+            both(false)
+        );
+        assert_eq!(
+            ex((Op::Equals, V::Bool(true)), (Op::Equals, V::Bool(false))),
+            both(true)
+        );
+        assert_eq!(
+            ex(
+                (Op::Equals, V::Str("A".into())),
+                (Op::NotEquals, V::Str("A".into()))
+            ),
+            both(true)
+        );
+        // A value read from the launch tree is unknown: never excludes.
+        let read = V::Read {
+            read: "$(param x)".into(),
+        };
+        assert_eq!(ex((Op::Equals, V::Int(0)), (Op::Equals, read)), both(false));
     }
 }

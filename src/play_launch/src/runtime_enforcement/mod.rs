@@ -818,6 +818,9 @@ pub struct RuleEngine {
 
 impl RuleEngine {
     pub fn new(view: Arc<ContractView>, mode: EnforceMode, log_dir: &std::path::Path) -> Self {
+        // #55 E2: a move between two levels whose `commands` can never hold
+        // together is seen in them.
+        let recovery_book = recovery::Book::for_modes(&view.modes);
         let path_latency = path_latency::PathLatencyBook::new(&view.path_latency);
         let call_outputs = view
             .cli_on_timeout
@@ -953,7 +956,7 @@ impl RuleEngine {
             seen: HashMap::new(),
             losses: std::collections::VecDeque::new(),
             window_since: None,
-            recovery: recovery::Book::default(),
+            recovery: recovery_book,
             realtime_offset_ns: realtime_minus_monotonic_ns(),
             all_read: false,
             read_to_ns: 0,
@@ -6072,6 +6075,22 @@ impl RuleEngine {
         };
         let (kind, bits, now) = (event._pad[1], event.cpu_ns, event.monotonic_ns);
 
+        // #55 E2 (K57): an observable pair whose upper level's `commands`
+        // began to hold, and whose lower level's do not, is a move up, which
+        // `recovery-late` judges.
+        let pairs: Vec<(String, String)> = recovery::pairs(&self.view.modes)
+            .into_iter()
+            .filter(|(up, down)| self.recovery.is_observable(up, down))
+            .collect();
+        if !pairs.is_empty() {
+            for (up, down) in self
+                .levels
+                .moves(&self.view.modes, &pairs, &topic, &path, kind, bits)
+            {
+                self.recovery.moved_between(&up, &down, now);
+            }
+        }
+
         let mut changed = false;
         for (key, vf) in &self.view.value_fns {
             if vf.when.field != path || !vf.topics.contains(&topic) {
@@ -6433,7 +6452,8 @@ impl RuleEngine {
                     &level,
                     &below,
                     "a move into it was due, but which mode the system is in is not \
-                     observable here (no mode event is reported), so whether it came is unknown",
+                     observable here (no mode event is reported, and the two levels state no \
+                     `commands` that can never hold together), so whether it came is unknown",
                     now_ns,
                 ),
                 recovery::Finding::Unstated { level, below } => self.recovery_unverified(
@@ -9823,7 +9843,10 @@ pub(crate) mod tests {
     /// it is in `traced_ms` (linked back), a fresh one otherwise.
     /// A K57 trace through the engine (ros-contract v0.3.78): `below`
     /// entered, `level` available over each interval, and the `mode` events
-    /// entering it, ticked every 10 ms to the trace's end.
+    /// entering it, ticked every 10 ms to the trace's end. `by_commands`
+    /// feeds no `mode` event (#55 E2): `below` commands `/cmd` `v == 0` and
+    /// `level` commands `v == 1`, and a move is a message with `v` 1 after
+    /// one with `v` 0.
     #[allow(clippy::too_many_arguments)]
     fn recovery_played(
         level: &str,
@@ -9835,6 +9858,7 @@ pub(crate) mod tests {
         available_ms: &[(u64, u64)],
         moves_ms: &[u64],
         end_ms: u64,
+        by_commands: bool,
         tag: &str,
     ) -> ros_launch_manifest_check::conformance::Verdict {
         use ros_launch_manifest_check::conformance::Verdict;
@@ -9844,21 +9868,35 @@ pub(crate) mod tests {
             Moved,
         }
         let mut v = ContractView::default();
+        let commands = |value: i64| {
+            if by_commands {
+                [("/cmd".to_string(), vec![v_is(value)])].into()
+            } else {
+                Default::default()
+            }
+        };
         v.modes.push(view::ModeWatch {
             key: level.into(),
             fallback: vec![below.into()],
             recovery_within_ms: within_ms,
+            commands: commands(1),
             ..Default::default()
         });
         v.modes.push(view::ModeWatch {
             key: below.into(),
             latched,
             dwell_min_ms,
+            commands: commands(0),
             ..Default::default()
         });
+        if by_commands {
+            v.fields.push(("/cmd".into(), "v".into()));
+        }
         let (mut re, tmp) = trace_engine(v, tag);
         let (notes, _writer) = re.divert().expect("divert");
-        re.mode_events_observed();
+        if !by_commands {
+            re.mode_events_observed();
+        }
         // (time, order, fact): the entry, then availability, then moves.
         let mut facts: Vec<(u64, u8, Fact)> = vec![(entered_ms, 0, Fact::Entered)];
         for &(from, to) in available_ms {
@@ -9877,8 +9915,17 @@ pub(crate) mod tests {
             while let Some((t, _, f)) = next.next_if(|(t, _, _)| *t <= ms) {
                 let ns = t * 1_000_000;
                 match f {
-                    Fact::Entered => re.recovery_facts(Some(below), None, ns),
+                    Fact::Entered => {
+                        re.recovery_facts(Some(below), None, ns);
+                        if by_commands {
+                            re.observe(&cmd_value(0, t));
+                        }
+                    }
                     Fact::Available(up) => re.recovery_facts(None, Some((level, up)), ns),
+                    Fact::Moved if by_commands => {
+                        re.observe(&cmd_value(0, t));
+                        re.observe(&cmd_value(1, t));
+                    }
                     Fact::Moved => re.mode_entered(level, ns),
                 }
             }
@@ -9905,6 +9952,167 @@ pub(crate) mod tests {
             Verdict::Unverified
         } else {
             Verdict::Holds
+        }
+    }
+
+    /// #55 E2: moves seen in the levels' `commands`, with no `mode` event.
+    /// Up within its `recovery.within` holds; up late, or never, is
+    /// `recovery-late`; with no `commands` the move is not seen, so a late
+    /// one is `recovery-unverified`, never a violation.
+    #[test]
+    fn a_move_up_is_seen_in_the_levels_commands() {
+        use ros_launch_manifest_check::conformance::Verdict;
+        // `below` entered at 0, `level` available from 100 ms; within 200 ms.
+        let play = |moves: &[u64], by_commands: bool, tag: &str| {
+            recovery_played(
+                "up",
+                "down",
+                Some(200.0),
+                None,
+                false,
+                0,
+                &[(100, 1000)],
+                moves,
+                1000,
+                by_commands,
+                tag,
+            )
+        };
+        assert_eq!(play(&[250], true, "e2_in_time"), Verdict::Holds);
+        assert_eq!(play(&[450], true, "e2_late"), Verdict::Violated);
+        assert_eq!(play(&[], true, "e2_stuck"), Verdict::Violated);
+        // No `commands` and no `mode` event: not seen.
+        let no_events = {
+            let mut v = ContractView::default();
+            v.modes.push(view::ModeWatch {
+                key: "up".into(),
+                fallback: vec!["down".into()],
+                recovery_within_ms: Some(200.0),
+                ..Default::default()
+            });
+            v.modes.push(view::ModeWatch {
+                key: "down".into(),
+                ..Default::default()
+            });
+            let (mut re, tmp) = trace_engine(v, "e2_unstated");
+            re.recovery_facts(Some("down"), None, 0);
+            re.recovery_facts(None, Some(("up", true)), 100_000_000);
+            let found = re.recovery.judge(&re.view.modes.clone(), 1_000_000_000);
+            let _ = std::fs::remove_dir_all(&tmp);
+            found
+        };
+        assert!(
+            matches!(no_events.as_slice(), [recovery::Finding::Unobserved { .. }]),
+            "{no_events:?}"
+        );
+    }
+
+    /// #55 E2, contract 142's two rules. A stop level's `velocity == 0`
+    /// also holds at a red light in nominal driving, whose own command
+    /// (`gear == 1`) is on another field: the two can hold together, so the
+    /// pair is not observed and a red light enters nothing. And levels whose
+    /// predicates overlap on one field (`v <= 1` above, `v == 0` below) are
+    /// not observed either: a due move stays `recovery-unverified`.
+    #[test]
+    fn commands_that_can_hold_together_observe_nothing() {
+        use ros_launch_manifest_model::{
+            CompareOp as Op, PredicateContract as P, PredicateValueContract as V,
+        };
+        let p = |field: &str, op: Op, v: i64| P {
+            field: field.into(),
+            op,
+            value: V::Int(v),
+        };
+        let pair = |up: Vec<(&str, P)>, down: Vec<(&str, P)>| {
+            let commands = |c: Vec<(&str, P)>| {
+                let mut m: std::collections::BTreeMap<String, Vec<P>> = Default::default();
+                for (t, p) in c {
+                    m.entry(t.to_string()).or_default().push(p);
+                }
+                m
+            };
+            let mut v = ContractView::default();
+            v.modes.push(view::ModeWatch {
+                key: "up".into(),
+                fallback: vec!["down".into()],
+                recovery_within_ms: Some(200.0),
+                commands: commands(up),
+                ..Default::default()
+            });
+            v.modes.push(view::ModeWatch {
+                key: "down".into(),
+                commands: commands(down),
+                ..Default::default()
+            });
+            v.fields.push(("/cmd".into(), "v".into()));
+            v.fields.push(("/cmd".into(), "gear".into()));
+            v
+        };
+        let value = |field: u8, value: i64, t_ms: u64| crate::interception::InterceptionEvent {
+            _pad: [field, 2, 0],
+            cpu_ns: value as u64,
+            ..ev(
+                crate::interception::EventKind::FieldValue,
+                "/cmd",
+                9,
+                t_ms,
+                0,
+            )
+        };
+        for (tag, view) in [
+            (
+                "e2_red_light",
+                pair(
+                    vec![("/cmd", p("gear", Op::Equals, 1))],
+                    vec![("/cmd", p("v", Op::Equals, 0))],
+                ),
+            ),
+            (
+                "e2_overlap",
+                pair(
+                    vec![("/cmd", p("v", Op::Le, 1))],
+                    vec![("/cmd", p("v", Op::Equals, 0))],
+                ),
+            ),
+        ] {
+            let (mut re, tmp) = trace_engine(view, tag);
+            assert!(!re.recovery.is_observable("up", "down"), "{tag}");
+            re.recovery_facts(Some("down"), None, 0);
+            re.recovery_facts(None, Some(("up", true)), 100_000_000);
+            // Stopped at a red light in gear (both hold), then moving.
+            re.observe(&value(0, 0, 150));
+            re.observe(&value(1, 1, 150));
+            re.observe(&value(0, 1, 160));
+            let found = re.recovery.judge(&re.view.modes.clone(), 1_000_000_000);
+            let _ = std::fs::remove_dir_all(&tmp);
+            assert!(
+                matches!(found.as_slice(), [recovery::Finding::Unobserved { .. }]),
+                "{tag}: {found:?}"
+            );
+        }
+    }
+
+    /// `v == value` on a commanded field.
+    fn v_is(value: i64) -> ros_launch_manifest_model::PredicateContract {
+        ros_launch_manifest_model::PredicateContract {
+            field: "v".into(),
+            op: ros_launch_manifest_model::CompareOp::Equals,
+            value: ros_launch_manifest_model::PredicateValueContract::Int(value),
+        }
+    }
+
+    /// A message on `/cmd` whose field `v` (field index 0) is `value`.
+    fn cmd_value(value: i64, t_ms: u64) -> crate::interception::InterceptionEvent {
+        crate::interception::InterceptionEvent {
+            _pad: [0, 2, 0],
+            cpu_ns: value as u64,
+            ..ev(
+                crate::interception::EventKind::FieldValue,
+                "/cmd",
+                9,
+                t_ms,
+                0,
+            )
         }
     }
 
@@ -13639,18 +13847,33 @@ pub(crate) mod tests {
                     available_ms,
                     moves_ms,
                     end_ms,
-                } => recovery_played(
-                    level,
-                    below,
-                    *within_ms,
-                    *dwell_min_ms,
-                    *latched,
-                    *entered_ms,
-                    available_ms,
-                    moves_ms,
-                    *end_ms,
-                    &tag,
-                ),
+                } => {
+                    let played = |by_commands, tag: &str| {
+                        recovery_played(
+                            level,
+                            below,
+                            *within_ms,
+                            *dwell_min_ms,
+                            *latched,
+                            *entered_ms,
+                            available_ms,
+                            moves_ms,
+                            *end_ms,
+                            by_commands,
+                            tag,
+                        )
+                    };
+                    let by_events = played(false, &tag);
+                    // #55 E2: the same moves seen in the levels' commands.
+                    let by_commands = played(true, &format!("{tag}_commands"));
+                    assert_eq!(
+                        by_events,
+                        by_commands,
+                        "{}: a move seen in commands judged otherwise",
+                        case.dir.display()
+                    );
+                    by_events
+                }
                 TraceCheck::CallTimeout {
                     timeout_ms,
                     attempts,
