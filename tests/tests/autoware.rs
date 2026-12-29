@@ -2,6 +2,38 @@ use std::process::Stdio;
 
 use play_launch_tests::{fixtures, health::HealthReport, process::ManagedProcess};
 
+/// Whether Autoware can be resolved here: `activate_autoware.sh` is present
+/// and `autoware_launch` is found once it is sourced. Where not, the test
+/// prints a SKIP line naming why and returns, as `just test-all`'s parity
+/// gate does for the same precondition (#145).
+fn autoware_present(test: &str) -> bool {
+    static WHY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let why = WHY.get_or_init(|| {
+        let script = fixtures::test_workspace_path("autoware").join("activate_autoware.sh");
+        if !script.is_file() {
+            return Some(format!("{} not present", script.display()));
+        }
+        let found = std::process::Command::new("ros2")
+            .envs(fixtures::autoware_env())
+            .args(["pkg", "prefix", "autoware_launch"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        (!found).then(|| {
+            format!(
+                "autoware_launch is not found after sourcing {} (edit it to source your \
+                 Autoware install)",
+                script.display()
+            )
+        })
+    });
+    if let Some(why) = why {
+        eprintln!("SKIP: {test}: {why}");
+    }
+    why.is_none()
+}
+
 fn require_autoware() {
     let script = fixtures::test_workspace_path("autoware").join("activate_autoware.sh");
     assert!(
@@ -72,18 +104,27 @@ fn assert_entity_counts(model: &serde_json::Value, parser: &str) {
 
 #[test]
 fn test_autoware_resolve_rust() {
+    if !autoware_present("test_autoware_resolve_rust") {
+        return;
+    }
     let (model, _tmp) = resolve_autoware("rust");
     assert_entity_counts(&model, "rust");
 }
 
 #[test]
 fn test_autoware_resolve_python() {
+    if !autoware_present("test_autoware_resolve_python") {
+        return;
+    }
     let (model, _tmp) = resolve_autoware("python");
     assert_entity_counts(&model, "python");
 }
 
 #[test]
 fn test_autoware_resolve_counts_match() {
+    if !autoware_present("test_autoware_resolve_counts_match") {
+        return;
+    }
     let (rust_model, _r_tmp) = resolve_autoware("rust");
     let (python_model, _p_tmp) = resolve_autoware("python");
 
@@ -98,6 +139,9 @@ fn test_autoware_resolve_counts_match() {
 
 #[test]
 fn test_autoware_parser_parity() {
+    if !autoware_present("test_autoware_parser_parity") {
+        return;
+    }
     let (_, rust_tmp) = resolve_autoware("rust");
     let (_, python_tmp) = resolve_autoware("python");
 
@@ -201,6 +245,9 @@ fn assert_composables_loaded(play_log: &std::path::Path, expected: usize) {
 
 #[test]
 fn test_autoware_process_count_rust() {
+    if !autoware_present("test_autoware_process_count_rust") {
+        return;
+    }
     require_autoware();
     let env = fixtures::autoware_env();
     let work_dir = fixtures::test_workspace_path("autoware");
@@ -239,6 +286,9 @@ fn test_autoware_process_count_rust() {
 
 #[test]
 fn test_autoware_smoke_test() {
+    if !autoware_present("test_autoware_smoke_test") {
+        return;
+    }
     // This one actually LAUNCHES Autoware, so it needs the sample map on disk:
     // `map_projection_loader` throws `No map projector info files found` and
     // exits, and the health report counts that as a node exit. Without the
@@ -319,6 +369,9 @@ fn test_autoware_smoke_test() {
 
 #[test]
 fn test_autoware_process_count_python() {
+    if !autoware_present("test_autoware_process_count_python") {
+        return;
+    }
     require_autoware();
     let env = fixtures::autoware_env();
     let work_dir = fixtures::test_workspace_path("autoware");
@@ -360,6 +413,9 @@ fn test_autoware_process_count_python() {
 /// and nothing performed until now.
 #[test]
 fn test_autoware_mrm_chain_fault_reaction_budget() {
+    if !autoware_present("test_autoware_mrm_chain_fault_reaction_budget") {
+        return;
+    }
     require_autoware();
     let env = fixtures::autoware_env();
     let contracts = fixtures::repo_root().join("tests/fixtures/autoware/contracts");
@@ -428,6 +484,9 @@ fn strip_ansi(s: &str) -> String {
 /// was computing over nothing and reporting clean.
 #[test]
 fn test_autoware_topic_graph_derived_from_remaps() {
+    if !autoware_present("test_autoware_topic_graph_derived_from_remaps") {
+        return;
+    }
     let (model, _tmp) = resolve_autoware("rust");
     let topics = model["structure"]["topics"]
         .as_object()
