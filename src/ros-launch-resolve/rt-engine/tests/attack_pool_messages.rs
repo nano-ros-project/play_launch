@@ -227,10 +227,9 @@ fn feeding(r: &mut Random) -> System {
         setup: 0,
     }];
     // Half the time its executor reads the clock and sets up its wait (#336),
-    // so its timer can be set late; such a timer has no jitter of its own.
+    // so its timer can be set late, on top of its own release jitter (#549).
     if r.below(2) == 0 {
         others[0].setup = 1 + r.below(period / 20);
-        others[0].arrival.jitter = 0;
     }
     if r.below(2) == 0 {
         let a = arrival(r);
@@ -314,6 +313,13 @@ enum Leave {
     WindowOut,
     /// A CPU thread's window, from its messages to the pool.
     WindowIn,
+    /// The same, only for a thread whose timer its executor sets late.
+    WindowInLate,
+    /// A late timer's end from its tick (`Analysis::from_tick`, #549), half
+    /// as long as found.
+    HalfTick,
+    /// A late timer's own release jitter, out of its end from its tick.
+    TickJitter,
     Transit,
     /// The pool's callbacks left over as a window of their producer starts:
     /// its runs alone count them (P15).
@@ -390,6 +396,9 @@ fn model(s: &System, leave: Leave) -> (Vec<Core>, Pool) {
             let release = match w.after {
                 None => Release::Every(Fact::Known(w.arrival)),
                 Some((o, t)) if leave == Leave::WindowIn => direct(s.others[o].arrival, t),
+                Some((o, t)) if leave == Leave::WindowInLate && s.others[o].setup > 0 => {
+                    direct(s.others[o].arrival, t)
+                }
                 Some((o, t)) => Release::After {
                     callback: format!("o{o}"),
                     transit: transit(t),
@@ -414,10 +423,21 @@ fn model(s: &System, leave: Leave) -> (Vec<Core>, Pool) {
     (cores, pool)
 }
 
-/// Bounds checked, the largest overshoot, and responses within 25% of their
-/// bound.
-fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
+/// What the attack found: bounds checked, the largest overshoot, and
+/// responses within 25% of their bound; and of the messages a late timer
+/// sends into the pool (#549), how many were checked against its end from its
+/// tick plus the transit, and the latest one's share of that, per mille.
+struct Found {
+    checked: usize,
+    over: Ns,
+    close: usize,
+    sends: usize,
+    closest: u64,
+}
+
+fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> Found {
     let (mut checked, mut over, mut close) = (0, 0, 0);
+    let (mut sends, mut closest) = (0, 0);
     // Each seed's system, and one of the shape `feeding` makes (P15).
     let systems = seeds.flat_map(|seed| {
         let mut r = Random::new(seed);
@@ -448,7 +468,20 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
                         }
                     }
                 }
-                analyse_timers(&c, &timers)
+                let mut t = analyse_timers(&c, &timers);
+                if leave == Leave::TickJitter {
+                    for (i, o) in s.others.iter().enumerate() {
+                        if let Some(e) = t.analysis.from_tick.get_mut(&format!("o{i}")) {
+                            *e = e.saturating_sub(o.arrival.jitter);
+                        }
+                    }
+                }
+                if leave == Leave::HalfTick {
+                    for e in t.analysis.from_tick.values_mut() {
+                        *e /= 2;
+                    }
+                }
+                t
             },
             |t: &Timed| (&t.analysis, t.cores.as_slice()),
             |t: &mut Timed| &mut t.analysis,
@@ -470,7 +503,14 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
                     .iter()
                     .flatten()
                     .find(|v| v.callback == name)?;
-                least(v).map(|x| timed.from_timer(v, x).end)
+                // A timer set late is timed from its nominal tick, so its own
+                // jitter goes before its end from when it fired.
+                let own = if s.others[i].setup > 0 {
+                    s.others[i].arrival.jitter
+                } else {
+                    0
+                };
+                least(v).map(|x| own + timed.from_timer(v, x).end)
             })
             .collect();
         for dense in [true, false] {
@@ -486,14 +526,66 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
                 over = over.max(got.saturating_sub(bound));
                 close += usize::from(got * 4 >= bound * 3);
             }
+            // A late timer's message into the pool leaves by its end from its
+            // tick plus the transit: what the pool's release of it rests on.
+            for (i, &sent) in seen.sent.iter().enumerate() {
+                // Only where the pool reads the end: the same predicate.
+                let name = format!("o{i}");
+                let Some(v) = analysis
+                    .verdicts
+                    .iter()
+                    .flatten()
+                    .find(|v| v.callback == name)
+                else {
+                    continue;
+                };
+                let Some(end) = analysis.bounded_from_tick(v) else {
+                    continue;
+                };
+                let transits = s
+                    .work
+                    .iter()
+                    .filter_map(|w| w.after)
+                    .filter(|(o, _)| *o == i);
+                let Some(t) = transits.map(|(_, t)| t).max() else {
+                    continue;
+                };
+                if sent == 0 {
+                    continue;
+                }
+                let bound = end + t;
+                sends += 1;
+                over = over.max(sent.saturating_sub(bound));
+                closest = closest.max(sent * 1000 / bound.max(1));
+            }
         }
     }
-    (checked, over, close)
+    Found {
+        checked,
+        over,
+        close,
+        sends,
+        closest,
+    }
 }
 
 #[test]
 fn no_response_across_a_pool_s_messages_passes_its_bound() {
-    let (checked, over, close) = attack(1..1500, Leave::Nothing);
+    let Found {
+        checked,
+        over,
+        close,
+        sends,
+        closest,
+    } = attack(1..1500, Leave::Nothing);
+    eprintln!(
+        "{sends} late timers' messages checked against their end from the tick plus the \
+         transit; the latest reached {closest} per mille of it"
+    );
+    assert!(
+        sends > 100,
+        "only {sends} late timers' messages were checked"
+    );
     assert_eq!(over, 0, "a response passed its bound by {over}");
     assert!(checked > 3000, "only {checked} bounds were checked");
     assert!(
@@ -516,8 +608,20 @@ fn the_attack_notices_a_message_s_window_or_transit_left_out() {
             Leave::Left,
         ),
         ("how late a timer's executor sets it", Leave::Setup),
+        (
+            "a late timer's window, in its messages into the pool (#549)",
+            Leave::WindowInLate,
+        ),
+        (
+            "half a late timer's end from its tick (#549)",
+            Leave::HalfTick,
+        ),
+        (
+            "a late timer's own jitter, in its end from its tick (#549)",
+            Leave::TickJitter,
+        ),
     ] {
-        let (_, over, _) = attack(1..1500, leave);
+        let over = attack(1..1500, leave).over;
         assert!(over > 0, "leaving out {what} went unnoticed");
     }
 }

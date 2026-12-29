@@ -481,6 +481,7 @@ pub fn settle_within<T>(
         let cpus = analyse_cpus(&patched);
         let verdicts = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
         let (analysis, _) = view(&cpus);
+        let own = stated_of(&cpus, &view);
         // A CPU callback's window is the least it has: the busy window, or its
         // runs counted one by one, which is what counts a pool's work by its
         // own runs (P15).
@@ -491,7 +492,18 @@ pub fn settle_within<T>(
             .map(|v| {
                 let w = match &v.outcome {
                     Outcome::Bounded(x) => {
-                        Fact::Known(analysis.shorter(v).map_or(*x, |run| run.end))
+                        let w = analysis.shorter(v).map_or(*x, |run| run.end);
+                        // A timer's message leaves no later than its end from
+                        // the timer's time, which holds its lateness and its
+                        // window together (#549): the jitter its release
+                        // states plus this window is that end.
+                        let from_tick = analysis.bounded_from_tick(v).and_then(|e| {
+                            let Some(Fact::Known(a)) = own.get(&v.callback) else {
+                                return None;
+                            };
+                            Some(e.saturating_sub(a.jitter))
+                        });
+                        Fact::Known(from_tick.map_or(w, |f| f.min(w)))
                     }
                     _ => Fact::Missing(format!("a response time for {}", v.callback)),
                 };
@@ -505,7 +517,7 @@ pub fn settle_within<T>(
                 (v.callback.clone(), w)
             }))
             .collect();
-        stated = stated_of(&cpus, &view);
+        stated = own;
         last = Some((arrivals, several, left));
     }
 }

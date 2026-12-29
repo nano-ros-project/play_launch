@@ -8335,18 +8335,20 @@ overrides:
         );
         assert_eq!(ms(&found, "/detect"), Some(27.9));
         // Where lidar's timer can be set late (50 us of setup), its lateness
-        // counts `detect` by what was left over as it read the clock. At 50 Hz
-        // that still has no bound: the left-over runs are counted through
-        // `detect`'s jitter, which holds lidar's response, and the rounds settle
-        // past the lateness cap (#549, offsets). Slower, it is bounded, and
-        // lower than counted by `detect`'s arrival alone (in brackets).
+        // counts `detect` by what was left over as it read the clock, and
+        // `detect` is released by lidar's end from its timer's time, which
+        // holds lidar's lateness and window together (#549). Counted by
+        // lidar's lateness plus its window, the two parts each held lidar's
+        // response, and at 50 Hz the rounds settled past the lateness cap,
+        // with no bound. Slower, the bounds are as before, and lower than
+        // counted by `detect`'s arrival alone (in brackets).
         let late = plan.replace(
             "priority: 15, core: 2, budget: 2ms",
             "priority: 15, core: 2, budget: 2ms, sleep_setup: 50us",
         );
         assert_ne!(late, plan);
         for (hz, want) in [
-            ("50Hz", None),
+            ("50Hz", Some(60.85)),
             ("33Hz", Some(25.45)), // (39.85)
             ("25Hz", Some(17.35)), // (21.25)
             ("20Hz", Some(18.55)), // (21.25)

@@ -2068,11 +2068,14 @@ way of counting is a bound alone, and the lesser is kept. The rounds also
 take each thread's least bound, counted run by run where that is lower. Where the
 thread's timer can be set late (its `sleep_setup` above 0), the time from
 its clock reading to its wait counts that callback only for what was left
-over then, since the thread ends no run of its own in between. Still NOT
-BOUNDED: lidar at 50 Hz with 50 us of setup beside the 8 ms `detect`. The
-left-over runs are counted through the callback's jitter, which holds
-lidar's own response, and the rounds settle past the lateness cap of four
-periods. Bounding that needs the offsets of #549. With `brake_controller` on
+over then, since the thread ends no run of its own in between. And the
+callback is released no later than lidar's end counted from its timer's time,
+which holds lidar's lateness and its run together (#549): counted as the
+lateness plus lidar's window, each held lidar's response, and at 50 Hz with
+50 us of setup the rounds settled past the lateness cap of four periods,
+with no bound. Now lidar there is bounded at 60.85 ms from its timer's time,
+three of its periods: it is late often enough to fall behind, which a bound
+that size says. With `brake_controller` on
 CPU 3, brake and its 100 Hz watchdog are charged to the detector too, as if all
 three shared one CPU: the bound holds, but the chain's is 188 ms. That
 detector is a plain node, whose executor play_launch does not start, so its

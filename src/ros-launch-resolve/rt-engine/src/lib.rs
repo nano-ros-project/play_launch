@@ -1359,6 +1359,11 @@ pub struct Analysis {
     outside: HashMap<String, Seen>,
     /// The longest response of a callback alone on its thread, run by run.
     runs: HashMap<String, End>,
+    /// The longest from a late timer's nominal tick to the end of its run, by
+    /// callback: its own release jitter plus its end from when it fired
+    /// ([`Timed::from_timer`]). A message it sends leaves by then, plus the
+    /// transit (#549).
+    pub from_tick: BTreeMap<String, Ns>,
 }
 
 /// What [`analyse_timers`] found.
@@ -1524,7 +1529,7 @@ pub fn analyse_timers_within(
             })
             .collect();
         if next == late {
-            let ends = threads
+            let ends: BTreeMap<String, End> = threads
                 .iter()
                 .zip(&late)
                 .zip(&sections)
@@ -1549,7 +1554,7 @@ pub fn analyse_timers_within(
                     Some((name.clone(), end))
                 })
                 .collect();
-            let late = threads
+            let late: BTreeMap<String, Ns> = threads
                 .iter()
                 .zip(&late)
                 .filter(|(_, late)| **late > 0)
@@ -1557,6 +1562,35 @@ pub fn analyse_timers_within(
                     let mine = timed[c].threads[t].callbacks.iter();
                     mine.filter(|cb| timers.contains_key(&cb.name))
                         .map(|cb| (cb.name.clone(), *late))
+                })
+                .collect();
+            // Only for a timer set late: for any other the end is its
+            // window, which the pool has already. Counted from the nominal
+            // tick: the timer's own release jitter, then its end from when it
+            // fired (#549).
+            // Where the jitter is not known (no such callback, a release
+            // missing or by a message) no end is given, and the pool keeps
+            // its window.
+            let at = places(&stated);
+            let own_jitter = |name: &str| -> Option<Ns> {
+                let &(c, t, i) = at.get(name)?;
+                let releases = &stated[c].threads[t].callbacks[i].releases;
+                releases
+                    .iter()
+                    .map(|r| match r {
+                        Release::Every(Fact::Known(a)) => Some(a.jitter),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<Ns>>>()?
+                    .into_iter()
+                    .max()
+            };
+            let mut analysis = analysis;
+            analysis.from_tick = ends
+                .iter()
+                .filter(|(n, _)| late.contains_key(n.as_str()))
+                .filter_map(|(n, e): (&String, &End)| {
+                    Some((n.clone(), own_jitter(n)?.saturating_add(e.end)))
                 })
                 .collect();
             return Timed {
@@ -1594,6 +1628,18 @@ pub fn analyse_timers_within(
 }
 
 impl Analysis {
+    /// The longest from `verdict`'s timer's time to the end of its run, where
+    /// the verdict is bounded and [`analyse_timers`] found one (#549). A
+    /// message the timer sends leaves by then. Where the verdict is not
+    /// bounded the figure is what the rounds left, not a bound, and none is
+    /// given: the pool reads only this, and the attack checks only this.
+    pub fn bounded_from_tick(&self, verdict: &Verdict) -> Option<Ns> {
+        match verdict.outcome {
+            Outcome::Bounded(_) => self.from_tick.get(&verdict.callback).copied(),
+            _ => None,
+        }
+    }
+
     /// A shorter response than `verdict`'s window, found by counting the runs of
     /// a callback one by one. The
     /// window stays the verdict, since a certificate states that.
@@ -1872,6 +1918,7 @@ pub fn analyse(cores: &[Core]) -> Analysis {
         messages,
         outside,
         runs,
+        from_tick: BTreeMap::new(),
     }
 }
 
@@ -1940,6 +1987,66 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A late timer's end from its tick is given only for a bounded verdict
+    /// (#549): the pool reads nothing else, so an unbounded timer's figure
+    /// never reaches a message's release. The attack cannot see this rule:
+    /// where an unbounded figure was taken, the release it was missing became
+    /// known in the next round and the figures held.
+    #[test]
+    fn a_timer_s_end_from_its_tick_is_given_only_where_it_is_bounded() {
+        let core = Core {
+            threads: vec![thread("t", 2, vec![cb("t", 2, 10, 0)])],
+            ..Default::default()
+        };
+        let timers = BTreeMap::from([("t".to_string(), Fact::Known(50_000))]);
+        let found = analyse_timers(&[core], &timers);
+        let v = &found.analysis.verdicts[0][0];
+        assert!(matches!(v.outcome, Outcome::Bounded(_)), "{v:?}");
+        let end = found
+            .analysis
+            .bounded_from_tick(v)
+            .expect("a late timer's end");
+        assert_eq!(found.analysis.from_tick.get("t"), Some(&end));
+        for outcome in [
+            Outcome::Unbounded {
+                missing: vec!["x".into()],
+                known: Some(end),
+            },
+            Outcome::Overloaded,
+            Outcome::Unsettled,
+        ] {
+            let mut v = v.clone();
+            v.outcome = outcome;
+            assert_eq!(
+                found.analysis.bounded_from_tick(&v),
+                None,
+                "{:?}",
+                v.outcome
+            );
+        }
+    }
+
+    /// The guard the rule rests on: a timer whose release is missing (one a
+    /// pool's callback releases while that callback's own release waits on
+    /// the timer, #549's first run) is not bounded, so its end from its tick,
+    /// a figure against a release nobody knows, is never given.
+    #[test]
+    fn a_timer_whose_release_is_missing_gives_no_end_from_its_tick() {
+        let mut t = cb("t", 2, 10, 0);
+        t.releases = vec![Release::Every(Fact::Missing(
+            "a response time for t".into(),
+        ))];
+        let core = Core {
+            threads: vec![thread("t", 2, vec![t])],
+            ..Default::default()
+        };
+        let timers = BTreeMap::from([("t".to_string(), Fact::Known(50_000))]);
+        let found = analyse_timers(&[core], &timers);
+        let v = &found.analysis.verdicts[0][0];
+        assert!(!matches!(v.outcome, Outcome::Bounded(_)), "{v:?}");
+        assert_eq!(found.analysis.bounded_from_tick(v), None);
     }
 
     /// Burns and Wellings, Real-Time Systems and Programming Languages, the

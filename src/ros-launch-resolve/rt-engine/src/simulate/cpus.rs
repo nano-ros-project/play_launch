@@ -44,8 +44,8 @@ pub struct Other {
     /// Released too by each end of these pool callbacks, at most `.1` after
     /// it: several streams (#236), beside `after` or beside `arrival`.
     pub also: Vec<(usize, Ns)>,
-    /// Released by a timer of period `arrival.period` (its jitter unused),
-    /// slept for as an executor does: from reading the clock to its wait it
+    /// Released by a timer of period `arrival.period`, each wake-up late by
+    /// up to `arrival.jitter` (#549), slept for as an executor does: from reading the clock to its wait it
     /// works this long. 0: it waits until a point in time and is never late.
     /// Only with neither `after` nor `also`.
     pub setup: Ns,
@@ -101,6 +101,10 @@ pub struct Seen {
     pub others: Vec<Ns>,
     /// How many runs each other thread ended.
     pub runs: Vec<usize>,
+    /// The latest a message each other thread sent into the pool was
+    /// released, from the time its run counts from (for a timer, its tick)
+    /// (#549).
+    pub sent: Vec<Ns>,
     /// The most callbacks seen running at one instant.
     pub most_at_once: usize,
     /// Whether two runs of one group were ever seen running at once.
@@ -151,12 +155,20 @@ fn releases(a: Arrival, dense: bool, length: Ns, r: &mut Random) -> VecDeque<Ns>
     out
 }
 
+/// How late a timer's wake-up is: its jitter at once (`dense`), else
+/// anything up to it.
+fn wake_late(jitter: Ns, dense: bool, r: &mut Random) -> Ns {
+    if dense { jitter } else { r.below(jitter + 1) }
+}
+
 /// The executor of a thread released by a timer with a setup.
 #[derive(Debug, Clone, Copy)]
 struct Timer {
     /// Its next timer's time.
     due: Ns,
     at: Sleep,
+    /// How late its next wake-up is past `Sleep::Until`'s time.
+    extra: Ns,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +226,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
             Timer {
                 due,
                 at: Sleep::Until(due),
+                extra: wake_late(o.arrival.jitter, dense, r),
             }
         })
         .collect();
@@ -262,6 +275,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
         longest: vec![0; s.work.len()],
         others: vec![0; s.others.len()],
         runs: vec![0; s.others.len()],
+        sent: vec![0; s.others.len()],
         ..Seen::default()
     };
     let prefer: Vec<u64> = (0..s.workers + s.others.len())
@@ -277,8 +291,9 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
             }
             let t = &mut timer[i];
             if let Sleep::Until(at) = t.at
-                && at <= now
+                && at + t.extra <= now
             {
+                t.extra = wake_late(o.arrival.jitter, dense, r);
                 if t.due <= now && t.due < length {
                     if other_jobs[i].is_empty() {
                         other_since[i] = now;
@@ -415,6 +430,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
                     job.1 -= 1;
                     if job.1 == 0 {
                         let (at, _) = other_jobs[i].pop_front().unwrap();
+                        let job_at = at;
                         seen.others[i] = seen.others[i].max(now + 1 - at);
                         seen.runs[i] += 1;
                         other_since[i] = now + 1;
@@ -431,6 +447,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
                                 && now < length
                             {
                                 let at = now + 1 + transit(most, r);
+                                seen.sent[i] = seen.sent[i].max(at - job_at);
                                 send(&mut work_rel[w], at);
                             }
                         }
