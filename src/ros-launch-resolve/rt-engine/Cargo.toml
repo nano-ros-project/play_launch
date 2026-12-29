@@ -12,3 +12,5 @@ serde = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# Only to pin the silence charge to ros-contract's `detection_charge` (K59).
+ros-launch-manifest-types = { workspace = true }

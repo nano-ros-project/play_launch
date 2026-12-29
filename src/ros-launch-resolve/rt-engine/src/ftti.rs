@@ -7,7 +7,7 @@
 //! realizer totals the same way:
 //!
 //! ```text
-//! detection = L + R_take + W + ε + R_mon    (g, the wake granularity, is inside R_mon)
+//! detection = L + R_take + κ + W + λ + ε_clk + ε    (g, the wake granularity, is inside λ)
 //! level     = detection + waited + release + R_κ + settle
 //! ```
 //!
@@ -15,14 +15,30 @@
 //! |-----------|-----------------------------|-|
 //! | L         | [`Detection::transport`]    | the last sample's flight from its publisher |
 //! | R_take    | [`Detection::take`]         | the end of the pass that takes it |
+//! | κ         | [`Detection::credit_lag`]   | from the take to the monitor crediting it |
 //! | W         | [`Detection::window`]       | the detector's window |
+//! | λ         | [`Detection::check`]        | from the window's close to the check running (R_mon) |
+//! | ε_clk     | [`Detection::clock`]        | the monitor's own clock: drift and granularity over W |
 //! | ε         | [`Detection::offset`]       | the stamp's clock against the monitor's |
-//! | g         | [`Detection::granularity`]  | reported only, inside R_mon |
-//! | R_mon     | [`Detection::check`]        | the check's response time |
+//! | g         | [`Detection::granularity`]  | reported only, inside λ |
 //! | waited    | [`RealizedLevel::waited`]   | every dwelling level run above |
 //! | release   | [`RealizedLevel::release`]  | how long the reaction may wait to be released |
 //! | R_κ       | [`RealizedLevel::response`] | the reaction callback's response time |
 //! | settle    | [`RealizedLevel::settle`]   | the safe state's settle |
+//!
+//! **One silence charge (ros-contract v0.3.79, #177, register K59).** For a
+//! silence, `κ + W + λ + ε_clk` is ros-contract's
+//! `consequence::detection_charge`, `max_outage + κ + λ + ε`, under the
+//! names above: W is the `max_outage`, κ the target's
+//! `measured.monitor.credit_lag`, λ its `check_latency` (0 for a timer path
+//! that polls the input, whose wait the reaction hop charges), and ε_clk
+//! `consequence::clock_error_ms(W, ..)` of its `measured.clock`. A realizer
+//! may fill κ and λ from its own analysis (nano-ros: the subscriber core's
+//! longest pass, and the wake jitter plus one pass). A test pins the sum to
+//! `detection_charge`. L and R_take come before it: the charge runs from the
+//! last on-time take, and they bring the last sample from its publish to
+//! that take. For a QoS event, W is the deadline or lease and κ and λ do not
+//! apply.
 //!
 //! **No term is guessed.** A fact nobody stated is [`Fact::Unstated`], a
 //! verdict with no bound is [`Fact::Unbounded`], and neither is ever read as
@@ -107,11 +123,21 @@ pub struct Detection {
     pub transport: Fact,
     /// R_take: the end of the pass that takes that sample.
     pub take: Fact,
+    /// κ (K59): from the take to the monitor crediting it, the target's
+    /// `measured.monitor.credit_lag` or the realizer's own bound.
+    /// NotApplicable for a QoS event.
+    pub credit_lag: Fact,
     /// g: the wake granularity. Reported for the breakdown only: a
     /// tick-released check has it inside [`Self::check`].
     pub granularity: Fact,
-    /// R_mon: the check's response time, from the window's close.
+    /// λ (K59; R_mon): from the window's close to the check running, the
+    /// target's `measured.monitor.check_latency` or the realizer's own
+    /// bound; 0 for a timer path that polls the input.
     pub check: Fact,
+    /// ε_clk (K59): what the monitor's own clock, drifting and truncating,
+    /// adds before it shows W, `consequence::clock_error_ms(W, ..)` of the
+    /// target's `measured.clock`.
+    pub clock: Fact,
     /// ε: how far the clock that wrote the stamp may be from the monitor's,
     /// for a rule that reads a stamp; NotApplicable for the others.
     pub offset: Fact,
@@ -120,29 +146,48 @@ pub struct Detection {
 impl Detection {
     /// The terms in breakdown order, each with its name.
     #[must_use]
-    pub fn terms(&self) -> [(&'static str, &Fact); 6] {
+    pub fn terms(&self) -> [(&'static str, &Fact); 8] {
         [
             ("window", &self.window),
             ("transport", &self.transport),
             ("take", &self.take),
+            ("credit lag", &self.credit_lag),
             ("clock offset", &self.offset),
             ("granularity", &self.granularity),
             ("check", &self.check),
+            ("clock error", &self.clock),
         ]
     }
 
-    /// L + R_take + W + ε + R_mon (g is inside R_mon).
+    /// L + R_take + κ + W + λ + ε_clk + ε (g is inside λ).
     #[must_use]
     pub fn total(&self) -> Fact {
         total(
             &[
                 ("transport", &self.transport),
                 ("take", &self.take),
+                ("credit lag", &self.credit_lag),
                 ("window", &self.window),
-                ("clock offset", &self.offset),
                 ("check", &self.check),
+                ("clock error", &self.clock),
+                ("clock offset", &self.offset),
             ],
-            "L + R_take + W + ε + R_mon",
+            "L + R_take + κ + W + λ + ε_clk + ε",
+        )
+    }
+
+    /// κ + W + λ + ε_clk: the part ros-contract's `detection_charge` is,
+    /// for a silence (K59).
+    #[must_use]
+    pub fn charge(&self) -> Fact {
+        total(
+            &[
+                ("credit lag", &self.credit_lag),
+                ("window", &self.window),
+                ("check", &self.check),
+                ("clock error", &self.clock),
+            ],
+            "κ + W + λ + ε_clk",
         )
     }
 
@@ -384,9 +429,11 @@ mod tests {
             window,
             transport,
             take,
+            credit_lag: Fact::NotApplicable { why: "test".into() },
             granularity: Fact::known(1_000, "g"),
             offset,
             check,
+            clock: Fact::NotApplicable { why: "test".into() },
         }
     }
 
@@ -533,6 +580,60 @@ mod tests {
             waited(&[], dwell),
             Fact::known(0, "the dwelling levels run above")
         );
+    }
+
+    /// K59: κ + W + λ + ε_clk, filled from a target's facts the way the
+    /// module doc says, is ros-contract's `detection_charge` for a silence,
+    /// over several facts; and L and R_take add on top of it.
+    #[test]
+    fn the_silence_part_is_ros_contracts_detection_charge() {
+        use ros_launch_manifest_types::{
+            DetectMechanism, FaultKind,
+            consequence::{
+                DetectionCharge, Detectors, SilenceFacts, clock_error_ms, detection_charge,
+            },
+        };
+        let us = |ms: f64| (ms * 1000.0).round() as u64;
+        for (w, k, l, r, g) in [
+            (200.0, 2.0, 3.0, 0.05, 1.0),
+            (100.0, 0.0, 0.0, 0.0, 0.0),
+            (1000.0, 5.0, 0.0, 0.1, 0.5),
+        ] {
+            let f = SilenceFacts {
+                credit_lag_ms: Some(k),
+                check_latency_ms: Some(l),
+                drift_ms_per_s: Some(r),
+                granularity_ms: Some(g),
+            };
+            let DetectionCharge::Ms(want) = detection_charge(
+                FaultKind::Omission,
+                &Detectors {
+                    max_outage_ms: Some(w),
+                    mechanism: DetectMechanism::Application,
+                    ..Default::default()
+                },
+                &f,
+            ) else {
+                panic!("a charge");
+            };
+            let d = Detection {
+                rule: "outage-runtime",
+                topic: "/t".into(),
+                window: Fact::known(us(w), "max_outage"),
+                transport: Fact::known(700, "L"),
+                take: Fact::known(300, "R_take"),
+                credit_lag: Fact::known(us(k), "credit_lag"),
+                granularity: Fact::known(us(g), "g"),
+                check: Fact::known(us(l), "check_latency"),
+                clock: Fact::known(us(clock_error_ms(w, &f).unwrap()), "clock_error_ms"),
+                offset: Fact::NotApplicable {
+                    why: "no stamp".into(),
+                },
+            };
+            let got = d.charge().us().unwrap();
+            assert!(got.abs_diff(us(want)) <= 1, "{got} µs against {want} ms");
+            assert_eq!(d.total_us().unwrap(), got + 1_000);
+        }
     }
 
     #[test]

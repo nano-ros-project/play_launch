@@ -112,6 +112,29 @@ const ORIGIN_WAIT_NS: u64 = 2_000_000_000;
 const UNLINKED_MAX: usize = 64;
 /// P22: the loss spans kept; older ones are folded into the oldest kept.
 const LOSSES_KEPT: usize = 256;
+
+/// P22: events lost from one ring between `from` and `to`, `CLOCK_MONOTONIC`
+/// ns; `ring` `None` where it is not known (#236).
+#[derive(Debug, Clone, Copy, Default)]
+struct Loss {
+    from: u64,
+    to: u64,
+    ring: Option<usize>,
+}
+
+/// The ring attack's controls (#236): a verdict's rings drawn unsoundly, so
+/// that the attack can show it would catch them.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RingControl {
+    Sound,
+    /// A timed outage reads its subscription's ring only, not its
+    /// publishers'.
+    PeersLeftOut,
+    /// A timed outage reads its subscription's ring and those of the
+    /// publishers seen, as if they were all.
+    AssumeClosed,
+}
 /// P22: rules that conclude only from events they saw, so that a lost event
 /// can only make them miss a violation, never report a false one: a rate or
 /// a burst counted from what arrived, a creation, a status the middleware
@@ -720,13 +743,32 @@ pub struct RuleEngine {
     /// When events were lost from a ring (P22): `(from, to)`, `CLOCK_MONOTONIC`
     /// ns, the latest [`LOSSES_KEPT`]. A verdict drawn from events that may
     /// be among them is unverified, never a violation.
-    losses: std::collections::VecDeque<(u64, u64)>,
+    losses: std::collections::VecDeque<Loss>,
     /// The start of the window the next verdict was drawn from, where its
     /// monitor states it ([`Self::judging_since`]). Unstated, the window is
     /// the whole run so far.
     window_since: Option<u64>,
     /// Leaving degradation levels (K57, ros-contract v0.3.78).
     recovery: recovery::Book,
+    /// The rings the next verdict was drawn from, where its monitor states
+    /// them ([`Self::judging_rings`]); a loss in another ring leaves it.
+    /// Unstated, every ring (P22, #236).
+    window_rings: Option<Vec<usize>>,
+    /// The ring the events being observed come from, as the monitor says
+    /// ([`Self::from_ring`]); `None` where it does not (tests, replays).
+    ring_now: Option<usize>,
+    /// Each endpoint's ring, by (topic or service hash, handle); `None`
+    /// where it was seen on two rings.
+    endpoint_ring: HashMap<(u64, u64), Option<usize>>,
+    /// Each topic's publisher handles seen.
+    topic_publishers: HashMap<u64, std::collections::BTreeSet<u64>>,
+    /// A control for the ring attack only: a rule's rings drawn unsoundly.
+    #[cfg(test)]
+    ring_control: RingControl,
+    /// Every verdict reached, before any is deduplicated, held or found
+    /// unverified: the ring attack's oracle (#236).
+    #[cfg(test)]
+    verdicts: Vec<(String, String, String)>,
     /// `CLOCK_REALTIME - CLOCK_MONOTONIC`, ns, read when the engine starts:
     /// turns a publish's monotonic time into the wall-clock time a
     /// `header.stamp` is written in, for `source-latency-runtime`.
@@ -974,6 +1016,14 @@ impl RuleEngine {
             losses: std::collections::VecDeque::new(),
             window_since: None,
             recovery: recovery_book,
+            window_rings: None,
+            ring_now: None,
+            endpoint_ring: HashMap::new(),
+            topic_publishers: HashMap::new(),
+            #[cfg(test)]
+            ring_control: RingControl::Sound,
+            #[cfg(test)]
+            verdicts: Vec::new(),
             realtime_offset_ns: realtime_minus_monotonic_ns(),
             all_read: false,
             outage_hold_max_ns: 0,
@@ -1175,6 +1225,7 @@ impl RuleEngine {
             return;
         }
         self.sample = sample;
+        self.note_ring(event);
         if self.intra_event(event) {
             return;
         }
@@ -2019,6 +2070,7 @@ impl RuleEngine {
                 // P22: drawn from the gap alone; a publish lost in it is
                 // what could make it false.
                 self.judging_since(ts.saturating_sub(gap_ns));
+                self.judging_rings(self.ring_of((topic_hash, handle)).map(|r| vec![r]));
                 self.emit_breach(
                     "rate-hierarchy-runtime".to_string(),
                     Severity::Error,
@@ -2229,6 +2281,7 @@ impl RuleEngine {
                 // P22: drawn from the gap alone; a take lost in it is what
                 // could make it false.
                 self.judging_since(ts.saturating_sub(gap_ns));
+                self.judging_rings(self.ring_of((topic_hash, handle)).map(|r| vec![r]));
                 self.emit_breach(
                     "sub-rate-runtime".to_string(),
                     Severity::Error,
@@ -3231,8 +3284,15 @@ impl RuleEngine {
                 // an episode is counted and held for the next summary.
                 // A held episode is counted without a line: one that may rest
                 // on lost events is neither.
-                if self.lost_in(since, judged_ns.max(at)) {
+                #[cfg(test)]
+                self.record_verdict(rule, topic, &message);
+                let rings = self.outage_rings(key);
+                if self
+                    .loss_in(since, judged_ns.max(at), rings.as_deref())
+                    .is_some()
+                {
                     self.judging_since(since);
+                    self.judging_rings(rings);
                     self.unverified_by_loss(rule, topic, &message, judged_ns.max(at));
                     continue;
                 }
@@ -3242,6 +3302,7 @@ impl RuleEngine {
                     continue;
                 }
                 self.judging_since(since);
+                self.judging_rings(self.outage_rings(key));
                 self.emit_breach_episode(
                     rule.to_string(),
                     Severity::Error,
@@ -3252,6 +3313,7 @@ impl RuleEngine {
                 );
             } else {
                 self.judging_since(since);
+                self.judging_rings(self.outage_rings(key));
                 self.emit_breach_keyed(
                     rule.to_string(),
                     Severity::Error,
@@ -4080,7 +4142,7 @@ impl RuleEngine {
                  (lossless-unmonitored)"
             )));
         }
-        for (_sub, _stamp, how, breach, pub_ns) in found {
+        for (sub, _stamp, how, breach, pub_ns) in found {
             if let drop::Lost::Undecided { latency_ns } = how {
                 if self
                     .seen
@@ -4122,6 +4184,7 @@ impl RuleEngine {
             // P22: drawn from one sample, from its publish to now; a take
             // lost in between is what could make it false.
             self.judging_since(pub_ns);
+            self.judging_rings(self.ring_of((topic_hash, sub)).map(|r| vec![r]));
             self.emit_breach(
                 "lossless-runtime".to_string(),
                 Severity::Error,
@@ -5377,10 +5440,13 @@ impl RuleEngine {
         judged_ns: u64,
         breach_ns: Option<u64>,
     ) {
+        #[cfg(test)]
+        self.record_verdict(&rule_id, &fqn, &message);
         let key = (rule_id.clone(), key);
         if self.seen.contains_key(&key) {
             // What this verdict was drawn from is no other's.
             self.window_since = None;
+            self.window_rings = None;
             return;
         }
         self.seen.insert(key, judged_ns);
@@ -5398,6 +5464,8 @@ impl RuleEngine {
         judged_ns: u64,
         breach_ns: u64,
     ) {
+        #[cfg(test)]
+        self.record_verdict(&rule_id, &fqn, &message);
         self.emit_breach_now(rule_id, severity, fqn, message, judged_ns, Some(breach_ns));
     }
 
@@ -5429,14 +5497,115 @@ impl RuleEngine {
     /// The monitor thread calls this before it reads anything the ring held
     /// after them.
     pub fn note_loss(&mut self, from_ns: u64, to_ns: u64) {
+        self.note_loss_in(None, from_ns, to_ns);
+    }
+
+    /// Events were lost from ring `ring` between `from_ns` and `to_ns`
+    /// (P22, #236); `None`: from a ring not known, which every verdict
+    /// counts.
+    pub fn note_loss_in(&mut self, ring: Option<usize>, from_ns: u64, to_ns: u64) {
         if self.losses.len() == LOSSES_KEPT {
-            // The oldest is folded into the next, so no span is forgotten.
-            let (from, _) = self.losses.pop_front().unwrap_or_default();
+            // The oldest is folded into the next, so no span is forgotten;
+            // two rings' spans folded are no one ring's.
+            let old = self.losses.pop_front().unwrap_or_default();
             if let Some(next) = self.losses.front_mut() {
-                next.0 = next.0.min(from);
+                next.from = next.from.min(old.from);
+                if next.ring != old.ring {
+                    next.ring = None;
+                }
             }
         }
-        self.losses.push_back((from_ns, to_ns.max(from_ns)));
+        self.losses.push_back(Loss {
+            from: from_ns,
+            to: to_ns.max(from_ns),
+            ring,
+        });
+    }
+
+    /// The events observed next come from ring `ring` (#236).
+    pub fn from_ring(&mut self, ring: Option<usize>) {
+        self.ring_now = ring;
+    }
+
+    /// Note the ring of the endpoint an event comes from (#236).
+    fn note_ring(&mut self, event: &InterceptionEvent) {
+        let Some(ring) = self.ring_now else {
+            return;
+        };
+        if !matches!(
+            event.kind,
+            EventKind::PublisherInit
+                | EventKind::Publish
+                | EventKind::SubscriptionInit
+                | EventKind::Take
+                | EventKind::ServiceRequestSent
+                | EventKind::ServiceRequestTaken
+                | EventKind::ServiceResponseSent
+                | EventKind::ServiceResponseTaken
+        ) {
+            return;
+        }
+        let key = (event.topic_hash, event.handle);
+        let seen = self.endpoint_ring.entry(key).or_insert(Some(ring));
+        if *seen != Some(ring) {
+            *seen = None;
+        }
+        if matches!(event.kind, EventKind::PublisherInit | EventKind::Publish) {
+            self.topic_publishers
+                .entry(event.topic_hash)
+                .or_default()
+                .insert(event.handle);
+        }
+    }
+
+    /// The ring of one endpoint, where it is known and one.
+    fn ring_of(&self, key: (u64, u64)) -> Option<usize> {
+        self.endpoint_ring.get(&key).copied().flatten()
+    }
+
+    /// The rings an outage verdict on subscription `key` reads (#236): its
+    /// own alone where it times no take against a publish (no `max_latency`
+    /// over a synced link), since every take then counts as on time and
+    /// takes come only through its ring. Where it times them, a take is
+    /// paired with the latest publish of its stamp, and a later publish of
+    /// that stamp lost from any ring, a publisher's the contract does not
+    /// declare and whose every event was lost included, makes it look late:
+    /// every ring. The contract's K36 counts cannot close that, since they
+    /// say nothing of publishers it does not declare.
+    fn outage_rings(&self, key: (u64, u64)) -> Option<Vec<usize>> {
+        let own = self.ring_of(key)?;
+        let timed = self
+            .outages
+            .get(&key)
+            .is_some_and(|o| o.late.is_some_and(|b| b.timed));
+        if !timed {
+            return Some(vec![own]);
+        }
+        #[cfg(test)]
+        match self.ring_control {
+            RingControl::PeersLeftOut => return Some(vec![own]),
+            RingControl::AssumeClosed => {
+                let mut rings = vec![own];
+                for &h in self.topic_publishers.get(&key.0).into_iter().flatten() {
+                    rings.push(self.ring_of((key.0, h))?);
+                }
+                return Some(rings);
+            }
+            RingControl::Sound => {}
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn record_verdict(&mut self, rule: &str, fqn: &str, message: &str) {
+        self.verdicts
+            .push((rule.to_string(), fqn.to_string(), message.to_string()));
+    }
+
+    /// The next verdict was drawn from events of `rings` alone (#236);
+    /// `None` leaves every ring.
+    fn judging_rings(&mut self, rings: Option<Vec<usize>>) {
+        self.window_rings = rings;
     }
 
     /// One line for a ring's loss episode (P22): when it begins (`count`
@@ -5458,18 +5627,23 @@ impl RuleEngine {
         }));
     }
 
-    /// Whether events were lost between `since_ns` and `judged_ns` (P22).
+    /// Whether events were lost between `since_ns` and `judged_ns` (P22),
+    /// in any ring.
     fn lost_in(&self, since_ns: u64, judged_ns: u64) -> bool {
-        self.loss_in(since_ns, judged_ns).is_some()
+        self.loss_in(since_ns, judged_ns, None).is_some()
     }
 
-    /// The first loss span that meets `since_ns` to `judged_ns`, edges
-    /// included (P22).
-    fn loss_in(&self, since_ns: u64, judged_ns: u64) -> Option<(u64, u64)> {
-        self.losses
-            .iter()
-            .find(|&&(from, to)| from <= judged_ns && to >= since_ns)
-            .copied()
+    /// A loss between `since_ns` and `judged_ns` in one of `rings` (every
+    /// ring where `None`); a loss whose ring is not known counts for all.
+    fn loss_in(&self, since_ns: u64, judged_ns: u64, rings: Option<&[usize]>) -> Option<&Loss> {
+        self.losses.iter().find(|l| {
+            l.from <= judged_ns
+                && l.to >= since_ns
+                && match (rings, l.ring) {
+                    (Some(rs), Some(r)) => rs.contains(&r),
+                    _ => true,
+                }
+        })
     }
 
     /// The next verdict was drawn from events at or after `since_ns`.
@@ -5497,10 +5671,11 @@ impl RuleEngine {
         judged_ns: u64,
     ) -> bool {
         let since = self.window_since.take().unwrap_or(0);
+        let rings = self.window_rings.take();
         if LOSS_PROOF.contains(&rule_id) {
             return false;
         }
-        let Some((from, to)) = self.loss_in(since, judged_ns) else {
+        let Some(&Loss { from, to, .. }) = self.loss_in(since, judged_ns, rings.as_deref()) else {
             return false;
         };
         let note = format!("{rule_id}-unverified");
@@ -5592,6 +5767,8 @@ impl RuleEngine {
         timestamp_ns: u64,
         observed_at: Option<&'static str>,
     ) {
+        #[cfg(test)]
+        self.record_verdict(&rule_id, &fqn, &message);
         if self.unverified_by_loss(&rule_id, &fqn, &message, timestamp_ns) {
             return;
         }
@@ -10359,6 +10536,78 @@ pub(crate) mod tests {
         }
     }
 
+    /// #55 E2: a move is the upper level's commands beginning to hold, on
+    /// every field they state. Up commands `v == 1` and `gear == 1`, down
+    /// `v == 0`; down is entered at 10 ms and up is available from 100 ms,
+    /// within 200 ms.
+    /// - `v` turns 1 at 150 ms, but `gear` is never seen: up does not hold,
+    ///   so no move, and the move is late;
+    /// - up held from 5 ms, before down was entered, and keeps holding: it
+    ///   never began to hold after the entry, so no move either.
+    #[test]
+    fn a_move_needs_every_command_to_begin_to_hold() {
+        let p = |field: &str, v: i64| ros_launch_manifest_model::PredicateContract {
+            field: field.into(),
+            op: ros_launch_manifest_model::CompareOp::Equals,
+            value: ros_launch_manifest_model::PredicateValueContract::Int(v),
+        };
+        let view = || {
+            let mut v = ContractView::default();
+            v.modes.push(view::ModeWatch {
+                key: "up".into(),
+                fallback: vec!["down".into()],
+                recovery_within_ms: Some(200.0),
+                commands: [("/cmd".to_string(), vec![p("v", 1), p("gear", 1)])].into(),
+                ..Default::default()
+            });
+            v.modes.push(view::ModeWatch {
+                key: "down".into(),
+                commands: [("/cmd".to_string(), vec![p("v", 0)])].into(),
+                ..Default::default()
+            });
+            v.fields.push(("/cmd".into(), "v".into()));
+            v.fields.push(("/cmd".into(), "gear".into()));
+            v
+        };
+        let value = |field: u8, value: i64, t_ms: u64| crate::interception::InterceptionEvent {
+            _pad: [field, 2, 0],
+            cpu_ns: value as u64,
+            ..ev(
+                crate::interception::EventKind::FieldValue,
+                "/cmd",
+                9,
+                t_ms,
+                0,
+            )
+        };
+        type Seq = Vec<(u8, i64, u64)>;
+        let late = |tag: &str, messages: Seq| {
+            let (mut re, tmp) = trace_engine(view(), tag);
+            assert!(re.recovery.is_observable("up", "down"), "{tag}");
+            for &(f, v, t) in messages.iter().filter(|m| m.2 < 10) {
+                re.observe(&value(f, v, t));
+            }
+            re.recovery_facts(Some("down"), None, 10_000_000);
+            re.recovery_facts(None, Some(("up", true)), 100_000_000);
+            for &(f, v, t) in messages.iter().filter(|m| m.2 >= 10) {
+                re.observe(&value(f, v, t));
+            }
+            let found = re.recovery.judge(&re.view.modes.clone(), 1_000_000_000);
+            let _ = std::fs::remove_dir_all(&tmp);
+            matches!(found.as_slice(), [recovery::Finding::Late { .. }])
+        };
+        assert!(late("e2_unseen_field", vec![(0, 0, 20), (0, 1, 150)]));
+        assert!(late(
+            "e2_held_before",
+            vec![(1, 1, 5), (0, 1, 5), (0, 1, 150), (1, 1, 160)]
+        ));
+        // Control: both fields begin to hold after the entry: a move in time.
+        assert!(!late(
+            "e2_both_fields",
+            vec![(0, 0, 20), (1, 1, 140), (0, 1, 150)]
+        ));
+    }
+
     /// `v == value` on a commanded field.
     fn v_is(value: i64) -> ros_launch_manifest_model::PredicateContract {
         ros_launch_manifest_model::PredicateContract {
@@ -10807,6 +11056,57 @@ pub(crate) mod tests {
         let (_, noted, summed) = run(5, "late_take_none");
         assert!(!noted, "a take within max_latency notes nothing");
         assert_eq!(summed, (0, 3));
+    }
+
+    /// A node that copies its input's stamp onto its output (ros-contract
+    /// v0.3.79's `copied_stamp_false_alarm`, nano-ros's monitor timing
+    /// `header.stamp`): a take is timed from the publish of its stamp on
+    /// its own topic, never from the stamp's instant or from that stamp's
+    /// publish on another topic. /r republishes /a's stamp 1 at 100 ms; the
+    /// take at 105 ms is 5 ms after that publish, on time for 10 ms,
+    /// although 105 ms after the stamp's first publish. The control: a
+    /// take at 115 ms is late, by 15 ms.
+    #[test]
+    fn a_copied_stamp_does_not_make_a_take_late() {
+        use crate::interception::EventKind::{Publish, SubscriptionInit, Take};
+        let run = |take_ms: u64, tag: &str| {
+            let mut v = sub_view(transmission(Some(10.0), None), false);
+            v.topics.insert(
+                "/a".into(),
+                view::TopicView {
+                    msg_type: "std_msgs/msg/Header".into(),
+                    publishers: vec!["/p/a".into()],
+                    subscribers: vec!["/r/in".into()],
+                    lossless: false,
+                },
+            );
+            let (mut re, tmp) = trace_engine(v, tag);
+            re.observe(&ev(SubscriptionInit, "/t", 9, 0, 0));
+            re.observe(&ev(Publish, "/a", 3, 0, 1));
+            re.observe(&ev(Publish, "/t", 1, 100, 1));
+            re.observe(&ev(Take, "/t", 9, take_ms, 1));
+            re.all_read = true;
+            re.tick(400 * 1_000_000);
+            let out = violations(&mut re, &tmp);
+            let noted = re
+                .seen
+                .keys()
+                .any(|(r, s)| r == "late-take" && s == "/s/in");
+            let summed = re
+                .late
+                .values()
+                .map(|t| (t.over, t.timed))
+                .next()
+                .unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            (out, noted, summed)
+        };
+        let (out, noted, summed) = run(105, "copied_stamp");
+        assert!(!noted, "timed from /t's own publish: {out}");
+        assert_eq!(summed, (0, 1));
+        let (_, noted, summed) = run(115, "copied_stamp_late");
+        assert!(noted, "the control: 15 ms after /t's publish is late");
+        assert_eq!(summed, (1, 1));
     }
 
     /// #349: a type without a stamp is timed by its sample id where the
@@ -12272,6 +12572,270 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// One event of a ring attack: when, through which ring, what.
+    type RingEvent = (u64, usize, crate::interception::InterceptionEvent);
+
+    /// Run `events` through an engine on `view`, ticking every 5 ms, with
+    /// `losses` noted first as `(ring, from_ms, to_ms)`. `ringed`: the
+    /// engine is told each event's ring. Returns the violations written, as
+    /// (rule, subject, message), and every verdict it reached.
+    #[allow(clippy::type_complexity)]
+    fn ring_drive(
+        view: ContractView,
+        events: &[RingEvent],
+        losses: &[(usize, u64, u64)],
+        control: RingControl,
+        ringed: bool,
+        tag: &str,
+    ) -> (
+        Vec<(String, String, String)>,
+        std::collections::HashSet<(String, String, String)>,
+    ) {
+        const MS: u64 = 1_000_000;
+        let (mut re, tmp) = trace_engine(view, tag);
+        re.ring_control = control;
+        for &(ring, from, to) in losses {
+            re.note_loss_in(Some(ring), from * MS, to * MS);
+        }
+        let end = events.iter().map(|e| e.0).max().unwrap_or(0) + 100;
+        let mut next = 0;
+        let mut t = 0;
+        while t <= end {
+            while next < events.len() && events[next].0 <= t {
+                let (_, ring, e) = &events[next];
+                re.from_ring(ringed.then_some(*ring));
+                re.observe(e);
+                next += 1;
+            }
+            re.tick(t * MS);
+            t += 5;
+        }
+        re.finish(end * MS);
+        let out = violations(&mut re, &tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let written = out
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .map(|v| {
+                let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+                (s("rule_id"), s("fqn"), s("message"))
+            })
+            .collect();
+        (written, re.verdicts.iter().cloned().collect())
+    }
+
+    /// The written violations an oracle with every event did not reach.
+    fn unreached(
+        written: &[(String, String, String)],
+        oracle: &std::collections::HashSet<(String, String, String)>,
+    ) -> Vec<(String, String, String)> {
+        written
+            .iter()
+            // A summary of held episodes counts them over the run.
+            .filter(|w| !w.2.contains("more outage episode"))
+            .filter(|w| !oracle.contains(*w))
+            .cloned()
+            .collect()
+    }
+
+    /// #236, the ring attack. A topic with two publishers (rings 1, 2) and
+    /// two subscribers: `/s/in` (ring 0) times its takes (max_latency, so its
+    /// outage reads every ring) and is lossless; `/s2/in` (ring 3) states
+    /// only max_outage and min_rate (its own ring). Seeded random traces,
+    /// with random losses: random rings and spans, events dropped inside
+    /// them. Every violation the engine writes despite a loss must be one an
+    /// oracle with every event reaches too. And the rings must narrow: told
+    /// the rings, the engine writes more than it does untold.
+    #[test]
+    fn a_loss_in_another_ring_leaves_only_verdicts_an_oracle_reaches() {
+        use crate::interception::EventKind::{Publish, PublisherInit, SubscriptionInit, Take};
+        let view = || {
+            let mut v = ContractView::default();
+            v.topics.insert(
+                "/t".into(),
+                view::TopicView {
+                    msg_type: "std_msgs/msg/Header".into(),
+                    publishers: vec!["/p1/out".into(), "/p2/out".into()],
+                    subscribers: vec!["/s/in".into(), "/s2/in".into()],
+                    lossless: true,
+                },
+            );
+            v.sub_transmission
+                .insert("/s/in".into(), transmission(Some(15.0), Some(60.0)));
+            v.sub_transmission
+                .insert("/s2/in".into(), transmission(None, Some(60.0)));
+            v.sub_min_rate.insert("/s2/in".into(), 20.0);
+            v.sub_link_measured_ms.insert("/s2/in".into(), 0.0);
+            for p in ["/p1/out", "/p2/out"] {
+                v.pub_min_rate.insert(p.into(), 20.0);
+                v.pub_rate_tolerance_ms.insert(p.into(), 5.0);
+            }
+            v
+        };
+        // xorshift64*, seeded.
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 >> 12;
+                self.0 ^= self.0 << 25;
+                self.0 ^= self.0 >> 27;
+                self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+        let (mut ringed_written, mut untold_written, mut ignored) = (0, 0, 0);
+        for seed in 1..=120u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut events: Vec<RingEvent> = vec![
+                (0, 1, ev(PublisherInit, "/t", 1, 0, 0)),
+                (0, 2, ev(PublisherInit, "/t", 2, 0, 0)),
+                (0, 0, ev(SubscriptionInit, "/t", 9, 0, 0)),
+                (0, 3, ev(SubscriptionInit, "/t", 10, 0, 0)),
+            ];
+            let mut stamp = 0u32;
+            for (handle, ring) in [(1u64, 1usize), (2, 2)] {
+                let mut t = 1 + rng.below(10);
+                while t < 1_500 {
+                    stamp += 1;
+                    events.push((t, ring, ev(Publish, "/t", handle, t, stamp)));
+                    for (sub, sring) in [(9u64, 0usize), (10, 3)] {
+                        let roll = rng.below(100);
+                        let lat = match roll {
+                            0..=92 => Some(1 + rng.below(10)),
+                            93..=95 => Some(25),
+                            _ => None,
+                        };
+                        if let Some(l) = lat {
+                            events.push((t + l, sring, ev(Take, "/t", sub, t + l, stamp)));
+                        }
+                    }
+                    t += 20 + rng.below(5) + if rng.below(100) < 4 { 70 } else { 0 };
+                }
+            }
+            events.sort_by_key(|e| e.0);
+            let losses: Vec<(usize, u64, u64)> = (0..1 + rng.below(2))
+                .map(|_| {
+                    let from = 50 + rng.below(1_400);
+                    (rng.below(4) as usize, from, from + 5 + rng.below(150))
+                })
+                .collect();
+            let lossy: Vec<RingEvent> = events
+                .iter()
+                .filter(|(t, ring, _)| {
+                    !losses
+                        .iter()
+                        .any(|&(r, a, b)| r == *ring && (a..=b).contains(t))
+                        || rng.below(10) >= 7
+                })
+                .cloned()
+                .collect();
+            let tag = format!("ringatk{seed}");
+            let (_, oracle) = ring_drive(view(), &events, &[], RingControl::Sound, true, &tag);
+            let (written, _) = ring_drive(view(), &lossy, &losses, RingControl::Sound, true, &tag);
+            let (untold, _) = ring_drive(view(), &lossy, &losses, RingControl::Sound, false, &tag);
+            let missing = unreached(&written, &oracle);
+            assert!(
+                missing.is_empty(),
+                "seed {seed}, losses {losses:?}: written although the oracle does not reach \
+                 it: {missing:#?}"
+            );
+            ringed_written += written.len();
+            untold_written += untold.len();
+            ignored += usize::from(written.len() > untold.len());
+        }
+        assert!(
+            ringed_written > untold_written && ignored > 10,
+            "the rings must narrow: {ringed_written} written told the rings, {untold_written} \
+             untold, {ignored} seeds narrowed"
+        );
+    }
+
+    /// #236, the attack's controls, kept so that it is shown to catch an
+    /// unsound ring set. A timed subscriber (`max_latency` 20 ms,
+    /// `max_outage` 120 ms) takes stamp 5 at 205 ms, republished at 200 ms;
+    /// its first publish was at 80 ms. With the republish lost, the take
+    /// pairs with 80 ms, is late, and leaves 101 to 251 ms without an
+    /// on-time take: an outage the oracle, which saw the republish, does not
+    /// reach. The republish is lost from the publisher's ring (control 1:
+    /// the subscription's verdict reads its own ring only) or comes from a
+    /// publisher the contract does not declare, whose every event is lost
+    /// (control 2: the publishers seen are taken as all of them). Each
+    /// control fails the attack's check; the sound ring set passes both.
+    #[test]
+    fn the_ring_attack_catches_a_verdict_that_leaves_out_a_ring_it_reads() {
+        use crate::interception::EventKind::{Publish, PublisherInit, SubscriptionInit, Take};
+        let view = || sub_view(transmission(Some(20.0), Some(120.0)), false);
+        let trace = |republisher: (u64, usize)| {
+            let mut e: Vec<RingEvent> = vec![
+                (0, 1, ev(PublisherInit, "/t", 1, 0, 0)),
+                (0, 0, ev(SubscriptionInit, "/t", 9, 0, 0)),
+                (
+                    0,
+                    republisher.1,
+                    ev(PublisherInit, "/t", republisher.0, 0, 0),
+                ),
+            ];
+            for k in 1..=6u32 {
+                let t = 20 * (u64::from(k) - 1);
+                e.push((t, 1, ev(Publish, "/t", 1, t, k)));
+                e.push((t + 1, 0, ev(Take, "/t", 9, t + 1, k)));
+            }
+            e.push((200, republisher.1, ev(Publish, "/t", republisher.0, 200, 5)));
+            e.push((205, 0, ev(Take, "/t", 9, 205, 5)));
+            for k in 7..=14u32 {
+                let t = 250 + 20 * (u64::from(k) - 7);
+                e.push((t, 1, ev(Publish, "/t", 1, t, k)));
+                e.push((t + 1, 0, ev(Take, "/t", 9, t + 1, k)));
+            }
+            e.sort_by_key(|x| x.0);
+            e
+        };
+        for (republisher, control, what) in [
+            (
+                (1u64, 1usize),
+                RingControl::PeersLeftOut,
+                "the publisher's ring left out",
+            ),
+            (
+                (3, 4),
+                RingControl::AssumeClosed,
+                "an undeclared publisher, all lost",
+            ),
+        ] {
+            let events = trace(republisher);
+            let lost_ring = republisher.1;
+            // The republish lost; for an undeclared publisher, its creation
+            // too.
+            let lossy: Vec<RingEvent> = events
+                .iter()
+                .filter(|(t, ring, _)| {
+                    !(*ring == lost_ring && (*t == 200 || (lost_ring == 4 && *t == 0)))
+                })
+                .cloned()
+                .collect();
+            let losses = [(lost_ring, 190, 210)];
+            let tag = format!("ringctl{lost_ring}");
+            let (_, oracle) = ring_drive(view(), &events, &[], RingControl::Sound, true, &tag);
+            assert!(
+                !oracle.iter().any(|v| v.0 == "outage-runtime"),
+                "{what}: the oracle sees no outage: {oracle:#?}"
+            );
+            let (sound, _) = ring_drive(view(), &lossy, &losses, RingControl::Sound, true, &tag);
+            assert!(
+                unreached(&sound, &oracle).is_empty(),
+                "{what}: sound: {sound:#?}"
+            );
+            let (bad, _) = ring_drive(view(), &lossy, &losses, control, true, &tag);
+            let missing = unreached(&bad, &oracle);
+            assert!(
+                missing.iter().any(|m| m.0 == "outage-runtime"),
+                "{what}: the control must write an outage the oracle does not reach: {bad:#?}"
+            );
+        }
+    }
+
     /// P22, narrowed further (#236): eight more rules state the window their
     /// verdict rests on. For each, a loss before the window leaves the
     /// violation (the negative control: the whole-run window made it
@@ -12813,10 +13377,11 @@ pub(crate) mod tests {
             re.note_loss(1000 * k + 10, 1000 * k + 20);
         }
         assert_eq!(re.losses.len(), LOSSES_KEPT);
-        assert_eq!(re.losses.front(), Some(&(10, 1020)));
+        let span = |l: Option<&Loss>| l.map(|l| (l.from, l.to));
+        assert_eq!(span(re.losses.front()), Some((10, 1020)));
         assert_eq!(
-            re.losses.back(),
-            Some(&(
+            span(re.losses.back()),
+            Some((
                 1000 * LOSSES_KEPT as u64 + 10,
                 1000 * LOSSES_KEPT as u64 + 20
             ))

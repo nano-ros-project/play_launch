@@ -469,6 +469,8 @@ impl Monitor {
                 self.progress.events += 1;
                 let tag = super::sample::split(&mut event);
                 if let Some(re) = self.engine.as_mut() {
+                    // #236: which ring the event came through.
+                    re.from_ring(Some(child));
                     re.observe_tagged(&event, tag);
                 }
                 if tag.is_some_and(|t| t.status.withdrawn()) {
@@ -569,6 +571,8 @@ impl Monitor {
                 // message (#329): out before anything reads a stamp.
                 let tag = super::sample::split(&mut event);
                 if let Some(re) = self.engine.as_mut() {
+                    // #236: which ring the event came through.
+                    re.from_ring(Some(self.ring));
                     re.observe_tagged(&event, tag);
                 }
                 // A withdrawn publish is no publish (its call failed).
@@ -654,7 +658,7 @@ fn note_losses(
         *count += lost - s.told;
         let from = *from;
         if let Some(re) = engine {
-            re.note_loss(s.read, to);
+            re.note_loss_in(Some(ring), s.read, to);
             if !s.episode_said {
                 re.say_loss(name, None, from, to);
                 s.episode_said = true;
