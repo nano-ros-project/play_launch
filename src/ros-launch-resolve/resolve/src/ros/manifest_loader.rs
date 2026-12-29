@@ -4881,6 +4881,10 @@ fn check_fault_reaction(
         // K59: a guard member whose detection cannot be charged (a fact of
         // the target's monitor or clock unstated), with why.
         let mut fdti_unverified: Vec<String> = Vec::new();
+        // K59: the subscribers whose charge read the target's silence facts,
+        // and those whose λ is 0 because their reaction polls the input.
+        let mut charged_by: BTreeSet<String> = BTreeSet::new();
+        let mut polled: BTreeSet<String> = BTreeSet::new();
         for g in &h.guards {
             let mut member_intervals: Vec<Detection> = Vec::new();
             for member in &g.members {
@@ -5008,10 +5012,21 @@ fn check_fault_reaction(
                                 && reaction_facts(graph, &node_fqn, &ep, props, ov).polls
                             {
                                 facts.check_latency_ms = Some(0.0);
+                                if matches!(kind, FaultKind::Omission | FaultKind::Loss) {
+                                    polled.insert((*sub_ref).clone());
+                                }
                             }
                             use ros_launch_manifest_types::consequence::DetectionCharge as C;
                             let v = match detector_charge(props, topic.qos.as_ref(), kind, &facts) {
-                                C::Ms(v) => v,
+                                C::Ms(v) => {
+                                    if matches!(
+                                        kind,
+                                        FaultKind::Omission | FaultKind::Loss | FaultKind::Late
+                                    ) {
+                                        charged_by.insert((*sub_ref).clone());
+                                    }
+                                    v
+                                }
                                 C::Unverified(missing) => {
                                     pending.push(format!("{sub_ref} ({})", missing.join(", ")));
                                     continue;
@@ -5140,6 +5155,38 @@ fn check_fault_reaction(
             }
         }
 
+        if fdti_unverified.is_empty() && !charged_by.is_empty() {
+            // The facts a charge read, printed where they are used, so a
+            // premise stated in the platform file is never hidden.
+            let target = index.measured_target.as_deref().unwrap_or("posix");
+            let ms = |v: Option<f64>| v.map_or("unstated".to_string(), |v| format!("{v:.2}ms"));
+            let lambda = if polled.is_empty() {
+                ms(silence.check_latency_ms)
+            } else {
+                format!(
+                    "{} (0 for {}, whose reaction polls the input)",
+                    ms(silence.check_latency_ms),
+                    polled.iter().cloned().collect::<Vec<_>>().join(", ")
+                )
+            };
+            diags.push(Diagnostic {
+                rule_id: "fdti-facts".to_string(),
+                severity: Severity::Info,
+                message: format!(
+                    "hazard '{}': the detection by {} is charged with target '{target}''s \
+                     facts: credit lag {}, check latency {lambda}, clock drift {} per \
+                     second, granularity {} (`measured.{target}.monitor`, \
+                     `measured.{target}.clock`, ros-contract K59)",
+                    h.name,
+                    charged_by.iter().cloned().collect::<Vec<_>>().join(", "),
+                    ms(silence.credit_lag_ms),
+                    ms(silence.drift_ms_per_s),
+                    ms(silence.granularity_ms),
+                ),
+                path: format!("{at}.guards"),
+                span: None,
+            });
+        }
         if !fdti_unverified.is_empty() {
             let target = index.measured_target.as_deref().unwrap_or("posix");
             diags.push(Diagnostic {
@@ -5150,7 +5197,7 @@ fn check_fault_reaction(
                      credit lag and check latency or its clock's drift and granularity are \
                      not stated for target '{target}' (`measured.{target}.monitor`, \
                      `measured.{target}.clock`, ros-contract K59). A silence is detected \
-                     max_outage + κ + λ + ε after the last on-time take, and an unstated \
+                     max_outage + credit lag + check latency + clock error after the last on-time take, and an unstated \
                      term is never 0, so the hazard's fault reaction time is not judged",
                     h.name,
                     fdti_unverified.join("; ")
