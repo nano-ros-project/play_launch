@@ -5,19 +5,32 @@
 
 /// `paths.max_jitter` on an event chain: over the chain's observed
 /// latencies ℓ, `max ℓ − min ℓ ≤ max_jitter`.
+///
+/// Each extreme keeps when its instance began (its input's publish), so a
+/// verdict says which events it rests on: the two instances that set the
+/// spread, from the earlier one's input (P22).
 #[derive(Debug, Default, Clone)]
 pub struct JitterSpread {
-    min_ns: Option<u64>,
-    max_ns: Option<u64>,
+    /// (latency, its input's publish), ns.
+    min: Option<(u64, u64)>,
+    max: Option<(u64, u64)>,
 }
 
 impl JitterSpread {
-    /// Record one latency; returns the spread when it is past `bound_ns`.
-    pub fn record(&mut self, latency_ns: u64, bound_ns: u64) -> Option<u64> {
-        self.min_ns = Some(self.min_ns.map_or(latency_ns, |m| m.min(latency_ns)));
-        self.max_ns = Some(self.max_ns.map_or(latency_ns, |m| m.max(latency_ns)));
-        let spread = self.max_ns? - self.min_ns?;
-        (spread > bound_ns).then_some(spread)
+    /// Record one latency of an instance whose input was published at
+    /// `began_ns`; returns the spread when it is past `bound_ns`, with the
+    /// earlier input of the two instances that set it.
+    pub fn record(&mut self, latency_ns: u64, began_ns: u64, bound_ns: u64) -> Option<(u64, u64)> {
+        let now = (latency_ns, began_ns);
+        if self.min.is_none_or(|m| latency_ns < m.0) {
+            self.min = Some(now);
+        }
+        if self.max.is_none_or(|m| latency_ns > m.0) {
+            self.max = Some(now);
+        }
+        let (min, max) = (self.min?, self.max?);
+        let spread = max.0 - min.0;
+        (spread > bound_ns).then_some((spread, min.1.min(max.1)))
     }
 }
 
@@ -197,9 +210,15 @@ mod tests {
     #[test]
     fn jitter_spread_is_max_minus_min() {
         let mut j = JitterSpread::default();
-        assert_eq!(j.record(10 * MS, 5 * MS), None);
-        assert_eq!(j.record(14 * MS, 5 * MS), None);
-        assert_eq!(j.record(16 * MS, 5 * MS), Some(6 * MS));
+        assert_eq!(j.record(10 * MS, 100 * MS, 5 * MS), None);
+        assert_eq!(j.record(14 * MS, 200 * MS, 5 * MS), None);
+        // The spread is set by the instances begun at 100 and 300 ms.
+        assert_eq!(
+            j.record(16 * MS, 300 * MS, 5 * MS),
+            Some((6 * MS, 100 * MS))
+        );
+        // A new minimum moves the window to its own instance.
+        assert_eq!(j.record(9 * MS, 400 * MS, 5 * MS), Some((7 * MS, 300 * MS)));
     }
 
     /// An output read before its activation (another ring, later in the
