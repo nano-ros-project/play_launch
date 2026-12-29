@@ -1986,8 +1986,10 @@ hazards:
 /// `fault_answers`' reactor echoes the fault message's stamp: it fits.
 /// `fault_stale`'s answers the "ok" message before it: no reaction, a
 /// violation. `fault_relay`'s reaction is real and timely, but a relay
-/// stamps it fresh, so nothing links it to the fault: unverified, named
-/// once, never a violation.
+/// stamps it fresh: its stamp links nothing, and its data-age origin
+/// (#552) reaches the fault's message only through the relay's sampled
+/// hop, so the fit is an estimate: `reaction-estimated`, logged, neither a
+/// pass nor a violation.
 #[test]
 fn a_reported_faults_reaction_is_judged_by_the_stamp_it_answers() {
     let env = fixtures::install_env();
@@ -2178,12 +2180,17 @@ hazards:
                 .is_some_and(|m| m.contains("/fault_relay':"))),
         "a re-stamped reaction is neither a fit nor a violation: {violations:?}"
     );
-    let named = output
+    let estimated = output
         .lines()
-        .filter(|l| l.contains("fault_relay'") && l.contains("reaction-unverified"))
+        .filter(|l| {
+            l.contains("fault_relay'")
+                && l.contains("reaction-estimated")
+                && l.contains("fits ftti")
+                && l.contains("through a sampled hop")
+        })
         .count();
     assert!(
-        named >= 1,
-        "the re-stamped reaction is named unverified: {output}"
+        estimated >= 1,
+        "the re-stamped reaction fits on an estimate: {output}"
     );
 }
