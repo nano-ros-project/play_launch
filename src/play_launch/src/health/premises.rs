@@ -202,6 +202,43 @@ fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
     }
 }
 
+/// The premises read from what the interceptor reported.
+const FROM_EVENTS: &[&str] = &[
+    "suspension",
+    "single_publish",
+    "message_order",
+    "middleware_locks",
+    CALLBACK_COSTS,
+];
+
+/// With `lost` events lost from the interceptor's rings (P22), a premise
+/// read from them that held may have held only because what broke it was
+/// lost: it is unknown, saying so. A failed one stays failed, since what
+/// failed it was seen.
+pub fn after_loss(premises: &mut [Premise], lost: u64) {
+    if lost == 0 {
+        return;
+    }
+    let why = format!(
+        "; {lost} event(s) were lost from the interceptor, so this is not shown (unverified)"
+    );
+    for p in premises
+        .iter_mut()
+        .filter(|p| FROM_EVENTS.contains(&p.premise))
+    {
+        if p.status == Status::Held {
+            p.status = Status::Unknown;
+            p.detail.push_str(&why);
+        }
+        for n in p.nodes.iter_mut().flat_map(|n| n.values_mut()) {
+            if n.status == Status::Held {
+                n.status = Status::Unknown;
+                n.detail.push_str(&why);
+            }
+        }
+    }
+}
+
 /// The premise a run records for the stated execution times (#437).
 pub const CALLBACK_COSTS: &str = "callback_costs";
 
@@ -798,6 +835,49 @@ pub fn write(log_dir: &Path, start_unix_ms: u64, end_unix_ms: u64, premises: &[P
 
 #[cfg(test)]
 mod tests {
+
+    /// P22: with events lost, a premise read from the interceptor that held
+    /// is unknown, naming the loss, a failed one stays failed, and one not
+    /// read from events is untouched. With none lost nothing changes.
+    #[test]
+    fn a_premise_read_from_events_is_not_held_after_a_loss() {
+        let all = || {
+            vec![
+                premise("suspension", Status::Held, "ok".into()),
+                premise("single_publish", Status::Failed, "seen".into()),
+                premise("throttling", Status::Held, "ok".into()),
+                Premise {
+                    nodes: Some(BTreeMap::from([(
+                        "/n".to_string(),
+                        NodePremise {
+                            status: Status::Held,
+                            detail: "ok".into(),
+                        },
+                    )])),
+                    ..premise(CALLBACK_COSTS, Status::Held, "ok".into())
+                },
+            ]
+        };
+        let mut none = all();
+        after_loss(&mut none, 0);
+        assert_eq!(none, all());
+        let mut lost = all();
+        after_loss(&mut lost, 3);
+        let status: Vec<Status> = lost.iter().map(|p| p.status).collect();
+        assert_eq!(
+            status,
+            [
+                Status::Unknown,
+                Status::Failed,
+                Status::Held,
+                Status::Unknown
+            ]
+        );
+        assert!(lost[0].detail.contains("3 event(s) were lost"));
+        let node = &lost[3].nodes.as_ref().unwrap()["/n"];
+        assert_eq!(node.status, Status::Unknown);
+    }
+
     use super::*;
 
     fn host(release: &str, runtime: i64) -> HostReads {
