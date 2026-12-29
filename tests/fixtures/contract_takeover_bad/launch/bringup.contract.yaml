@@ -2,6 +2,9 @@
 # of `contract_takeover` (see that file for the shape).
 #
 #   when-requires-reported  hpc_loss names a value with `on: omission`
+#   predicate-quoted-constant-name  quoted_constant ("MANUAL" quoted: the
+#                           text, not the constant; a string against a
+#                           uint8 is also a when-field-unknown error)
 #   when-field-unknown      typo_field (no such field), bad_constant (not a
 #                           constant of ControlMode), stamp_field (a message,
 #                           not a scalar): errors; opaque_type (a type the
@@ -31,6 +34,9 @@ capabilities:
   bad_constant:
     of: [/control_mode]
     when: { field: mode, equals: MANUALL }
+  quoted_constant:
+    of: [/control_mode]
+    when: { field: mode, equals: "MANUAL" }
   stamp_field:
     of: [/availability]
     when: { field: stamp, equals: 0 }

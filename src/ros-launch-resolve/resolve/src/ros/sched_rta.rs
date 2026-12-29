@@ -1448,6 +1448,10 @@ impl<'a> Builder<'a> {
             }
             // Of one callback: its paths' own, else the node's (#291). One that no
             // path names, such as a service's, has the node's.
+            // The executor's work after each callback (`overrides.<node>.tail`,
+            // ros-contract #158): every run of the node's callbacks is charged it,
+            // and the certificate states it apart (format 4, #234).
+            let tail = self.costs.tail(node).unwrap_or(0);
             let cost = |paths: &[String]| match self.costs.callback(node, paths) {
                 Some(us) => Fact::Known(us * 1_000),
                 None => Fact::Missing(format!(
@@ -1513,7 +1517,7 @@ impl<'a> Builder<'a> {
             let mut mine: Vec<Callback> = callbacks
                 .iter()
                 .map(|c| Callback {
-                    tail: 0,
+                    tail,
                     name: format!("{node}/{}", c.name),
                     cost: cost(&c.paths),
                     best: self.best(node, c),
@@ -1532,7 +1536,7 @@ impl<'a> Builder<'a> {
             // executor; counted where a term states what that costs.
             if let Some((cost, arrival, _)) = self.host.parameter_services() {
                 mine.push(Callback {
-                    tail: 0,
+                    tail,
                     name: format!("{node}/parameter services"),
                     cost: Fact::Known(cost),
                     best: None,
@@ -1541,7 +1545,7 @@ impl<'a> Builder<'a> {
                 });
             }
             mine.extend(servers.into_iter().flatten().map(|(ep, s)| Callback {
-                tail: 0,
+                tail,
                 name: format!("{node}/{ep}"),
                 cost: cost(&[]),
                 best: None,
@@ -1561,7 +1565,7 @@ impl<'a> Builder<'a> {
             // A response is taken on the client's own executor and runs its
             // callback (or completes its future) there (GitHub #35).
             mine.extend(clients.into_iter().flatten().map(|(ep, props)| Callback {
-                tail: 0,
+                tail,
                 name: format!("{node}/{ep} response"),
                 cost: cost(&[]),
                 best: None,
@@ -5665,7 +5669,9 @@ topics:
 
     /// #433: the plan, and so the model, carries each path's execution time
     /// (`execution.path_exec_ms`): its own `budgets` entry, else the node's
-    /// `budget`. A path of a node with neither has none.
+    /// `budget`. A path of a node with neither has none. ros-contract #158,
+    /// #159: each node's own `budget` (`node_exec_ms`), never the longest of
+    /// its `budgets`, and its `tail` (`node_tail_ms`).
     #[test]
     fn each_paths_execution_time_reaches_the_model() {
         let launch = r#"<launch><node pkg="p" exec="n" name="n"/><node pkg="p" exec="m" name="m"/></launch>"#;
@@ -5688,7 +5694,7 @@ topics:
         let plan = "target: posix\npriority_assignment: manual\n\
              resources: { rt_priority_band: { min: 10, max: 40 } }\noverrides:\n  \
              n: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms, budgets: { quick: 2ms } }\n  \
-             m: { sched_class: SCHED_FIFO, priority: 10, core: 2 }\n";
+             m: { sched_class: SCHED_FIFO, priority: 10, core: 2, budgets: { tick: 3ms }, tail: 50us }\n";
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str, text: &str| {
             let p = dir.path().join(name);
@@ -5717,8 +5723,87 @@ topics:
         let derived = sched_loader::check_sched(&dump, Some(&index), &platform, "posix").unwrap();
         assert_eq!(
             derived.path_exec_ms,
-            [("/n/quick".to_string(), 2.0), ("/n/slow".to_string(), 8.0)].into()
+            [
+                ("/m/tick".to_string(), 3.0),
+                ("/n/quick".to_string(), 2.0),
+                ("/n/slow".to_string(), 8.0)
+            ]
+            .into()
         );
+        assert_eq!(derived.node_exec_ms, [("/n".to_string(), 8.0)].into());
+        assert_eq!(derived.node_tail_ms, [("/m".to_string(), 0.05)].into());
+        let model = crate::ros::model_builder::build_system_model(
+            &dump,
+            &index,
+            Some(&crate::ros::model_builder::SchedInputs { derived: &derived }),
+            Default::default(),
+            &Default::default(),
+            None,
+        );
+        assert_eq!(model.execution.node_exec_ms, derived.node_exec_ms);
+        assert_eq!(model.execution.node_tail_ms, derived.node_tail_ms);
+    }
+
+    /// #234: a node's `tail` is charged to every run of its callbacks, and the
+    /// certificate states it apart (format 4: `tail_cost`, `R` to the end of
+    /// the callback), which ros-contract's checker accepts.
+    #[test]
+    fn a_stated_tail_is_charged_and_certified() {
+        let tailed = PLAN.replace(
+            "lidar: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 2ms }",
+            "lidar: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 2ms, tail: 50us }",
+        );
+        let apart = |p: &str| {
+            p.replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 3,",
+            )
+        };
+        let bound =
+            |r: &Responses| match r.paths.iter().find(|p| p.node == "/lidar").unwrap().outcome {
+                Outcome::Bounded(x) => x,
+                ref o => panic!("{o:?}"),
+            };
+        let plain = on_quiet(CONTRACT, &apart(PLAN));
+        let mut r = on_quiet(CONTRACT, &apart(&tailed));
+        assert_eq!(
+            bound(&r),
+            bound(&plain) + 50_000,
+            "the tail is charged once"
+        );
+        // lidar's messages release detect, so its case is in a system
+        // (format 5, which states a tail as format 4 does).
+        let (case, names) = r
+            .all_cases()
+            .find(|(_, n)| n.iter().any(|n| n == "/lidar/sample"))
+            .unwrap();
+        let lidar = names.iter().position(|n| n == "/lidar/sample").unwrap();
+        assert!(
+            [certificate::FORMAT_TAIL, certificate::FORMAT_RELEASES].contains(&case.format),
+            "{}",
+            case.format
+        );
+        assert_eq!(case.r_ends, Some("callback"));
+        assert_eq!(case.facts.tasks[lidar].cost, 2_000_000);
+        let tails: Vec<(usize, Ns)> = case
+            .facts
+            .tail_cost
+            .iter()
+            .flatten()
+            .map(|t| (t.task, t.cost))
+            .collect();
+        assert_eq!(tails, [(lidar, 50_000)]);
+        let Some(exe) = real_checker("a_stated_tail_is_charged_and_certified") else {
+            return;
+        };
+        r.check_with_lean(&Checker::Found(exe));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        let p = r.paths.iter().find(|p| p.node == "/lidar").unwrap();
+        assert!(p.lean && matches!(p.kind, Kind::Proved { .. }), "{p:?}");
     }
 
     /// A typing error in a path's name would leave its cost unused.

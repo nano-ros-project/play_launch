@@ -534,6 +534,14 @@ pub struct DerivedSchedPlan {
     /// (ros-contract #153, the model's `execution.path_exec_ms`). A path of
     /// a node with neither has none.
     pub path_exec_ms: BTreeMap<String, f64>,
+    /// `"<node FQN>"` -> the node's own `budget`, ms, as stated: the cost of a
+    /// callback of it that runs no path (ros-contract #159, the model's
+    /// `execution.node_exec_ms`). Never the longest `budgets` entry.
+    pub node_exec_ms: BTreeMap<String, f64>,
+    /// `"<node FQN>"` -> the node's `tail`, ms: the executor's work after a
+    /// callback of it (ros-contract #158, the model's
+    /// `execution.node_tail_ms`).
+    pub node_tail_ms: BTreeMap<String, f64>,
     // Phase 45.10 — the 45.4 embedding fields (`chains`/`nodes`/`ranks`/
     // `overrides`) were removed: the resolved plan is no longer embedded in
     // the model (`execution.sched` is gone), so there is nothing to carry
@@ -1046,6 +1054,15 @@ pub fn derive_sched_plan(
             Some((format!("{}/{}", n.name, p.name), us as f64 / 1000.0))
         })
         .collect();
+    let per_node = |of: &dyn Fn(&str) -> Option<u64>, unit: f64| -> BTreeMap<String, f64> {
+        input
+            .nodes
+            .iter()
+            .filter_map(|n| Some((n.name.clone(), of(&n.name)? as f64 / unit)))
+            .collect()
+    };
+    let node_exec_ms = per_node(&|n| costs.budget(n), 1000.0);
+    let node_tail_ms = per_node(&|n| costs.tail(n), 1e6);
 
     // Defensive FQN-consistency check (44.4 review, Important-3): a chain
     // segment resolves node identity from the CONTRACT side
@@ -1457,6 +1474,8 @@ pub fn derive_sched_plan(
         chain_member_nodes,
         suppressed_contradictions,
         path_exec_ms,
+        node_exec_ms,
+        node_tail_ms,
     })
 }
 
@@ -1994,6 +2013,10 @@ pub struct Costs {
     /// `sleep_setup`, in nanoseconds: 0 where the executor sleeps until a point
     /// in time.
     sleep: std::collections::BTreeMap<String, u64>,
+    /// `tail`, in nanoseconds (ros-contract #158): the executor's work from the
+    /// end of a callback to the return of its next wait. With it stated, a
+    /// `budget` runs from the wait's return to the end of the callback.
+    tail: std::collections::BTreeMap<String, u64>,
 }
 
 #[cfg(test)]
@@ -2100,7 +2123,14 @@ impl Costs {
                     .then(|| ov.budgets.iter().map(|(p, d)| (p.clone(), us(d))).collect())
             }),
             sleep: stated_by_node(file, sleep),
+            tail: stated_by_node(file, |ov| ov.tail.map(|d| d.as_nanos().max(0) as u64)),
         }
+    }
+
+    /// The node's `tail`, ns; `None` where none is stated, and then its costs
+    /// hold the whole job.
+    pub(crate) fn tail(&self, node: &str) -> Option<u64> {
+        budget_for(&self.tail, node)
     }
 
     /// The node's `budget`: what a reservation gets.
@@ -4117,6 +4147,8 @@ overrides:
             chain_member_nodes: BTreeSet::new(),
             suppressed_contradictions: 0,
             path_exec_ms: Default::default(),
+            node_exec_ms: Default::default(),
+            node_tail_ms: Default::default(),
         }
     }
 
