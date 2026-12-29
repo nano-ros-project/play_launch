@@ -118,6 +118,36 @@ fn rust_bounded(
     })
 }
 
+/// Only the fields format 12 defines: ros-contract v0.3.88 refuses `np` or
+/// `requests` (formats 15 and 16) in a format 9 or 12 case, so the writer
+/// must never emit them, nor anything else the format lacks.
+fn only_format_12_fields(line: &str) {
+    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+    let keys =
+        |o: &serde_json::Value| -> Vec<String> { o.as_object().unwrap().keys().cloned().collect() };
+    let within = |o: &serde_json::Value, allowed: &[&str]| {
+        for k in keys(o) {
+            assert!(allowed.contains(&k.as_str()), "{k} in {line}");
+        }
+    };
+    within(&v, &["format", "id", "producer", "facts", "claims"]);
+    within(&v["facts"], &["cluster", "tasks"]);
+    within(&v["facts"]["cluster"], &["cpus", "policy", "lag", "irq"]);
+    for t in v["facts"]["tasks"].as_array().unwrap() {
+        within(t, &["level", "cost", "period", "jitter"]);
+    }
+    for s in v["facts"]["cluster"]["irq"].as_array().unwrap() {
+        within(s, &["name", "cost", "period", "jitter", "R"]);
+    }
+    for c in v["claims"].as_array().unwrap() {
+        within(c, &["task", "R"]);
+    }
+    assert!(
+        !line.contains("\"np\"") && !line.contains("\"requests\""),
+        "{line}"
+    );
+}
+
 #[test]
 fn a_cluster_with_lag_and_interrupts_is_certified_as_format_12() {
     let mut lines: Vec<(String, String)> = Vec::new(); // (expect, line)
@@ -233,6 +263,9 @@ fn a_cluster_with_lag_and_interrupts_is_certified_as_format_12() {
          interrupts, {lag_out} without the lag",
         lines.len()
     );
+    for (_, line) in &lines {
+        only_format_12_fields(line);
+    }
     assert!(claimed > 500 && tight > 100 && irq_out > 20 && lag_out > 20);
     let Ok(exe) = std::env::var("RTA_CHECK") else {
         eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable (format 12)");
