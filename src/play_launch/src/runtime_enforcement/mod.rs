@@ -45,6 +45,7 @@ mod levels;
 mod outage;
 mod path_latency;
 mod publish_age;
+mod recovery;
 pub mod sink;
 mod timing;
 mod transport;
@@ -714,6 +715,8 @@ pub struct RuleEngine {
     /// monitor states it ([`Self::judging_since`]). Unstated, the window is
     /// the whole run so far.
     window_since: Option<u64>,
+    /// Leaving degradation levels (K57, ros-contract v0.3.78).
+    recovery: recovery::Book,
     /// `CLOCK_REALTIME - CLOCK_MONOTONIC`, ns, read when the engine starts:
     /// turns a publish's monotonic time into the wall-clock time a
     /// `header.stamp` is written in, for `source-latency-runtime`.
@@ -949,6 +952,7 @@ impl RuleEngine {
             seen: HashMap::new(),
             losses: std::collections::VecDeque::new(),
             window_since: None,
+            recovery: recovery::Book::default(),
             realtime_offset_ns: realtime_minus_monotonic_ns(),
             all_read: false,
             read_to_ns: 0,
@@ -5840,6 +5844,17 @@ impl RuleEngine {
                 && (m.requires_lost.is_empty()
                     || m.requires_lost.iter().any(|r| fn_lost(r, silent)))
         };
+        // K57: when each level is available (its `requires` hold), for
+        // recovery into it.
+        let available: Vec<(String, bool)> = self
+            .view
+            .modes
+            .iter()
+            .map(|w| (w.key.clone(), !lost(w, &self.silent_topics)))
+            .collect();
+        for (key, up) in available {
+            self.recovery.available(&key, up, ts);
+        }
         let mut pending: Vec<(Severity, String, String, bool)> = Vec::new();
         // rlm v0.3.18 (#5): an active level whose exit function holds
         // re-enters the level above it that the exit names.
@@ -5855,6 +5870,7 @@ impl RuleEngine {
         for (from, to) in reentries {
             self.levels.leave(&from);
             self.levels.enter(&to, ts);
+            self.recovery.entered(&to, ts);
             self.emit_repeatable(
                 "mode-availability".to_string(),
                 Severity::Warning,
@@ -5878,6 +5894,7 @@ impl RuleEngine {
                 });
                 if let Some(r) = rung {
                     self.levels.enter(r, ts);
+                    self.recovery.entered(r, ts);
                 }
                 let (sev, to) = match rung {
                     Some(r) => (Severity::Warning, format!("falling to '{r}'")),
@@ -6339,6 +6356,98 @@ impl RuleEngine {
         }
     }
 
+    /// K57 (ros-contract v0.3.78): recovery into each level from the one
+    /// below, judged by ros-contract's `recovery_verdict`
+    /// ([`recovery::Book`]). Late is a violation only where `mode` events
+    /// are observed; otherwise, and with no `recovery.within`, it is
+    /// `recovery-unverified`, said once per pair.
+    fn tick_recovery(&mut self, now_ns: u64) {
+        if self.view.modes.is_empty() {
+            return;
+        }
+        for f in self.recovery.judge(&self.view.modes, now_ns) {
+            match f {
+                recovery::Finding::Late {
+                    level,
+                    below,
+                    due_ns,
+                    within_ms,
+                } => {
+                    self.emit_breach_episode(
+                        "recovery-late".to_string(),
+                        Severity::Error,
+                        level.clone(),
+                        format!(
+                            "mode '{level}' was available again while '{below}' was active, \
+                             and no mode event entered it within its recovery.within \
+                             ({within_ms} ms) after the dwell left in '{below}' ran out"
+                        ),
+                        now_ns,
+                        due_ns,
+                    );
+                }
+                recovery::Finding::Unobserved { level, below } => self.recovery_unverified(
+                    &level,
+                    &below,
+                    "a move into it was due, but which mode the system is in is not \
+                     observable here (no mode event is reported), so whether it came is unknown",
+                    now_ns,
+                ),
+                recovery::Finding::Unstated { level, below } => self.recovery_unverified(
+                    &level,
+                    &below,
+                    "it was available again, but it states no recovery.within, so no move \
+                     into it is due",
+                    now_ns,
+                ),
+            }
+        }
+    }
+
+    fn recovery_unverified(&mut self, level: &str, below: &str, why: &str, now_ns: u64) {
+        let key = (
+            "recovery-unverified".to_string(),
+            format!("{level} from {below}"),
+        );
+        if self.seen.insert(key, now_ns).is_none() {
+            self.sink.note(Note::Warn(format!(
+                "[runtime] recovery into mode '{level}' from '{below}': {why} \
+                 (recovery-unverified)"
+            )));
+        }
+    }
+
+    /// A `mode` event entering `level` at `ts` (K57): what a reporter of the
+    /// system's mode, or a conformance trace, feeds.
+    #[allow(dead_code)]
+    pub(crate) fn mode_entered(&mut self, level: &str, ts: u64) {
+        self.recovery.moved(level, ts);
+    }
+
+    /// A conformance trace states every `mode` event, so one not fed did
+    /// not happen.
+    #[cfg(test)]
+    pub(crate) fn mode_events_observed(&mut self) {
+        self.recovery.observing();
+    }
+
+    /// `level` entered, or available, at `ts`, as a conformance trace states
+    /// them.
+    #[cfg(test)]
+    pub(crate) fn recovery_facts(
+        &mut self,
+        entered: Option<&str>,
+        available: Option<(&str, bool)>,
+        ts: u64,
+    ) {
+        if let Some(l) = entered {
+            self.recovery.entered(l, ts);
+        }
+        if let Some((l, up)) = available {
+            self.recovery.available(l, up, ts);
+        }
+    }
+
     pub fn tick(&mut self, now_ns: u64) {
         if matches!(self.mode, EnforceMode::Off) {
             return;
@@ -6347,6 +6456,7 @@ impl RuleEngine {
         self.expire_unbound(now_ns);
         self.renew_absent();
         self.tick_levels(now_ns);
+        self.tick_recovery(now_ns);
         self.tick_rate_gaps(now_ns);
         self.tick_sub_rate_gaps(now_ns);
         self.tick_chain_misses(now_ns);
@@ -9649,6 +9759,93 @@ pub(crate) mod tests {
     /// `outputs_ms`, carrying the stamp of the latest fault before it when
     /// it is in `traced_ms` (linked back), a fresh one otherwise.
     #[allow(clippy::too_many_arguments)]
+    /// A K57 trace through the engine (ros-contract v0.3.78): `below`
+    /// entered, `level` available over each interval, and the `mode` events
+    /// entering it, ticked every 10 ms to the trace's end.
+    #[allow(clippy::too_many_arguments)]
+    fn recovery_played(
+        level: &str,
+        below: &str,
+        within_ms: Option<f64>,
+        dwell_min_ms: Option<f64>,
+        latched: bool,
+        entered_ms: u64,
+        available_ms: &[(u64, u64)],
+        moves_ms: &[u64],
+        end_ms: u64,
+        tag: &str,
+    ) -> ros_launch_manifest_check::conformance::Verdict {
+        use ros_launch_manifest_check::conformance::Verdict;
+        enum Fact {
+            Entered,
+            Available(bool),
+            Moved,
+        }
+        let mut v = ContractView::default();
+        v.modes.push(view::ModeWatch {
+            key: level.into(),
+            fallback: vec![below.into()],
+            recovery_within_ms: within_ms,
+            ..Default::default()
+        });
+        v.modes.push(view::ModeWatch {
+            key: below.into(),
+            latched,
+            dwell_min_ms,
+            ..Default::default()
+        });
+        let (mut re, tmp) = trace_engine(v, tag);
+        let (notes, _writer) = re.divert().expect("divert");
+        re.mode_events_observed();
+        // (time, order, fact): the entry, then availability, then moves.
+        let mut facts: Vec<(u64, u8, Fact)> = vec![(entered_ms, 0, Fact::Entered)];
+        for &(from, to) in available_ms {
+            facts.push((from, 1, Fact::Available(true)));
+            if to < end_ms {
+                facts.push((to, 1, Fact::Available(false)));
+            }
+        }
+        for &m in moves_ms {
+            facts.push((m, 2, Fact::Moved));
+        }
+        facts.sort_by_key(|(t, o, _)| (*t, *o));
+        let mut next = facts.into_iter().peekable();
+        let ticks = (0..end_ms).step_by(10).chain(std::iter::once(end_ms));
+        for ms in ticks {
+            while let Some((t, _, f)) = next.next_if(|(t, _, _)| *t <= ms) {
+                let ns = t * 1_000_000;
+                match f {
+                    Fact::Entered => re.recovery_facts(Some(below), None, ns),
+                    Fact::Available(up) => re.recovery_facts(None, Some((level, up)), ns),
+                    Fact::Moved => re.mode_entered(level, ns),
+                }
+            }
+            re.tick(ms * 1_000_000);
+        }
+        let open = re.recovery.open(&re.view.modes, end_ms * 1_000_000);
+        drop(re);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (mut out, mut unverified) = (String::new(), open);
+        for n in notes.try_iter() {
+            match n {
+                sink::Note::Violation(x) => {
+                    out.push_str(&serde_json::to_string(&x).unwrap_or_default());
+                    out.push('\n');
+                }
+                sink::Note::Warn(w) => unverified |= w.contains("recovery-unverified"),
+                _ => {}
+            }
+        }
+        LAST_VIOLATIONS.with(|l| l.borrow_mut().clone_from(&out));
+        if out.contains("recovery-late") {
+            Verdict::Violated
+        } else if unverified {
+            Verdict::Unverified
+        } else {
+            Verdict::Holds
+        }
+    }
+
     fn hazard_when_played(
         hazard: &str,
         when: Option<&ros_launch_manifest_types::types::ValuePredicate>,
@@ -12929,6 +13126,34 @@ pub(crate) mod tests {
                     *end_ms,
                     &tag,
                 ),
+                // K58 (#168): the arrival-curve startup allowance is its own
+                // change; until then its cases are listed as not realized.
+                TraceCheck::ArrivalCurve { .. } => {
+                    not_realized.push(case.dir.display().to_string());
+                    continue;
+                }
+                TraceCheck::Recovery {
+                    level,
+                    below,
+                    within_ms,
+                    dwell_min_ms,
+                    latched,
+                    entered_ms,
+                    available_ms,
+                    moves_ms,
+                    end_ms,
+                } => recovery_played(
+                    level,
+                    below,
+                    *within_ms,
+                    *dwell_min_ms,
+                    *latched,
+                    *entered_ms,
+                    available_ms,
+                    moves_ms,
+                    *end_ms,
+                    &tag,
+                ),
                 TraceCheck::CallTimeout {
                     timeout_ms,
                     attempts,
@@ -13143,6 +13368,7 @@ pub(crate) mod tests {
                 TraceCheck::Miss { .. } => "miss-",
                 TraceCheck::Creations { .. } => "endpoint-count-runtime",
                 TraceCheck::HazardWhen { .. } => "hazard-reaction",
+                TraceCheck::Recovery { .. } => "recovery-late",
                 _ => continue,
             };
             if let Some(want) = case.breach_ms {

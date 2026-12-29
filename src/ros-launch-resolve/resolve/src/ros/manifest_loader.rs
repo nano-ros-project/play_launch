@@ -1684,6 +1684,7 @@ fn run_cross_scope_checks(index: &mut ManifestIndex) {
     // A service server's promised response time, against the blocking its own
     // declarations imply.
     check_response_against_blocking(index);
+    check_recovery_stated(index);
 
     // Phase 85 I7: a stated key the fault arithmetic does not read.
     // Phase 10 B7/B8: every stated budget, where it comes from and what
@@ -1911,6 +1912,39 @@ fn fmt_ms(v: f64) -> String {
 /// paths may run at once is saying the exclusive-group premise does not hold.
 /// Skipped, too, when nothing is comparable — a server with no declared path
 /// budgets gets no verdict rather than a favourable one.
+/// ros-contract v0.3.78 (K57, #167): a degradation level with a level above
+/// it in a fallback sequence, neither `latched` nor under a level stating
+/// `recovery.within`, has nothing that says when the system leaves it
+/// (`recovery-unstated`, `types::recovery_unstated`, per manifest, since a
+/// fallback sequence names the modes of its own manifest).
+fn check_recovery_stated(index: &mut ManifestIndex) {
+    let mut by_scope: BTreeMap<usize, BTreeMap<String, ros_launch_manifest_types::ModeDecl>> =
+        BTreeMap::new();
+    for m in &index.modes {
+        by_scope
+            .entry(m.scope_id)
+            .or_default()
+            .insert(m.name.clone(), m.decl.clone());
+    }
+    for modes in by_scope.into_values() {
+        for (level, above) in ros_launch_manifest_types::recovery_unstated(&modes) {
+            index.merge_diagnostics.push(Diagnostic {
+                rule_id: "recovery-unstated".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "mode '{level}' is a degradation level below '{above}', but '{level}' is not \
+                     `latched` and '{above}' states no `recovery: {{ within }}`, so nothing says \
+                     when the system leaves '{level}' once '{above}' is available again. State \
+                     `recovery: {{ within: <duration> }}` on '{above}', or `latched: true` on \
+                     '{level}' if only an action outside the contract leaves it"
+                ),
+                path: format!("modes.{above}"),
+                span: None,
+            });
+        }
+    }
+}
+
 fn check_response_against_blocking(index: &mut ManifestIndex) {
     let mut findings: Vec<(String, String, f64, String, f64)> = Vec::new();
 
@@ -2328,17 +2362,20 @@ fn max_outage_evaluated(props: &ros_launch_manifest_types::EndpointProps) -> boo
 /// The fault classes a hazard's FDTI must cover (phase 82), and whether the
 /// contract named them. An explicit `on:` is a claim about each class it
 /// names, so a class no detector counts for is `hazard-unguarded`. An
-/// omitted `on:` claims rlm's default classes (`FaultKind::DEFAULT`, since
-/// v0.3.15: omission, late, loss, reported, overrun; play_launch phase 103
-/// D5), and the interval is the max over those that some detector covers,
-/// so omitting the key is never more lenient than naming the slowest of
-/// them, and a class no detector covers is not claimed.
+/// omitted `on:` claims ros-contract's default classes,
+/// `FaultKind::defaults(has_when)` (since v0.3.78): omission, late, loss and
+/// overrun, and `reported` only for a hazard that states a `when`, since
+/// `reported` with no `when` makes every message on the topic the fault.
+/// The interval is the max over those that some detector covers, so
+/// omitting the key is never more lenient than naming the slowest of them,
+/// and a class no detector covers is not claimed.
 fn hazard_fault_kinds(
     on: &[ros_launch_manifest_types::FaultKind],
+    has_when: bool,
 ) -> (Vec<ros_launch_manifest_types::FaultKind>, bool) {
     use ros_launch_manifest_types::FaultKind as F;
     if on.is_empty() {
-        (F::DEFAULT.to_vec(), false)
+        (F::defaults(has_when), false)
     } else {
         (on.to_vec(), true)
     }
@@ -4747,7 +4784,7 @@ fn check_fault_reaction(
         }
         // Phase 82: the FDTI covers EVERY fault class the hazard claims --
         // max over its classes of (min over that class's detectors).
-        let (kinds, kinds_explicit) = hazard_fault_kinds(&h.decl.on);
+        let (kinds, kinds_explicit) = hazard_fault_kinds(&h.decl.on, h.decl.when.is_some());
 
         // FDTI per guard group. A group is one fault; the hazard's budget
         // must hold for whichever group faults, so the worst group governs.
@@ -11750,9 +11787,17 @@ mod tests {
     #[test]
     fn a_hazard_is_timed_by_the_slowest_class_it_claims() {
         use ros_launch_manifest_types::FaultKind as F;
-        assert_eq!(hazard_fault_kinds(&[]), (F::DEFAULT.to_vec(), false));
+        // v0.3.78: an omitted `on:` keeps `reported` only with a `when`.
+        assert_eq!(hazard_fault_kinds(&[], true), (F::DEFAULT.to_vec(), false));
         assert_eq!(
-            hazard_fault_kinds(&[F::Omission, F::Reported]),
+            hazard_fault_kinds(&[], false),
+            (
+                vec![F::Omission, F::Late, F::Loss, F::Overrun],
+                false
+            )
+        );
+        assert_eq!(
+            hazard_fault_kinds(&[F::Omission, F::Reported], false),
             (vec![F::Omission, F::Reported], true)
         );
 

@@ -2265,6 +2265,10 @@ pub fn build_system_model(
                 }),
                 requires_lost: m.decl.requires_lost.iter().map(|r| key(r)).collect(),
                 within_ms: m.decl.within.ms(),
+                // ros-contract v0.3.78 (K57, #167): how fast this level is
+                // re-entered from below, and whether it is ever left.
+                recovery_within_ms: m.decl.recovery_within.as_ref().and_then(|b| b.ms()),
+                latched: m.decl.latched,
                 commands: m
                     .commands
                     .iter()
