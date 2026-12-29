@@ -297,9 +297,14 @@ pub struct ChainResponse {
 pub enum RouteVerdict {
     /// Not written, and why.
     NotWritten(String),
-    /// Certified at `total` ns, every stream on it assumed lossless. The
-    /// chain is proved where every hop's bound is proved too.
-    Certified { total: Ns, proved: bool },
+    /// Certified at `total` ns. `lossless` names each stream the checker
+    /// lists as assumed to lose no message (`assumed.lossless`). The chain is
+    /// proved where every hop's bound is proved too.
+    Certified {
+        total: Ns,
+        proved: bool,
+        lossless: Vec<String>,
+    },
     /// The sum of the claimed bounds and stated deliveries is over the
     /// chain's bound.
     Exceeds { total: Ns },
@@ -4109,10 +4114,20 @@ impl Responses {
                     ));
                     RouteVerdict::Unknown(format!("its total differs ({a})"))
                 }
-                Some(serde_json::Value::String(a)) if a == "certified" => RouteVerdict::Certified {
-                    total: rc.total,
-                    proved: false,
-                },
+                Some(serde_json::Value::String(a)) if a == "certified" => {
+                    let lossless = line
+                        .and_then(|v| v["assumed"]["lossless"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|k| system.streams.get(k.as_u64()? as usize))
+                        .map(|s| format!("{} to {}", name(&s.producer), name(&s.consumer)))
+                        .collect();
+                    RouteVerdict::Certified {
+                        total: rc.total,
+                        proved: false,
+                        lossless,
+                    }
+                }
                 Some(serde_json::Value::String(a)) if a == "exceeds" => {
                     RouteVerdict::Exceeds { total: rc.total }
                 }
@@ -4164,7 +4179,9 @@ impl Responses {
                 }
             };
             let verdict = match verdict {
-                RouteVerdict::Certified { total, .. } => {
+                RouteVerdict::Certified {
+                    total, lossless, ..
+                } => {
                     let proved = chain.hops.iter().all(|(n, p)| {
                         self.paths.iter().any(|x| {
                             &x.node == n
@@ -4173,7 +4190,11 @@ impl Responses {
                                 && matches!(x.kind, Kind::Proved { .. })
                         })
                     });
-                    RouteVerdict::Certified { total, proved }
+                    RouteVerdict::Certified {
+                        total,
+                        proved,
+                        lossless,
+                    }
                 }
                 v => v,
             };
@@ -4806,9 +4827,18 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
 fn route_words(v: &RouteVerdict) -> String {
     match v {
         RouteVerdict::NotWritten(why) => format!("not checked by format 7: {why}"),
-        RouteVerdict::Certified { total, proved } => format!(
-            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}",
+        RouteVerdict::Certified {
+            total,
+            proved,
+            lossless,
+        } => format!(
+            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}",
             *total as f64 / MS,
+            if lossless.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", lossless.join(", "))
+            },
             if *proved {
                 "; proved"
             } else {
@@ -8204,12 +8234,17 @@ topics:
         // The route is certified, and proved, since every hop is.
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(stop.lean, Some(RouteVerdict::Certified { proved: true, total }) if total == r.routes[0].total),
+            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, lossless })
+                if *total == r.routes[0].total && lossless == &["/detect/scan to /brake/obstacles"]),
             "{:?}",
             stop.lean
         );
         assert!(
             table.contains("route: certified by ros-contract's checker"),
+            "{table}"
+        );
+        assert!(
+            table.contains("no message on it is lost (/detect/scan to /brake/obstacles)"),
             "{table}"
         );
         assert!(table.contains("1 certified, 0 over their bound"), "{table}");

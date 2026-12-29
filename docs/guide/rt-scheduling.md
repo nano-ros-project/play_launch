@@ -2269,7 +2269,8 @@ held a callback for 692 ms.
   then the stream to each next one, with `max_latency` as the bound. The
   checker sums the hops' accepted bounds and each stream's `max_transport`;
   the chain's line then reads `route: certified by ros-contract's checker at
-  <total> ms, ASSUMED: no message on it is lost`, and `proved` where every
+  <total> ms, ASSUMED: no message on it is lost (<sender> to <callback>,
+  ...)`, naming each stream the checker takes as lossless, and `proved` where every
   hop's bound is proved. A sum past `max_latency` is a
   `chain-response-time` warning naming it, even where the analysis' own
   total fits: the certificate claims each bound rounded up to a whole
