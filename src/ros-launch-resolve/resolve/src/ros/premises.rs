@@ -334,6 +334,8 @@ mod tests {
             chain_member_nodes: Default::default(),
             suppressed_contradictions: 0,
             path_exec_ms: Default::default(),
+            node_exec_ms: Default::default(),
+            node_tail_ms: Default::default(),
         }
     }
 

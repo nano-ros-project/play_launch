@@ -374,6 +374,9 @@ pub struct ContractView {
     /// #55 M2 (b): hazard key to its `when`, for a hazard whose classes
     /// include `reported`: a guard message satisfying it is the fault.
     pub hazard_whens: BTreeMap<String, model::PredicateContract>,
+    /// rlm v0.3.77 (K26): hazards with `reported` among their classes and
+    /// no `when`: every guard message is the fault (contract-semantics 4.3).
+    pub hazard_reports_every: std::collections::BTreeSet<String>,
     /// rlm v0.3.18 (#6): per hazard key, the levels it runs that state their
     /// own deadline (`modes.<m>.within`), judged on the first publish on the
     /// level's output after the fault (`level-within`).
@@ -1519,6 +1522,9 @@ impl ContractView {
         }
         for (key, h) in &m.contracts.hazards {
             view.hazard_classes.insert(key.clone(), h.classes());
+            if h.when.is_none() && h.classes().contains(&model::FaultKind::Reported) {
+                view.hazard_reports_every.insert(key.clone());
+            }
             if let Some(when) = &h.when {
                 if h.classes().contains(&model::FaultKind::Reported) {
                     view.hazard_whens.insert(key.clone(), when.clone());

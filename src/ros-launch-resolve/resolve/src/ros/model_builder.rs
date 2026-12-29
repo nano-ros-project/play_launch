@@ -2527,6 +2527,9 @@ pub fn build_system_model(
         // ros-contract #153: each path's execution time, so a run judges
         // each callback against its own (play_launch #433).
         execution.path_exec_ms = s.derived.path_exec_ms.clone();
+        // ros-contract #158, #159: each node's own `budget` and `tail`.
+        execution.node_exec_ms = s.derived.node_exec_ms.clone();
+        execution.node_tail_ms = s.derived.node_tail_ms.clone();
         for t in &s.derived.plan.tasks {
             if t.name == DEFAULT_TASK {
                 continue;
