@@ -44,6 +44,7 @@ const HEADER_SIZE: usize = 128;
 // Field offsets within the header (all u64-aligned).
 const WRITE_IDX_OFF: usize = 0;
 const LOST_OFF: usize = 8;
+const LAST_LOST_OFF: usize = 16;
 #[allow(dead_code)]
 const READ_IDX_OFF: usize = 64;
 const CAPACITY_OFF: usize = 72;
@@ -79,7 +80,8 @@ impl std::error::Error for Full {}
 /// ```text
 /// Offset  0: write_idx (AtomicU64)    -- producer writes, consumer reads
 /// Offset  8: lost      (AtomicU64)    -- items that found the ring full
-/// Offset 16: [padding 48 bytes]
+/// Offset 16: last_lost (AtomicU64)    -- CLOCK_MONOTONIC ns of the latest
+/// Offset 24: [padding 40 bytes]
 /// Offset 64: read_idx  (AtomicU64)    -- consumer writes, producer reads
 /// Offset 72: capacity  (u64)          -- immutable after creation
 /// Offset 80: element_size (u64)       -- immutable after creation
@@ -92,7 +94,8 @@ struct RingHeader {
     // -- Cache line 0 (written by producer) --
     write_idx: AtomicU64,
     lost: AtomicU64,
-    _pad0: [u8; 48],
+    last_lost: AtomicU64,
+    _pad0: [u8; 40],
     // -- Cache line 1 (written by consumer, metadata read-only) --
     read_idx: AtomicU64,
     capacity: u64,
@@ -336,6 +339,10 @@ impl<T: Copy> Producer<T> {
             // Re-read actual read_idx (crosses cache line)
             self.cached_read = self.read_idx().load(Ordering::Acquire);
             if w.wrapping_sub(self.cached_read) >= self.capacity {
+                // The time first, so that a consumer that sees the count
+                // sees the time of the loss it counts.
+                let at = unsafe { &*(self.base.add(LAST_LOST_OFF) as *const AtomicU64) };
+                at.store(monotonic_ns(), Ordering::Relaxed);
                 self.lost().fetch_add(1, Ordering::Release);
                 return Err(Full);
             }
@@ -449,6 +456,15 @@ impl<T: Copy> Consumer<T> {
     /// included.
     pub fn lost(&self) -> u64 {
         unsafe { &*(self.base.add(LOST_OFF) as *const AtomicU64) }.load(Ordering::Acquire)
+    }
+
+    /// `CLOCK_MONOTONIC` ns of the latest item the producer could not put
+    /// in, as of the [`Self::lost`] read before this call; 0 before any.
+    /// Read after [`Self::len`], it covers every loss before the items
+    /// `len` counted: the producer records a loss before it pushes anything
+    /// after it.
+    pub fn last_lost_ns(&self) -> u64 {
+        unsafe { &*(self.base.add(LAST_LOST_OFF) as *const AtomicU64) }.load(Ordering::Acquire)
     }
 
     /// Whether the ring holds no item now.
@@ -625,9 +641,14 @@ mod tests {
         // Next push should fail, and the consumer sees that it did, though
         // nothing more is pushed.
         let mut consumer = unsafe { Consumer::<u64>::from_raw_fd(shm_fd) }.unwrap();
-        assert_eq!(consumer.lost(), 0);
+        assert_eq!((consumer.lost(), consumer.last_lost_ns()), (0, 0));
+        let before = monotonic_ns();
         assert_eq!(producer.push(&99), Err(Full));
+        let after = monotonic_ns();
         assert_eq!((consumer.lost(), consumer.len()), (1, 4));
+        // When the loss was, on the events' clock.
+        let at = consumer.last_lost_ns();
+        assert!(before <= at && at <= after, "{before} {at} {after}");
 
         unsafe {
             libc::close(shm_fd);
@@ -735,4 +756,15 @@ mod tests {
             libc::close(event_fd);
         }
     }
+}
+
+/// `CLOCK_MONOTONIC` now, ns: the clock the interceptor's events carry.
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec to write into.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }

@@ -99,7 +99,7 @@ struct Process {
 /// Whether a process with this environment may use Fast DDS's shared memory.
 /// An RMW that is not Fast DDS does not; nor does Fast DDS told to use only
 /// network transports. A profile file can do that too, and is not read.
-fn may_share_memory(env: &impl Fn(&str) -> Option<String>) -> bool {
+pub(super) fn may_share_memory(env: &impl Fn(&str) -> Option<String>) -> bool {
     let set = |var| env(var).filter(|v| !v.is_empty());
     let rmw = set("RMW_IMPLEMENTATION");
     let rmw = rmw.as_deref().or(dds_env::default_of("RMW_IMPLEMENTATION"));
@@ -280,7 +280,7 @@ fn best_effort<'a>(
     })
 }
 
-const PROFILE_FILES: [&str; 2] = [
+pub(super) const PROFILE_FILES: [&str; 2] = [
     "FASTRTPS_DEFAULT_PROFILES_FILE",
     "FASTDDS_DEFAULT_PROFILES_FILE",
 ];

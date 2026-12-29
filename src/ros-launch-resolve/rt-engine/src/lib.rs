@@ -630,6 +630,9 @@ struct System<'a> {
     cores: &'a [Core],
     /// Core, thread and callback of a name.
     at: HashMap<&'a str, (usize, usize, usize)>,
+    /// The latest a late timer's run ends from its nominal tick, where a
+    /// settled analysis found one (#549): a bound on when its messages leave.
+    ticks: BTreeMap<String, Ns>,
 }
 
 /// Core, thread and callback of each name.
@@ -718,11 +721,18 @@ impl<'a> System<'a> {
                     continue;
                 };
                 seen.missing.extend(p.missing.iter().cloned());
+                // A late timer's message leaves by its end from its nominal
+                // tick, which holds its lateness and its window together
+                // (#549): the lesser of the two bounds.
+                let tick = self.ticks.get(producer.as_str()).copied();
                 seen.arrivals.extend(p.arrivals.iter().map(|a| match a {
-                    Fact::Known(a) => Fact::Known(Arrival {
-                        period: a.period,
-                        jitter: a.jitter.saturating_add(k.window).saturating_add(transit),
-                    }),
+                    Fact::Known(a) => {
+                        let apart = a.jitter.saturating_add(k.window);
+                        Fact::Known(Arrival {
+                            period: a.period,
+                            jitter: tick.map_or(apart, |t| apart.min(t)).saturating_add(transit),
+                        })
+                    }
                     m => m.clone(),
                 }));
             }
@@ -1417,6 +1427,27 @@ pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Ti
     analyse_timers_within(ROUNDS, cores, timers)
 }
 
+/// The release jitter `name` states in `cores`, the most of its releases:
+/// none where it is not there or any release is not a known period and
+/// jitter (missing, or by a message). Unknown is never 0 (#549).
+fn own_jitter(cores: &[Core], name: &str) -> Option<Ns> {
+    let &(c, t, i) = places(cores).get(name)?;
+    cores[c].threads[t].callbacks[i]
+        .releases
+        .iter()
+        .map(|r| match r {
+            Release::Every(Fact::Known(a)) => Some(a.jitter),
+            _ => None,
+        })
+        .collect::<Option<Vec<Ns>>>()?
+        .into_iter()
+        .max()
+}
+
+/// How many times [`analyse_timers`] takes the timers' ends from their
+/// nominal tick again (#549). Each time is safe to stop at.
+const TICK_ROUNDS: usize = 8;
+
 /// [`analyse_timers`], giving a timer up after `rounds` rounds in which how
 /// late it is set still moves: its thread has no bound then, and what it
 /// delays is told so. Rounds start again from 0 for the rest each time one is
@@ -1425,6 +1456,18 @@ pub fn analyse_timers_within(
     rounds: usize,
     cores: &[Core],
     timers: &BTreeMap<String, Fact<Ns>>,
+) -> Timed {
+    analyse_timers_taking(rounds, cores, timers, |e| e)
+}
+
+/// [`analyse_timers_within`], each end from the nominal tick passed through
+/// `take` before the analysis takes it: for an attack's control only.
+#[doc(hidden)]
+pub fn analyse_timers_taking(
+    rounds: usize,
+    cores: &[Core],
+    timers: &BTreeMap<String, Fact<Ns>>,
+    take: impl Fn(Ns) -> Ns,
 ) -> Timed {
     let mut stated = cores.to_vec();
     let mut threads = Vec::new();
@@ -1475,6 +1518,15 @@ pub fn analyse_timers_within(
     let mut late = vec![0; threads.len()];
     let mut settling = vec![true; threads.len()];
     let mut round = 0;
+    // The ends from the nominal tick the analysis takes, and how many times
+    // they were taken again (#549). Each set comes from an analysis whose
+    // lateness had settled, itself on the set before: from none, as before
+    // #549, each is a bound, by induction, so the analysis on it is sound,
+    // and so are the ends it gives. Each end only falls (the lesser of the
+    // old and the new is kept), and to stop after `TICK_ROUNDS` sets is
+    // safe at any of them.
+    let mut ticks: BTreeMap<String, Ns> = BTreeMap::new();
+    let mut tick_rounds = 0;
     loop {
         let mut timed = stated.clone();
         for (&(c, t), late) in threads.iter().zip(&late) {
@@ -1493,10 +1545,11 @@ pub fn analyse_timers_within(
                 }
             }
         }
-        let analysis = analyse(&timed);
+        let analysis = analyse_ticked(&timed, &ticks);
         let system = System {
             cores: &timed,
             at: places(&timed),
+            ticks: ticks.clone(),
         };
         let outside: HashMap<&str, Seen> = analysis
             .outside
@@ -1554,7 +1607,7 @@ pub fn analyse_timers_within(
                     Some((name.clone(), end))
                 })
                 .collect();
-            let late: BTreeMap<String, Ns> = threads
+            let late_by: BTreeMap<String, Ns> = threads
                 .iter()
                 .zip(&late)
                 .filter(|(_, late)| **late > 0)
@@ -1571,32 +1624,39 @@ pub fn analyse_timers_within(
             // Where the jitter is not known (no such callback, a release
             // missing or by a message) no end is given, and the pool keeps
             // its window.
-            let at = places(&stated);
-            let own_jitter = |name: &str| -> Option<Ns> {
-                let &(c, t, i) = at.get(name)?;
-                let releases = &stated[c].threads[t].callbacks[i].releases;
-                releases
-                    .iter()
-                    .map(|r| match r {
-                        Release::Every(Fact::Known(a)) => Some(a.jitter),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<Ns>>>()?
-                    .into_iter()
-                    .max()
-            };
-            let mut analysis = analysis;
-            analysis.from_tick = ends
+            let own_jitter = |name: &str| own_jitter(&stated, name);
+            let bounded: BTreeSet<&str> = analysis
+                .verdicts
                 .iter()
-                .filter(|(n, _)| late.contains_key(n.as_str()))
+                .flatten()
+                .filter(|v| matches!(v.outcome, Outcome::Bounded(_)))
+                .map(|v| v.callback.as_str())
+                .collect();
+            let found: BTreeMap<String, Ns> = ends
+                .iter()
+                .filter(|(n, _)| late_by.contains_key(n.as_str()) && bounded.contains(n.as_str()))
                 .filter_map(|(n, e): (&String, &End)| {
-                    Some((n.clone(), own_jitter(n)?.saturating_add(e.end)))
+                    Some((n.clone(), take(own_jitter(n)?.saturating_add(e.end))))
+                })
+                .map(|(n, e)| {
+                    let e = ticks.get(&n).map_or(e, |&t| t.min(e));
+                    (n, e)
                 })
                 .collect();
+            if found != ticks && tick_rounds < TICK_ROUNDS {
+                // Again, with these ends, the lateness from 0.
+                ticks = found;
+                tick_rounds += 1;
+                late.fill(0);
+                round = 0;
+                continue;
+            }
+            let mut analysis = analysis;
+            analysis.from_tick = found;
             return Timed {
                 cores: timed,
                 analysis,
-                late,
+                late: late_by,
                 ends,
             };
         }
@@ -1710,6 +1770,12 @@ impl Analysis {
 /// How late the message of a callback alone on its thread is comes from its runs
 /// one by one, where that is less than its window.
 pub fn analyse(cores: &[Core]) -> Analysis {
+    analyse_ticked(cores, &BTreeMap::new())
+}
+
+/// [`analyse`], with the latest each late timer's run ends from its nominal
+/// tick (#549), which bounds when its messages leave.
+fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
     // #234: every run is charged its tail; see `Callback::tail`.
     let tailed = |c: &Callback| c.tail > 0;
     if cores
@@ -1729,10 +1795,14 @@ pub fn analyse(cores: &[Core]) -> Analysis {
             }
             cb.tail = 0;
         }
-        return analyse(&charged);
+        return analyse_ticked(&charged, ticks);
     }
     let at = places(cores);
-    let system = System { cores, at };
+    let system = System {
+        cores,
+        at,
+        ticks: ticks.clone(),
+    };
     let senders: BTreeSet<&str> = cores
         .iter()
         .flat_map(|c| &c.threads)
@@ -2028,6 +2098,43 @@ mod tests {
         }
     }
 
+    /// A timer's own jitter is the most its releases state, and none
+    /// where any release is not a known period and jitter, or the callback
+    /// is not there: an unknown jitter is never read as 0 (#549).
+    #[test]
+    fn a_timer_s_own_jitter_is_none_where_any_release_is_unknown() {
+        let core = |releases: Vec<Release>| {
+            let mut t = cb("t", 2, 10, 0);
+            t.releases = releases;
+            vec![Core {
+                threads: vec![thread("t", 2, vec![t])],
+                ..Default::default()
+            }]
+        };
+        let every = |jitter: Ns| {
+            Release::Every(Fact::Known(Arrival {
+                period: 10 * MS,
+                jitter,
+            }))
+        };
+        assert_eq!(own_jitter(&core(vec![every(3)]), "t"), Some(3));
+        assert_eq!(own_jitter(&core(vec![every(3), every(5)]), "t"), Some(5));
+        assert_eq!(own_jitter(&core(vec![every(0)]), "t"), Some(0));
+        assert_eq!(own_jitter(&core(vec![every(3)]), "u"), None);
+        assert_eq!(own_jitter(&core(vec![]), "t"), None);
+        let missing = Release::Every(Fact::Missing("its period".into()));
+        assert_eq!(
+            own_jitter(&core(vec![every(3), missing.clone()]), "t"),
+            None
+        );
+        assert_eq!(own_jitter(&core(vec![missing]), "t"), None);
+        let message = Release::After {
+            callback: "p".into(),
+            transit: Fact::Known(0),
+        };
+        assert_eq!(own_jitter(&core(vec![every(3), message]), "t"), None);
+    }
+
     /// The guard the rule rests on: a timer whose release is missing (one a
     /// pool's callback releases while that callback's own release waits on
     /// the timer, #549's first run) is not bounded, so its end from its tick,
@@ -2170,6 +2277,79 @@ mod tests {
                 transit: Fact::Known(transit * MS),
             }],
         }
+    }
+
+    /// A callback that messages from `STREAMS` producers on another CPU
+    /// release is bounded; one stream more is refused, naming why (#34).
+    #[test]
+    fn a_callback_released_by_more_than_streams_producers_has_no_bound() {
+        let system = |producers: usize| {
+            let senders = Core {
+                threads: (0..producers)
+                    .map(|i| {
+                        let name = format!("p{i}");
+                        thread(&name, 2, vec![cb(&name, 0, 1000, 0)])
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut c = after("c", 1, "p0", 0);
+            c.releases = (0..producers)
+                .map(|i| Release::After {
+                    callback: format!("p{i}"),
+                    transit: Fact::Known(0),
+                })
+                .collect();
+            let receiver = Core {
+                threads: vec![thread("c", 2, vec![c])],
+                ..Default::default()
+            };
+            analyse(&[senders, receiver]).verdicts[1][0].outcome.clone()
+        };
+        assert!(
+            matches!(system(STREAMS), Outcome::Bounded(_)),
+            "{:?}",
+            system(STREAMS)
+        );
+        match system(STREAMS + 1) {
+            Outcome::Unbounded { missing, .. } => {
+                assert!(missing.iter().any(|m| m.contains("ways")), "{missing:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A message whose transit is not stated is not stated as a period and a
+    /// jitter: the certificate keeps the callback released by the message
+    /// (#34).
+    #[test]
+    fn a_message_with_a_fact_missing_is_not_stated() {
+        let core = |transit: Fact<Ns>| Core {
+            threads: vec![
+                thread("p", 3, vec![cb("p", 1, 10, 0)]),
+                thread(
+                    "c",
+                    2,
+                    vec![Callback {
+                        releases: vec![Release::After {
+                            callback: "p".into(),
+                            transit,
+                        }],
+                        ..after("c", 1, "p", 0)
+                    }],
+                ),
+            ],
+            ..Default::default()
+        };
+        let released = |core: &Core| {
+            let stated = analyse(std::slice::from_ref(core)).stated(core);
+            matches!(
+                stated.threads[1].callbacks[0].releases.as_slice(),
+                [Release::Every(_)]
+            )
+        };
+        assert!(released(&core(Fact::Known(MS))));
+        assert!(!released(&core(Fact::Missing("its transit".into()))));
     }
 
     /// `last` follows `mid` and is more urgent, so each delays the other. By

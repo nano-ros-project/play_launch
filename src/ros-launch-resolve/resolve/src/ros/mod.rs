@@ -27,6 +27,7 @@ pub(crate) mod independence;
 pub mod intra_process;
 pub mod launch_dump;
 pub mod link_samples;
+pub mod lock_reasons;
 pub mod manifest_graph;
 pub mod manifest_loader;
 pub mod middleware_env;
