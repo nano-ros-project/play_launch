@@ -2264,6 +2264,21 @@ held a callback for 692 ms.
   every message-released one is proved over them either way. A bound that
   counts a message together with what sends it is left out of the
   certificate, and the line says so.
+- An *event chain* whose route runs through such a system is written as a
+  route of it too (ros-contract's format 7): its first charged callback,
+  then the stream to each next one, with `max_latency` as the bound. The
+  checker sums the hops' accepted bounds and each stream's `max_transport`;
+  the chain's line then reads `route: certified by ros-contract's checker at
+  <total> ms, ASSUMED: no message on it is lost (<sender> to <callback>,
+  ...)`, naming each stream the checker takes as lossless, and `proved` where every
+  hop's bound is proved. A sum past `max_latency` is a
+  `chain-response-time` warning naming it, even where the analysis' own
+  total fits: the certificate claims each bound rounded up to a whole
+  nanosecond and the stream's delivery, which the route must fit as
+  written. A route format 7 does not carry reads `route: not checked by
+  format 7: <why>`: an earliest route, a clock or a wait on it (a timer
+  hop, a sampled read), a cache, a `sync:` path, or a callback on a CPU
+  no stream joins.
 - `NOT BOUNDED`: a fact is missing, as above.
 
 With `--format json` each kind is an info finding, `response-kind`.

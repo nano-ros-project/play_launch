@@ -69,6 +69,10 @@ pub const FORMAT_RELEASES: u32 = 5;
 /// streams between them.
 pub const FORMAT_SYSTEM: u32 = 6;
 
+/// The format of a system with routes (ros-contract #30, v0.3.81): format 6
+/// and chains of tasks joined by its streams, each with a bound.
+pub const FORMAT_ROUTES: u32 = 7;
+
 /// A system: several cores' cases and the streams that release a callback on
 /// one by the messages of a callback on another (format 6). A consumer's
 /// releases are proved only through a stream that holds: its producer bounded,
@@ -82,6 +86,23 @@ pub struct SystemCase {
     pub producer: Producer,
     pub cases: Vec<Case>,
     pub streams: Vec<Stream>,
+    /// Format 7: each chain of tasks joined by `streams`, with its bound.
+    /// Absent in a format 6 line, where it is a decode error.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
+}
+
+/// One route of a system (format 7): its first task, the streams it crosses
+/// in order (each one's consumer is the next task), and its bound. The
+/// checker sums the first task's and each consumer's claimed `R` and each
+/// stream's `dmax`: `certified` where that is at most `bound`, every task is
+/// answered bounded and every stream holds (`route_check_sound`), assuming
+/// no message on the route is lost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Route {
+    pub start: End,
+    pub streams: Vec<usize>,
+    pub bound: Ns,
 }
 
 /// A task of a system: its case's place in `cases` and its task.
@@ -118,7 +139,39 @@ impl SystemCase {
             producer,
             cases,
             streams,
+            routes: Vec::new(),
         }
+    }
+
+    /// Add `route`, which makes this a format 7 system; its index.
+    pub fn add_route(&mut self, route: Route) -> usize {
+        self.format = FORMAT_ROUTES;
+        self.routes.push(route);
+        self.routes.len() - 1
+    }
+
+    /// The claimed `R` of `end`, if its case claims one.
+    pub fn claimed(&self, end: End) -> Option<Ns> {
+        self.cases
+            .get(end.case)?
+            .claims
+            .iter()
+            .find(|c| c.task == end.task)
+            .map(|c| c.r)
+    }
+
+    /// What the checker sums for `route`: the claimed `R` of each task on it
+    /// and each stream's `dmax`. `None` where a task has no claim or a stream
+    /// does not exist, which the checker answers `unknown`.
+    pub fn route_total(&self, route: &Route) -> Option<Ns> {
+        let mut total = self.claimed(route.start)?;
+        for &k in &route.streams {
+            let s = self.streams.get(k)?;
+            total = total
+                .checked_add(s.dmax)?
+                .checked_add(self.claimed(s.consumer)?)?;
+        }
+        Some(total)
     }
 }
 
