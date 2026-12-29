@@ -1602,6 +1602,18 @@ pub fn analyse_timers_within(
 }
 
 impl Analysis {
+    /// The longest from `verdict`'s timer's time to the end of its run, where
+    /// the verdict is bounded and [`analyse_timers`] found one (#549). A
+    /// message the timer sends leaves by then. Where the verdict is not
+    /// bounded the figure is what the rounds left, not a bound, and none is
+    /// given: the pool reads only this, and the attack checks only this.
+    pub fn bounded_from_tick(&self, verdict: &Verdict) -> Option<Ns> {
+        match verdict.outcome {
+            Outcome::Bounded(_) => self.from_tick.get(&verdict.callback).copied(),
+            _ => None,
+        }
+    }
+
     /// A shorter response than `verdict`'s window, found by counting the runs of
     /// a callback one by one. The
     /// window stays the verdict, since a certificate states that.
@@ -1949,6 +1961,66 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A late timer's end from its tick is given only for a bounded verdict
+    /// (#549): the pool reads nothing else, so an unbounded timer's figure
+    /// never reaches a message's release. The attack cannot see this rule:
+    /// where an unbounded figure was taken, the release it was missing became
+    /// known in the next round and the figures held.
+    #[test]
+    fn a_timer_s_end_from_its_tick_is_given_only_where_it_is_bounded() {
+        let core = Core {
+            threads: vec![thread("t", 2, vec![cb("t", 2, 10, 0)])],
+            ..Default::default()
+        };
+        let timers = BTreeMap::from([("t".to_string(), Fact::Known(50_000))]);
+        let found = analyse_timers(&[core], &timers);
+        let v = &found.analysis.verdicts[0][0];
+        assert!(matches!(v.outcome, Outcome::Bounded(_)), "{v:?}");
+        let end = found
+            .analysis
+            .bounded_from_tick(v)
+            .expect("a late timer's end");
+        assert_eq!(found.analysis.from_tick.get("t"), Some(&end));
+        for outcome in [
+            Outcome::Unbounded {
+                missing: vec!["x".into()],
+                known: Some(end),
+            },
+            Outcome::Overloaded,
+            Outcome::Unsettled,
+        ] {
+            let mut v = v.clone();
+            v.outcome = outcome;
+            assert_eq!(
+                found.analysis.bounded_from_tick(&v),
+                None,
+                "{:?}",
+                v.outcome
+            );
+        }
+    }
+
+    /// The guard the rule rests on: a timer whose release is missing (one a
+    /// pool's callback releases while that callback's own release waits on
+    /// the timer, #549's first run) is not bounded, so its end from its tick,
+    /// a figure against a release nobody knows, is never given.
+    #[test]
+    fn a_timer_whose_release_is_missing_gives_no_end_from_its_tick() {
+        let mut t = cb("t", 2, 10, 0);
+        t.releases = vec![Release::Every(Fact::Missing(
+            "a response time for t".into(),
+        ))];
+        let core = Core {
+            threads: vec![thread("t", 2, vec![t])],
+            ..Default::default()
+        };
+        let timers = BTreeMap::from([("t".to_string(), Fact::Known(50_000))]);
+        let found = analyse_timers(&[core], &timers);
+        let v = &found.analysis.verdicts[0][0];
+        assert!(!matches!(v.outcome, Outcome::Bounded(_)), "{v:?}");
+        assert_eq!(found.analysis.bounded_from_tick(v), None);
     }
 
     /// Burns and Wellings, Real-Time Systems and Programming Languages, the

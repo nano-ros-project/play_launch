@@ -514,14 +514,19 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> Found {
             // A late timer's message into the pool leaves by its end from its
             // tick plus the transit: what the pool's release of it rests on.
             for (i, &sent) in seen.sent.iter().enumerate() {
-                // Only where the timer is bounded: the pool reads the end
-                // there alone, and elsewhere it is a figure of the rounds.
-                let Some(end) = analysis.from_tick.get(&format!("o{i}")) else {
+                // Only where the pool reads the end: the same predicate.
+                let name = format!("o{i}");
+                let Some(v) = analysis
+                    .verdicts
+                    .iter()
+                    .flatten()
+                    .find(|v| v.callback == name)
+                else {
                     continue;
                 };
-                if others[i].is_none() {
+                let Some(end) = analysis.bounded_from_tick(v) else {
                     continue;
-                }
+                };
                 let transits = s
                     .work
                     .iter()

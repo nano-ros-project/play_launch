@@ -497,7 +497,7 @@ pub fn settle_within<T>(
                         // the timer's time, which holds its lateness and its
                         // window together (#549): the jitter its release
                         // states plus this window is that end.
-                        let from_tick = analysis.from_tick.get(&v.callback).and_then(|e| {
+                        let from_tick = analysis.bounded_from_tick(v).and_then(|e| {
                             let Some(Fact::Known(a)) = own.get(&v.callback) else {
                                 return None;
                             };
