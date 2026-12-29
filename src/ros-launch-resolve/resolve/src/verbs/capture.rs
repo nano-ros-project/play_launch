@@ -177,6 +177,9 @@ pub(crate) fn load_endpoints(body: &str) -> (BTreeSet<EndpointRow>, usize) {
                     msg_type: parts.get(5).copied().unwrap_or_default().to_string(),
                 });
             }
+            // A service server or client (#576): `resolve --observed`
+            // reads these; a contract capture describes topics only.
+            (5 | 6, None) if matches!(parts[3], "srv" | "cli") => {}
             _ => malformed += 1,
         }
     }

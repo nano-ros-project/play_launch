@@ -37,6 +37,8 @@ pub struct DumpInputs {
     pub output: Option<PathBuf>,
     /// play_launch #386: see [`ResolveInputs::missing_packages`].
     pub missing_packages: crate::verbs::MissingPackages,
+    /// `--observed <run-dir>` (#576), as [`super::resolve::ResolveInputs`].
+    pub observed: Option<PathBuf>,
 }
 
 /// Emit the SystemModel. Delegates straight to [`super::resolve::run`] (same
@@ -71,6 +73,7 @@ pub fn run(inputs: DumpInputs) -> Result<()> {
         accept_errors: Vec::new(),
         selection: None,
         missing_packages: inputs.missing_packages,
+        observed: inputs.observed,
     })?;
 
     info!("To run: play_launch up {}", output.display());

@@ -259,6 +259,32 @@ play_launch resolve -o autoware.yaml --sched system.posix.yaml \
 play_launch up --model autoware.yaml
 ```
 
+### The wiring a run created (`--observed`)
+
+A launch file's remaps rename topics, services and actions without saying
+which a name is or who publishes or calls it, so the model wires only what a
+contract states. `--observed <run-dir>` (on `resolve`, `dump` and `check`)
+adds what a recorded run created, from its `interception/endpoints.tsv`:
+
+```sh
+play_launch launch --interception on autoware_launch planning_simulator.launch.xml
+play_launch resolve --observed play_log/latest -o autoware.yaml \
+    autoware_launch planning_simulator.launch.xml
+```
+
+- Each topic, service and action it adds carries the type the run recorded
+  and `provenance: observed` in the model.
+- A name a contract declares takes nothing from the run. An endpoint the
+  run shows on it that the contract does not state is reported
+  (`observed-beyond-contract`).
+- A name whose endpoints recorded no type, or different types, is reported
+  (`observed-untyped`) and not wired.
+- Endpoints of a process the launch tree does not start, `/rosout`,
+  `/parameter_events` and the parameter services are left out. `/tf`,
+  `/tf_static` and `/clock` are data and are kept.
+- `graph-unknown` counts the remapped names that neither a contract nor the
+  run describes.
+
 ### Every missing package in one run (`--missing-packages collect`)
 
 By default `resolve` and `dump` stop at the first package the launch tree

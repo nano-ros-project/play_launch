@@ -14,6 +14,7 @@ use ros_launch_resolve::verbs::{self, CheckInputs};
 
 pub fn handle_check(args: &CheckArgs) -> Result<()> {
     let code = verbs::check::run(CheckInputs {
+        observed: args.observed.clone(),
         package_or_path: args.package_or_path.clone(),
         launch_file: args.launch_file.clone(),
         launch_arguments: args.launch_arguments.clone(),

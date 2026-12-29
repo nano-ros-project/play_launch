@@ -105,6 +105,55 @@ pub unsafe fn find_type_identity(
     }
 }
 
+/// The head of rosidl's introspection `ServiceMembers`, C and C++ alike:
+/// the service's namespace (`pkg__srv`, `pkg::srv`) and its name.
+#[repr(C)]
+struct ServiceMembersHead {
+    service_namespace_: *const c_char,
+    service_name_: *const c_char,
+}
+
+/// A service's type as `"pkg/srv/Name"` (`pkg/action/Name_SendGoal` for an
+/// action's goal service), from the `type_support` passed to
+/// `rcl_client_init` or `rcl_service_init` (#576). `None` where
+/// introspection cannot answer.
+///
+/// # Safety
+///
+/// `type_support` must be null or a valid `rosidl_service_type_support_t`.
+/// Its first three fields have the layout of a message type support's on
+/// every distribution, which is what is read.
+pub unsafe fn find_service_type_identity(type_support: *const std::ffi::c_void) -> Option<String> {
+    if type_support.is_null() {
+        return None;
+    }
+    let ts = type_support as *const rosidl_message_type_support_t;
+    let read = |identifier: &[u8]| -> Option<String> {
+        let t = unsafe { &*ts };
+        let func = t.func?;
+        let handle = unsafe { func(ts, identifier.as_ptr() as *const c_char) };
+        if handle.is_null() {
+            return None;
+        }
+        let data = unsafe { (*handle).data };
+        if data.is_null() {
+            return None;
+        }
+        let head = unsafe { &*(data as *const ServiceMembersHead) };
+        if head.service_namespace_.is_null() || head.service_name_.is_null() {
+            return None;
+        }
+        let ns = unsafe { CStr::from_ptr(head.service_namespace_) }
+            .to_string_lossy()
+            .replace("__", "/")
+            .replace("::", "/");
+        let name = unsafe { CStr::from_ptr(head.service_name_) }.to_string_lossy();
+        Some(format!("{ns}/{name}"))
+    };
+    read(TYPESUPPORT_INTROSPECTION_C_IDENTIFIER)
+        .or_else(|| read(TYPESUPPORT_INTROSPECTION_CPP_IDENTIFIER))
+}
+
 /// Read `message_namespace_` and `message_name_` from the introspection
 /// MessageMembers struct via the given identifier.
 ///

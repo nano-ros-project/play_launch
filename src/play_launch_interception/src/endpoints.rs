@@ -25,7 +25,13 @@
 //!
 //! ```text
 //! <model key>\t<pid>\t<node FQN>\t<pub|sub>\t<topic FQN>\t<pkg/msg/Name>
+//! <model key>\t<pid>\t<node FQN>\t<srv|cli>\t<service FQN>\t<pkg/srv/Name>
 //! ```
+//!
+//! The `srv` and `cli` rows (#576) are a service server and client, the
+//! name as rcl resolved it, so `resolve --observed` can wire services and
+//! actions from a run as it wires topics. A reader older than them counts
+//! them as malformed and skips them.
 //!
 //! The model key travels alongside the real FQN for the reason issue #0017
 //! gives: for a node the launch file did not name they are different strings,

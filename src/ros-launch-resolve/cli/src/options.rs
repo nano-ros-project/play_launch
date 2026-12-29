@@ -249,6 +249,14 @@ pub struct ContractEjectArgs {
 /// Arguments for `ros-launch-resolve resolve`
 #[derive(Args)]
 pub struct ResolveArgs {
+    /// A recorded run (`play_log/<timestamp>`, made with `--interception
+    /// on`) whose topics, services and actions wire the model where no
+    /// contract declares them. Each carries its type and the provenance
+    /// `observed`; a name whose type the run did not record is reported,
+    /// not wired.
+    #[arg(long, value_name = "RUN_DIR")]
+    pub observed: Option<std::path::PathBuf>,
+
     /// Package name or path to launch file
     pub package_or_path: String,
 
@@ -360,6 +368,14 @@ pub struct LaunchArgs {
 /// Arguments for dump command
 #[derive(Args)]
 pub struct DumpArgs {
+    /// A recorded run (`play_log/<timestamp>`, made with `--interception
+    /// on`) whose topics, services and actions wire the model where no
+    /// contract declares them. Each carries its type and the provenance
+    /// `observed`; a name whose type the run did not record is reported,
+    /// not wired.
+    #[arg(long, value_name = "RUN_DIR")]
+    pub observed: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub subcommand: DumpSubcommand,
 
@@ -696,6 +712,14 @@ pub struct PlotArgs {
 /// (`ros-launch-manifest-check`) is a layer-2 crate and needs no ROS install.
 #[derive(Args)]
 pub struct CheckArgs {
+    /// A recorded run (`play_log/<timestamp>`, made with `--interception
+    /// on`) whose topics, services and actions wire the model where no
+    /// contract declares them. Each carries its type and the provenance
+    /// `observed`; a name whose type the run did not record is reported,
+    /// not wired.
+    #[arg(long, value_name = "RUN_DIR")]
+    pub observed: Option<std::path::PathBuf>,
+
     /// Package name or path to launch file
     pub package_or_path: String,
 

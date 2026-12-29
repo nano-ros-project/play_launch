@@ -11,6 +11,7 @@ use ros_launch_resolve::verbs::{self, ResolveInputs};
 
 pub fn handle_resolve(args: &ResolveArgs) -> Result<()> {
     verbs::resolve::run(ResolveInputs {
+        observed: args.observed.clone(),
         package_or_path: args.package_or_path.clone(),
         launch_file: args.launch_file.clone(),
         launch_arguments: args.launch_arguments.clone(),
