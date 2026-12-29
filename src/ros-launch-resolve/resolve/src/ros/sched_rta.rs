@@ -507,6 +507,11 @@ struct Builder<'a> {
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
     in_order: std::cell::Cell<bool>,
+    /// Whether a multi-threaded executor's bounds are withheld (#572): set
+    /// for the run that finds what rests on one.
+    strict_pools: std::cell::Cell<bool>,
+    /// The multi-threaded executors, by thread name.
+    pooled: std::cell::RefCell<BTreeSet<String>>,
 }
 
 /// One CPU's case on its way to the checker: the case with the claims format
@@ -689,6 +694,8 @@ impl<'a> Builder<'a> {
             pool_twins: Default::default(),
             shares: Default::default(),
             in_order: Default::default(),
+            strict_pools: Default::default(),
+            pooled: Default::default(),
         }
     }
 
@@ -1624,6 +1631,18 @@ impl<'a> Builder<'a> {
                      callback, which is not analysed; give it SCHED_FIFO",
                     t.name
                 ));
+            }
+            // Every bound of a pool rests on work conservation: no worker
+            // idles while a callback it may run is ready. rclcpp's own
+            // `MultiThreadedExecutor`, which every pool runs today, does not
+            // keep it: it can starve a callback indefinitely (Teper et al.,
+            // TCAD 2024; #572). The analysis takes it; `responses_of` then
+            // withholds every bound that rests on it.
+            if t.dispatch == Dispatch::Pooled {
+                self.pooled.borrow_mut().insert(t.name.clone());
+                if self.strict_pools.get() {
+                    t.missing.push(work_conserving(&t.name));
+                }
             }
             // On several CPUs a pool is serialised onto one that takes the
             // interference of all of them (#35, case 2), in `solve`.
@@ -2791,6 +2810,66 @@ fn unfit_why(u: &ros_launch_rt_engine::certificate::Unfit) -> String {
     }
 }
 
+/// #572: no multi-threaded executor play_launch runs keeps work
+/// conservation, which every bound of one rests on, so each such bound, and
+/// each that charges its work or its messages, is withheld. `strict` analyses
+/// again with each executor's response missing, and the engine's own
+/// propagation of a missing fact names every bound that rests on one. Such a
+/// path is NOT BOUNDED, naming the executors; its figure is kept as known,
+/// what it would be were they work-conserving.
+fn withhold_pool_bounds(
+    builder: &Builder<'_>,
+    out: &mut Responses,
+    strict: impl FnOnce() -> BTreeMap<String, (Option<u32>, Verdict)>,
+) {
+    let pooled = builder.pooled.borrow();
+    if pooled.is_empty() {
+        return;
+    }
+    let strict = strict();
+    let why: Vec<String> = pooled.iter().map(|n| work_conserving(n)).collect();
+    for p in &mut out.paths {
+        let rests = p.callbacks.iter().any(|c| {
+            strict
+                .get(c)
+                .is_some_and(|(_, v)| !matches!(v.outcome, Outcome::Bounded(_)))
+        });
+        if !rests {
+            continue;
+        }
+        p.outcome = match std::mem::replace(&mut p.outcome, Outcome::Overloaded) {
+            Outcome::Bounded(x) => Outcome::Unbounded {
+                missing: why.clone(),
+                known: Some(x),
+            },
+            Outcome::Unbounded { mut missing, known } => {
+                missing.extend(
+                    why.iter()
+                        .filter(|w| !missing.contains(w))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                Outcome::Unbounded { missing, known }
+            }
+            other => other,
+        };
+        p.kind = Kind::NotBounded;
+        p.message = None;
+    }
+}
+
+/// How [`work_conserving`] begins.
+pub(crate) const WORK_CONSERVING: &str = "a work-conserving executor for ";
+
+/// Why a multi-threaded executor has no bound (#572).
+pub(crate) fn work_conserving(name: &str) -> String {
+    format!(
+        "{WORK_CONSERVING}{name}: its bound assumes no worker idles while a \
+         callback it may run is ready, and rclcpp's MultiThreadedExecutor does not keep that, \
+         since it can starve a callback indefinitely (Teper et al., IEEE TCAD 2024; #572)"
+    )
+}
+
 fn no_cpu(executor: &str) -> String {
     format!(
         "one CPU for {executor}: `core` in the platform file. It may run on any, and so delay \
@@ -3063,6 +3142,11 @@ pub(super) fn responses_of(
             });
         }
     }
+    withhold_pool_bounds(&builder, &mut out, || {
+        let strict = Builder::new(graph, index, plan, costs, host, containers, ranks);
+        strict.strict_pools.set(true);
+        strict.solve()
+    });
     if builder
         .callbacks
         .keys()
@@ -3603,7 +3687,8 @@ impl Responses {
         if pool.1 > 0 {
             note += &format!(
                 ", and the arithmetic of {} of {} claims of a multi-threaded executor serialised \
-                 onto one CPU, which stays bounded until that reduction is proved \
+                 onto one CPU, an arithmetic check only: the executor has no bound, since \
+                 rclcpp's is not work-conserving (#572) and the reduction is not proved \
                  (ros-contract #172)",
                 pool.0, pool.1
             );
@@ -3743,6 +3828,35 @@ impl Responses {
                         reasons()
                     ),
                 )),
+                // #572: the figure is what it would be, not a least time, so
+                // it is never compared with max_latency.
+                Outcome::Unbounded { missing, known }
+                    if missing.iter().any(|m| m.starts_with(WORK_CONSERVING)) =>
+                {
+                    let names: Vec<&str> = missing
+                        .iter()
+                        .filter_map(|m| m.strip_prefix(WORK_CONSERVING))
+                        .filter_map(|m| m.split(':').next())
+                        .collect();
+                    out.push(warning(
+                        "response-time",
+                        at,
+                        format!(
+                            "{}/{} has no response time: it rests on the multi-threaded \
+                             executor{} {}, whose bound assumes a work-conserving executor, and \
+                             rclcpp's MultiThreadedExecutor can starve a callback indefinitely \
+                             (Teper et al., IEEE TCAD 2024; #572){}",
+                            p.node,
+                            p.path,
+                            if names.len() > 1 { "s" } else { "" },
+                            names.join(", "),
+                            known.map_or(String::new(), |x| format!(
+                                ". Were it work-conserving: {:.2} ms",
+                                x as f64 / MS
+                            ))
+                        ),
+                    ));
+                }
                 Outcome::Bounded(x) | Outcome::Unbounded { known: Some(x), .. } => {
                     if let Some(max) = p.max_latency_ms
                         && *x as f64 / MS > max
@@ -3947,7 +4061,17 @@ impl Responses {
                     (format!("{ms:.2} ms"), verdict)
                 }
                 Outcome::Unbounded { missing, known } => (
-                    known.map_or("?".into(), |x| format!("over {:.2} ms", x as f64 / MS)),
+                    match known {
+                        // The bound it would have, not a least time (#572).
+                        Some(x) if missing.iter().any(|m| m.starts_with(WORK_CONSERVING)) => {
+                            format!(
+                                "{:.2} ms if the executor were work-conserving",
+                                *x as f64 / MS
+                            )
+                        }
+                        Some(x) => format!("over {:.2} ms", *x as f64 / MS),
+                        None => "?".into(),
+                    },
                     cite(missing),
                 ),
                 Outcome::Overloaded => ("?".into(), "OVERLOADED: the CPU is full".into()),
@@ -5314,6 +5438,33 @@ overrides:
         let p = r.paths.iter().find(|p| p.node == node).unwrap();
         match p.outcome {
             Outcome::Bounded(x) => Some(x as f64 / MS),
+            _ => None,
+        }
+    }
+    /// A node's bound, or the figure it would have were the multi-threaded
+    /// executors work-conserving ([`pooled`]): for tests of a pool's
+    /// arithmetic, whose verdicts #572's test judges.
+    fn figure(r: &Responses, node: &str) -> Option<f64> {
+        ms(r, node).or_else(|| pooled(r, node))
+    }
+    /// The figure a node would have if its multi-threaded executor, or one
+    /// whose work it is charged, were work-conserving (#572): where that
+    /// alone (or with a placement, as [`placed`]) is named as missing.
+    fn pooled(r: &Responses, node: &str) -> Option<f64> {
+        let p = r.paths.iter().find(|p| p.node == node).unwrap();
+        match &p.outcome {
+            Outcome::Unbounded {
+                missing,
+                known: Some(x),
+            } if missing.iter().any(|m| m.contains(WORK_CONSERVING))
+                && missing.iter().all(|m| {
+                    m.contains(WORK_CONSERVING)
+                        || m.starts_with(cluster::NOT_PLACED)
+                        || m == cluster::NOT_PLACED_DL
+                }) =>
+            {
+                Some(*x as f64 / MS)
+            }
             _ => None,
         }
     }
@@ -8124,7 +8275,10 @@ topics:
         host.push(handoff);
         let r = run(LAUNCH, &contract, PLAN, &host, false);
         let plain = run(LAUNCH, CONTRACT, PLAN, &host, false);
-        let (pooled, single) = (ms(&r, "/detect").unwrap(), ms(&plain, "/detect").unwrap());
+        let (pooled, single) = (
+            figure(&r, "/detect").unwrap(),
+            figure(&plain, "/detect").unwrap(),
+        );
         assert!(
             pooled > single && pooled <= single + 0.5,
             "a hand-off on each run in the window: {pooled} against {single}"
@@ -8152,7 +8306,10 @@ topics:
             missing(&r, "/detect")
         );
         let plain = run(LAUNCH, CONTRACT, &rr, &host, false);
-        assert!(ms(&plain, "/detect").is_some(), "one thread has no sibling");
+        assert!(
+            figure(&plain, "/detect").is_some(),
+            "one thread has no sibling"
+        );
     }
 
     /// A proved window is kept, and so is its claim, even where counting
@@ -8242,6 +8399,83 @@ topics:
     /// that takes the interference of both. lidar (30) and brake (25) are
     /// pinned to CPU 2, above the pool (20): each of detect's runs can wait
     /// for them, wherever its workers are.
+    /// #572: rclcpp's MultiThreadedExecutor can starve a callback (Teper et
+    /// al., TCAD 2024), so a pool's bound, which assumes a work-conserving
+    /// executor, is not one. The pool is NOT BOUNDED, naming that, with the
+    /// figure it would have; so is brake, which its message releases on the
+    /// pool's CPU; lidar, above it and released by nothing of it, keeps its
+    /// bound. The same plan without the pool names none of it.
+    #[test]
+    fn a_pool_s_bounds_are_withheld_since_its_executor_can_starve() {
+        let contract = CONTRACT.replace(
+            "  detect:\n",
+            "  detect:\n    concurrency: { exclusive: [] }\n",
+        );
+        let plan = PLAN.replace("priority: 20, core: 2,", "priority: 20, cpus: [2, 3],");
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let r = run(LAUNCH, &contract, &plan, &host, false);
+        for (node, figure) in [("/detect", 14.1), ("/brake", 6.1)] {
+            assert_eq!(kind(&r, node), Kind::NotBounded, "{node}");
+            assert_eq!(ms(&r, node), None, "{node}");
+            assert_eq!(
+                pooled(&r, node),
+                Some(figure),
+                "{node}: {:?}",
+                missing(&r, node)
+            );
+            assert!(
+                missing(&r, node)
+                    .iter()
+                    .any(|m| m.contains("/detect") && m.contains("Teper")),
+                "{node}: {:?}",
+                missing(&r, node)
+            );
+        }
+        assert_eq!(
+            ms(&r, "/lidar"),
+            Some(2.0),
+            "above the pool, released by nothing of it"
+        );
+        let table = r.render();
+        assert!(
+            table.contains("14.10 ms if the executor were work-conserving"),
+            "{table}"
+        );
+        assert!(!table.contains("over 14.10 ms"), "{table}");
+        let said: Vec<String> = r
+            .diagnostics()
+            .into_iter()
+            .filter(|d| d.rule_id == "response-time" && d.message.contains("#572"))
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said.iter()
+                .any(|m| m.starts_with("/brake/") && m.contains("6.10 ms")),
+            "{said:?}"
+        );
+        assert!(!said.iter().any(|m| m.starts_with("/lidar/")), "{said:?}");
+        // Without the pool, nothing names it.
+        let plain = run(LAUNCH, CONTRACT, &plan, &host, false);
+        assert!(!plain.render().contains("work-conserving"));
+        assert!(
+            !plain
+                .diagnostics()
+                .iter()
+                .any(|d| d.message.contains("#572"))
+        );
+        // On one CPU, as on several.
+        let one = run(LAUNCH, &contract, PLAN, &host, false);
+        assert_eq!(kind(&one, "/detect"), Kind::NotBounded);
+        assert!(
+            pooled(&one, "/detect").is_some(),
+            "{:?}",
+            missing(&one, "/detect")
+        );
+    }
+
     #[test]
     fn a_pool_on_several_cpus_is_serialised() {
         let contract = CONTRACT.replace(
@@ -8270,14 +8504,14 @@ topics:
         // so in detect's window it is counted by detect's runs there, not by
         // a jitter that holds detect's whole window, which counted it twice
         // (16.1 ms) (#528).
-        assert_eq!(ms(&r, "/detect"), Some(14.1));
-        assert_eq!(ms(&r, "/lidar"), Some(2.0), "above the pool");
+        assert_eq!(figure(&r, "/detect"), Some(14.1));
+        assert_eq!(figure(&r, "/lidar"), Some(2.0), "above the pool");
         // brake: released by detect's message, now with detect's jitter
         // (3 ms), its window (14.1 ms) and the 1 ms transit, less than a
         // period. Its window holds two of its runs and lidar's (8 ms), and
         // counted run by run it ends by 6.1 ms (8.0 ms before #528, when
         // detect's window was 16.1 and the jitter passed a period).
-        assert_eq!(ms(&r, "/brake"), Some(6.1));
+        assert_eq!(figure(&r, "/brake"), Some(6.1));
         // Nothing on CPU 2, which carries the pool's work, is certified.
         assert!(r.cases.is_empty(), "{}", r.certificates());
         // brake on a CPU outside the pool's set: its release comes from the
@@ -8286,9 +8520,9 @@ topics:
         let apart = plan.replace("priority: 25, core: 2,", "priority: 25, core: 5,");
         assert_ne!(apart, plan);
         let r5 = run(LAUNCH, &contract, &apart, &host, false);
-        assert!(ms(&r5, "/brake").is_some());
+        assert!(figure(&r5, "/brake").is_some());
         assert!(
-            matches!(kind(&r5, "/brake"), Kind::Bounded { .. }),
+            matches!(kind(&r5, "/brake"), Kind::NotBounded),
             "{:?}",
             kind(&r5, "/brake")
         );
@@ -8310,12 +8544,12 @@ topics:
         assert_ne!(low, plan);
         let r = run(LAUNCH, &contract, &low, &host, false);
         assert_eq!(
-            ms(&r, "/detect"),
+            figure(&r, "/detect"),
             Some(10.1),
             "lidar's 2 ms and its own 8.1"
         );
         assert_eq!(
-            ms(&r, "/brake"),
+            figure(&r, "/brake"),
             Some(13.1),
             "its 3 ms, lidar's 2, detect's 8.1"
         );
@@ -8364,10 +8598,14 @@ overrides:
         let pinned = run_in(launch, contract, plan, &host, false, false);
         let stock = run_in(launch, contract, plan, &host, false, true);
         for n in ["/a", "/b"] {
-            assert_eq!(ms(&stock, n), Some(16.2), "{n}: serialised");
-            assert_eq!(ms(&pinned, n), Some(12.2), "{n}: the other's 8 ms counts 4");
+            assert_eq!(figure(&stock, n), Some(16.2), "{n}: serialised");
+            assert_eq!(
+                figure(&pinned, n),
+                Some(12.2),
+                "{n}: the other's 8 ms counts 4"
+            );
             assert!(
-                matches!(kind(&pinned, n), Kind::Bounded { row: "R8", why } if why.contains("pinned one per CPU")),
+                matches!(kind(&pinned, n), Kind::NotBounded),
                 "{:?}",
                 kind(&pinned, n)
             );
@@ -8411,12 +8649,12 @@ overrides:
             &host,
             false,
         );
-        assert_eq!(ms(&one, "/brake"), Some(3.0));
+        assert_eq!(figure(&one, "/brake"), Some(3.0));
         // Five of its runs can be pending at once: the 100 Hz watch's and
         // detect's messages, each late by its producer's window and jitter.
-        assert_eq!(ms(&two, "/brake"), Some(15.0));
+        assert_eq!(figure(&two, "/brake"), Some(15.0));
         assert!(
-            matches!(kind(&two, "/brake"), Kind::Bounded { .. }),
+            matches!(kind(&two, "/brake"), Kind::NotBounded),
             "{:?}",
             kind(&two, "/brake")
         );
@@ -8465,7 +8703,7 @@ overrides:
         );
         for node in ["/detect", "/lidar"] {
             assert!(
-                matches!(kind(&r, node), Kind::Bounded { .. }),
+                matches!(kind(&r, node), Kind::NotBounded),
                 "{node}: {:?}",
                 kind(&r, node)
             );
@@ -8494,13 +8732,15 @@ overrides:
         assert!(
             r.lean
                 .as_deref()
-                .is_some_and(|l| l.contains("serialised onto one CPU")),
+                .is_some_and(|l| l.contains("serialised onto one CPU")
+                    && l.contains("the executor has no bound")),
             "{:?}",
             r.lean
         );
+        // The arithmetic accepted is no support for the pool (#572).
         for node in ["/detect", "/lidar"] {
             assert!(
-                matches!(kind(&r, node), Kind::Bounded { .. }),
+                matches!(kind(&r, node), Kind::NotBounded),
                 "{node}: {:?}",
                 kind(&r, node)
             );
@@ -8532,13 +8772,13 @@ overrides:
         let found = run(LAUNCH, &contract, &plan, &host, false);
         // Counted by detect's jitter alone, with the rounds taking each
         // thread's least bound, it is 39.2 ms.
-        assert_eq!(ms(&found, "/lidar"), Some(29.9));
+        assert_eq!(figure(&found, "/lidar"), Some(29.9));
         assert!(
-            matches!(kind(&found, "/lidar"), Kind::Bounded { .. }),
+            matches!(kind(&found, "/lidar"), Kind::NotBounded),
             "{:?}",
             kind(&found, "/lidar")
         );
-        assert_eq!(ms(&found, "/detect"), Some(27.9));
+        assert_eq!(figure(&found, "/detect"), Some(27.9));
         // Where lidar's timer can be set late (50 us of setup), its lateness
         // counts `detect` by what was left over as it read the clock, and
         // `detect` is released by lidar's end from its timer's time, which
@@ -8565,7 +8805,7 @@ overrides:
             assert!(hz == "50Hz" || c != contract);
             let found = run(LAUNCH, &c, &late, &host, false);
             assert_eq!(
-                ms(&found, "/lidar"),
+                figure(&found, "/lidar"),
                 want,
                 "{hz}: {:?}",
                 kind(&found, "/lidar")
@@ -8594,8 +8834,8 @@ overrides:
             run_in(&launch(exec), CONTRACT, &plan, &q, isolated, stock)
         };
         let r = of("component_container", false, true);
-        assert_eq!(ms(&r, "/detect"), ms(&r, "/brake"), "one thread");
-        assert_eq!(ms(&r, "/brake"), Some(15.0));
+        assert_eq!(figure(&r, "/detect"), figure(&r, "/brake"), "one thread");
+        assert_eq!(figure(&r, "/brake"), Some(15.0));
         // #35: a multi-threaded container's executor is a pool of threads on
         // CPU 2, bounded as one thread once its hand-off is stated, and
         // never with a default for it.
@@ -8621,9 +8861,9 @@ overrides:
             )
         };
         let r = mt(false);
-        assert_eq!(ms(&r, "/detect"), ms(&r, "/brake"), "one pool");
+        assert_eq!(figure(&r, "/detect"), figure(&r, "/brake"), "one pool");
         assert_eq!(
-            ms(&r, "/brake"),
+            figure(&r, "/brake"),
             Some(15.2),
             "15 ms, and 100 us for each of two runs"
         );
@@ -8636,7 +8876,7 @@ overrides:
         let r = of("component_container_mt", true, false);
         assert!(missing(&r, "/brake")[0].contains("terms.executor_handoff"));
         let r = mt(true);
-        assert_eq!(ms(&r, "/brake"), Some(5.1), "a process of its own");
+        assert_eq!(figure(&r, "/brake"), Some(5.1), "a process of its own");
         // #49: brake alone in a process of its own; detect stays on the
         // container's executor. With a multi-threaded container and no
         // hand-off stated, detect is not bounded.
@@ -8663,15 +8903,15 @@ overrides:
             only_brake(),
             true,
         );
-        let (brake, detect) = (ms(&r, "/brake"), ms(&r, "/detect"));
+        let (brake, detect) = (figure(&r, "/brake"), figure(&r, "/detect"));
         assert!(brake.is_some() && detect.is_some(), "{brake:?} {detect:?}");
         assert_ne!(brake, detect, "brake is not on detect's thread");
         // By rank, brake comes before detect: 3 twice, lidar 2, and detect's 8
         // when it is running, a window of 16. Counted run by run (#492), its
         // second run is released at least 1 later than the first.
         let r = of("component_container", false, false);
-        assert_eq!(ms(&r, "/brake"), Some(15.0));
-        assert_eq!(ms(&r, "/detect"), Some(15.0));
+        assert_eq!(figure(&r, "/brake"), Some(15.0));
+        assert_eq!(figure(&r, "/detect"), Some(15.0));
 
         // The container's schedule is theirs, with none of their own.
         let own = |node: &str, prio| {
@@ -8687,6 +8927,6 @@ overrides:
             &q,
             false,
         );
-        assert_eq!(ms(&r, "/brake"), Some(15.0));
+        assert_eq!(figure(&r, "/brake"), Some(15.0));
     }
 }

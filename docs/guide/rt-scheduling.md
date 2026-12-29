@@ -1973,7 +1973,23 @@ time the analysis gave (#407). The table still prints that time as `over ... ms`
 `priority_assignment: response_time` choose the CPUs: it places every node on one.
 (Until 2026-12-28 `check` gave a bound here, which was not safe.)
 
-**Executors with several threads.** rclcpp's `MultiThreadedExecutor` runs a
+**Executors with several threads have no bound (#572).** Every bound below
+assumes the executor is *work-conserving*: no worker idles while a callback it
+may run is ready. rclcpp's `MultiThreadedExecutor` does not keep that: it can
+starve a callback indefinitely, even at low load (Teper et al., "Thread
+Carefully", IEEE TCAD 2024, which refutes two published analyses of it on that
+ground). Every such executor play_launch runs uses it, `play_launch_container`'s
+pinned one included. So `check --explain` prints such an executor's callbacks,
+and every callback whose bound charges its work or is released by its
+messages, as NOT BOUNDED, naming the executor and this reason, with the figure
+each would have *if the executor were work-conserving*. That figure is not a
+bound, and it is never compared with a `max_latency`. A callback released by a
+stated `arrival_curve` rather than by the executor's response keeps its bound,
+and so does one above the executor that it does not release. What follows
+describes how that figure is computed. (Until 2026-12-29 `check` printed it as
+a bound.)
+
+rclcpp's `MultiThreadedExecutor` runs a
 `component_container_mt` (or a container given `--use_multi_threaded_executor`),
 each of its composables that has a process of its own under
 `--container-mode isolated`, and, as `check` takes it, any node that states
@@ -2042,7 +2058,10 @@ whole window. That jitter counted it once too often.
 In `examples/rt_av_demo`, with `obstacle_detector` free on CPUs 2 and 3,
 `lidar_driver` on CPU 2, `brake_controller` on CPU 4 and the detector's
 `budgets: { detect: 8ms, declare_lost: 50us }`, `brake` is bounded at 9.05 ms
-and the `lidar_to_brake` chain at 33.85 ms, against 60 ms. `just pool` in
+by its stated `arrival_curve`. The detector and lidar, which the detector's work
+delays on CPU 2, are NOT BOUNDED (#572), at 17.80 ms and 18.85 ms were the
+executor work-conserving, and the `lidar_to_brake` chain with them, which would
+be 33.85 ms against 60 ms. `just pool` in
 `examples/rt_av_demo` reproduces it. `detect` runs in the detector's `scan`
 callback and `declare_lost` in its 200 Hz watchdog timer. `just pool` states
 an `arrival_curve` of 50 Hz with a burst of 2 on the brake's `obstacles`,
