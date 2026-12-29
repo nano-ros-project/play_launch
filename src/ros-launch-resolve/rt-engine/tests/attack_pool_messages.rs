@@ -227,10 +227,9 @@ fn feeding(r: &mut Random) -> System {
         setup: 0,
     }];
     // Half the time its executor reads the clock and sets up its wait (#336),
-    // so its timer can be set late; such a timer has no jitter of its own.
+    // so its timer can be set late, on top of its own release jitter (#549).
     if r.below(2) == 0 {
         others[0].setup = 1 + r.below(period / 20);
-        others[0].arrival.jitter = 0;
     }
     if r.below(2) == 0 {
         let a = arrival(r);
@@ -319,6 +318,8 @@ enum Leave {
     /// A late timer's end from its tick (`Analysis::from_tick`, #549), half
     /// as long as found.
     HalfTick,
+    /// A late timer's own release jitter, out of its end from its tick.
+    TickJitter,
     Transit,
     /// The pool's callbacks left over as a window of their producer starts:
     /// its runs alone count them (P15).
@@ -468,6 +469,13 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> Found {
                     }
                 }
                 let mut t = analyse_timers(&c, &timers);
+                if leave == Leave::TickJitter {
+                    for (i, o) in s.others.iter().enumerate() {
+                        if let Some(e) = t.analysis.from_tick.get_mut(&format!("o{i}")) {
+                            *e = e.saturating_sub(o.arrival.jitter);
+                        }
+                    }
+                }
                 if leave == Leave::HalfTick {
                     for e in t.analysis.from_tick.values_mut() {
                         *e /= 2;
@@ -495,7 +503,14 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> Found {
                     .iter()
                     .flatten()
                     .find(|v| v.callback == name)?;
-                least(v).map(|x| timed.from_timer(v, x).end)
+                // A timer set late is timed from its nominal tick, so its own
+                // jitter goes before its end from when it fired.
+                let own = if s.others[i].setup > 0 {
+                    s.others[i].arrival.jitter
+                } else {
+                    0
+                };
+                least(v).map(|x| own + timed.from_timer(v, x).end)
             })
             .collect();
         for dense in [true, false] {
@@ -600,6 +615,10 @@ fn the_attack_notices_a_message_s_window_or_transit_left_out() {
         (
             "half a late timer's end from its tick (#549)",
             Leave::HalfTick,
+        ),
+        (
+            "a late timer's own jitter, in its end from its tick (#549)",
+            Leave::TickJitter,
         ),
     ] {
         let over = attack(1..1500, leave).over;

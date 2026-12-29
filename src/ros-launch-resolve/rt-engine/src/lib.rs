@@ -1358,9 +1358,10 @@ pub struct Analysis {
     outside: HashMap<String, Seen>,
     /// The longest response of a callback alone on its thread, run by run.
     runs: HashMap<String, End>,
-    /// The longest from a timer's time to the end of its run, by callback,
-    /// where [`analyse_timers`] found one: a bound on when a message it sends
-    /// leaves, from the timer's time (#549).
+    /// The longest from a late timer's nominal tick to the end of its run, by
+    /// callback: its own release jitter plus its end from when it fired
+    /// ([`Timed::from_timer`]). A message it sends leaves by then, plus the
+    /// transit (#549).
     pub from_tick: BTreeMap<String, Ns>,
 }
 
@@ -1563,12 +1564,29 @@ pub fn analyse_timers_within(
                 })
                 .collect();
             // Only for a timer set late: for any other the end is its
-            // window, which the pool has already.
+            // window, which the pool has already. Counted from the nominal
+            // tick: the timer's own release jitter, then its end from when it
+            // fired (#549).
+            let own_jitter = |name: &str| -> Ns {
+                let at = places(&stated);
+                let Some(&(c, t, i)) = at.get(name) else {
+                    return 0;
+                };
+                stated[c].threads[t].callbacks[i]
+                    .releases
+                    .iter()
+                    .filter_map(|r| match r {
+                        Release::Every(Fact::Known(a)) => Some(a.jitter),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+            };
             let mut analysis = analysis;
             analysis.from_tick = ends
                 .iter()
                 .filter(|(n, _)| late.contains_key(n.as_str()))
-                .map(|(n, e): (&String, &End)| (n.clone(), e.end))
+                .map(|(n, e): (&String, &End)| (n.clone(), own_jitter(n).saturating_add(e.end)))
                 .collect();
             return Timed {
                 cores: timed,
