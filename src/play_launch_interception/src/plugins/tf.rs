@@ -112,6 +112,7 @@ impl InterceptionPlugin for TfPlugin {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
     }
@@ -139,6 +140,7 @@ impl InterceptionPlugin for TfPlugin {
             cpu_ns: bits,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
     }
@@ -190,6 +192,7 @@ impl InterceptionPlugin for TfPlugin {
                 cpu_ns: e.value_hash,
                 tid: e.changes,
                 payload_bytes: e.count,
+                recv_ns: 0,
             };
             crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
         }

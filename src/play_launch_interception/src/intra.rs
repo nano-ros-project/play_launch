@@ -119,6 +119,7 @@ fn push(kind: EventKind, sub: Sub, ts: u64, aux: u64) {
         cpu_ns: 0,
         tid: tid(),
         payload_bytes: 0,
+        recv_ns: 0,
     };
     crate::drop_counter::push_or_count(&mut sink.lock(), &event);
 }

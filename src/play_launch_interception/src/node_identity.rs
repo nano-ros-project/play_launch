@@ -14,7 +14,7 @@
 //! nothing at all on the hot path.
 //!
 //! Why a file rather than the ring buffer: `InterceptionEvent` is a fixed
-//! 56-byte record that carries topics as FNV-1a hashes, which works because
+//! 64-byte record that carries topics as FNV-1a hashes, which works because
 //! the consumer already knows the topic names and can hash them to compare.
 //! That is exactly what does not hold here — the whole point is that
 //! play_launch does NOT know the name, so a hash it cannot invert reports

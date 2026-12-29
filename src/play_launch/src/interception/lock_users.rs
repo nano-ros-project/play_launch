@@ -1013,6 +1013,7 @@ mod tests {
             cpu_ns: 0,
             tid: serial,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -1042,6 +1043,7 @@ mod tests {
                 cpu_ns: generation.into(),
                 tid: 0,
                 payload_bytes: 0,
+                recv_ns: 0,
             };
             u.mapping(ring, &chunk);
         }
@@ -1211,6 +1213,7 @@ mod tests {
                 monotonic_ns: 1,
                 tid: tid as u32,
                 payload_bytes: 0,
+                recv_ns: 0,
             },
         );
     }

@@ -328,6 +328,7 @@ fn empty_wake(cpu_ns: u64) -> InterceptionEvent {
         cpu_ns,
         tid: tid(),
         payload_bytes: 0,
+        recv_ns: 0,
     }
 }
 
@@ -354,6 +355,7 @@ fn job_event(open: &Open, end: &Reading, shared: bool) -> InterceptionEvent {
         tid: tid(),
         // Microseconds, rounded up: 32 bits of nanoseconds end at 4.3 s.
         payload_bytes: u32::try_from(open.late_ns.unwrap_or(0).div_ceil(1000)).unwrap_or(u32::MAX),
+        recv_ns: 0,
     }
 }
 

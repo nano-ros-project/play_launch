@@ -40,7 +40,10 @@ fn is_python() -> bool {
     *PY.get_or_init(|| {
         std::fs::read_link("/proc/self/exe")
             .ok()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().starts_with("python")))
+            .and_then(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("python"))
+            })
             .unwrap_or(false)
     })
 }
@@ -184,6 +187,7 @@ pub(crate) unsafe fn before_wait(wait_set: *const c_void) {
             cpu_ns: 0,
             tid: crate::event::tid(),
             payload_bytes: 0,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut sink.lock(), &event);
     }

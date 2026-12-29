@@ -82,6 +82,7 @@ mod tests {
             cpu_ns: 4_000_000,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 

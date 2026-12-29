@@ -171,7 +171,7 @@ The library is inert (hooks pass through with zero extra work) when:
 
 ```rust
 #[repr(C)]
-pub struct InterceptionEvent {  // 56 bytes
+pub struct InterceptionEvent {  // 64 bytes
     pub kind: EventKind,        // u8
     pub _pad: [u8; 3],
     pub topic_hash: u64,
@@ -182,8 +182,14 @@ pub struct InterceptionEvent {  // 56 bytes
     pub cpu_ns: u64,            // thread CPU time (Phase 58 W2)
     pub tid: u32,
     pub payload_bytes: u32,     // serialized size, 0 = not measured
+    pub recv_ns: i64,           // a take's received_timestamp (#168), 0 = none
 }
 ```
+
+The ring's header records the event size it was created for, and a producer
+whose build disagrees is refused at attach, with an error on the child's
+stderr: a stale `PLAY_LAUNCH_INTERCEPTION_SO` never writes at the wrong
+stride.
 
 Setup: play_launch creates `memfd` + `eventfd` per child process, passes
 fds via env vars (`PLAY_LAUNCH_INTERCEPTION_SHM_FD`,

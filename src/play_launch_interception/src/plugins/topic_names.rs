@@ -148,6 +148,7 @@ impl InterceptionPlugin for TopicNamesPlugin {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
     }

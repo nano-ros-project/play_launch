@@ -34,8 +34,8 @@ mod endpoints;
 mod event;
 mod ffi_ext;
 mod fields;
-mod introspection;
 mod intra;
+mod introspection;
 mod jobs;
 mod locks;
 mod node_identity;
@@ -768,6 +768,7 @@ unsafe fn on_typed_take(
             .map(|ts| unsafe { sample_payload_bytes(&rt.originals, ros_message, ts) })
             .unwrap_or(0);
         let tag = unsafe { take_tag(rt, subscription, &entry, message_info) };
+        sample::set_received(unsafe { sample::received(message_info) });
         plugin_dispatch::dispatch_take(&rt.plugins, id, entry.topic_hash, stamp, bytes, tag);
     }
 }
@@ -1136,7 +1137,23 @@ unsafe fn resolve_rmw_from(source: *mut c_void) -> Option<RmwOriginals> {
 fn try_open_producer() -> Option<Arc<Mutex<Producer<InterceptionEvent>>>> {
     let fd_str = std::env::var("PLAY_LAUNCH_INTERCEPTION_SHM_FD").ok()?;
     let fd: RawFd = fd_str.parse().ok()?;
-    let producer = unsafe { Producer::<InterceptionEvent>::from_raw_fd(fd) }.ok()?;
+    let producer = match unsafe { Producer::<InterceptionEvent>::from_raw_fd(fd) } {
+        Ok(p) => p,
+        Err(e) => {
+            // Refused loudly, never read at the wrong stride (#168): the
+            // ring's header records the event size play_launch created it
+            // for, and a library built for another size (a stale
+            // PLAY_LAUNCH_INTERCEPTION_SO, an older wheel) would write
+            // garbage, not lose events.
+            eprintln!(
+                "play_launch_interception: ERROR: refusing play_launch's event ring ({e}); \
+                 this library writes {}-byte events. Its build does not match play_launch's: \
+                 check PLAY_LAUNCH_INTERCEPTION_SO. Nothing of this process is intercepted.",
+                std::mem::size_of::<InterceptionEvent>()
+            );
+            return None;
+        }
+    };
     // Phase 42.0: register the process-exit drop-count report as soon
     // as we know a ring is actually in use.
     drop_counter::install_atexit_report();
@@ -1615,6 +1632,7 @@ pub unsafe extern "C" fn rcl_take_serialized_message(
         && let Some(entry) = registry::lookup_subscription(rcl_id(subscription), 0)
     {
         let tag = unsafe { take_tag(rt, subscription, &entry, message_info) };
+        sample::set_received(unsafe { sample::received(message_info) });
         plugin_dispatch::dispatch_take(
             &rt.plugins,
             rcl_id(subscription),

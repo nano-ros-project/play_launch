@@ -147,6 +147,20 @@ pub const CLIENT_RESPONSE_PREMISE: &str = "a client's response callback is relea
     every run of each server of its service, though a server answers one client per run, so \
     with several clients of one server its bound counts responses meant for the others";
 
+/// The premise of a bound whose release rests on a subscriber's
+/// `arrival_curve` where the target states a `discovery.allowance`
+/// (ros-contract v0.3.78, register K58, #168): the curve is judged from
+/// creation + the allowance, provided the startup backlog has drained by
+/// then, so the bound is a steady-state one.
+pub fn arrival_allowance_premise(allowance_ms: f64) -> String {
+    format!(
+        "a release on a subscriber's arrival_curve is bounded for releases at or after creation \
+         + the target's discovery.allowance ({allowance_ms:.0} ms), once the startup backlog \
+         queued during discovery has been taken by then (ros-contract K58): these are \
+         steady-state bounds, and a release in the startup window is not bounded by them"
+    )
+}
+
 fn up(ms: f64) -> Ns {
     (ms * MS).ceil() as Ns
 }
@@ -3311,6 +3325,19 @@ pub(super) fn responses_of(
     {
         out.premises.insert(CLIENT_RESPONSE_PREMISE.to_string());
     }
+    // K58: a release resting on an arrival curve holds from the allowance's
+    // end on, where the target states one.
+    if let Some(a) = index.discovery_allowance_ms
+        && builder.callbacks.keys().any(|n| {
+            graph.nodes.get(*n).is_some_and(|g| {
+                g.subscribers
+                    .values()
+                    .any(|s| s.arrival_curve.as_ref().is_some_and(|c| c.rate_hz > 0.0))
+            })
+        })
+    {
+        out.premises.insert(arrival_allowance_premise(a));
+    }
     out.chains = chains(index, graph, &out.paths);
     out.cases = builder.cases.take();
     out.systems = builder.systems.take();
@@ -4571,7 +4598,10 @@ overrides:
             &dump,
             &crate::ros::manifest_loader::ContractSources {
                 observed: None,
-                target: Default::default(),
+                target: crate::ros::manifest_loader::TargetFacts {
+                    discovery_allowance_ms: ALLOWANCE_MS.get(),
+                    ..Default::default()
+                },
                 overlays: Vec::new(),
                 provider: true,
                 lock: Default::default(),
@@ -5613,6 +5643,43 @@ overrides:
     fn quiet() -> Vec<String> {
         vec![hosts::model("6.8.0-rt", true, -1), QUIET.into()]
     }
+    thread_local! {
+        /// The target's `discovery.allowance` for `run_for`, ms (K58).
+        static ALLOWANCE_MS: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// K58 (#168): a bound whose release rests on a subscriber's
+    /// arrival_curve names the target's discovery allowance as its premise,
+    /// a steady-state bound from creation + the allowance on. With no
+    /// allowance stated, the curve holds from creation and nothing is
+    /// named (the negative control).
+    #[test]
+    fn a_curve_release_names_the_discovery_allowance() {
+        let curved = CONTRACT.replace(
+            "sub: { scan: { link: local } }",
+            "sub: { scan: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+        );
+        assert_ne!(curved, CONTRACT, "the fixture releases on a curve");
+        let with_allowance = |a: Option<f64>| {
+            ALLOWANCE_MS.set(a);
+            let r = on_quiet(&curved, PLAN);
+            ALLOWANCE_MS.set(None);
+            r
+        };
+        let r = with_allowance(Some(300.0));
+        assert!(
+            r.premises.contains(&arrival_allowance_premise(300.0)),
+            "{:?}",
+            r.premises
+        );
+        let r = with_allowance(None);
+        assert!(
+            !r.premises.iter().any(|p| p.contains("discovery.allowance")),
+            "{:?}",
+            r.premises
+        );
+    }
+
     fn on_quiet(contract: &str, plan: &str) -> Responses {
         let q = quiet();
         let q: Vec<&str> = q.iter().map(String::as_str).collect();

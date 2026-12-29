@@ -698,6 +698,7 @@ mod tests {
             cpu_ns: cpu,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -753,6 +754,7 @@ mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 

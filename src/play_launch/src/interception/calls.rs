@@ -443,6 +443,7 @@ mod tests {
             cpu_ns: seq as u64,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 

@@ -731,6 +731,7 @@ mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -812,6 +813,7 @@ mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         // A subscriber taking every 40 ms, max_outage 50 ms, the last three
         // takes lost to a full ring of three.

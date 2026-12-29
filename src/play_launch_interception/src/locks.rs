@@ -315,6 +315,7 @@ fn flush() {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut sink, &e);
     }
@@ -330,6 +331,7 @@ fn flush() {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut sink, &e);
     }
@@ -493,6 +495,7 @@ fn users(t: Users, reported: &mut Reported, events: &mut Vec<InterceptionEvent>)
             monotonic_ns: 0,
             tid: tid as u32,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         if holds > 0 {
             events.push(event(EventKind::LockUser, holds, row.max_wall));
@@ -522,6 +525,7 @@ fn users(t: Users, reported: &mut Reported, events: &mut Vec<InterceptionEvent>)
             monotonic_ns: monotonic_ns(),
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         });
     }
 }
@@ -564,6 +568,7 @@ fn holders(h: Holders, t: &Users, reported: &mut Reported, events: &mut Vec<Inte
             monotonic_ns: 0,
             tid: row.holder as u32,
             payload_bytes: tid as u32,
+            recv_ns: 0,
         });
     }
 }
@@ -630,6 +635,7 @@ fn lifetimes(t: &Users, reported: &mut Reported, events: &mut Vec<InterceptionEv
             monotonic_ns: *alive_at,
             tid: *tid as u32,
             payload_bytes: 0,
+            recv_ns: 0,
         });
     }
 }
@@ -651,6 +657,7 @@ fn name_event(serial: u32, tid: i32, at: u64) -> InterceptionEvent {
         monotonic_ns: at,
         tid: tid as u32,
         payload_bytes: 0,
+        recv_ns: 0,
     }
 }
 
@@ -730,6 +737,7 @@ fn hold_event(row: &Row, holds: u64, off: u64) -> InterceptionEvent {
         monotonic_ns: 0,
         tid: row.site,
         payload_bytes: 0,
+        recv_ns: 0,
     }
 }
 
@@ -752,6 +760,7 @@ mod tests {
             monotonic_ns: 0,
             tid: 7,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         let mut events = vec![
             ev(EventKind::LockUser, 2),

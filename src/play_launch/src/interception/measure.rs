@@ -1162,6 +1162,7 @@ mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         assert_eq!(pick_of(&event(58, 40_000)), Some(5_800));
         assert_eq!(
