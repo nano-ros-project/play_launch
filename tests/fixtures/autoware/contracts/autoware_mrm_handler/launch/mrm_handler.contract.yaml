@@ -12,8 +12,12 @@ nodes:
           on: [omission]
           reaction: call_mrm
           within: 150ms
-    pub:
-      emergency_stop_operate: {}
+    # A service in Autoware (#575): the handler is its client, and waits
+    # at most timeout_call_mrm_behavior (0.01 s) for the answer.
+    cli:
+      emergency_stop_operate: { call: async, timeout: 10ms }
+      comfortable_stop_operate: { call: async, timeout: 10ms }
+      pull_over_operate: { call: async, timeout: 10ms }
     paths:
       call_mrm:
         # onTimer at update_rate 10 Hz checks the availability timeout: once
@@ -29,7 +33,17 @@ topics:
     type: tier4_system_msgs/msg/OperationModeAvailability
     external: pub
     sub: [mrm_handler/operation_mode_availability]
+
+services:
   /system/mrm/emergency_stop/operate:
-    type: tier4_system_msgs/msg/OperateMrm
-    pub: [mrm_handler/emergency_stop_operate]
-    sub: [/system/mrm_emergency_stop_operator/operate]
+    type: tier4_system_msgs/srv/OperateMrm
+    external: server
+    client: [mrm_handler/emergency_stop_operate]
+  /system/mrm/comfortable_stop/operate:
+    type: tier4_system_msgs/srv/OperateMrm
+    external: server
+    client: [mrm_handler/comfortable_stop_operate]
+  /system/mrm/pull_over_manager/operate:
+    type: tier4_system_msgs/srv/OperateMrm
+    external: server
+    client: [mrm_handler/pull_over_operate]
