@@ -1987,19 +1987,24 @@ impl RuleEngine {
         match self.rate_gap_bound(&fqn, topic_hash, handle) {
             None => {}
             Some(Err(rate)) => self.note_rate_unverified(&fqn, rate, ts),
-            Some(Ok(bound)) if gap_ns > bound => self.emit_breach(
-                "rate-hierarchy-runtime".to_string(),
-                Severity::Error,
-                fqn.clone(),
-                format!(
-                    "topic '{fqn}': {:.1} ms passed between two publishes of one publisher, \
+            Some(Ok(bound)) if gap_ns > bound => {
+                // P22: drawn from the gap alone; a publish lost in it is
+                // what could make it false.
+                self.judging_since(ts.saturating_sub(gap_ns));
+                self.emit_breach(
+                    "rate-hierarchy-runtime".to_string(),
+                    Severity::Error,
+                    fqn.clone(),
+                    format!(
+                        "topic '{fqn}': {:.1} ms passed between two publishes of one publisher, \
                      over the {:.1} ms its declared min_rate and timer jitter allow",
-                    gap_ns as f64 / 1e6,
-                    bound as f64 / 1e6
-                ),
-                ts,
-                Some(ts.saturating_sub(gap_ns - bound)),
-            ),
+                        gap_ns as f64 / 1e6,
+                        bound as f64 / 1e6
+                    ),
+                    ts,
+                    Some(ts.saturating_sub(gap_ns - bound)),
+                )
+            }
             Some(Ok(_)) => {}
         }
     }
@@ -2192,20 +2197,25 @@ impl RuleEngine {
                     )));
                 }
             }
-            Some(Ok(bound)) if gap_ns > bound => self.emit_breach(
-                "sub-rate-runtime".to_string(),
-                Severity::Error,
-                fqn.clone(),
-                format!(
-                    "topic '{fqn}': {:.1} ms passed between two takes of one subscription, \
+            Some(Ok(bound)) if gap_ns > bound => {
+                // P22: drawn from the gap alone; a take lost in it is what
+                // could make it false.
+                self.judging_since(ts.saturating_sub(gap_ns));
+                self.emit_breach(
+                    "sub-rate-runtime".to_string(),
+                    Severity::Error,
+                    fqn.clone(),
+                    format!(
+                        "topic '{fqn}': {:.1} ms passed between two takes of one subscription, \
                      over the {:.1} ms its declared min_rate, the producing timer's jitter \
                      and the link's measured transport allow",
-                    gap_ns as f64 / 1e6,
-                    bound as f64 / 1e6
-                ),
-                ts,
-                Some(ts.saturating_sub(gap_ns - bound)),
-            ),
+                        gap_ns as f64 / 1e6,
+                        bound as f64 / 1e6
+                    ),
+                    ts,
+                    Some(ts.saturating_sub(gap_ns - bound)),
+                )
+            }
             Some(Ok(_)) => {}
         }
     }
@@ -4009,9 +4019,11 @@ impl RuleEngine {
             return;
         };
         let unstamped = st.loss.unstamped;
-        let found = st.loss.settle(ts, self.read_to_ns, self.all_read, |sub| {
-            bounds.get(&sub).copied().flatten()
-        });
+        let found = st
+            .loss
+            .settle_from(ts, self.read_to_ns, self.all_read, |sub| {
+                bounds.get(&sub).copied().flatten()
+            });
         // Not a violation: the bound is unverified, which strict mode must
         // not treat as broken. Said once per topic.
         if unstamped
@@ -4028,7 +4040,7 @@ impl RuleEngine {
                  (lossless-unmonitored)"
             )));
         }
-        for (_sub, _stamp, how, breach) in found {
+        for (_sub, _stamp, how, breach, pub_ns) in found {
             if let drop::Lost::Undecided { latency_ns } = how {
                 if self
                     .seen
@@ -4067,6 +4079,9 @@ impl RuleEngine {
                 ),
                 drop::Lost::Undecided { .. } => unreachable!("handled above"),
             };
+            // P22: drawn from one sample, from its publish to now; a take
+            // lost in between is what could make it false.
+            self.judging_since(pub_ns);
             self.emit_breach(
                 "lossless-runtime".to_string(),
                 Severity::Error,
@@ -4521,14 +4536,18 @@ impl RuleEngine {
                 .chain_jitter
                 .entry(sp.name.clone())
                 .or_default()
-                .record(ts - input_pub_ns, (j * 1e6) as u64)
+                .record(ts - input_pub_ns, input_pub_ns, (j * 1e6) as u64)
         {
+            let (spread, since) = spread;
             let message = format!(
                 "event chain '{}': its latencies now span {:.2} ms, over the declared \
                  max_jitter ({j} ms)",
                 sp.name,
                 spread as f64 / 1e6
             );
+            // P22: drawn from the two instances that set the spread, from
+            // the earlier one's input to now.
+            self.judging_since(since);
             self.emit(
                 "max-jitter-runtime".to_string(),
                 Severity::Error,
@@ -11513,6 +11532,147 @@ pub(crate) mod tests {
         let out = violations(&mut re, &tmp);
         assert!(!out.contains("endpoint-count-runtime"), "{out}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// P22, narrowed: `rate-hierarchy-runtime`, `sub-rate-runtime`,
+    /// `lossless-runtime` and `max-jitter-runtime` used to take the whole run
+    /// so far as their window once events were lost, so one early loss left
+    /// them unverified for the rest of the run. Each now states the window
+    /// its verdict rests on: the gap, the sample from its publish, the two
+    /// instances that set the spread. For each, with no loss the verdict is a
+    /// violation; a loss before its window leaves it one (the negative
+    /// control); a loss inside makes it `<rule>-unverified`, not counted.
+    #[test]
+    fn a_loss_outside_a_rules_own_window_leaves_its_verdict() {
+        use crate::interception::EventKind::{Publish, SubscriptionInit, Take};
+        const MS: u64 = 1_000_000;
+        type Run = Box<dyn Fn(&mut RuleEngine)>;
+        let check = |rule: &str,
+                     subject: &str,
+                     view: &dyn Fn() -> ContractView,
+                     run: Run,
+                     outside: (u64, u64),
+                     inside: (u64, u64)| {
+            let once = |loss: Option<(u64, u64)>, tag: &str| {
+                let (mut re, tmp) = trace_engine(view(), tag);
+                if let Some((from, to)) = loss {
+                    re.note_loss(from * MS, to * MS);
+                }
+                run(&mut re);
+                let out = violations(&mut re, &tmp);
+                let _ = std::fs::remove_dir_all(&tmp);
+                let unverified = re
+                    .seen
+                    .contains_key(&(format!("{rule}-unverified"), subject.to_string()));
+                (out.contains(rule), unverified, re.violation_count)
+            };
+            let tag = |k: &str| format!("lw-{}-{k}", &rule[..6]);
+            let (v, u, _) = once(None, &tag("none"));
+            assert!(v && !u, "{rule}: no loss is a violation");
+            let (v, u, _) = once(Some(outside), &tag("out"));
+            assert!(
+                v && !u,
+                "{rule}: a loss at {outside:?} ms, before its window, leaves it"
+            );
+            let (v, u, n) = once(Some(inside), &tag("in"));
+            assert!(
+                !v && u && n == 0,
+                "{rule}: a loss at {inside:?} ms is inside its window"
+            );
+        };
+        // min_rate 10 Hz with 5 ms jitter: the gap from 100 to 206 ms.
+        check(
+            "rate-hierarchy-runtime",
+            "/r",
+            &|| rate_view(Some(5.0)),
+            Box::new(|re| {
+                for t in [0, 100, 206, 300] {
+                    re.observe(&ev(Publish, "/r", 1, t, 0));
+                }
+            }),
+            (10, 20),
+            (150, 151),
+        );
+        // A subscriber's min_rate 10 Hz, the same tolerance: the gap between
+        // its takes at 100 and 206 ms.
+        check(
+            "sub-rate-runtime",
+            "/t",
+            &|| {
+                let mut v = sub_view(view::SubTransmission::default(), false);
+                v.sub_min_rate.insert("/s/in".into(), 10.0);
+                v.pub_rate_tolerance_ms.insert("/p/out".into(), 5.0);
+                v.sub_link_measured_ms.insert("/s/in".into(), 0.0);
+                v
+            },
+            Box::new(|re| {
+                for (k, t) in [0u64, 100, 206, 300].into_iter().enumerate() {
+                    re.observe(&ev(Take, "/t", 9, t, k as u32 + 1));
+                }
+                re.tick(310 * MS);
+            }),
+            (10, 20),
+            (150, 151),
+        );
+        // lossless with max_latency 5 ms: the sample published at 10 ms is
+        // never taken, judged on 10 ms to the end.
+        check(
+            "lossless-runtime",
+            "/t",
+            &|| sub_view(transmission(Some(5.0), None), true),
+            Box::new(|re| {
+                re.observe(&ev(SubscriptionInit, "/t", 9, 0, 0));
+                for (k, (at, took)) in [(0u64, true), (10, false), (20, true)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let stamp = k as u32 + 1;
+                    re.observe(&ev(Publish, "/t", 1, at, stamp));
+                    if took {
+                        re.observe(&ev(Take, "/t", 9, at + 1, stamp));
+                    }
+                }
+                re.tick(5_000 * MS);
+            }),
+            (2, 3),
+            (100, 101),
+        );
+        // max_jitter 5 ms: latencies 10, 14 and 17 ms of instances begun at
+        // 100, 200 and 300 ms; the spread is set by the first and third.
+        check(
+            "max-jitter-runtime",
+            "/out",
+            &|| {
+                let mut view = ContractView::default();
+                for t in ["/in", "/out"] {
+                    view.topics.insert(
+                        t.into(),
+                        view::TopicView {
+                            msg_type: "std_msgs/msg/Header".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                view.scope_paths.push(view::ScopePathView {
+                    earliest: false,
+                    name: "c".into(),
+                    input_topics: vec!["/in".into()],
+                    output_topics: vec!["/out".into()],
+                    max_latency_ms: None,
+                    max_jitter_ms: Some(5.0),
+                    miss: None,
+                });
+                view
+            },
+            Box::new(|re| {
+                for (k, lat) in [(1u32, 10u64), (2, 14), (3, 17)] {
+                    re.observe(&ev(Publish, "/in", 1, u64::from(k) * 100, k));
+                    re.observe(&ev(Publish, "/out", 2, u64::from(k) * 100 + lat, k));
+                }
+            }),
+            (10, 20),
+            (250, 251),
+        );
     }
 
     /// P22: an outage whose window holds a loss from a full ring is
