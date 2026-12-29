@@ -314,6 +314,8 @@ enum Leave {
     WindowOut,
     /// A CPU thread's window, from its messages to the pool.
     WindowIn,
+    /// The same, only for a thread whose timer its executor sets late.
+    WindowInLate,
     Transit,
     /// The pool's callbacks left over as a window of their producer starts:
     /// its runs alone count them (P15).
@@ -390,6 +392,9 @@ fn model(s: &System, leave: Leave) -> (Vec<Core>, Pool) {
             let release = match w.after {
                 None => Release::Every(Fact::Known(w.arrival)),
                 Some((o, t)) if leave == Leave::WindowIn => direct(s.others[o].arrival, t),
+                Some((o, t)) if leave == Leave::WindowInLate && s.others[o].setup > 0 => {
+                    direct(s.others[o].arrival, t)
+                }
                 Some((o, t)) => Release::After {
                     callback: format!("o{o}"),
                     transit: transit(t),
@@ -516,6 +521,10 @@ fn the_attack_notices_a_message_s_window_or_transit_left_out() {
             Leave::Left,
         ),
         ("how late a timer's executor sets it", Leave::Setup),
+        (
+            "a late timer's window, in its messages into the pool (#549)",
+            Leave::WindowInLate,
+        ),
     ] {
         let (_, over, _) = attack(1..1500, leave);
         assert!(over > 0, "leaving out {what} went unnoticed");

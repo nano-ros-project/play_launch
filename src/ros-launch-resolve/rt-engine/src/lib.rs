@@ -1358,6 +1358,10 @@ pub struct Analysis {
     outside: HashMap<String, Seen>,
     /// The longest response of a callback alone on its thread, run by run.
     runs: HashMap<String, End>,
+    /// The longest from a timer's time to the end of its run, by callback,
+    /// where [`analyse_timers`] found one: a bound on when a message it sends
+    /// leaves, from the timer's time (#549).
+    pub from_tick: BTreeMap<String, Ns>,
 }
 
 /// What [`analyse_timers`] found.
@@ -1523,7 +1527,7 @@ pub fn analyse_timers_within(
             })
             .collect();
         if next == late {
-            let ends = threads
+            let ends: BTreeMap<String, End> = threads
                 .iter()
                 .zip(&late)
                 .zip(&sections)
@@ -1557,6 +1561,11 @@ pub fn analyse_timers_within(
                     mine.filter(|cb| timers.contains_key(&cb.name))
                         .map(|cb| (cb.name.clone(), *late))
                 })
+                .collect();
+            let mut analysis = analysis;
+            analysis.from_tick = ends
+                .iter()
+                .map(|(n, e): (&String, &End)| (n.clone(), e.end))
                 .collect();
             return Timed {
                 cores: timed,
@@ -1871,6 +1880,7 @@ pub fn analyse(cores: &[Core]) -> Analysis {
         messages,
         outside,
         runs,
+        from_tick: BTreeMap::new(),
     }
 }
 
