@@ -154,3 +154,9 @@ referenced_by        # UnresolvedPackage (model schema 8, ros-contract v0.3.72,
                      # path-based ignore list cannot see. Either would drop
                      # this line from the census while nothing acted on the
                      # field, so keep display reads of it in the verbs module.
+
+node_tail_ms       # Execution (model, rlm v0.3.77, #158). The node's stated
+                   # `overrides.<node>.tail`, for a realizer that charges an
+                   # executor's work after a callback. play_launch fills and
+                   # reads it in #234's tail item, the PR after the v0.3.77
+                   # pin; nano-ros reads it on its own schedule.
