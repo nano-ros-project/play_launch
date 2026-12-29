@@ -2707,7 +2707,11 @@ impl<'a> Builder<'a> {
             // so nothing on it is proved.
             if let Some(pool) = core.loads.iter().find(|l| l.name.contains(pool::WORK)) {
                 let mut rows = self.rows.borrow_mut();
+                let mut messages = self.messages.borrow_mut();
                 for cb in core.threads.iter().flat_map(|t| &t.callbacks) {
+                    // Its message's releases are then not all that keeps it
+                    // from a proof, and no case is written to claim it.
+                    messages.remove(&cb.name);
                     if let Some((_, why)) = rows.get_mut(&cb.name)
                         && why.is_none()
                     {
@@ -9720,15 +9724,19 @@ overrides:
         // 1 ms its message takes. brake is released by detect's own message,
         // so in detect's window it is counted by detect's runs there, not by
         // a jitter that holds detect's whole window, which counted it twice
-        // (16.1 ms) (#528).
-        assert_eq!(figure(&r, "/detect"), Some(14.1));
+        // (16.1 ms) (#528). Since #594 a run of brake released before
+        // detect's window, by detect's run before it, can still be pending
+        // as it starts, so each is late by brake's window less its cost:
+        // 16.1 ms again, now for that.
+        assert_eq!(figure(&r, "/detect"), Some(16.1));
         assert_eq!(figure(&r, "/lidar"), Some(2.0), "above the pool");
         // brake: released by detect's message, now with detect's jitter
         // (3 ms), its window (14.1 ms) and the 1 ms transit, less than a
         // period. Its window holds two of its runs and lidar's (8 ms), and
         // counted run by run it ends by 6.1 ms (8.0 ms before #528, when
-        // detect's window was 16.1 and the jitter passed a period).
-        assert_eq!(figure(&r, "/brake"), Some(6.1));
+        // detect's window was 16.1 and the jitter passed a period). With
+        // detect's window at 16.1 again (#594), so is brake's: 8.0 ms.
+        assert_eq!(figure(&r, "/brake"), Some(8.0));
         // Nothing on CPU 2, which carries the pool's work, is certified.
         assert!(r.cases.is_empty(), "{}", r.certificates());
         // brake on a CPU outside the pool's set: its release comes from the
@@ -9765,10 +9773,14 @@ overrides:
             Some(10.1),
             "lidar's 2 ms and its own 8.1"
         );
+        // Since #594 a run of detect released before brake's window can
+        // wait while CPU 3 is busy and then run on CPU 2 inside it, so the
+        // pool's work there is late by detect's window less its cost, and
+        // two of its runs fit: 20.3 ms (13.1 before, by detect's releases).
         assert_eq!(
             figure(&r, "/brake"),
-            Some(13.1),
-            "its 3 ms, lidar's 2, detect's 8.1"
+            Some(20.3),
+            "its 3 ms, lidar's 2, detect's 8.1 twice"
         );
     }
 
@@ -10111,14 +10123,17 @@ overrides:
         host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
         let found = run(LAUNCH, &contract, &plan, &host, false);
         // Counted by detect's jitter alone, with the rounds taking each
-        // thread's least bound, it is 39.2 ms.
-        assert_eq!(figure(&found, "/lidar"), Some(29.9));
+        // thread's least bound, it was 39.2 ms, and 29.9 by detect's runs.
+        // Since #594 the pool's work on CPU 2 is late by its window less its
+        // cost, and detect's window grows with lidar's, which releases it:
+        // the two settle at 159.5 ms and 138.3 ms.
+        assert_eq!(figure(&found, "/lidar"), Some(159.5));
         assert!(
             matches!(kind(&found, "/lidar"), Kind::Bounded { .. }),
             "{:?}",
             kind(&found, "/lidar")
         );
-        assert_eq!(figure(&found, "/detect"), Some(27.9));
+        assert_eq!(figure(&found, "/detect"), Some(138.3));
         // Where lidar's timer can be set late (50 us of setup), its lateness
         // counts `detect` by what was left over as it read the clock, and
         // `detect` is released by lidar's end from its timer's time, which
@@ -10132,11 +10147,15 @@ overrides:
             "priority: 15, core: 2, budget: 2ms, sleep_setup: 50us",
         );
         assert_ne!(late, plan);
+        // Since #594 the pool's work on CPU 2 is late by its window less its
+        // cost (a run of it can wait while CPU 3 is busy, then run on CPU 2):
+        // at 50 Hz the rounds no longer settle, and the rest are higher
+        // (before: 60.85, 25.45, 17.35, 18.55).
         for (hz, want) in [
-            ("50Hz", Some(60.85)),
-            ("33Hz", Some(25.45)), // (39.85)
-            ("25Hz", Some(17.35)), // (21.25)
-            ("20Hz", Some(18.55)), // (21.25)
+            ("50Hz", None),
+            ("33Hz", Some(27.85)), // (39.85)
+            ("25Hz", Some(18.55)), // (21.25)
+            ("20Hz", Some(19.75)), // (21.25)
         ] {
             let c = contract.replace(
                 "sample: { trigger: { timer: { rate: 50Hz } }",
