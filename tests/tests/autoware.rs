@@ -407,10 +407,16 @@ fn test_autoware_process_count_python() {
 }
 
 /// Phase 71 W4: Autoware's MRM chain as a contract, with its own parameter-
-/// file numbers. Detection 500ms (the availability timeout) + reaction
-/// 110 + 34 + 100 ms + settle 1200 = 1944ms: fits a 2 s interval with 56ms
-/// of slack, and fails a 1.5 s one — arithmetic the parameter files imply
-/// and nothing performed until now.
+/// file numbers: detection 500ms (the availability timeout) + reaction
+/// 110 + 34 + 100 ms + settle 1200 = 1944ms, which fit a 2 s interval with
+/// 56ms of slack and failed a 1.5 s one.
+///
+/// ros-contract v0.3.79 (K59): the detection of that silence is charged
+/// what its monitor adds, the clock's drift and granularity among them, and
+/// this target states none of it. So both hazards are `fdti-unverified`,
+/// naming the missing facts, and neither interval is judged. That is a gap
+/// in the target's facts, not in Autoware; the arithmetic returns once a
+/// platform file states `measured.posix.clock`.
 #[test]
 fn test_autoware_mrm_chain_fault_reaction_budget() {
     if !autoware_present("test_autoware_mrm_chain_fault_reaction_budget") {
@@ -436,17 +442,18 @@ fn test_autoware_mrm_chain_fault_reaction_budget() {
         String::from_utf8_lossy(&out.stderr)
     );
     let plain = strip_ansi(&text);
+    for hazard in ["mode_unavailable", "mode_unavailable_tight"] {
+        let needle = format!(
+            "warning[fdti-unverified]: hazard '{hazard}': the detection of omission on \
+             '/system/operation_mode/availability' by \
+             /system/mrm_handler/operation_mode_availability (measured.clock.drift, \
+             measured.clock.granularity) is not charged"
+        );
+        assert!(plain.contains(&needle), "expected `{needle}`:\n{plain}");
+    }
     assert!(
-        plain.contains("hazard 'mode_unavailable': detection 500.00ms"),
-        "{plain}"
-    );
-    assert!(
-        plain.contains("= 1944.00ms fits the fault-tolerant time interval 2000.00ms"),
-        "{plain}"
-    );
-    assert!(
-        plain.contains("hazard 'mode_unavailable_tight'") && plain.contains("1944.00ms exceeds"),
-        "{plain}"
+        !plain.contains("1944.00ms"),
+        "no interval is judged:\n{plain}"
     );
     // Phase 75 made `comfortable_stop` a rung checked in its own right, and
     // on this fixture it failed the 2 s interval. Phase 83 (#0057) corrects

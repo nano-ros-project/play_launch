@@ -1125,6 +1125,35 @@ fn check_fixture(dir: &str) -> String {
     )
 }
 
+/// ros-contract v0.3.79 (K59), the CLI control: contract_fdti_unstated is
+/// contract_fault with no platform file, so its target states no monitor or
+/// clock facts. The lease's detection is not charged: `fdti-unverified`
+/// names the facts that are missing, and no fault-reaction verdict is
+/// given. Its twin contract_fault states the fixture premise (an exact
+/// monitor and clock), and `check` prints the facts it charged.
+#[test]
+fn k59_a_target_with_no_monitor_facts_leaves_the_fdti_unverified() {
+    let out = check_fixture("contract_fdti_unstated");
+    for needle in [
+        "warning[fdti-unverified]: hazard 'drive_blind': the detection of omission on '/safety/scan' \
+         by /safety/obstacle_detector/scan (measured.clock.drift, measured.clock.granularity) is \
+         not charged",
+        "(0 errors, 2 warnings)",
+    ] {
+        assert!(out.contains(needle), "expected `{needle}`:\n{out}");
+    }
+    assert!(!out.contains("fault-reaction-time"), "{out}");
+    assert!(!out.contains("fdti-facts"), "{out}");
+    let twin = check_fixture("contract_fault");
+    assert!(!twin.contains("fdti-unverified"), "{twin}");
+    assert!(
+        twin.contains("info[fdti-facts]: hazard 'drive_blind'")
+            && twin.contains("credit lag 0.00ms")
+            && twin.contains("granularity 0.00ms"),
+        "the premise is printed where it is used:\n{twin}"
+    );
+}
+
 #[test]
 fn w1d_write_only_fields_now_have_rules_that_fail() {
     let out = check_fixture("contract_w1d");
@@ -6555,6 +6584,14 @@ fn diamond_ladder(dir: &std::path::Path, k: usize) -> std::path::PathBuf {
          topics:\n{topics}"
     );
     std::fs::write(dir.join("bringup.contract.yaml"), contract).unwrap();
+    // The walk's cost is the subject, not K59: the fixture premise of an
+    // exact monitor and clock, as the contract fixtures state it.
+    std::fs::copy(
+        fixtures::repo_root()
+            .join("tests/fixtures/contract_fault/launch/bringup.system.posix.yaml"),
+        dir.join("bringup.system.posix.yaml"),
+    )
+    .unwrap();
     let launch: String = names
         .iter()
         .map(|n| {

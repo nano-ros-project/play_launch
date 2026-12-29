@@ -85,6 +85,41 @@ pub struct ContractSources {
     pub observed: Option<PathBuf>,
 }
 
+/// A `posix` target that states its silence monitor's facts (ros-contract
+/// K59): credit lag κ, check latency λ, and its clock's drift (per second)
+/// and granularity, each in ms. For tests.
+#[cfg(test)]
+pub(crate) fn monitor_target(kappa: f64, lambda: f64, drift: f64, granularity: f64) -> TargetFacts {
+    let term = |ms: f64| {
+        serde_json::json!({
+            "max": format!("{}us", (ms * 1000.0).round() as u64),
+            "source": "stated",
+        })
+    };
+    let terms: ros_launch_manifest_types::host_facts::HostTerms =
+        serde_json::from_value(serde_json::json!({
+            "monitor": { "credit_lag": term(kappa), "check_latency": term(lambda) },
+            "clock": { "drift": term(drift), "granularity": term(granularity) },
+        }))
+        .expect("host terms");
+    let mut measured = ros_launch_manifest_types::measured::Measured::default();
+    measured.targets.insert("posix".into(), terms);
+    TargetFacts {
+        name: Some("posix".into()),
+        measured: Some(measured),
+        discovery_allowance_ms: None,
+    }
+}
+
+/// The premise of a test whose subject is not K59: a target whose silence
+/// monitor adds nothing (κ = λ = 0, an exact clock), so a silence's FDTI is
+/// its `max_outage` and a QoS event's its time, as before ros-contract
+/// v0.3.79.
+#[cfg(test)]
+pub(crate) fn exact_monitor_target() -> TargetFacts {
+    monitor_target(0.0, 0.0, 0.0, 0.0)
+}
+
 /// The target a check judges the contracts for, and its measured facts.
 #[derive(Debug, Clone, Default)]
 pub struct TargetFacts {
@@ -2300,6 +2335,51 @@ fn upstream_topics(
 /// - `reported` is accounted on the detector's OUTPUT topic by the caller,
 ///   so it is `None` here.
 ///
+/// What a hazard's FDTI charges for one subscriber's detection of `kind`
+/// (ros-contract v0.3.79, #177, register K59): `consequence::detection_charge`
+/// over the same detectors as [`detector_interval_ms`], with the target's
+/// silence facts. A silence timed by `max_outage` is charged
+/// `max_outage + κ + λ + ε`, a QoS event its time `+ ε`, `late` its
+/// `max_latency`; a charge
+/// whose facts are unstated is `Unverified`, never 0. The classes
+/// `detection_charge` does not time keep [`detector_interval_ms`]'s value.
+fn detector_charge(
+    props: &ros_launch_manifest_types::EndpointProps,
+    topic_qos: Option<&ros_launch_manifest_types::QosDecl>,
+    kind: ros_launch_manifest_types::FaultKind,
+    facts: &ros_launch_manifest_types::consequence::SilenceFacts,
+) -> ros_launch_manifest_types::consequence::DetectionCharge {
+    use ros_launch_manifest_types::{
+        FaultKind as F, QosDecl,
+        consequence::{DetectionCharge, Detectors, detection_charge},
+    };
+    match kind {
+        F::Omission | F::Late | F::Loss => {
+            let qos = QosDecl::effective(topic_qos, props.qos.as_ref());
+            let ms = |d: Option<ros_launch_manifest_types::duration::Duration>| {
+                d.map(|d| d.as_millis_f64()).filter(|v| *v > 0.0)
+            };
+            detection_charge(
+                kind,
+                &Detectors {
+                    deadline_ms: ms(qos.deadline),
+                    lease_ms: ms(qos.lease_duration),
+                    max_outage_ms: ms(props.max_outage.duration()),
+                    max_latency_ms: ms(props.max_latency.duration()),
+                    mechanism: props
+                        .on_violation
+                        .as_ref()
+                        .map(|v| v.mechanism)
+                        .unwrap_or_default(),
+                },
+                facts,
+            )
+        }
+        _ => detector_interval_ms(props, topic_qos, kind)
+            .map_or(DetectionCharge::None, DetectionCharge::Ms),
+    }
+}
+
 /// `min_rate_hz` counts for nothing: it is a requirement, not a detector.
 /// Nothing fires when a period passes unless a QoS deadline or an
 /// application watchdog is declared; counting the period made a 50 Hz floor
@@ -4755,6 +4835,16 @@ fn check_fault_reaction(
         }
     }
 
+    // K59 (ros-contract v0.3.79): the target's facts for charging a
+    // silence's detection, `measured.<target>.monitor` and `.clock`.
+    let silence = index
+        .measured
+        .as_ref()
+        .zip(index.measured_target.as_ref())
+        .and_then(|(m, t)| m.targets.get(t))
+        .map(|t| t.silence_facts())
+        .unwrap_or_default();
+
     // --- per hazard
     for h in &hazards {
         let at = format!("hazards.{}", h.name);
@@ -4797,6 +4887,13 @@ fn check_fault_reaction(
         // FDTI per guard group. A group is one fault; the hazard's budget
         // must hold for whichever group faults, so the worst group governs.
         let mut fdti_worst: Option<Detection> = None;
+        // K59: a guard member whose detection cannot be charged (a fact of
+        // the target's monitor or clock unstated), with why.
+        let mut fdti_unverified: Vec<String> = Vec::new();
+        // K59: the subscribers whose charge read the target's silence facts,
+        // and those whose λ is 0 because their reaction polls the input.
+        let mut charged_by: BTreeSet<String> = BTreeSet::new();
+        let mut polled: BTreeSet<String> = BTreeSet::new();
         for g in &h.guards {
             let mut member_intervals: Vec<Detection> = Vec::new();
             for member in &g.members {
@@ -4835,8 +4932,12 @@ fn check_fault_reaction(
                 // system can use.
                 let reacting = subs.iter().any(|(_, p)| p.on_violation.is_some());
                 let mut per_kind: Vec<(FaultKind, Option<Detection>)> = Vec::new();
+                // K59: the classes detected only by charges with facts
+                // unstated, each with who detects it and what is missing.
+                let mut unverified_kinds: Vec<(FaultKind, Vec<String>)> = Vec::new();
                 for &kind in &kinds {
                     let mut best: Option<Detection> = None;
+                    let mut pending: Vec<String> = Vec::new();
                     if kind == FaultKind::Reported {
                         // The guard IS a detector's output. Detection = its
                         // input period + its own path latency, both derived,
@@ -4910,12 +5011,38 @@ fn check_fault_reaction(
                         }
                     } else {
                         for (sub_ref, props) in &subs {
-                            if props.on_violation.is_none() {
+                            let Some(ov) = props.on_violation.as_ref() else {
                                 continue;
-                            }
-                            if let Some(v) = detector_interval_ms(props, topic.qos.as_ref(), kind)
-                                && best.as_ref().is_none_or(|(b, _, _)| v < *b)
+                            };
+                            // λ is 0 for a timer path that polls the input:
+                            // the reaction hop charges its wait (K59).
+                            let mut facts = silence;
+                            if let Some((node_fqn, ep)) = split_endpoint_ref_for_check(sub_ref)
+                                && reaction_facts(graph, &node_fqn, &ep, props, ov).polls
                             {
+                                facts.check_latency_ms = Some(0.0);
+                                if matches!(kind, FaultKind::Omission | FaultKind::Loss) {
+                                    polled.insert((*sub_ref).clone());
+                                }
+                            }
+                            use ros_launch_manifest_types::consequence::DetectionCharge as C;
+                            let v = match detector_charge(props, topic.qos.as_ref(), kind, &facts) {
+                                C::Ms(v) => {
+                                    if matches!(
+                                        kind,
+                                        FaultKind::Omission | FaultKind::Loss | FaultKind::Late
+                                    ) {
+                                        charged_by.insert((*sub_ref).clone());
+                                    }
+                                    v
+                                }
+                                C::Unverified(missing) => {
+                                    pending.push(format!("{sub_ref} ({})", missing.join(", ")));
+                                    continue;
+                                }
+                                C::None => continue,
+                            };
+                            if best.as_ref().is_none_or(|(b, _, _)| v < *b) {
                                 // Phase 10 B7: the stated key, when the
                                 // interval is the subscriber's `max_outage`
                                 // or `max_latency` (rlm v0.3.48).
@@ -4938,12 +5065,45 @@ fn check_fault_reaction(
                             }
                         }
                     }
+                    if best.is_none() && !pending.is_empty() {
+                        unverified_kinds.push((kind, pending));
+                        continue;
+                    }
                     per_kind.push((kind, best));
                 }
                 let intervals: Vec<(FaultKind, Option<f64>)> = per_kind
                     .iter()
                     .map(|(k, b)| (*k, b.as_ref().map(|(v, _, _)| *v)))
                     .collect();
+                if !unverified_kinds.is_empty() {
+                    // A class some subscriber detects whose charge is not
+                    // known: the member's detection is unverified. A class
+                    // named in `on:` that nothing detects is still unguarded.
+                    if kinds_explicit
+                        && let Err(missing) = interval_over_kinds(&intervals, kinds_explicit)
+                        && !missing.is_empty()
+                    {
+                        diags.extend(hazard_unguarded(
+                            &h.name,
+                            member,
+                            &missing,
+                            kinds_explicit,
+                            reacting,
+                            &subs,
+                            topic.qos.as_ref(),
+                            &format!("{at}.guards"),
+                        ));
+                        continue;
+                    }
+                    for (kind, who) in unverified_kinds {
+                        fdti_unverified.push(format!(
+                            "{} on '{member}' by {}",
+                            fault_kind_name(kind),
+                            who.join(", ")
+                        ));
+                    }
+                    continue;
+                }
                 let kind = match interval_over_kinds(&intervals, kinds_explicit) {
                     Ok((kind, _)) => kind,
                     Err(missing) => {
@@ -5004,11 +5164,66 @@ fn check_fault_reaction(
             }
         }
 
+        if fdti_unverified.is_empty() && !charged_by.is_empty() {
+            // The facts a charge read, printed where they are used, so a
+            // premise stated in the platform file is never hidden.
+            let target = index.measured_target.as_deref().unwrap_or("posix");
+            let ms = |v: Option<f64>| v.map_or("unstated".to_string(), |v| format!("{v:.2}ms"));
+            let lambda = if polled.is_empty() {
+                ms(silence.check_latency_ms)
+            } else {
+                format!(
+                    "{} (0 for {}, whose reaction polls the input)",
+                    ms(silence.check_latency_ms),
+                    polled.iter().cloned().collect::<Vec<_>>().join(", ")
+                )
+            };
+            diags.push(Diagnostic {
+                rule_id: "fdti-facts".to_string(),
+                severity: Severity::Info,
+                message: format!(
+                    "hazard '{}': the detection by {} is charged with target '{target}''s \
+                     facts: credit lag {}, check latency {lambda}, clock drift {} per \
+                     second, granularity {} (`measured.{target}.monitor`, \
+                     `measured.{target}.clock`, ros-contract K59)",
+                    h.name,
+                    charged_by.iter().cloned().collect::<Vec<_>>().join(", "),
+                    ms(silence.credit_lag_ms),
+                    ms(silence.drift_ms_per_s),
+                    ms(silence.granularity_ms),
+                ),
+                path: format!("{at}.guards"),
+                span: None,
+            });
+        }
+        if !fdti_unverified.is_empty() {
+            let target = index.measured_target.as_deref().unwrap_or("posix");
+            diags.push(Diagnostic {
+                rule_id: "fdti-unverified".to_string(),
+                severity: Severity::Warning,
+                message: format!(
+                    "hazard '{}': the detection of {} is not charged, since its monitor's \
+                     credit lag and check latency or its clock's drift and granularity are \
+                     not stated for target '{target}' (`measured.{target}.monitor`, \
+                     `measured.{target}.clock`, ros-contract K59). A silence is detected \
+                     max_outage + credit lag + check latency + clock error after the last on-time take, and an unstated \
+                     term is never 0, so the hazard's fault reaction time is not judged",
+                    h.name,
+                    fdti_unverified.join("; ")
+                ),
+                path: format!("{at}.guards"),
+                span: None,
+            });
+            fdti_worst = None;
+        }
+
         // Phase 91 E1: a stated detection (physics: the fault building up
         // before anything can see it) comes BEFORE what the detectors take
         // to notice, so it is added to the derived interval, never in
         // place of it. Stating it never buys slack.
-        if let Some(stated) = h.decl.detection.ms() {
+        if let Some(stated) = h.decl.detection.ms()
+            && fdti_unverified.is_empty()
+        {
             let key = (h.scope_id, format!("{at}.fdti"));
             fdti_worst = Some(match fdti_worst.take() {
                 Some((v, why, mut keys)) => {
@@ -11395,6 +11610,15 @@ mod tests {
     /// Load contracts written inline: `(pkg, yaml)` per file scope of `dump`,
     /// through the overlay channel as [`overlay_index`] does.
     fn inline_index(dump: &LaunchDump, contracts: &[(&str, &str)]) -> ManifestIndex {
+        inline_index_on(dump, contracts, exact_monitor_target(), None)
+    }
+
+    fn inline_index_on(
+        dump: &LaunchDump,
+        contracts: &[(&str, &str)],
+        target: TargetFacts,
+        realization: Option<&str>,
+    ) -> ManifestIndex {
         let tmp = tempfile::TempDir::new().unwrap();
         for (pkg, yaml) in contracts {
             let dir = tmp.path().join(pkg).join("launch");
@@ -11403,13 +11627,15 @@ mod tests {
         }
         let sources = ContractSources {
             observed: None,
-            target: Default::default(),
+            target,
             overlays: vec![tmp.path().to_path_buf()],
             provider: false,
             lock: Default::default(),
             composable_processes: Default::default(),
             supervision: None,
-            realization: None,
+            realization: realization.map(|r| {
+                ros_launch_manifest_types::parse::parse_realization_str(r).expect("realization")
+            }),
         };
         load_manifests(dump, &sources).unwrap()
     }
@@ -12938,6 +13164,84 @@ topics:
         let index = watchdog_index("110ms", "watchdog");
         let within = rule_messages(&index, "reaction-within");
         assert!(within.is_empty(), "{within:?}");
+    }
+
+    /// The gate notices its heartbeat's silence itself (phase 107 C).
+    const APPLICATION: &str =
+        "nodes:\n  /s/gate: { fault_reaction: { heartbeat: { mechanism: application } } }\n";
+
+    /// K59 (ros-contract v0.3.79): with the target's monitor and clock
+    /// unstated, the lease's detection is not charged. The hazard says so
+    /// (`fdti-unverified`, naming what is missing) and its fault reaction
+    /// time is not judged, never charged as if the monitor added nothing.
+    #[test]
+    fn k59_an_unstated_monitor_leaves_the_fdti_unverified() {
+        let yaml = WATCHDOG.replace("WITHIN", "110ms");
+        let index = inline_index_on(
+            &walk_reaction_dump(),
+            &[("walk_reaction", yaml.as_str())],
+            TargetFacts::default(),
+            None,
+        );
+        let un = rule_messages(&index, "fdti-unverified");
+        assert_eq!(un.len(), 1, "{un:?}");
+        assert!(
+            un[0].contains("omission on '/s/heartbeat' by /s/gate/heartbeat")
+                && un[0].contains("measured.clock.drift")
+                && un[0].contains("measured.clock.granularity"),
+            "{}",
+            un[0]
+        );
+        assert!(frt_messages(&index).is_empty());
+    }
+
+    /// K59: a lease's detection is its time + ε, ε = (B + g)·r/(1 − r) + g
+    /// for the clock's drift r and granularity g: 500 + (501 · 5e-5 /
+    /// (1 − 5e-5) + 1) = 501.03 ms. κ and λ do not apply to a QoS event.
+    #[test]
+    fn k59_a_lease_is_charged_its_clock_error() {
+        let yaml = WATCHDOG.replace("WITHIN", "110ms");
+        let index = inline_index_on(
+            &walk_reaction_dump(),
+            &[("walk_reaction", yaml.as_str())],
+            monitor_target(2.0, 3.0, 0.05, 1.0),
+            None,
+        );
+        let got = frt_messages(&index);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].contains("detection 501.03ms"), "{}", got[0]);
+        assert!(rule_messages(&index, "fdti-unverified").is_empty());
+    }
+
+    /// K59: a silence timed by `max_outage` is charged
+    /// `max_outage + κ + λ + ε`, with λ = 0 for a timer path that polls the input (the reaction
+    /// hop charges its wait): 200 + 2 + 0 + (201 · 5e-5 / (1 − 5e-5) + 1) =
+    /// 203.01 ms, where the bare `max_outage` would have been 200.
+    #[test]
+    fn k59_a_silence_is_charged_what_its_monitor_adds() {
+        let yaml = WATCHDOG.replace("WITHIN", "110ms").replace(
+            "heartbeat: { qos: { liveliness: manual_by_topic, lease_duration: 500ms }, fault_reaction: { on: [omission], reaction: watchdog, within: 110ms } }",
+            "heartbeat: { max_outage: 200ms, fault_reaction: { on: [omission], reaction: watchdog, within: 110ms } }",
+        );
+        let index = inline_index_on(
+            &walk_reaction_dump(),
+            &[("walk_reaction", yaml.as_str())],
+            monitor_target(2.0, 3.0, 0.05, 1.0),
+            Some(APPLICATION),
+        );
+        let got = frt_messages(&index);
+        assert_eq!(got.len(), 1, "{got:?} {:?}", index.load_diagnostics);
+        assert!(got[0].contains("detection 203.01ms"), "{}", got[0]);
+        // The same with κ and λ unstated: unverified, naming both.
+        let index = inline_index_on(
+            &walk_reaction_dump(),
+            &[("walk_reaction", yaml.as_str())],
+            TargetFacts::default(),
+            Some(APPLICATION),
+        );
+        let un = rule_messages(&index, "fdti-unverified");
+        assert_eq!(un.len(), 1, "{un:?}");
+        assert!(un[0].contains("measured.monitor.credit_lag"), "{}", un[0]);
     }
 
     #[test]
