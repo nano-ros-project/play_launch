@@ -11,7 +11,11 @@
 //! --against` asks for it only of bounds that rest on a stated longest. A
 //! sixth, `callback_costs`, is judged node by node: no callback ran longer
 //! than the execution time the analysis charges it (#437); `check
-//! --against` asks it of the nodes a bound rests on.
+//! --against` asks it of the nodes a bound rests on. A seventh,
+//! `single_level_locks`, is evidence only (#124 B): whether each real-time
+//! process kept the monitored premise of ros-contract's single-level plain
+//! lock (#138). No bound rests on it yet, so `check --against` does not ask
+//! for it and no condition is raised for it.
 //! Each is held, failed or unknown, and unknown is not held: a premise
 //! nothing read lowers a proved bound just as a failed one does.
 //!
@@ -91,6 +95,18 @@ pub struct Premise {
     /// (#437). `None` where no callback was reported (interception off).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<BTreeMap<String, NodePremise>>,
+    /// `single_level_locks` only: each real-time process's parts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub processes: Option<BTreeMap<String, Vec<Part>>>,
+}
+
+/// One part of `single_level_locks` for one process: held, failed (not
+/// held, with the evidence) or unknown (with why).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Part {
+    pub part: &'static str,
+    pub status: Status,
+    pub detail: String,
 }
 
 /// One node's part of the `callback_costs` premise.
@@ -111,6 +127,11 @@ pub struct LockInputs {
     /// The stated longest hold and where it is stated, `None` when nothing
     /// states one, or why it could not be read.
     pub stated: Option<Result<Option<(u64, String)>, String>>,
+    /// The holder's CPU time is kept (`interception.locks: cpu`).
+    pub cpu_time: bool,
+    /// The CPUs the plan pins each real-time process to, as the audit has
+    /// entered them (`sched_audit::planned_cpus`).
+    pub cpus: Vec<crate::execution::sched_audit::PlannedCpus>,
 }
 
 /// The stated longest hold this run judges against, read once at the start
@@ -148,6 +169,8 @@ impl LockInputs {
             expected: crate::interception::locks::expected(),
             now: crate::interception::locks::latest(),
             stated: STATED.get().cloned(),
+            cpu_time: crate::interception::locks::is_measuring_cpu(),
+            cpus: crate::execution::sched_audit::planned_cpus(),
         }
     }
 }
@@ -188,6 +211,7 @@ pub fn judge(
         single_publish(rows, expected),
         message_order(rows, expected),
         middleware_locks(locks),
+        single_level_locks(findings, locks),
     ]
 }
 
@@ -199,7 +223,295 @@ fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
         largest_ns: None,
         stated_ns: None,
         nodes: None,
+        processes: None,
     }
+}
+
+/// The premise of a single-level plain lock, recorded as evidence (#124 B).
+pub const SINGLE_LEVEL_LOCKS: &str = "single_level_locks";
+
+/// Whether each real-time process kept the monitored premise of
+/// ros-contract's single-level plain lock (#138, `SingleLevelPlain`) over
+/// the steady state and graph changes, part by part:
+///
+/// - `one_level`: every thread that held a middleware lock ran at one level;
+/// - `one_cpu`: the plan pins the process to one CPU and the audit found no
+///   thread off it (sampled every `AUDIT_PERIOD`);
+/// - `not_shared`: no middleware lock it held lies in memory shared with
+///   another process;
+/// - `no_suspension`: no such hold spent more than 20 us off the CPU, which
+///   is only measured with `interception.locks: cpu`. A hold off the CPU
+///   was preempted or suspended, which are not told apart, so one is
+///   unknown, never failed;
+/// - `no_yield`: no `sched_yield` while holding one;
+/// - `waits_on_level`: every wait for one was on a thread of the process at
+///   the waiter's level (#420's holder);
+/// - `complete`: no hold was lost, since a lost hold hides from each part.
+///
+/// Each part is held, failed or unknown; a process holds the premise only
+/// where every part is held, and the premise only where every process does.
+fn single_level_locks(findings: &[Finding], locks: &LockInputs) -> Premise {
+    let unknown = |detail: String| premise(SINGLE_LEVEL_LOCKS, Status::Unknown, detail);
+    if !locks.measuring {
+        return unknown(
+            "interception.locks is off, so which threads held the middleware's locks was not \
+             measured"
+                .to_string(),
+        );
+    }
+    if locks.expected.is_empty() {
+        return unknown("no real-time process has its lock holds measured".to_string());
+    }
+    let Some(now) = locks.now.as_ref().filter(|n| n.startup_completed) else {
+        return unknown("the run has not completed startup, so no hold is steady yet".to_string());
+    };
+    let mut processes = BTreeMap::new();
+    for member in &locks.expected {
+        let p = now.processes.iter().find(|p| &p.member == member);
+        processes.insert(member.clone(), parts(findings, locks, p));
+    }
+    let worst = |ps: &[Part]| {
+        if ps.iter().any(|p| p.status == Status::Failed) {
+            Status::Failed
+        } else if ps.iter().any(|p| p.status == Status::Unknown) {
+            Status::Unknown
+        } else {
+            Status::Held
+        }
+    };
+    let by: Vec<(String, Status, &Vec<Part>)> = processes
+        .iter()
+        .map(|(m, ps)| (m.clone(), worst(ps), ps))
+        .collect();
+    let status = worst(
+        &by.iter()
+            .map(|(_, s, _)| Part {
+                part: "",
+                status: *s,
+                detail: String::new(),
+            })
+            .collect::<Vec<_>>(),
+    );
+    let named = |s: Status| -> Vec<String> {
+        by.iter()
+            .filter(|(_, st, _)| *st == s)
+            .map(|(m, _, ps)| {
+                let which: Vec<String> = ps
+                    .iter()
+                    .filter(|p| p.status == s)
+                    .map(|p| format!("{}: {}", p.part, p.detail))
+                    .collect();
+                format!("{m} ({})", which.join("; "))
+            })
+            .collect()
+    };
+    let detail = match status {
+        Status::Held => format!(
+            "all {} real-time process(es) kept every part: one level, one CPU, no shared lock, \
+             no hold off the CPU, no yield while holding, every wait on their own level",
+            by.len()
+        ),
+        Status::Failed => format!("not held by {}", named(Status::Failed).join(", ")),
+        Status::Unknown => format!("not shown for {}", named(Status::Unknown).join(", ")),
+    };
+    Premise {
+        processes: Some(processes),
+        ..premise(SINGLE_LEVEL_LOCKS, status, detail)
+    }
+}
+
+/// The parts of `single_level_locks` for one process, as `p` reports it.
+fn parts(
+    findings: &[Finding],
+    locks: &LockInputs,
+    p: Option<&crate::interception::locks::ProcessHold>,
+) -> Vec<Part> {
+    let part = |part, status, detail: String| Part {
+        part,
+        status,
+        detail,
+    };
+    use Status::{Failed, Held, Unknown};
+    let Some(p) = p else {
+        return vec![part(
+            "complete",
+            Unknown,
+            "the process reported no lock hold".into(),
+        )];
+    };
+    let mut out = Vec::new();
+    out.push(match p.lost {
+        Some(n) => part(
+            "complete",
+            Unknown,
+            format!("{n} hold(s) were not counted, and any part could rest on them"),
+        ),
+        None => part("complete", Held, "every hold was counted".into()),
+    });
+    let levels = &p.levels.levels;
+    out.push(if levels.is_empty() {
+        part(
+            "one_level",
+            Unknown,
+            "no thread's hold of a middleware lock was counted yet".into(),
+        )
+    } else if levels.len() > 1 {
+        let each: Vec<String> = levels
+            .iter()
+            .map(|(l, ts)| {
+                format!(
+                    "{} by {}",
+                    l.as_deref().unwrap_or("an unread level"),
+                    ts.join(", ")
+                )
+            })
+            .collect();
+        let status = if levels.keys().filter(|l| l.is_some()).count() > 1 {
+            Failed
+        } else {
+            Unknown
+        };
+        part(
+            "one_level",
+            status,
+            format!("middleware locks were held at {}", each.join("; ")),
+        )
+    } else {
+        let (l, ts) = levels.iter().next().unwrap();
+        match l {
+            Some(l) => part(
+                "one_level",
+                Held,
+                format!("{} thread(s) held middleware locks, all at {l}", ts.len()),
+            ),
+            None => part(
+                "one_level",
+                Unknown,
+                format!("the level of {} was not read", ts.join(", ")),
+            ),
+        }
+    });
+    // The audit names a process as play_launch does, the interceptor by its
+    // node: the one whose threads are the process's.
+    let planned = locks.cpus.iter().find(|c| {
+        p.levels
+            .tids
+            .iter()
+            .any(|t| u32::try_from(*t).is_ok_and(|t| c.tids.contains(&t)))
+    });
+    let moved: Vec<String> = findings
+        .iter()
+        .filter(|f| planned.is_some_and(|c| c.member == f.member))
+        .flat_map(|f| &f.deviations)
+        .filter(|d| d.held.starts_with("cpus ") || d.planned.starts_with("cpus "))
+        .map(|d| {
+            format!(
+                "{} ({}) on {}, planned {}",
+                d.comm, d.tid, d.held, d.planned
+            )
+        })
+        .collect();
+    out.push(match planned.map(|c| &c.cpus) {
+        None => part(
+            "one_cpu",
+            Unknown,
+            "the audit has not entered the process".into(),
+        ),
+        Some(None) => part("one_cpu", Failed, "the plan pins it to no CPU".into()),
+        Some(Some(cpus)) if cpus.len() != 1 => part(
+            "one_cpu",
+            Failed,
+            format!("the plan pins it to CPUs {cpus:?}"),
+        ),
+        Some(Some(_)) if !moved.is_empty() => part("one_cpu", Failed, moved.join(", ")),
+        Some(Some(cpus)) => part(
+            "one_cpu",
+            Held,
+            format!(
+                "every thread on CPU {}, as the audit read them every {} s",
+                cpus[0],
+                crate::execution::sched_audit::AUDIT_PERIOD.as_secs()
+            ),
+        ),
+    });
+    out.push(if p.levels.shared.is_empty() {
+        part(
+            "not_shared",
+            Held,
+            "no middleware lock it held lies in shared memory".into(),
+        )
+    } else {
+        part(
+            "not_shared",
+            Failed,
+            format!(
+                "it held locks in shared memory: {}",
+                p.levels.shared.join(", ")
+            ),
+        )
+    });
+    out.push(if !locks.cpu_time {
+        part(
+            "no_suspension",
+            Unknown,
+            "a hold's time off the CPU is measured only with `interception.locks: cpu`".into(),
+        )
+    } else if p.off_cpu > 0 {
+        part(
+            "no_suspension",
+            Unknown,
+            format!(
+                "{} hold(s) spent more than 20 us off the CPU: preempted or suspended, which \
+                 are not told apart",
+                p.off_cpu
+            ),
+        )
+    } else {
+        part(
+            "no_suspension",
+            Held,
+            "no hold spent more than 20 us off the CPU".into(),
+        )
+    });
+    out.push(match p.yields_holding {
+        None => part(
+            "no_yield",
+            Unknown,
+            "no count of yields while holding was read in the steady state".into(),
+        ),
+        Some(0) => part(
+            "no_yield",
+            Held,
+            "no `sched_yield` while holding a middleware lock".into(),
+        ),
+        Some(n) => part(
+            "no_yield",
+            Failed,
+            format!("{n} `sched_yield` call(s) while holding a middleware lock"),
+        ),
+    });
+    let w = &p.levels;
+    out.push(if !w.waits_elsewhere.is_empty() {
+        part("waits_on_level", Failed, w.waits_elsewhere.join("; "))
+    } else if !w.waits_unknown.is_empty() {
+        let why: Vec<String> = w
+            .waits_unknown
+            .iter()
+            .map(|(why, n)| format!("{n} with the holder {why}"))
+            .collect();
+        part(
+            "waits_on_level",
+            Unknown,
+            format!("waits {}", why.join(", ")),
+        )
+    } else {
+        part(
+            "waits_on_level",
+            Held,
+            "every wait for a middleware lock was on a thread at the waiter's level".into(),
+        )
+    });
+    out
 }
 
 /// The premises read from what the interceptor reported.
@@ -209,6 +521,7 @@ const FROM_EVENTS: &[&str] = &[
     "message_order",
     "middleware_locks",
     CALLBACK_COSTS,
+    SINGLE_LEVEL_LOCKS,
 ];
 
 /// With `lost` events lost from the interceptor's rings (P22), a premise
@@ -234,6 +547,16 @@ pub fn after_loss(premises: &mut [Premise], lost: u64) {
             if n.status == Status::Held {
                 n.status = Status::Unknown;
                 n.detail.push_str(&why);
+            }
+        }
+        for part in p
+            .processes
+            .iter_mut()
+            .flat_map(|ps| ps.values_mut().flatten())
+        {
+            if part.status == Status::Held {
+                part.status = Status::Unknown;
+                part.detail.push_str(&why);
             }
         }
     }
@@ -778,7 +1101,7 @@ fn message_order(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
 pub fn conditions(premises: &[Premise]) -> Vec<Condition> {
     premises
         .iter()
-        .filter(|p| p.status != Status::Held)
+        .filter(|p| p.status != Status::Held && p.premise != SINGLE_LEVEL_LOCKS)
         .map(|p| {
             let (kind, severity, verb) = match p.status {
                 Status::Failed => ("premise_failed", Severity::Warning, "does not hold"),
@@ -908,6 +1231,7 @@ mod tests {
             largest_ns: ns,
             site: Some("libfastrtps.so+0x10 eprosima::X".into()),
             lost: None,
+            ..Default::default()
         }
     }
 
@@ -925,6 +1249,7 @@ mod tests {
                 processes,
             }),
             stated,
+            ..Default::default()
         }
     }
 
@@ -933,6 +1258,171 @@ mod tests {
             vec![hold("/lidar", Some(20_000))],
             Some(Ok(Some((30_000, "measured.posix.middleware_locks".into())))),
         )
+    }
+
+    /// A process that kept every part of #138's monitored premise (#124 B).
+    fn single_level(member: &str) -> crate::interception::locks::ProcessHold {
+        let mut levels = crate::interception::locks::Levels::default();
+        levels.levels.insert(
+            Some("fifo 20".into()),
+            vec!["recvUC (41)".into(), "main (40)".into()],
+        );
+        levels.tids = [40, 41].into();
+        crate::interception::locks::ProcessHold {
+            yields_holding: Some(0),
+            levels,
+            ..hold(member, Some(20_000))
+        }
+    }
+
+    /// The audit's entry of the process, by another name and with one more
+    /// thread than took a lock.
+    fn pinned(cpus: Option<Vec<u32>>) -> crate::execution::sched_audit::PlannedCpus {
+        crate::execution::sched_audit::PlannedCpus {
+            member: "lidar".into(),
+            tids: [40, 41, 44].into(),
+            cpus,
+        }
+    }
+
+    fn single_inputs(p: crate::interception::locks::ProcessHold) -> LockInputs {
+        LockInputs {
+            cpu_time: true,
+            cpus: vec![pinned(Some(vec![4]))],
+            ..locks_with(vec![p], None)
+        }
+    }
+
+    fn proc_of(i: &mut LockInputs) -> &mut crate::interception::locks::ProcessHold {
+        &mut i.now.as_mut().unwrap().processes[0]
+    }
+
+    fn part_of(p: &Premise, member: &str, part: &str) -> (Status, String) {
+        let q = &p.processes.as_ref().unwrap()[member];
+        let q = q.iter().find(|q| q.part == part).unwrap();
+        (q.status, q.detail.clone())
+    }
+
+    /// #124 B: held only where every part is held; each negative control
+    /// breaks one part, which fails it or, where the evidence cannot tell,
+    /// leaves it unknown. Never a condition, and not one of `check
+    /// --against`'s.
+    #[test]
+    fn single_level_locks_is_held_only_where_every_part_is() {
+        let ok = single_level_locks(&[], &single_inputs(single_level("/lidar")));
+        assert_eq!(ok.status, Status::Held, "{}", ok.detail);
+        assert_eq!(ok.processes.as_ref().unwrap()["/lidar"].len(), 7);
+        assert!(conditions(std::slice::from_ref(&ok)).is_empty());
+        // P22: with events lost it is read from events, so held parts turn
+        // unknown, naming the loss.
+        let mut lost = vec![ok.clone()];
+        after_loss(&mut lost, 2);
+        assert_eq!(lost[0].status, Status::Unknown);
+        let (s, d) = part_of(&lost[0], "/lidar", "one_level");
+        assert_eq!(s, Status::Unknown);
+        assert!(d.contains("2 event(s) were lost"), "{d}");
+
+        let with = |f: &dyn Fn(&mut LockInputs)| {
+            let mut i = single_inputs(single_level("/lidar"));
+            f(&mut i);
+            single_level_locks(&[], &i)
+        };
+        // Two levels.
+        let p = with(&|i| {
+            proc_of(i)
+                .levels
+                .levels
+                .insert(Some("fifo 22".into()), vec!["tev (42)".into()]);
+        });
+        assert_eq!(p.status, Status::Failed);
+        let (s, d) = part_of(&p, "/lidar", "one_level");
+        assert_eq!(s, Status::Failed);
+        assert!(
+            d.contains("fifo 20 by recvUC (41), main (40); fifo 22 by tev (42)"),
+            "{d}"
+        );
+        assert!(
+            !conditions(std::slice::from_ref(&p))
+                .iter()
+                .any(|c| c.key.contains(SINGLE_LEVEL_LOCKS))
+        );
+        // A level not read: unknown, never held.
+        let p = with(&|i| {
+            proc_of(i).levels.levels = [(None, vec!["dq.builtins (43)".to_string()])].into();
+        });
+        assert_eq!(part_of(&p, "/lidar", "one_level").0, Status::Unknown);
+        assert_eq!(p.status, Status::Unknown);
+        // Two CPUs, no pin, not entered by the audit.
+        let p = with(&|i| i.cpus = vec![pinned(Some(vec![4, 6]))]);
+        assert_eq!(part_of(&p, "/lidar", "one_cpu").0, Status::Failed);
+        let p = with(&|i| i.cpus = vec![pinned(None)]);
+        assert_eq!(part_of(&p, "/lidar", "one_cpu").0, Status::Failed);
+        let p = with(&|i| i.cpus.clear());
+        assert_eq!(part_of(&p, "/lidar", "one_cpu").0, Status::Unknown);
+        // Another process's threads are not this one's.
+        let p = with(&|i| i.cpus[0].tids = [50].into());
+        assert_eq!(part_of(&p, "/lidar", "one_cpu").0, Status::Unknown);
+        // A thread the audit found off the CPU.
+        let moved = Finding {
+            member: "lidar".into(),
+            pid: 7,
+            task_name: "lidar".into(),
+            was_held: true,
+            deviations: vec![crate::sched::Deviation {
+                tid: 43,
+                comm: "dq.builtins".into(),
+                held: "cpus 0-7".into(),
+                planned: "cpus 4".into(),
+                shift: None,
+            }],
+            overtakes: vec![],
+        };
+        let p = single_level_locks(&[moved], &single_inputs(single_level("/lidar")));
+        let (s, d) = part_of(&p, "/lidar", "one_cpu");
+        assert_eq!(s, Status::Failed);
+        assert!(d.contains("dq.builtins (43) on cpus 0-7"), "{d}");
+        // A lock in shared memory (Fast DDS's shared-memory transport).
+        let p = with(&|i| {
+            proc_of(i).levels.shared = vec!["00:1a:77+0x40 /dev/shm/fastrtps_port7411".into()];
+        });
+        assert_eq!(part_of(&p, "/lidar", "not_shared").0, Status::Failed);
+        // Holds off the CPU: preempted or suspended, so unknown; and
+        // unknown without the CPU time at all.
+        let p = with(&|i| proc_of(i).off_cpu = 3);
+        assert_eq!(part_of(&p, "/lidar", "no_suspension").0, Status::Unknown);
+        let p = with(&|i| i.cpu_time = false);
+        let (s, d) = part_of(&p, "/lidar", "no_suspension");
+        assert_eq!(s, Status::Unknown);
+        assert!(d.contains("`interception.locks: cpu`"), "{d}");
+        // A yield while holding; no count read.
+        let p = with(&|i| proc_of(i).yields_holding = Some(2));
+        assert_eq!(part_of(&p, "/lidar", "no_yield").0, Status::Failed);
+        let p = with(&|i| proc_of(i).yields_holding = None);
+        assert_eq!(part_of(&p, "/lidar", "no_yield").0, Status::Unknown);
+        // A wait on a holder at another level; a holder not known.
+        let p = with(&|i| {
+            proc_of(i).levels.waits_elsewhere =
+                vec!["main (40) at fifo 20 waited 1 time(s) for tev (42) at fifo 22".into()];
+        });
+        assert_eq!(part_of(&p, "/lidar", "waits_on_level").0, Status::Failed);
+        let p = with(&|i| {
+            proc_of(i).levels.waits_unknown = [("not read", 5)].into();
+        });
+        assert_eq!(part_of(&p, "/lidar", "waits_on_level").0, Status::Unknown);
+        // Holds lost.
+        let p = with(&|i| proc_of(i).lost = Some(9));
+        assert_eq!(part_of(&p, "/lidar", "complete").0, Status::Unknown);
+        // A process that never reported; measuring off.
+        let p = with(&|i| i.expected.push("/radar".into()));
+        assert_eq!(part_of(&p, "/radar", "complete").0, Status::Unknown);
+        assert_eq!(p.status, Status::Unknown);
+        let p = single_level_locks(&[], &LockInputs::default());
+        assert_eq!(p.status, Status::Unknown);
+        assert!(
+            p.detail.contains("interception.locks is off"),
+            "{}",
+            p.detail
+        );
     }
 
     /// #124: held only where every real-time process was measured
@@ -1040,7 +1530,10 @@ mod tests {
                 },
             ],
             Some(&nodes),
-            &held_locks(),
+            &LockInputs {
+                stated: held_locks().stated,
+                ..single_inputs(single_level("/lidar"))
+            },
         );
         assert!(ok.iter().all(|p| p.status == Status::Held), "{ok:?}");
         assert!(conditions(&ok).is_empty());

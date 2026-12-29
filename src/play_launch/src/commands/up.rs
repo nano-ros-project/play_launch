@@ -1672,8 +1672,8 @@ pub(crate) async fn play(
                     None => None,
                     Some(mode) => Some((mode, crate::interception::locks::preload_library()?)),
                 };
-                if locks.is_some() {
-                    crate::interception::locks::measuring();
+                if let Some((mode, _)) = &locks {
+                    crate::interception::locks::measuring(*mode == "cpu");
                     // The longest hold the run's holds are judged against
                     // (#124): the platform file the model was resolved with.
                     let bases =

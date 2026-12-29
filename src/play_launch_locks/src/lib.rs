@@ -58,6 +58,8 @@ unsafe extern "C" {
     pub fn pl_locks_holder_take(i: usize, out: *mut HolderRow) -> libc::c_int;
     pub fn pl_real_mutex_lock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
     pub fn pl_real_mutex_unlock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
+    pub fn pl_locks_yields_holding() -> u64;
+    pub fn pl_real_sched_yield() -> libc::c_int;
 }
 
 #[cfg(test)]
@@ -394,5 +396,92 @@ mod tests {
         workers.into_iter().for_each(|w| w.join().unwrap());
         assert!(unsafe { pl_locks_users_lost() } > 0);
         unsafe { pl_locks_enable(0) };
+
+        // `sched_yield` (#124 B): counted only while this thread holds a
+        // middleware lock (with mode 2 every lock counts as one), never with
+        // measuring off, and not after the hold ended. A condition wait lets
+        // the lock go, so a yield made by its waker is not counted.
+        let yields = || unsafe { pl_locks_yields_holding() };
+        let mut y: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        let before = yields();
+        unsafe {
+            libc::sched_yield();
+            libc::pthread_mutex_lock(&mut y);
+            libc::sched_yield();
+            libc::pthread_mutex_unlock(&mut y);
+        }
+        assert_eq!(yields(), before, "measuring off");
+        unsafe { pl_locks_enable(1 | 2) };
+        unsafe {
+            libc::sched_yield();
+            libc::pthread_mutex_lock(&mut y);
+            libc::sched_yield();
+            libc::sched_yield();
+            libc::pthread_mutex_unlock(&mut y);
+            libc::sched_yield();
+        }
+        assert_eq!(yields(), before + 2, "two yields while holding");
+        // Taken while measuring was off, so never on this thread's stack:
+        // not a hold the wrapper knows of.
+        unsafe { pl_locks_enable(0) };
+        unsafe { libc::pthread_mutex_lock(&mut y) };
+        unsafe { pl_locks_enable(1 | 2) };
+        unsafe {
+            libc::sched_yield();
+            libc::pthread_mutex_unlock(&mut y);
+        }
+        assert_eq!(yields(), before + 2, "a hold taken before measuring");
+        // Only the middleware's locks count: without mode 2, a lock this
+        // test's own code takes is not one.
+        unsafe { pl_locks_enable(1) };
+        unsafe {
+            libc::pthread_mutex_lock(&mut y);
+            libc::sched_yield();
+            libc::pthread_mutex_unlock(&mut y);
+        }
+        assert_eq!(yields(), before + 2, "not a middleware lock");
+
+        // Its cost, per call: forwarded directly, through the wrapper with
+        // measuring off, measuring and holding nothing, and measuring while
+        // holding (the counted path). `sched_yield` is a system call whose
+        // own time varies more than the wrapper adds, so the four alternate
+        // over rounds and each keeps its least.
+        let n = 200_000;
+        let rounds = 7;
+        let (mut direct, mut off, mut idle, mut holding) = (f64::MAX, f64::MAX, f64::MAX, f64::MAX);
+        for _ in 0..rounds {
+            direct = direct.min(time(&mut || unsafe {
+                pl_real_sched_yield();
+            }));
+            unsafe { pl_locks_enable(0) };
+            off = off.min(time(&mut || unsafe {
+                libc::sched_yield();
+            }));
+            unsafe { pl_locks_enable(1 | 2) };
+            idle = idle.min(time(&mut || unsafe {
+                libc::sched_yield();
+            }));
+            unsafe { libc::pthread_mutex_lock(&mut y) };
+            holding = holding.min(time(&mut || unsafe {
+                libc::sched_yield();
+            }));
+            unsafe { libc::pthread_mutex_unlock(&mut y) };
+        }
+        unsafe { pl_locks_enable(0) };
+        assert_eq!(
+            yields(),
+            before + 2 + rounds * n as u64,
+            "every yield while holding"
+        );
+        eprintln!(
+            "locks: sched_yield costs {direct:.0} ns forwarded, {off:.0} ns with measuring off \
+             ({:+.1} ns), {idle:.0} ns measuring and holding nothing ({:+.1} ns), {holding:.0} ns \
+             while holding a middleware lock ({:+.1} ns)",
+            off - direct,
+            idle - direct,
+            holding - direct
+        );
+        assert!(off - direct < 50.0, "{off} vs {direct}");
+        assert!(holding - direct < 100.0, "{holding} vs {direct}");
     }
 }

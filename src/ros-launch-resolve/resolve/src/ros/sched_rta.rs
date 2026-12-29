@@ -358,6 +358,9 @@ const RUN_PREMISES: [&str; 4] = ["priorities", "throttling", "suspension", "sing
 /// One that no proof needs: the figures that count a callback's runs one by one,
 /// in the order their messages were sent (`Analysis::shorter`, #359).
 const RUN_ORDER: &str = "message_order";
+/// Evidence only, until a platform file states the middleware's threads as
+/// tasks (play_launch #124 B, ros-contract #171): no bound rests on it.
+const SINGLE_LEVEL_PREMISE: &str = "single_level_locks";
 
 /// `premises.json` of a run (play_launch's `health::premises`, format 1).
 #[derive(Debug, serde::Deserialize)]
@@ -3246,6 +3249,7 @@ impl Responses {
                             && q.premise != RUN_ORDER
                             && q.premise != LOCK_PREMISE
                             && q.premise != COSTS_PREMISE
+                            && q.premise != SINGLE_LEVEL_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
@@ -7742,8 +7746,11 @@ topics:
             )
         };
         let held_costs = costs("held", "held", "held");
+        // play_launch #124 B: `single_level_locks` is evidence only, so a
+        // failed one lowers nothing.
         let held_locks = format!(
-            r#",{{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}}{held_costs}"#
+            r#",{{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}}{held_costs},
+            {{"premise":"single_level_locks","status":"failed","detail":"not held by /lidar","processes":{{"/lidar":[{{"part":"no_yield","status":"failed","detail":"2"}}]}}}}"#
         );
         let write = |suspension: &str, last: &str| write_with(suspension, last, &held_locks);
 
