@@ -1237,4 +1237,103 @@ mod tests {
             Err(Unfit::SeveralPairs(n)) if n == "middleware"
         ));
     }
+
+    /// #372, #34: a route's total is the claimed `R` of its first task and of
+    /// each stream's consumer, plus each stream's `dmax`; a task with no
+    /// claim, or a stream that does not exist, gives none. Each route added
+    /// makes the system format 7 and is numbered in order.
+    #[test]
+    fn a_route_sums_its_claims_and_deliveries() {
+        let task = |cost| Task {
+            level: 0,
+            rank: 0,
+            threshold: 0,
+            cost,
+            period: 100,
+            jitter: 0,
+            budgeted: false,
+            suspends: false,
+            waits: false,
+            bursts: false,
+            releases: None,
+        };
+        let case = |id: &str, claims: Vec<(usize, Ns)>| Case {
+            format: FORMAT_RELEASES,
+            id: id.into(),
+            producer: Producer {
+                name: "t".into(),
+                version: "0".into(),
+            },
+            facts: Facts {
+                tasks: vec![task(1), task(2)],
+                locks: false,
+                tail: false,
+                slot: vec![0, 1],
+                tail_cost: None,
+            },
+            origin: "actual",
+            check: "answer",
+            r_ends: Some("callback"),
+            claims: claims
+                .into_iter()
+                .map(|(task, r)| Claim {
+                    task,
+                    r,
+                    found: Found {
+                        blocking: 0,
+                        length: r,
+                        starts: vec![0],
+                        ends: vec![r],
+                    },
+                })
+                .collect(),
+        };
+        let end = |case, task| End { case, task };
+        let stream = |p, c, dmax| Stream {
+            consumer: c,
+            producer: p,
+            best: 0,
+            dmin: 0,
+            dmax,
+        };
+        let mut sys = SystemCase::new(
+            "s",
+            Producer {
+                name: "t".into(),
+                version: "0".into(),
+            },
+            vec![case("a", vec![(0, 3), (1, 5)]), case("b", vec![(1, 7)])],
+            vec![
+                stream(end(0, 1), end(1, 0), 4),
+                stream(end(0, 0), end(1, 1), 11),
+            ],
+        );
+        assert_eq!(sys.format, FORMAT_SYSTEM);
+        assert_eq!(sys.claimed(end(0, 0)), Some(3));
+        assert_eq!(sys.claimed(end(0, 1)), Some(5));
+        assert_eq!(sys.claimed(end(1, 1)), Some(7));
+        assert_eq!(sys.claimed(end(1, 0)), None, "no claim");
+        let route = |start, streams| Route {
+            start,
+            streams,
+            bound: 100,
+        };
+        // 3 + 11 + 7.
+        assert_eq!(sys.route_total(&route(end(0, 0), vec![1])), Some(21));
+        assert_eq!(sys.route_total(&route(end(0, 0), vec![])), Some(3));
+        assert_eq!(
+            sys.route_total(&route(end(0, 1), vec![0])),
+            None,
+            "consumer unclaimed"
+        );
+        assert_eq!(
+            sys.route_total(&route(end(0, 0), vec![9])),
+            None,
+            "no such stream"
+        );
+        assert_eq!(sys.add_route(route(end(0, 0), vec![1])), 0);
+        assert_eq!(sys.add_route(route(end(0, 1), vec![])), 1);
+        assert_eq!(sys.format, FORMAT_ROUTES);
+        assert_eq!(sys.routes.len(), 2);
+    }
 }
