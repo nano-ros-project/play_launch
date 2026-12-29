@@ -161,6 +161,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod certificate;
 pub mod chains;
 pub mod cluster;
+pub mod ftti;
 pub mod pool;
 pub mod simulate;
 
