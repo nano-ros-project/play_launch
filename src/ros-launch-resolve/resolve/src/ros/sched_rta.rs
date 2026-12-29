@@ -1648,6 +1648,16 @@ impl<'a> Builder<'a> {
         reservations.extend(self.reserved_alarms());
         for (cpu, core) in &mut out {
             core.blocking = self.host.blocking();
+            // #124 C: on a CPU, the lock's reason names what each real-time
+            // process there lacks.
+            if let Some(c) = cpu {
+                let lock = self.host.lock_blocking_on(*c);
+                for b in &mut core.blocking {
+                    if b.name == lock.name {
+                        b.longest = lock.longest.clone();
+                    }
+                }
+            }
             core.loads.extend(self.host.loads());
             core.loads.extend(monitor.clone());
             core.loads.extend(reservations.iter().cloned());
