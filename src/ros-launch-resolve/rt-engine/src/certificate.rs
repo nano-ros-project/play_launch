@@ -41,6 +41,15 @@
 //! meets that claim. One executor thread per container shares no lock
 //! between levels, so no `tail_lock` is stated, and each task holds its own
 //! level, which `taskTailsHold` asks.
+//!
+//! **A system** (#234, rlm format 6, [`SystemCase`]). A callback a message
+//! releases has no period anyone proved, so a case states its releases
+//! `"unproved"` (format 5) and nothing at its level or below is proved. A
+//! system holds several CPUs' cases and a stream from each such callback's
+//! sender: where the sender's claim is accepted and the callback's jitter
+//! covers the sender's jitter, its bound and the delivery, the stream holds
+//! and the callback's releases are proved (`system_sound`). The checker names
+//! what a stream that holds takes on trust: its `best`, `dmin` and `dmax`.
 
 use crate::{Arrival, Core, Dispatch, Fact, Ns, Outcome, Release, Verdict};
 use serde::Serialize;
@@ -55,6 +64,63 @@ pub const FORMAT_TAIL: u32 = 4;
 /// The case format where a task's releases are not proved (#234): format 4
 /// with `facts.tasks[m].releases`.
 pub const FORMAT_RELEASES: u32 = 5;
+
+/// The format of a system of cores (rlm #165): format 5 cases and the
+/// streams between them.
+pub const FORMAT_SYSTEM: u32 = 6;
+
+/// A system: several cores' cases and the streams that release a callback on
+/// one by the messages of a callback on another (format 6). A consumer's
+/// releases are proved only through a stream that holds: its producer bounded,
+/// one period, and the consumer's jitter at least the producer's plus the
+/// spread of its response and the delivery. ros-contract proves what a stream
+/// that holds gives every run that keeps it (`system_sound`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SystemCase {
+    pub format: u32,
+    pub id: String,
+    pub producer: Producer,
+    pub cases: Vec<Case>,
+    pub streams: Vec<Stream>,
+}
+
+/// A task of a system: its case's place in `cases` and its task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct End {
+    pub case: usize,
+    pub task: usize,
+}
+
+/// One stream of a system. `best`, `dmin` and `dmax` are stated and never
+/// checked: the checker names them as assumed for a stream that holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Stream {
+    pub consumer: End,
+    pub producer: End,
+    /// The producer's best case, 0 where none is stated.
+    pub best: Ns,
+    /// The least and the most time a message is on its way.
+    pub dmin: Ns,
+    pub dmax: Ns,
+}
+
+impl SystemCase {
+    /// The system of `cases`, each made a format 5 case, with `streams`
+    /// (`consumer.task` of each is stated `"stream"`).
+    pub fn new(id: &str, producer: Producer, cases: Vec<Case>, streams: Vec<Stream>) -> Self {
+        let mut cases: Vec<Case> = cases.into_iter().map(Case::as_format_5).collect();
+        for s in &streams {
+            cases[s.consumer.case].facts.tasks[s.consumer.task].releases = Some("stream");
+        }
+        SystemCase {
+            format: FORMAT_SYSTEM,
+            id: id.to_string(),
+            producer,
+            cases,
+            streams,
+        }
+    }
+}
 
 /// One case: one core and the claims to check on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -123,7 +189,8 @@ pub struct Task {
     pub bursts: bool,
     /// Format 5: `"unproved"` where nothing proves that the task's releases
     /// keep its `period` and `jitter` (a callback a message releases); absent
-    /// is proved.
+    /// is proved. Format 6: `"stream"` where a stream of the system may
+    /// prove them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub releases: Option<&'static str>,
 }
@@ -382,6 +449,15 @@ impl Case {
         self.r_ends.get_or_insert("callback");
         self.claims = kept;
         (self, twin)
+    }
+
+    /// The case as format 5, which every case of a system is: the releases
+    /// field read, and `R` to the end of the callback, which is the whole job
+    /// where no tail is stated.
+    pub fn as_format_5(mut self) -> Case {
+        self.format = FORMAT_RELEASES;
+        self.r_ends.get_or_insert("callback");
+        self
     }
 
     /// Drop each claim that the checker's inequalities do not give, and return
@@ -784,6 +860,63 @@ mod tests {
             }
         }
         assert!(checked > 30, "{checked}");
+    }
+
+    /// A system (format 6, #234): each case is format 5, each stream's
+    /// consumer is stated `"stream"`, a task with no stream stays as it was,
+    /// and every claim is kept.
+    #[test]
+    fn a_system_states_its_cases_as_format_5_and_marks_each_consumer() {
+        let core = Core {
+            threads: vec![thread("a", 5, 1, 9, 0), thread("b", 3, 1, 9, 0)],
+            ..Default::default()
+        };
+        let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
+        let one = case(&core, &verdicts, "cpu-0", producer(), NONE).unwrap();
+        assert_eq!(one.format, FORMAT);
+        // As the resolver gives a system its case: split, with every claim
+        // back, since a stream that holds proves them.
+        let (mut two, twin) = one.clone().split_releases(&[1]);
+        assert!(twin.is_some(), "the claim below the message has a twin");
+        two.claims = one.claims.clone();
+        let system = SystemCase::new(
+            "system",
+            producer(),
+            vec![
+                one,
+                Case {
+                    id: "cpu-1".into(),
+                    ..two
+                },
+            ],
+            vec![Stream {
+                consumer: End { case: 1, task: 1 },
+                producer: End { case: 0, task: 0 },
+                best: 0,
+                dmin: 0,
+                dmax: 4,
+            }],
+        );
+        let json = serde_json::to_value(&system).unwrap();
+        assert_eq!(json["format"], 6);
+        for c in json["cases"].as_array().unwrap() {
+            assert_eq!(c["format"], 5);
+            assert_eq!(c["r_ends"], "callback");
+        }
+        assert!(
+            json["cases"][0]["facts"]["tasks"][1]
+                .get("releases")
+                .is_none()
+        );
+        assert_eq!(json["cases"][1]["facts"]["tasks"][1]["releases"], "stream");
+        assert_eq!(
+            json["streams"],
+            serde_json::json!([{
+                "consumer": { "case": 1, "task": 1 },
+                "producer": { "case": 0, "task": 0 },
+                "best": 0, "dmin": 0, "dmax": 4
+            }])
+        );
     }
 
     #[test]

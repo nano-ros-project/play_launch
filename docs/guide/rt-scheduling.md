@@ -2185,15 +2185,27 @@ held a callback for 692 ms.
   reason it is not proved: `SCHED_RR` among equals, real-time throttling that
   can engage, the fair server of 6.12 and later, a reservation, several CPUs,
   a lock charged as blocking, a node with its own `main()` and several
-  callbacks, or a callback released by a message. A message keeps the bounds at
-  its own priority and below on its CPU from being proved: the proof takes as given
-  the releases of everything that can delay a bound, and no proof shows yet that a
-  run keeps the period and jitter a message gives. A callback at a higher priority
-  than every message-released one there, a timer above the pipeline it starts, is
-  proved over them. The others still have a certificate, and where Lean accepts it
-  the line ends `ros-contract's Lean checker accepted the arithmetic`: the bound follows from
-  that period and jitter. A bound that counts a message together with what sends it is
-  left out of the certificate, and the line says so.
+  callbacks, or a callback released by a message whose releases are not
+  proved. The proof takes as given the releases of everything that can delay a
+  bound, so a message's callback keeps the bounds at its own priority and below
+  on its CPU from being proved until something proves its period and jitter.
+  `check` writes the CPUs as one system with a stream from each such
+  callback's sender (ros-contract's format 6). A stream holds where Lean
+  accepts the sender's bound and the callback's jitter covers the sender's
+  jitter, that bound and the link's `max_transport`; the callback, and the
+  bounds it held up, are then proved. What a stream that holds takes on trust,
+  that a message is delivered within `max_transport`, is printed under the
+  table as `ASSUMED: the messages of <sender> reach <callback> within 0 ms to
+  <max_transport>`. A stream does not hold where its sender has no accepted
+  bound, where its sender is less urgent than the callback on one CPU (the
+  sender's bound would rest on the callback's releases), or where the
+  delivery is longer than the jitter allows. Those callbacks still have a
+  certificate with the releases given, and where Lean accepts it the line
+  ends `ros-contract's Lean checker accepted the arithmetic`: the bound
+  follows from that period and jitter. A callback at a higher priority than
+  every message-released one is proved over them either way. A bound that
+  counts a message together with what sends it is left out of the
+  certificate, and the line says so.
 - `NOT BOUNDED`: a fact is missing, as above.
 
 With `--format json` each kind is an info finding, `response-kind`.
