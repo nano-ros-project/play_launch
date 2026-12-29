@@ -10333,6 +10333,57 @@ pub(crate) mod tests {
         assert_eq!(summed, (0, 3));
     }
 
+    /// A node that copies its input's stamp onto its output (ros-contract
+    /// v0.3.79's `copied_stamp_false_alarm`, nano-ros's monitor timing
+    /// `header.stamp`): a take is timed from the publish of its stamp on
+    /// its own topic, never from the stamp's instant or from that stamp's
+    /// publish on another topic. /r republishes /a's stamp 1 at 100 ms; the
+    /// take at 105 ms is 5 ms after that publish, on time for 10 ms,
+    /// although 105 ms after the stamp's first publish. The control: a
+    /// take at 115 ms is late, by 15 ms.
+    #[test]
+    fn a_copied_stamp_does_not_make_a_take_late() {
+        use crate::interception::EventKind::{Publish, SubscriptionInit, Take};
+        let run = |take_ms: u64, tag: &str| {
+            let mut v = sub_view(transmission(Some(10.0), None), false);
+            v.topics.insert(
+                "/a".into(),
+                view::TopicView {
+                    msg_type: "std_msgs/msg/Header".into(),
+                    publishers: vec!["/p/a".into()],
+                    subscribers: vec!["/r/in".into()],
+                    lossless: false,
+                },
+            );
+            let (mut re, tmp) = trace_engine(v, tag);
+            re.observe(&ev(SubscriptionInit, "/t", 9, 0, 0));
+            re.observe(&ev(Publish, "/a", 3, 0, 1));
+            re.observe(&ev(Publish, "/t", 1, 100, 1));
+            re.observe(&ev(Take, "/t", 9, take_ms, 1));
+            re.all_read = true;
+            re.tick(400 * 1_000_000);
+            let out = violations(&mut re, &tmp);
+            let noted = re
+                .seen
+                .keys()
+                .any(|(r, s)| r == "late-take" && s == "/s/in");
+            let summed = re
+                .late
+                .values()
+                .map(|t| (t.over, t.timed))
+                .next()
+                .unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&tmp);
+            (out, noted, summed)
+        };
+        let (out, noted, summed) = run(105, "copied_stamp");
+        assert!(!noted, "timed from /t's own publish: {out}");
+        assert_eq!(summed, (0, 1));
+        let (_, noted, summed) = run(115, "copied_stamp_late");
+        assert!(noted, "the control: 15 ms after /t's publish is late");
+        assert_eq!(summed, (1, 1));
+    }
+
     /// #349: a type without a stamp is timed by its sample id where the
     /// take has one. Takes 30 ms after their publish against a 10 ms
     /// `max_latency` are late, so none is on time for a 150 ms
