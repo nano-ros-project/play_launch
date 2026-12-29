@@ -12,6 +12,13 @@
 //! A thread beside the pool can be a section ([`Other::section`]) that runs to
 //! its end once started.
 //!
+//! A thread beside the pool released by a timer can sleep as an executor does
+//! (#336, [`Other::setup`]): after each run it reads the clock, works for
+//! `setup` at its own priority, and then waits for the time that was left
+//! until its next timer when it read the clock. What runs in between makes it
+//! wake that much past the timer's time. A missed tick is skipped, as
+//! `rcl_timer_call` does. Its response is timed from its timer's time.
+//!
 //! Workers are [`Placement::Pinned`], one CPU each, or [`Placement::Free`] on
 //! every CPU, with Linux's late placement (#407): a worker that waits goes to
 //! a free CPU other than its last only once it has waited `lag`.
@@ -37,6 +44,11 @@ pub struct Other {
     /// Released too by each end of these pool callbacks, at most `.1` after
     /// it: several streams (#236), beside `after` or beside `arrival`.
     pub also: Vec<(usize, Ns)>,
+    /// Released by a timer of period `arrival.period` (its jitter unused),
+    /// slept for as an executor does: from reading the clock to its wait it
+    /// works this long. 0: it waits until a point in time and is never late.
+    /// Only with neither `after` nor `also`.
+    pub setup: Ns,
 }
 
 /// One callback the pool runs.
@@ -87,6 +99,8 @@ pub struct Seen {
     pub longest: Vec<Ns>,
     /// The longest response of each other thread.
     pub others: Vec<Ns>,
+    /// How many runs each other thread ended.
+    pub runs: Vec<usize>,
     /// The most callbacks seen running at one instant.
     pub most_at_once: usize,
     /// Whether two runs of one group were ever seen running at once.
@@ -137,6 +151,24 @@ fn releases(a: Arrival, dense: bool, length: Ns, r: &mut Random) -> VecDeque<Ns>
     out
 }
 
+/// The executor of a thread released by a timer with a setup.
+#[derive(Debug, Clone, Copy)]
+struct Timer {
+    /// Its next timer's time.
+    due: Ns,
+    at: Sleep,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sleep {
+    /// Asleep until then.
+    Until(Ns),
+    /// Running a job.
+    Running,
+    /// From reading the clock, at `read`, to its wait: `left` of work.
+    Setup { read: Ns, left: Ns },
+}
+
 /// One schedulable thread at an instant: `(priority, was running, waiting
 /// since, which)`.
 type Candidate = (i32, bool, Ns, Thread);
@@ -163,7 +195,26 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
         .iter()
         .map(|o| match o.after {
             Some(_) => VecDeque::new(),
+            None if o.setup > 0 => VecDeque::new(),
             None => releases(o.arrival, dense, length, r),
+        })
+        .collect();
+    for o in &s.others {
+        assert!(
+            o.setup == 0 || (o.after.is_none() && o.also.is_empty()),
+            "a thread with a setup is released by its timer only"
+        );
+    }
+    // A thread with a setup: its next timer's time, and where its executor is.
+    let mut timer: Vec<Timer> = s
+        .others
+        .iter()
+        .map(|o| {
+            let due = if dense { 0 } else { r.below(o.arrival.period) };
+            Timer {
+                due,
+                at: Sleep::Until(due),
+            }
         })
         .collect();
     let mut work_rel: Vec<VecDeque<Ns>> = s
@@ -210,6 +261,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
     let mut seen = Seen {
         longest: vec![0; s.work.len()],
         others: vec![0; s.others.len()],
+        runs: vec![0; s.others.len()],
         ..Seen::default()
     };
     let prefer: Vec<u64> = (0..s.workers + s.others.len())
@@ -217,6 +269,30 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
         .collect();
     let mut now: Ns = 0;
     loop {
+        // A timer's executor wakes: a tick that is due runs, timed from the
+        // tick; a missed one is skipped.
+        for (i, o) in s.others.iter().enumerate() {
+            if o.setup == 0 {
+                continue;
+            }
+            let t = &mut timer[i];
+            if let Sleep::Until(at) = t.at
+                && at <= now
+            {
+                if t.due <= now && t.due < length {
+                    if other_jobs[i].is_empty() {
+                        other_since[i] = now;
+                    }
+                    other_jobs[i].push_back((t.due, o.cost));
+                    while t.due <= now {
+                        t.due += o.arrival.period;
+                    }
+                    t.at = Sleep::Running;
+                } else {
+                    t.at = Sleep::Until(t.due);
+                }
+            }
+        }
         // Releases.
         for (i, rel) in other_rel.iter_mut().enumerate() {
             while rel.front().is_some_and(|&at| at <= now) {
@@ -250,13 +326,14 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
         // Who runs where.
         let mut cands: Vec<Candidate> = Vec::new();
         for (i, jobs) in other_jobs.iter().enumerate() {
-            if !jobs.is_empty() {
+            if !jobs.is_empty() || matches!(timer[i].at, Sleep::Setup { .. }) {
                 let t = Thread::Other(i);
                 let was = running[s.others[i].cpu] == Some(t);
                 // A started section goes on, whatever wakes beside it. A job
                 // not yet begun is not started: it is a new section, which a
                 // more urgent thread waiting on the CPU goes before.
-                let begun = jobs.front().is_some_and(|j| j.1 < s.others[i].cost);
+                let begun = jobs.front().is_some_and(|j| j.1 < s.others[i].cost)
+                    || matches!(timer[i].at, Sleep::Setup { left, .. } if left < s.others[i].setup);
                 let p = if was && begun && s.others[i].section {
                     i32::MAX
                 } else {
@@ -318,13 +395,36 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
         let mut groups_now = vec![0usize; busy.len()];
         for (c, t) in on.iter().enumerate() {
             match *t {
+                Some(Thread::Other(i)) if matches!(timer[i].at, Sleep::Setup { .. }) => {
+                    let Sleep::Setup { read, left } = timer[i].at else {
+                        unreachable!()
+                    };
+                    timer[i].at = if left > 1 {
+                        Sleep::Setup {
+                            read,
+                            left: left - 1,
+                        }
+                    } else {
+                        // It waits for what was left when it read the clock.
+                        other_since[i] = now + 1;
+                        Sleep::Until(now + 1 + timer[i].due.saturating_sub(read))
+                    };
+                }
                 Some(Thread::Other(i)) => {
                     let job = other_jobs[i].front_mut().unwrap();
                     job.1 -= 1;
                     if job.1 == 0 {
                         let (at, _) = other_jobs[i].pop_front().unwrap();
                         seen.others[i] = seen.others[i].max(now + 1 - at);
+                        seen.runs[i] += 1;
                         other_since[i] = now + 1;
+                        // Its executor reads the clock and sets up its wait.
+                        if s.others[i].setup > 0 {
+                            timer[i].at = Sleep::Setup {
+                                read: now + 1,
+                                left: s.others[i].setup,
+                            };
+                        }
                         for (w, work) in s.work.iter().enumerate() {
                             if let Some((from, most)) = work.after
                                 && from == i

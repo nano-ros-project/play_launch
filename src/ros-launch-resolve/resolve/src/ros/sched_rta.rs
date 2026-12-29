@@ -7885,16 +7885,36 @@ overrides:
             kind(&found, "/lidar")
         );
         assert_eq!(ms(&found, "/detect"), Some(27.9));
-        // Not yet where lidar's timer can be set late (P15): its lateness is
-        // counted with `detect` by its arrival, whose jitter holds lidar's,
-        // and the two still raise each other.
+        // Where lidar's timer can be set late (50 us of setup), its lateness
+        // counts `detect` by what was left over as it read the clock. At 50 Hz
+        // that still has no bound: the left-over runs are counted through
+        // `detect`'s jitter, which holds lidar's response, and the rounds settle
+        // past the lateness cap (#549, offsets). Slower, it is bounded, and
+        // lower than counted by `detect`'s arrival alone (in brackets).
         let late = plan.replace(
             "priority: 15, core: 2, budget: 2ms",
             "priority: 15, core: 2, budget: 2ms, sleep_setup: 50us",
         );
         assert_ne!(late, plan);
-        let found = run(LAUNCH, &contract, &late, &host, false);
-        assert_eq!(ms(&found, "/lidar"), None, "{:?}", kind(&found, "/lidar"));
+        for (hz, want) in [
+            ("50Hz", None),
+            ("33Hz", Some(25.45)), // (39.85)
+            ("25Hz", Some(17.35)), // (21.25)
+            ("20Hz", Some(18.55)), // (21.25)
+        ] {
+            let c = contract.replace(
+                "sample: { trigger: { timer: { rate: 50Hz } }",
+                &format!("sample: {{ trigger: {{ timer: {{ rate: {hz} }} }}"),
+            );
+            assert!(hz == "50Hz" || c != contract);
+            let found = run(LAUNCH, &c, &late, &host, false);
+            assert_eq!(
+                ms(&found, "/lidar"),
+                want,
+                "{hz}: {:?}",
+                kind(&found, "/lidar")
+            );
+        }
     }
 
     #[test]
