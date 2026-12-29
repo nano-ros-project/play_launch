@@ -108,6 +108,23 @@ pub enum OriginNote {
 const ORIGIN_WAIT_NS: u64 = 2_000_000_000;
 /// #552: unlinked sink messages an obligation keeps for origin matching.
 const UNLINKED_MAX: usize = 64;
+/// P22: the loss spans kept; older ones are folded into the oldest kept.
+const LOSSES_KEPT: usize = 256;
+/// P22: rules that conclude only from events they saw, so that a lost event
+/// can only make them miss a violation, never report a false one: a rate or
+/// a burst counted from what arrived, a creation, a status the middleware
+/// itself reports, a stamp's age.
+const LOSS_PROOF: &[&str] = &[
+    "arbiter-bypass",
+    "arrival-curve-runtime",
+    "deadline-runtime",
+    "graph-deviation-runtime",
+    "liveliness-runtime",
+    "max-rate-runtime",
+    "qos-match-runtime",
+    "source-latency-external-runtime",
+    "source-latency-runtime",
+];
 /// #552: recent origins kept for an obligation that opens after them.
 const RECENT_ORIGINS: usize = 256;
 /// #552: the origin queue's capacity, and the most read in one tick.
@@ -689,6 +706,14 @@ pub struct RuleEngine {
     /// Tracked once per `rule_id+fqn` to suppress repeated identical
     /// violations from spamming the log.
     seen: HashMap<(String, String), u64>,
+    /// When events were lost from a ring (P22): `(from, to)`, `CLOCK_MONOTONIC`
+    /// ns, the latest [`LOSSES_KEPT`]. A verdict drawn from events that may
+    /// be among them is unverified, never a violation.
+    losses: std::collections::VecDeque<(u64, u64)>,
+    /// The start of the window the next verdict was drawn from, where its
+    /// monitor states it ([`Self::judging_since`]). Unstated, the window is
+    /// the whole run so far.
+    window_since: Option<u64>,
     /// `CLOCK_REALTIME - CLOCK_MONOTONIC`, ns, read when the engine starts:
     /// turns a publish's monotonic time into the wall-clock time a
     /// `header.stamp` is written in, for `source-latency-runtime`.
@@ -922,6 +947,8 @@ impl RuleEngine {
             absent_topics: AbsentTopics::default(),
             absent_now: Default::default(),
             seen: HashMap::new(),
+            losses: std::collections::VecDeque::new(),
+            window_since: None,
             realtime_offset_ns: realtime_minus_monotonic_ns(),
             all_read: false,
             read_to_ns: 0,
@@ -3079,6 +3106,16 @@ impl RuleEngine {
         }
         let ms = |ns: u64| ns as f64 / 1e6;
         for f in found {
+            // Where the window the finding was drawn from starts (P22).
+            let since = match &f {
+                outage::OutageFinding::Outage {
+                    bound_ns, at_ns, ..
+                } => at_ns.saturating_sub(*bound_ns),
+                outage::OutageFinding::Outages { in_ns, at_ns, .. } => at_ns.saturating_sub(*in_ns),
+                outage::OutageFinding::Availability { over_ns, at_ns, .. } => {
+                    at_ns.saturating_sub(*over_ns)
+                }
+            };
             let (rule, message, at) = match f {
                 outage::OutageFinding::Outage {
                     bound_ns,
@@ -3147,11 +3184,19 @@ impl RuleEngine {
             if rule == "outage-runtime" {
                 // play_launch #119: past the first OUTAGE_EPISODES_WRITTEN,
                 // an episode is counted and held for the next summary.
+                // A held episode is counted without a line: one that may rest
+                // on lost events is neither.
+                if self.lost_in(since, judged_ns.max(at)) {
+                    self.judging_since(since);
+                    self.unverified_by_loss(rule, topic, &message, judged_ns.max(at));
+                    continue;
+                }
                 let write = self.outages.get_mut(&key).is_none_or(|o| o.cap.report());
                 if !write {
                     self.violation_count += 1;
                     continue;
                 }
+                self.judging_since(since);
                 self.emit_breach_episode(
                     rule.to_string(),
                     Severity::Error,
@@ -3161,6 +3206,7 @@ impl RuleEngine {
                     at,
                 );
             } else {
+                self.judging_since(since);
                 self.emit_breach_keyed(
                     rule.to_string(),
                     Severity::Error,
@@ -3367,7 +3413,10 @@ impl RuleEngine {
             .or_default()
             .report(age_ms);
         if !write {
-            self.violation_count += 1;
+            // Counted without a line, unless it may rest on lost events (P22).
+            if !self.lost_in(0, u64::MAX) {
+                self.violation_count += 1;
+            }
             return;
         }
         self.emit_breach_episode(
@@ -3629,7 +3678,10 @@ impl RuleEngine {
             .or_default()
             .report(response_ms);
         if !write {
-            self.violation_count += 1;
+            // Counted without a line, unless it may rest on lost events (P22).
+            if !self.lost_in(0, u64::MAX) {
+                self.violation_count += 1;
+            }
             return;
         }
         let what = if timer {
@@ -5240,6 +5292,8 @@ impl RuleEngine {
     ) {
         let key = (rule_id.clone(), key);
         if self.seen.contains_key(&key) {
+            // What this verdict was drawn from is no other's.
+            self.window_since = None;
             return;
         }
         self.seen.insert(key, judged_ns);
@@ -5269,9 +5323,85 @@ impl RuleEngine {
         judged_ns: u64,
         breach_ns: Option<u64>,
     ) {
+        if self.unverified_by_loss(&rule_id, &fqn, &message, judged_ns) {
+            return;
+        }
         self.violation_count += 1;
         self.trip_strict(&rule_id, &fqn, severity);
         self.note_violation(rule_id, severity, fqn, message, judged_ns, breach_ns);
+    }
+
+    /// Events were lost from ring `ring` (`name`, its process): `count` of
+    /// them, from `from_ns` to `to_ns` (P22). The monitor thread calls this
+    /// before it reads anything the ring held after them.
+    pub fn note_loss(&mut self, name: &str, count: u64, from_ns: u64, to_ns: u64) {
+        if self.losses.len() == LOSSES_KEPT {
+            // The oldest is folded into the next, so no span is forgotten.
+            let (from, _) = self.losses.pop_front().unwrap_or_default();
+            if let Some(next) = self.losses.front_mut() {
+                next.0 = next.0.min(from);
+            }
+        }
+        self.losses.push_back((from_ns, to_ns.max(from_ns)));
+        self.sink.note(Note::Warn(format!(
+            "interception: {name} lost {count} event(s) from a full ring between {:.3} s and \
+             {:.3} s (CLOCK_MONOTONIC); verdicts drawn from that time are unverified",
+            from_ns as f64 / 1e9,
+            to_ns as f64 / 1e9
+        )));
+    }
+
+    /// Whether events were lost between `since_ns` and `judged_ns` (P22).
+    fn lost_in(&self, since_ns: u64, judged_ns: u64) -> bool {
+        self.losses
+            .iter()
+            .any(|&(from, to)| from <= judged_ns && to >= since_ns)
+    }
+
+    /// The next verdict was drawn from events at or after `since_ns`.
+    fn judging_since(&mut self, since_ns: u64) {
+        self.window_since = Some(since_ns);
+    }
+
+    /// Whether a verdict of `rule_id` judged at `judged_ns` may rest on lost
+    /// events (P22): it is then said as `<rule>-unverified`, once per rule
+    /// and subject, and neither counted nor strict. A rule that
+    /// concludes only from events it saw ([`LOSS_PROOF`]) is never. A log
+    /// line, as every `-unverified` is, so strict mode does not read it as
+    /// broken.
+    fn unverified_by_loss(
+        &mut self,
+        rule_id: &str,
+        fqn: &str,
+        message: &str,
+        judged_ns: u64,
+    ) -> bool {
+        let since = self.window_since.take().unwrap_or(0);
+        if LOSS_PROOF.contains(&rule_id) {
+            return false;
+        }
+        if !self.lost_in(since, judged_ns) {
+            return false;
+        }
+        let Some(&(from, to)) = self
+            .losses
+            .iter()
+            .find(|&&(from, to)| from <= judged_ns && to >= since)
+        else {
+            return false;
+        };
+        let note = format!("{rule_id}-unverified");
+        if self.seen.contains_key(&(note.clone(), fqn.to_string())) {
+            return true;
+        }
+        self.seen.insert((note.clone(), fqn.to_string()), judged_ns);
+        self.sink.note(Note::Warn(format!(
+            "[runtime] unverified: events lost between {:.3} s and {:.3} s, in the window this \
+             was judged on: {message} ({note})",
+            from as f64 / 1e9,
+            to as f64 / 1e9
+        )));
+        true
     }
 
     /// Write a violation, with its detection delay when a monitor sweep
@@ -5349,6 +5479,9 @@ impl RuleEngine {
         timestamp_ns: u64,
         observed_at: Option<&'static str>,
     ) {
+        if self.unverified_by_loss(&rule_id, &fqn, &message, timestamp_ns) {
+            return;
+        }
         self.violation_count += 1;
         self.trip_strict(&rule_id, &fqn, severity);
         let v = RuntimeViolation {
@@ -7289,7 +7422,7 @@ fn durability_name(v: i32) -> &'static str {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ros_launch_resolve::ros::manifest_loader::ManifestIndex;
 
@@ -9839,7 +9972,7 @@ mod tests {
     }
 
     /// Topic `/t`, published by `/p/out`, taken by `/s/in` with `t`.
-    fn sub_view(t: view::SubTransmission, lossless: bool) -> ContractView {
+    pub(crate) fn sub_view(t: view::SubTransmission, lossless: bool) -> ContractView {
         let mut view = ContractView::default();
         view.topics.insert(
             "/t".into(),
@@ -9854,7 +9987,10 @@ mod tests {
         view
     }
 
-    fn transmission(latency_ms: Option<f64>, outage_ms: Option<f64>) -> view::SubTransmission {
+    pub(crate) fn transmission(
+        latency_ms: Option<f64>,
+        outage_ms: Option<f64>,
+    ) -> view::SubTransmission {
         view::SubTransmission {
             max_latency_ms: latency_ms,
             max_outage_ms: outage_ms,
@@ -11364,6 +11500,39 @@ mod tests {
         let out = violations(&mut re, &tmp);
         assert!(!out.contains("endpoint-count-runtime"), "{out}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// P22: an outage whose window holds a loss from a full ring is
+    /// unverified, never a violation; a loss outside its window leaves it a
+    /// violation. max_outage 50 ms, takes at 1, 41 and 111 ms: the gap from
+    /// 41 ms is an outage, judged on 41 ms to 91 ms.
+    #[test]
+    fn a_verdict_drawn_from_a_window_with_lost_events_is_unverified() {
+        let run = |loss: Option<(u64, u64)>, tag: &str| {
+            let v = sub_view(transmission(None, Some(50.0)), false);
+            let (mut re, tmp) = trace_engine(v, tag);
+            if let Some((from, to)) = loss {
+                re.note_loss("/s", 1, from * 1_000_000, to * 1_000_000);
+            }
+            use crate::interception::EventKind::{Publish, SubscriptionInit, Take};
+            re.observe(&ev(SubscriptionInit, "/t", 9, 0, 0));
+            for (k, at) in [0u64, 40, 110].into_iter().enumerate() {
+                let stamp = k as u32 + 1;
+                re.observe(&ev(Publish, "/t", 1, at, stamp));
+                re.observe(&ev(Take, "/t", 9, at + 1, stamp));
+            }
+            re.tick(120 * 1_000_000);
+            let out = violations(&mut re, &tmp);
+            let counted = re.violation_count;
+            let _ = std::fs::remove_dir_all(&tmp);
+            (out.contains("outage-runtime"), counted)
+        };
+        // Drops ignored: the gap is reported.
+        assert_eq!(run(None, "loss0"), (true, 1));
+        // A loss in the gap: nothing is reported or counted.
+        assert_eq!(run(Some((60, 70)), "loss1"), (false, 0));
+        // One before the window: the outage stands.
+        assert_eq!(run(Some((10, 20)), "loss2"), (true, 1));
     }
 
     /// max_outage 50 ms: takes 40 ms apart hold; a 70 ms gap does not.

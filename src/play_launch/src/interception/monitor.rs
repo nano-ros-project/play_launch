@@ -151,6 +151,16 @@ impl Detection {
     }
 }
 
+/// Events of this run lost from a full ring or a full queue to the ordinary
+/// task, as of the latest sweep (P22).
+static LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many events the run has lost so far (P22): what was read from the
+/// interceptor is then incomplete, and nothing drawn from it is held.
+pub fn events_lost() -> u64 {
+    LOST.load(Ordering::Relaxed)
+}
+
 pub fn findings() -> Vec<Finding> {
     CURRENT
         .get()
@@ -366,6 +376,9 @@ pub struct Monitor {
     /// sweep, so a ring that refills as fast as it is read cannot hold a
     /// sweep, and silence judgement with it, forever.
     quota: Option<usize>,
+    /// Per ring, the losses already told to the engine and when they were
+    /// last read (P22).
+    losses: Vec<(u64, u64)>,
     progress: Progress,
 }
 
@@ -386,6 +399,7 @@ impl Monitor {
             began_ns: None,
             ring: 0,
             quota: None,
+            losses: Vec::new(),
             progress: Progress {
                 judged_to_ns: monotonic_now_ns(),
                 ..Default::default()
@@ -433,6 +447,16 @@ impl Monitor {
         }
         self.take_lifecycle();
         for child in 0..self.consumers.len() {
+            // Nothing is pushed any more; what was lost is told first (P22).
+            let c = &mut self.consumers[child];
+            c.consumer.len();
+            note_losses(
+                &mut self.losses,
+                self.engine.as_mut(),
+                child,
+                &c.node_name,
+                &c.consumer,
+            );
             while let Some(mut event) = self.consumers[child].consumer.pop() {
                 self.progress.events += 1;
                 let tag = super::sample::split(&mut event);
@@ -515,7 +539,18 @@ impl Monitor {
         while let Some(child) = self.consumers.get_mut(self.ring) {
             // Everything published before the sweep began is in the ring by
             // now, so reading what it holds now is enough (#85).
-            let quota = self.quota.get_or_insert_with(|| child.consumer.len());
+            if self.quota.is_none() {
+                let quota = child.consumer.len();
+                note_losses(
+                    &mut self.losses,
+                    self.engine.as_mut(),
+                    self.ring,
+                    &child.node_name,
+                    &child.consumer,
+                );
+                self.quota = Some(quota);
+            }
+            let quota = self.quota.as_mut().expect("set above");
             while *quota > 0 {
                 let Some(mut event) = child.consumer.pop() else {
                     break;
@@ -549,10 +584,12 @@ impl Monitor {
         }
         self.ring = 0;
         self.began_ns = None;
+        let lost = self.lost();
+        LOST.store(lost, Ordering::Relaxed);
         // Where this does not fit, the next sweep's says as much.
         let _ = self.to.try_send(Forwarded::Swept {
             began_ns: began,
-            lost: self.lost(),
+            lost,
         });
         // Silence is judged only once every ring was read, and only up to the
         // time that began: an event later than that can still be unread.
@@ -573,6 +610,35 @@ impl Monitor {
         }
         true
     }
+}
+
+/// Tell the engine what ring `ring` lost since it last looked (P22). Called
+/// right after the ring's length is read: the producer records a loss before
+/// it pushes anything after it, so every loss before an event the length
+/// counts is in the count read here, and the engine knows of it before it
+/// judges that event.
+fn note_losses(
+    seen: &mut Vec<(u64, u64)>,
+    engine: Option<&mut RuleEngine>,
+    ring: usize,
+    name: &str,
+    consumer: &spsc_shm::Consumer<InterceptionEvent>,
+) {
+    // Before the count: a loss not in it happens after this.
+    let now = monotonic_now_ns();
+    let (lost, at) = (consumer.lost(), consumer.last_lost_ns());
+    if seen.len() <= ring {
+        seen.resize(ring + 1, (0, 0));
+    }
+    let (told, read) = &mut seen[ring];
+    if lost > *told {
+        if let Some(re) = engine {
+            // The losses since the last look: between it and the latest.
+            re.note_loss(name, lost - *told, *read, at.max(*read));
+        }
+        *told = lost;
+    }
+    *read = now;
 }
 
 #[cfg(test)]
@@ -677,6 +743,92 @@ mod tests {
             matches!(last, Some(Forwarded::Swept { lost: 3, .. })),
             "{last:?}"
         );
+    }
+
+    /// P22: a ring that fills drops a take, and the subscriber then looks
+    /// silent past its max_outage. Read through the monitor, the loss is
+    /// known before the silence is judged, so no outage is reported; the
+    /// same events with the drops ignored report one.
+    #[test]
+    fn a_full_ring_makes_no_false_outage() {
+        use crate::{
+            cli::options::EnforceMode,
+            runtime_enforcement::tests::{sub_view, transmission},
+        };
+        let at = |kind, handle, ms_ago: u64, base: u64, stamp: u32| InterceptionEvent {
+            kind,
+            _pad: [0; 3],
+            topic_hash: crate::runtime_enforcement::fnv1a(b"/t"),
+            stamp_sec: i32::from(stamp != 0),
+            stamp_nanosec: stamp,
+            handle,
+            monotonic_ns: base - ms_ago * 1_000_000,
+            cpu_ns: 0,
+            tid: 0,
+            payload_bytes: 0,
+        };
+        // A subscriber taking every 40 ms, max_outage 50 ms, the last three
+        // takes lost to a full ring of three.
+        let base = monotonic_now_ns();
+        let held = [
+            at(EventKind::SubscriptionInit, 9, 130, base, 0),
+            at(EventKind::Take, 9, 129, base, 1),
+            at(EventKind::Take, 9, 89, base, 2),
+        ];
+        let lost = [
+            at(EventKind::Take, 9, 49, base, 3),
+            at(EventKind::Take, 9, 9, base, 4),
+        ];
+        let engine = |dir: &std::path::Path| {
+            RuleEngine::new(
+                std::sync::Arc::new(sub_view(transmission(None, Some(50.0)), false)),
+                EnforceMode::Warn,
+                dir,
+            )
+        };
+        let outage = |dir: &std::path::Path| {
+            std::fs::read_to_string(dir.join("runtime_violations.jsonl"))
+                .unwrap_or_default()
+                .contains("outage-runtime")
+        };
+
+        // Through the monitor: the ring holds three and loses two.
+        let (shm_fd, event_fd) = spsc_shm::create::<InterceptionEvent>(3).unwrap();
+        // SAFETY: one producer and one consumer of a ring just made.
+        let (consumer, mut producer) = unsafe {
+            (
+                spsc_shm::Consumer::from_raw_fd(shm_fd).unwrap(),
+                spsc_shm::Producer::<InterceptionEvent>::from_raw_fd(shm_fd).unwrap(),
+            )
+        };
+        for e in &held {
+            producer.push(e).unwrap();
+        }
+        for e in &lost {
+            assert!(producer.push(e).is_err(), "the ring is full");
+        }
+        let child = ChildConsumer {
+            node_name: "/s".into(),
+            consumer,
+            event_fd,
+            shm_fd,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(false, Duration::from_millis(50));
+        let (mut m, _events) = Monitor::new(vec![child], Some(engine(dir.path())), None, shared);
+        assert!(m.sweep(|| false));
+        m.engine.as_mut().unwrap().flush();
+        assert!(!outage(dir.path()), "a lost take read as silence");
+
+        // The same events with the drops ignored: a false outage.
+        let ignored = tempfile::tempdir().unwrap();
+        let mut re = engine(ignored.path());
+        for e in &held {
+            re.observe(e);
+        }
+        re.tick(monotonic_now_ns());
+        re.flush();
+        assert!(outage(ignored.path()), "the control reports the outage");
     }
 
     /// The thread judges the end of the run after its last drain (#81).
