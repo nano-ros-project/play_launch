@@ -7378,4 +7378,9 @@ fn a_recorded_run_wires_what_no_contract_declares() {
         notes.contains("observed-untyped") && notes.contains("/untyped"),
         "{notes}"
     );
+    assert!(
+        notes.contains("observed-beyond-contract")
+            && notes.contains("/availability: subscriber /sys/estop_op"),
+        "{notes}"
+    );
 }

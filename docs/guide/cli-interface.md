@@ -274,12 +274,14 @@ play_launch resolve --observed play_log/latest -o autoware.yaml \
 
 - Each topic, service and action it adds carries the type the run recorded
   and `provenance: observed` in the model.
-- A name a contract declares takes nothing from the run.
+- A name a contract declares takes nothing from the run. An endpoint the
+  run shows on it that the contract does not state is reported
+  (`observed-beyond-contract`).
 - A name whose endpoints recorded no type, or different types, is reported
   (`observed-untyped`) and not wired.
-- Endpoints of a process the launch tree does not start, the topics every
-  node touches (`/rosout`, `/parameter_events`, `/clock`, `/tf`,
-  `/tf_static`) and the parameter services are left out.
+- Endpoints of a process the launch tree does not start, `/rosout`,
+  `/parameter_events` and the parameter services are left out. `/tf`,
+  `/tf_static` and `/clock` are data and are kept.
 - `graph-unknown` counts the remapped names that neither a contract nor the
   run describes.
 

@@ -10,17 +10,22 @@
 //! Four rules hold everything here:
 //! - **A contract wins.** A name any contract declares, even by type only,
 //!   takes nothing from the run: a run confirms a stated fact and adds none
-//!   (ros-contract v0.3.80's `Provenance`).
+//!   (ros-contract v0.3.80's `Provenance`). An endpoint the run shows on
+//!   such a name that the contract does not state is reported
+//!   (`observed-beyond-contract`), not dropped in silence.
 //! - **Every observed entity has a type.** A name whose endpoints carry none
 //!   is reported (`observed-untyped`), never wired: nano-ros drops an untyped
 //!   topic, which is how a guessed one looked (nano-ros #8081). One whose
 //!   endpoints disagree is reported too, since DDS matches none of them.
 //! - **Only the model's nodes.** An endpoint of a process the launch tree did
 //!   not start (play_launch's own, a tool) is left out and counted.
-//! - **No middleware plumbing.** The topics every node touches (`/rosout`,
-//!   `/parameter_events`, `/clock`, `/tf`, `/tf_static`, as `contract
-//!   capture` leaves out), the parameter and type description services, and
-//!   an action's own topics and services other than its goal service.
+//! - **No middleware plumbing.** `/rosout`, `/parameter_events`, a
+//!   container's component events, the parameter and type description
+//!   services, and an action's own topics and services other than its goal
+//!   service. `/tf`, `/tf_static` and `/clock` are data, kept: localization
+//!   reaches control through tf, and under `use_sim_time` every node reads
+//!   `/clock`. A rule that finds their fan-out a problem deals with it
+//!   itself.
 //!
 //! An action is wired from its goal service, `<action>/_action/send_goal`,
 //! whose type `pkg/action/Name_SendGoal` names the action `pkg/action/Name`.
@@ -96,6 +101,13 @@ fn endpoints_file(run: &Path) -> std::path::PathBuf {
         return run.join("endpoints.tsv");
     }
     run.join("interception").join("endpoints.tsv")
+}
+
+/// Topics only the middleware uses.
+fn is_plumbing_topic(name: &str) -> bool {
+    matches!(name, "/rosout" | "/parameter_events")
+        || name.ends_with("/_container/component_events")
+        || name.contains("/_action/")
 }
 
 /// Services every rclcpp or rclpy node serves, by type.
@@ -218,10 +230,11 @@ pub fn apply(dump: &LaunchDump, index: &mut ManifestIndex, run: &Path) {
     let mut services: BTreeMap<String, Entity> = BTreeMap::new();
     let mut actions: BTreeMap<String, Entity> = BTreeMap::new();
     let mut foreign: BTreeSet<String> = BTreeSet::new();
+    let mut beyond: BTreeSet<String> = BTreeSet::new();
     for row in &rows {
         let (map, name, ty) = match row.kind {
             Kind::Pub | Kind::Sub => {
-                if crate::verbs::capture::is_infra(&row.name) || row.name.contains("/_action/") {
+                if is_plumbing_topic(&row.name) {
                     continue;
                 }
                 (&mut topics, row.name.clone(), row.ty.clone())
@@ -244,16 +257,45 @@ pub fn apply(dump: &LaunchDump, index: &mut ManifestIndex, run: &Path) {
                 }
             }
         };
-        let declared = index.topics.contains_key(&name)
-            || index.services.contains_key(&name)
-            || index.actions.contains_key(&name);
-        if declared {
-            continue;
-        }
         let Some(node) = node_of(row, &nodes) else {
             foreign.insert(row.node.clone());
             continue;
         };
+        // A contract's name: the run adds nothing, and an endpoint the
+        // contract does not state is reported.
+        let stated = match row.kind {
+            Kind::Pub => index.topics.get(&name).map(|t| &t.publishers),
+            Kind::Sub => index.topics.get(&name).map(|t| &t.subscribers),
+            Kind::Server => index
+                .services
+                .get(&name)
+                .or_else(|| index.actions.get(&name))
+                .map(|s| &s.servers),
+            Kind::Client => index
+                .services
+                .get(&name)
+                .or_else(|| index.actions.get(&name))
+                .map(|s| &s.clients),
+        };
+        let declared = index.topics.contains_key(&name)
+            || index.services.contains_key(&name)
+            || index.actions.contains_key(&name);
+        if declared {
+            let known = stated.is_some_and(|refs| {
+                refs.iter()
+                    .any(|r| r.rsplit_once('/').is_some_and(|(n, _)| n == node))
+            });
+            if !known {
+                let side = match row.kind {
+                    Kind::Pub => "publisher",
+                    Kind::Sub => "subscriber",
+                    Kind::Server => "server",
+                    Kind::Client => "client",
+                };
+                beyond.insert(format!("{name}: {side} {node}"));
+            }
+            continue;
+        }
         let entity = map.entry(name).or_default();
         // An action's ends are its goal service's.
         entity.ends.entry(row.kind).or_default().insert(node);
@@ -383,6 +425,22 @@ pub fn apply(dump: &LaunchDump, index: &mut ManifestIndex, run: &Path) {
         path: "observed".to_string(),
         span: None,
     });
+    if !beyond.is_empty() {
+        let all: Vec<&str> = beyond.iter().map(String::as_str).collect();
+        index.merge_diagnostics.push(Diagnostic {
+            rule_id: "observed-beyond-contract".to_string(),
+            severity: Severity::Info,
+            message: format!(
+                "the run {} shows {} endpoint(s) on names a contract declares that the contract \
+                 does not state; the contract's wiring is kept: {}",
+                file.display(),
+                beyond.len(),
+                all.join(", ")
+            ),
+            path: "observed".to_string(),
+            span: None,
+        });
+    }
     if !untyped.is_empty() || !disagree.is_empty() {
         let mut message =
             String::from("--observed: not wired, since a model entity needs one type");
@@ -488,9 +546,10 @@ mod tests {
                 // The unnamed node: its real name, and the process's key.
                 ("/x-1", "/real_x", "sub", "/a", s),
                 ("/n", "/n", "pub", "/untyped", ""),
-                ("/n", "/n", "pub", "/declared", s),
+                ("/m", "/m", "pub", "/declared", s),
                 ("/m", "/m", "sub", "/declared", s),
                 ("/n", "/n", "pub", "/rosout", "rcl_interfaces/msg/Log"),
+                ("/n", "/n", "pub", "/tf", "tf2_msgs/msg/TFMessage"),
                 (
                     "/n",
                     "/n",
@@ -534,7 +593,8 @@ mod tests {
         );
         assert_eq!(
             index.topics.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["/a", "/declared"]
+            ["/a", "/declared", "/tf"],
+            "/tf is data, /rosout is not"
         );
         let a = &index.topics["/a"];
         assert!(a.observed);
@@ -567,9 +627,14 @@ mod tests {
         assert!(go.observed);
         assert_eq!(go.srv_type, "pkg/action/Move");
         assert_eq!((go.servers.len(), go.clients.len()), (1, 1));
+        let beyond = note(&index, "observed-beyond-contract");
+        assert!(
+            beyond.contains("shows 1 endpoint(s)") && beyond.contains("/declared: subscriber /m"),
+            "{beyond}"
+        );
         let wired = note(&index, "graph-observed");
         assert!(
-            wired.starts_with("1 topic(s), 1 service(s) and 1 action(s)"),
+            wired.starts_with("2 topic(s), 1 service(s) and 1 action(s)"),
             "{wired}"
         );
         assert!(wired.contains("endpoints of 1 node(s)"), "{wired}");
