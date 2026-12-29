@@ -800,6 +800,11 @@ pub struct Monitored {
     )>,
     /// The children's names, in the order of their rings.
     members: Vec<String>,
+    /// #552: the sink topics whose origins the engine wants, and its queue.
+    origin_watch: Option<(
+        std::collections::HashSet<u64>,
+        std::sync::mpsc::SyncSender<crate::runtime_enforcement::OriginNote>,
+    )>,
 }
 
 /// Start the thread that reads the children's rings (`monitor.rs`). With a
@@ -815,6 +820,9 @@ pub fn start_monitor(
 ) -> std::io::Result<Monitored> {
     let members = consumers.iter().map(|c| c.node_name.clone()).collect();
     let notes = rule_engine.as_mut().and_then(|re| re.divert());
+    // #552: the origins of reported hazards' sink publishes go back to the
+    // engine, on a queue it reads without waiting.
+    let origin_watch = rule_engine.as_mut().and_then(|re| re.wire_origins());
     let shared = monitor::Shared::new(rule_engine.is_some(), delay_bound);
     let (monitor, events) =
         monitor::Monitor::new(consumers, rule_engine, lifecycle_rx, shared.clone());
@@ -824,6 +832,7 @@ pub fn start_monitor(
         events,
         notes,
         members,
+        origin_watch,
     })
 }
 
@@ -850,6 +859,7 @@ pub async fn run_interception_task(
         events,
         mut notes,
         members,
+        origin_watch,
     } = monitored;
     let interception_dir = log_dir.join("interception");
     debug!(
@@ -863,6 +873,9 @@ pub async fn run_interception_task(
     let mut stats: HashMap<u64, TopicStats> = HashMap::new();
     let mut names = NameCatalog::default();
     let mut endpoints = endpoint_stats::EndpointTracker::default();
+    if let Some((topics, to)) = origin_watch {
+        endpoints.chains.watch_origins(topics, to);
+    }
     endpoints.locks.watch(phases.clone());
     let mut next_jobs_ns: u64 = 0;
     let mut next_report_ns: u64 = 0;
@@ -940,6 +953,7 @@ pub async fn run_interception_task(
                         }
                         monitor::Forwarded::Swept { began_ns, lost } => {
                             endpoints.order.swept(began_ns, lost);
+                            endpoints.chains.swept(began_ns);
                         }
                     }
                 }
@@ -1019,6 +1033,7 @@ pub async fn run_interception_task(
             }
             Ok(monitor::Forwarded::Swept { began_ns, lost }) => {
                 endpoints.order.swept(began_ns, lost);
+                endpoints.chains.swept(began_ns);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 tokio::time::sleep(tokio::time::Duration::from_millis(1)).await;
