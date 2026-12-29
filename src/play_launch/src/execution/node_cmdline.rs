@@ -2502,29 +2502,59 @@ mod tests {
     /// on the child's stderr — which is the node's `err` file — before the
     /// errno travels up.
     ///
-    /// Process group 1 is init's, in another session, so `setpgid(0, 1)` is
-    /// EPERM on every Linux host: the same syscall and errno the issue
-    /// reported, provoked deterministically.
+    /// Joining a process group of another session is EPERM on every Linux
+    /// host: the same syscall and errno the issue reported, provoked
+    /// deterministically. The group is a helper's that started a session of
+    /// its own. Init's group would not do: in a container whose init is the
+    /// shell that ran the tests, it is in this session (play_launch #145).
     #[cfg(unix)]
     #[test]
     fn a_pre_exec_failure_names_the_step_in_the_child_stderr() {
+        use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let err_path = dir.path().join("err");
         let err_file = std::fs::File::create(&err_path).unwrap();
 
-        let mut command = plain_cmdline("true").to_command(false, Some(1), None);
+        let mut other = std::process::Command::new("sleep");
+        other.arg("30");
+        // SAFETY: `setsid` is async-signal-safe.
+        unsafe {
+            other.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        /// Kills and reaps the helper however the test ends.
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let other = Reaped(other.spawn().expect("a helper in a session of its own"));
+        let group = other.0.id() as i32;
+        // SAFETY: plain reads of process ids.
+        assert_ne!(unsafe { libc::getsid(group) }, unsafe { libc::getsid(0) });
+
+        let mut command = plain_cmdline("true").to_command(false, Some(group), None);
         command.stdin(std::process::Stdio::null());
         command.stdout(std::process::Stdio::null());
         command.stderr(err_file);
 
         let err = command
             .spawn()
-            .expect_err("joining init's process group must be refused");
+            .expect_err("joining another session's process group must be refused");
+        drop(other);
         assert_eq!(err.raw_os_error(), Some(libc::EPERM), "{err}");
 
         let recorded = std::fs::read_to_string(&err_path).unwrap();
         assert!(
-            recorded.contains("play_launch: pre_exec: setpgid(0, 1) failed: EPERM"),
+            recorded.contains(&format!(
+                "play_launch: pre_exec: setpgid(0, {group}) failed: EPERM"
+            )),
             "the child must say which step failed; err file holds: {recorded:?}"
         );
     }
