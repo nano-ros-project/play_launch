@@ -1200,7 +1200,7 @@ pub async fn run_health_task(inputs: HealthInputs) {
                 );
                 let mut read = read;
                 read.push(premises::callback_costs(&rows, jobs::expected_figures()));
-                premises::after_loss(&mut read, crate::interception::monitor::events_lost());
+                premises::after_loss(&mut read, &crate::interception::monitor::losses());
                 premises::write(&log_dir, started_ms, unix_ms(now), &read);
                 sched_conds.extend(premises::conditions(&read));
             }

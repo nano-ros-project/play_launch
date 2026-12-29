@@ -54,6 +54,9 @@ pub struct Progress {
     events: u64,
     /// Judged, but dropped before the ordinary task counted them.
     uncounted: u64,
+    /// The longest a silence was held behind a take whose publish was not
+    /// yet read (#583).
+    outage_hold_max_ns: u64,
 }
 
 /// What the rest of play_launch sees of the monitor thread.
@@ -159,6 +162,17 @@ static LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0)
 /// interceptor is then incomplete, and nothing drawn from it is held.
 pub fn events_lost() -> u64 {
     LOST.load(Ordering::Relaxed)
+}
+
+/// The run's losses by ring, as of the latest sweep (#236): each ring's
+/// count by its node's name, and those no ring is known for (a full queue
+/// to the ordinary task).
+static LOST_BY_RING: std::sync::Mutex<Option<crate::health::premises::Losses>> =
+    std::sync::Mutex::new(None);
+
+/// The run's losses by ring so far (#236).
+pub fn losses() -> crate::health::premises::Losses {
+    LOST_BY_RING.lock().unwrap().clone().unwrap_or_default()
 }
 
 pub fn findings() -> Vec<Finding> {
@@ -275,6 +289,10 @@ impl Shared {
             delay_p50_ms: Option<f64>,
             delay_p99_ms: Option<f64>,
             delay_max_ms: Option<f64>,
+            /// The longest a silence was held behind a take whose publish
+            /// was not yet read: with `delay_max_ms`, how late a silence
+            /// can be judged (K59's check latency, #583).
+            outage_hold_max_ms: f64,
             sweeps: u64,
             sweeps_late: u64,
             sweeps_cut_short: u64,
@@ -295,6 +313,7 @@ impl Shared {
             delay_p50_ms: p.delay.quantile_ms(0.5),
             delay_p99_ms: p.delay.quantile_ms(0.99),
             delay_max_ms: p.delay.max_ms(),
+            outage_hold_max_ms: p.outage_hold_max_ns as f64 / 1e6,
             sweeps: p.sweeps,
             sweeps_late: p.late,
             sweeps_cut_short: p.cut_short,
@@ -461,6 +480,8 @@ impl Monitor {
                 self.progress.events += 1;
                 let tag = super::sample::split(&mut event);
                 if let Some(re) = self.engine.as_mut() {
+                    // #236: which ring the event came through.
+                    re.from_ring(Some(child));
                     re.observe_tagged(&event, tag);
                 }
                 if tag.is_some_and(|t| t.status.withdrawn()) {
@@ -561,6 +582,8 @@ impl Monitor {
                 // message (#329): out before anything reads a stamp.
                 let tag = super::sample::split(&mut event);
                 if let Some(re) = self.engine.as_mut() {
+                    // #236: which ring the event came through.
+                    re.from_ring(Some(self.ring));
                     re.observe_tagged(&event, tag);
                 }
                 // A withdrawn publish is no publish (its call failed).
@@ -588,6 +611,18 @@ impl Monitor {
         // One monitor per run: the largest is its count, and a test's
         // other monitors cannot lower it.
         LOST.fetch_max(lost, Ordering::Relaxed);
+        let mut by_ring = crate::health::premises::Losses {
+            unattributed: self.progress.uncounted,
+            ..Default::default()
+        };
+        for c in &self.consumers {
+            *by_ring.by_ring.entry(c.node_name.clone()).or_default() += c.consumer.lost();
+        }
+        // By ring likewise: the monitor with the most lost keeps its rings.
+        let mut kept = LOST_BY_RING.lock().unwrap();
+        if kept.as_ref().is_none_or(|k| k.total() <= by_ring.total()) {
+            *kept = Some(by_ring);
+        }
         // Where this does not fit, the next sweep's says as much.
         let _ = self.to.try_send(Forwarded::Swept {
             began_ns: began,
@@ -595,11 +630,13 @@ impl Monitor {
         });
         // Silence is judged only once every ring was read, and only up to the
         // time that began: an event later than that can still be unread.
-        if let Some(re) = self.engine.as_mut() {
+        let hold = self.engine.as_mut().map_or(0, |re| {
             re.tick(began);
-        }
+            re.outage_hold_max_ns()
+        });
         let end = monotonic_now_ns();
         let p = &mut self.progress;
+        p.outage_hold_max_ns = p.outage_hold_max_ns.max(hold);
         // Something that happened just after the last sweep began waited until
         // now, and nothing waited longer.
         let delay = end.saturating_sub(p.judged_to_ns);
@@ -644,7 +681,7 @@ fn note_losses(
         *count += lost - s.told;
         let from = *from;
         if let Some(re) = engine {
-            re.note_loss(s.read, to);
+            re.note_loss_in(Some(ring), s.read, to);
             if !s.episode_said {
                 re.say_loss(name, None, from, to);
                 s.episode_said = true;

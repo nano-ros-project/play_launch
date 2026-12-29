@@ -8682,6 +8682,266 @@ topics:
         );
     }
 
+    /// #572, #34: a callback whose release rests on a starvable one through
+    /// two messages is withheld too: detect (starvable, with watch in its
+    /// group) releases brake, which releases act. `act` is named before
+    /// `brake`, so the closure needs a second pass. act states no budget,
+    /// so it is already NOT BOUNDED for that; the starvation is added to
+    /// what it lacks.
+    #[test]
+    fn starvation_reaches_through_two_messages_and_joins_what_is_missing() {
+        let launch = LAUNCH.replace(
+            "</launch>",
+            "  <node pkg=\"p\" exec=\"act\" name=\"act\"/>\n</launch>",
+        );
+        let contract = CONTRACT
+            .replace("  detect:\n", "  detect:\n    concurrency: { exclusive: [[detect, watch]] }\n")
+            .replace(
+                "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }\n",
+                "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }\n      \
+                 watch: { trigger: { timer: { rate: 200Hz } }, output: [obstacles], max_latency: 1ms }\n",
+            )
+            .replace(
+                "  /cmd: { type: std_msgs/msg/Header, pub: [brake/cmd] }\n",
+                "  /cmd: { type: std_msgs/msg/Header, pub: [brake/cmd], sub: [act/cmd] }\n",
+            )
+            .replace(
+                "event_chains:",
+                "  act:\n    sub: { cmd: { link: local } }\n    paths:\n      \
+                 act: { trigger: { input: [cmd] }, max_latency: 5ms }\nevent_chains:",
+            );
+        let plan = PLAN
+            .replace(
+                "priority: 20, core: 2, budget: 8ms",
+                "priority: 20, cpus: [2, 3], budgets: { detect: 8ms, watch: 500us }",
+            )
+            .replace("priority: 30, core: 2,", "priority: 30, core: 1,")
+            .replace("priority: 25, core: 2,", "priority: 25, core: 5,")
+            + "  act: { sched_class: SCHED_FIFO, priority: 15, core: 6 }\n";
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let r = run(&launch, &contract, &plan, &host, false);
+        assert_eq!(kind(&r, "/act"), Kind::NotBounded);
+        let m = missing(&r, "/act");
+        assert!(
+            m.iter().any(|w| w.contains("execution time")),
+            "its own missing fact stays: {m:?}"
+        );
+        assert!(
+            m.iter()
+                .any(|w| w.contains("/detect/scan and /detect/watch share")),
+            "the starvation two messages up is added: {m:?}"
+        );
+    }
+
+    /// #372, #34: what the checker answers of a route, judged. The chain
+    /// `stop` (detect, then the stream to brake) on CPUs of their own.
+    #[test]
+    fn a_route_s_answer_is_judged() {
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let fresh = || on_quiet(CONTRACT, &apart);
+        let answer = |r: &mut Responses, line: serde_json::Value| {
+            let mut a = RouteAnswers::new();
+            a.insert(("system".to_string(), 0), line);
+            let note = r.judge_routes(&a);
+            let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+            (note, stop.lean.clone())
+        };
+        let total = fresh().routes[0].total;
+        let certified = serde_json::json!({"id": "system", "route": 0, "answer": "certified",
+            "total": total, "assumed": {"lossless": [1]}});
+        // Certified, not proved: no hop's certificate was checked.
+        let mut r = fresh();
+        let (note, v) = answer(&mut r, certified.clone());
+        assert!(
+            matches!(v, Some(RouteVerdict::Certified { proved: false, .. })),
+            "{v:?}"
+        );
+        assert!(note.contains("1 certified, 0 over"), "{note}");
+        // Proved only where every hop is proved and accepted, by its own path.
+        let hops = |r: &mut Responses, f: &dyn Fn(&mut PathResponse)| {
+            for p in r.paths.iter_mut().filter(|p| p.node != "/lidar") {
+                p.lean = true;
+                p.kind = Kind::Proved { row: "R1" };
+                f(p);
+            }
+        };
+        let mut r = fresh();
+        hops(&mut r, &|_| {});
+        let (_, v) = answer(&mut r, certified.clone());
+        assert!(
+            matches!(v, Some(RouteVerdict::Certified { proved: true, .. })),
+            "{v:?}"
+        );
+        for (what, f) in [
+            (
+                "not accepted",
+                &(|p: &mut PathResponse| {
+                    if p.node == "/detect" {
+                        p.lean = false
+                    }
+                }) as &dyn Fn(&mut PathResponse),
+            ),
+            ("bounded", &|p: &mut PathResponse| {
+                if p.node == "/detect" {
+                    p.kind = Kind::Bounded {
+                        row: "R1",
+                        why: String::new(),
+                    }
+                }
+            }),
+        ] {
+            let mut r = fresh();
+            hops(&mut r, f);
+            // Another path of the hop's node, and one of the hop's name on
+            // another node, both proved: neither proves the hop.
+            let mut other = r.paths.iter().find(|p| p.node == "/brake").unwrap().clone();
+            other.path = "other".into();
+            other.node = "/detect".into();
+            r.paths.push(other.clone());
+            other.node = "/zzz".into();
+            other.path = "detect".into();
+            r.paths.push(other);
+            let (_, v) = answer(&mut r, certified.clone());
+            assert!(
+                matches!(v, Some(RouteVerdict::Certified { proved: false, .. })),
+                "{what}: {v:?}"
+            );
+        }
+        // Exceeds at the written total: counted, no error.
+        let mut r = fresh();
+        let (note, v) = answer(
+            &mut r,
+            serde_json::json!({"id": "system", "route": 0,
+            "answer": "exceeds", "total": total}),
+        );
+        assert_eq!(v, Some(RouteVerdict::Exceeds { total }));
+        assert!(note.contains("0 certified, 1 over"), "{note}");
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        // Exceeds where the engine's total is over too: the engine's own
+        // warning says it; the checker's figure adds none.
+        let mut r = fresh();
+        r.chains
+            .iter_mut()
+            .find(|c| c.name == "stop")
+            .unwrap()
+            .total_ms = 70.0;
+        answer(
+            &mut r,
+            serde_json::json!({"id": "system", "route": 0,
+            "answer": "exceeds", "total": total}),
+        );
+        let said: Vec<String> = r
+            .diagnostics()
+            .into_iter()
+            .filter(|d| d.rule_id == "chain-response-time" && d.path == "event_chains.stop")
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(!said[0].contains("not certified"), "{said:?}");
+        // A total other than the one written: an error.
+        let mut r = fresh();
+        answer(
+            &mut r,
+            serde_json::json!({"id": "system", "route": 0,
+            "answer": "certified", "total": total + 1}),
+        );
+        assert!(
+            r.lean_rejected
+                .iter()
+                .any(|(_, m)| m.contains("summed its route")),
+            "{:?}",
+            r.lean_rejected
+        );
+        // An answer format 7 does not give, as a word or an object: an error
+        // naming it, not read as exceeds or a refusal.
+        for odd in [serde_json::json!("maybe"), serde_json::json!({"odd": 1})] {
+            let mut r = fresh();
+            let (_, v) = answer(
+                &mut r,
+                serde_json::json!({"id": "system", "route": 0,
+                "answer": odd, "total": total}),
+            );
+            assert!(matches!(v, Some(RouteVerdict::Unknown(_))), "{v:?}");
+            assert!(
+                r.lean_rejected
+                    .iter()
+                    .any(|(_, m)| m.contains("answered its route")),
+                "{:?}",
+                r.lean_rejected
+            );
+        }
+        // No route at all: nothing to say.
+        let mut r = fresh();
+        r.routes.clear();
+        r.chains.clear();
+        assert_eq!(r.judge_routes(&RouteAnswers::new()), "");
+    }
+
+    /// #372, #34: a hop's callback is found by its own node and path, and a
+    /// route crosses the stream from that hop to the next, not another
+    /// stream that only ends there.
+    #[test]
+    fn a_route_takes_its_hops_own_callbacks_and_streams() {
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let r = on_quiet(CONTRACT, &apart);
+        let chain = r.chains.iter().find(|c| c.name == "stop").unwrap().clone();
+        let mut systems = r.systems.clone();
+        for (s, _) in &mut systems {
+            s.routes.clear();
+        }
+        let (_, _, total) = route_of(&chain, &r.paths, &mut systems).unwrap();
+        assert_eq!(total, r.routes[0].total);
+        let want = systems[0].0.routes[0].clone();
+        // A path of the hop's node that is not the hop, listed first.
+        let mut paths = r.paths.clone();
+        let mut decoy = paths.iter().find(|p| p.node == "/detect").unwrap().clone();
+        decoy.path = "decoy".into();
+        decoy.callbacks = vec!["/nowhere".into()];
+        paths.insert(0, decoy);
+        // A stream into brake from another sender, listed first.
+        let mut systems = r.systems.clone();
+        let into_brake = systems[0].0.streams[want.streams[0]];
+        let from_lidar = systems[0]
+            .0
+            .streams
+            .iter()
+            .find(|s| s.producer != into_brake.producer)
+            .unwrap()
+            .producer;
+        systems[0].0.streams.insert(
+            0,
+            Stream {
+                producer: from_lidar,
+                ..into_brake
+            },
+        );
+        for (s, _) in &mut systems {
+            s.routes.clear();
+        }
+        route_of(&chain, &paths, &mut systems).unwrap();
+        let got = &systems[0].0.routes[0];
+        assert_eq!(got.start, want.start);
+        assert_eq!(got.streams, vec![want.streams[0] + 1]);
+    }
+
     /// #372: format 7 answers a latest route of message-released hops, and
     /// names what it does not carry: an earliest route, a clock on the
     /// route, a `sync:` path.
@@ -8735,6 +8995,42 @@ topics:
         let g = graph(Route::Latest, v("/b", false, 0.0, false));
         let found = search::longest_or_first(&g).unwrap();
         assert!(why(route_shape(&g, &found, &["x".into()])).contains("not a bound"));
+        // Each wait alone, as the search reports it (#34).
+        let mut f = found.clone();
+        f.assumed = vec!["a wait".into()];
+        assert!(why(route_shape(&g, &f, &[])).contains("wait"));
+        let mut f = found.clone();
+        f.unknown_reads = vec!["/b".into()];
+        assert!(why(route_shape(&g, &f, &[])).contains("wait"));
+        // A cache, or a wait, on the route's own edge; a cache elsewhere is
+        // not the route's.
+        let edge = |g: &Graph, from: usize, cache: bool, wait: bool| {
+            let mut g = g.clone();
+            g.edges.push(Edge {
+                from,
+                to: 2,
+                transport_ms: Some(1.0),
+                cache: cache.then(|| "/b/in".to_string()),
+                wait: wait.then_some(route::Wait::Known { ms: 1.0 }),
+            });
+            g
+        };
+        assert!(why(route_shape(&edge(&g, 1, true, false), &found, &[])).contains("cache"));
+        assert!(why(route_shape(&edge(&g, 1, false, true), &found, &[])).contains("cache"));
+        assert_eq!(route_shape(&edge(&g, 0, true, true), &found, &[]), Ok(()));
+        // The first charged hop reads the input from a cache: a link before
+        // it, or a wait, alone.
+        let start = |before_ms: f64, wait: bool| {
+            let mut g = g.clone();
+            g.vertices[1].start = Some(route::Start {
+                before_ms,
+                wait: wait.then_some(route::Wait::Known { ms: 1.0 }),
+            });
+            g
+        };
+        assert!(why(route_shape(&start(2.0, false), &found, &[])).contains("cache"));
+        assert!(why(route_shape(&start(0.0, true), &found, &[])).contains("cache"));
+        assert_eq!(route_shape(&start(0.0, false), &found, &[]), Ok(()));
     }
 
     /// A certificate claiming less than the busy period is refused by ros-contract's
@@ -9521,6 +9817,8 @@ topics:
         };
         let shared = contract("    concurrency: { exclusive: [[detect, watch]] }\n");
         let free = contract("    concurrency: { exclusive: [] }\n");
+        // A group of one callback cannot block it (#34).
+        let alone = contract("    concurrency: { exclusive: [[detect]] }\n");
         let plan = PLAN
             .replace(
                 "priority: 20, core: 2, budget: 8ms",
@@ -9534,6 +9832,9 @@ topics:
         host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
         let r = run(LAUNCH, &shared, &plan, &host, false);
         let bounds = run(LAUNCH, &free, &plan, &host, false);
+        let one = run(LAUNCH, &alone, &plan, &host, false);
+        assert_eq!(ms(&one, "/detect"), ms(&bounds, "/detect"));
+        assert!(ms(&one, "/detect").is_some(), "{:?}", kind(&one, "/detect"));
         for node in ["/detect", "/brake"] {
             assert_eq!(kind(&r, node), Kind::NotBounded, "{node}");
             assert_eq!(ms(&r, node), None, "{node}");
@@ -9553,6 +9854,13 @@ topics:
                 missing(&r, node)
             );
         }
+        // Each callback of the set is named, not only the first (#34).
+        let watch = r
+            .paths
+            .iter()
+            .find(|p| p.node == "/detect" && p.path == "watch")
+            .unwrap();
+        assert_eq!(watch.kind, Kind::NotBounded, "{watch:?}");
         assert_eq!(ms(&r, "/lidar"), ms(&bounds, "/lidar"));
         assert!(
             ms(&r, "/lidar").is_some(),
@@ -9878,6 +10186,15 @@ overrides:
         }
         let said = pinned.render();
         assert!(!said.contains("one priority below"), "{said}");
+        // On one CPU no worker is pinned apart (#34): not the pinned pool's
+        // dispatch, so a group of several stays starvable.
+        let one = plan(20).replace("cpus: [2, 3]", "cpus: [2]");
+        let single = run_in(launch, contract, &one, &host, false, false);
+        let why = missing(&single, "/a");
+        assert!(
+            why.contains(WORK_CONSERVING) && !why.contains(FAIR_POOL),
+            "{why}"
+        );
         // rclcpp's own container: starvable, as #577.
         let stock = run_in(launch, contract, &plan(20), &host, false, true);
         assert!(missing(&stock, "/a").contains(WORK_CONSERVING));

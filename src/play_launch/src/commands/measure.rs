@@ -118,6 +118,9 @@ pub fn handle_measure(args: &MeasureArgs) -> eyre::Result<()> {
     // #344: what waking play_launch's own executor for a timer costs.
     let target = model.meta.target.as_deref().unwrap_or("posix");
     let alarm = render_timer_alarm(&events_path, target);
+    // #583 (ros-contract K59): the silence monitor's and the clock's facts,
+    // under the same `measured.<target>` block as the alarm.
+    let alarm = with_k59(alarm, &args.run_dir, target);
     print!("{}", under_measured(&alarm, target, &mut opened));
     print!(
         "{}",
@@ -1148,6 +1151,168 @@ fn render_timer_alarm(events_path: &Path, target: &str) -> String {
     )
 }
 
+/// The directory holding a run's interception files.
+fn interception_dir(run_arg: &Path) -> PathBuf {
+    let dir = if run_arg.is_file() {
+        run_arg.parent().unwrap_or(run_arg)
+    } else {
+        run_arg
+    };
+    if dir.ends_with("interception") {
+        dir.to_path_buf()
+    } else {
+        dir.join("interception")
+    }
+}
+
+/// `alarm` (a `measured.<target>` block, or comments only) with the K59
+/// facts this run gives (#583) added under the same target.
+fn with_k59(alarm: String, run_arg: &Path, target: &str) -> String {
+    let (notes, lines) = render_k59(run_arg);
+    if lines.is_empty() {
+        return format!("{alarm}{notes}");
+    }
+    let head = format!("\nmeasured:\n  {target}:\n");
+    if alarm.contains(&head) {
+        format!("{notes}{alarm}{lines}")
+    } else {
+        format!("{alarm}{notes}{head}{lines}")
+    }
+}
+
+/// The K59 facts of a run (ros-contract v0.3.79, #583), as comments and
+/// the lines under `measured.<target>`:
+/// - `monitor.credit_lag`: 0, by construction of play_launch's monitor,
+///   which credits a take at its own timestamp, never when it read it.
+/// - `monitor.check_latency`: `monitor.json`'s `delay_max_ms`, measured:
+///   each sweep's delay runs from the previous sweep's start to this one's
+///   end, the longest anything, a take or a window closing, waited to be
+///   judged. An observation, not a bound, and refused where a sweep was
+///   late or cut short.
+/// - `clock.granularity`: `clock_getres(CLOCK_MONOTONIC)`, measured.
+/// - `clock.drift`: only from chrony's tracking against its reference,
+///   where it was synchronised; never from this host alone.
+///
+/// These are play_launch's own monitor's facts. A hazard whose detector is
+/// a node's own watchdog is charged that node's, which this run does not
+/// show.
+fn render_k59(run_arg: &Path) -> (String, String) {
+    #[derive(serde::Deserialize)]
+    struct MonitorReport {
+        judges: bool,
+        scheduling: Option<String>,
+        delay_max_ms: Option<f64>,
+        /// Absent in a run before #583: then no λ is measured.
+        outage_hold_max_ms: Option<f64>,
+        sweeps: u64,
+        sweeps_late: u64,
+        sweeps_cut_short: u64,
+    }
+    let dir = interception_dir(run_arg);
+    let label = dir.parent().unwrap_or(&dir).display().to_string();
+    let mut notes = String::from(
+        "\n# K59 (ros-contract v0.3.79): what a silence's detection is charged besides its \
+         max_outage, from this run.\n# These are play_launch's runtime monitor's facts. A \
+         hazard whose detector is a node's own watchdog is\n# charged that node's credit lag and \
+         check latency, which this run does not show: state those from the node.\n# A verdict \
+         resting on a measured figure holds assuming that figure, which is what this run did, not \
+         a bound.\n",
+    );
+    let mut monitor = Vec::new();
+    let mut clock = Vec::new();
+    let report = std::fs::read_to_string(dir.join(crate::interception::monitor::FILE_NAME))
+        .ok()
+        .and_then(|t| serde_json::from_str::<MonitorReport>(&t).ok());
+    match report {
+        None => notes.push_str("# monitor: no monitor.json in this run\n"),
+        Some(m) if !m.judges => notes
+            .push_str("# monitor: the run judged no contract, so its monitor checked nothing\n"),
+        Some(m) => {
+            monitor.push(
+                "      credit_lag: { max: 0ms, source: stated, run: \"by construction of \
+                 play_launch's monitor (credits at the take's timestamp)\" }"
+                    .to_string(),
+            );
+            match m.delay_max_ms {
+                Some(_) if m.sweeps_late > 0 || m.sweeps_cut_short > 0 => notes.push_str(&format!(
+                    "# monitor.check_latency: not measured: {} of {} sweeps were late and {} cut \
+                     short, so the longest wait seen is not this target's\n",
+                    m.sweeps_late, m.sweeps, m.sweeps_cut_short
+                )),
+                Some(_) if m.outage_hold_max_ms.is_none() => notes.push_str(
+                    "# monitor.check_latency: not measured: this run's monitor.json predates \
+                     the record of silences held behind an unsettled take (#583)\n",
+                ),
+                Some(ms) if m.sweeps > 0 => {
+                    let hold = m.outage_hold_max_ms.unwrap_or_default();
+                    notes.push_str(&format!(
+                        "# monitor.check_latency: the longest sweep delay, {ms:.3} ms, plus the \
+                         longest a silence was held behind a take whose publish was not yet \
+                         read, {hold:.3} ms\n"
+                    ));
+                    let ms = ms + hold;
+                    if m.scheduling.is_none() {
+                        notes.push_str(
+                            "# monitor.check_latency: the monitor ran as an ordinary thread, so \
+                             its waits are this run's load, not a real-time bound\n",
+                        );
+                    }
+                    monitor.push(format!(
+                        "      check_latency: {{ max: {:.0}us, source: measured, n: {}, run: \"{label}\" }}",
+                        (ms * 1e3).ceil(),
+                        m.sweeps
+                    ));
+                }
+                _ => notes.push_str("# monitor.check_latency: not measured: no sweep was timed\n"),
+            }
+        }
+    }
+    let facts = std::fs::read_to_string(dir.join(crate::interception::clock::FILE_NAME))
+        .ok()
+        .and_then(|t| serde_json::from_str::<crate::interception::clock::ClockFacts>(&t).ok());
+    match facts {
+        None => notes.push_str("# clock: no clock.json in this run\n"),
+        Some(f) => {
+            if let Some(ns) = f.monotonic_res_ns {
+                clock.push(format!(
+                    "      granularity: {{ max: {ns}ns, source: measured, n: 1, run: \"{label}: \
+                     clock_getres(CLOCK_MONOTONIC)\" }}"
+                ));
+            }
+            match (f.tracking, f.tracking_unread) {
+                (Some(t), _) => clock.push(format!(
+                    "      drift: {{ max: {:.3}us, source: measured, n: 1, run: \"{label}: chrony \
+                     tracking against {}, stratum {}: residual {} ppm + skew {} ppm\" }}",
+                    t.drift_ppm(),
+                    t.reference,
+                    t.stratum,
+                    t.residual_ppm,
+                    t.skew_ppm
+                )),
+                (None, why) => notes.push_str(&format!(
+                    "# clock.drift: not measured ({}). A clock's rate error shows only against a \
+                     reference,\n# so this host cannot measure its own: state its oscillator's \
+                     specification (e.g. `drift: {{ max: 50us, source: stated, run: \"<board> \
+                     datasheet\" }}`, 50 ppm),\n# or run under chrony or PTP.\n",
+                    why.unwrap_or_else(|| "no tracking recorded".into())
+                )),
+            }
+        }
+    }
+    let mut lines = String::new();
+    if !monitor.is_empty() {
+        lines.push_str("    monitor:\n");
+        lines.push_str(&monitor.join("\n"));
+        lines.push('\n');
+    }
+    if !clock.is_empty() {
+        lines.push_str("    clock:\n");
+        lines.push_str(&clock.join("\n"));
+        lines.push('\n');
+    }
+    (notes, lines)
+}
+
 /// The container whose executor ran `node` in this run; `None` when the node had
 /// a process of its own.
 fn container_of<'a>(run: &Run, model: &'a SystemModel, node: &str) -> Option<&'a str> {
@@ -1619,6 +1784,81 @@ fn header(run: &Run, events_path: &Path, model_path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #583: the K59 fragment `measure` prints parses as ros-contract's
+    /// `measured.<target>` terms, and gives K59's silence facts: κ 0
+    /// stated, λ the longest sweep delay, the granularity, and the drift
+    /// from chrony's residual + skew. With no tracking, no drift and a note
+    /// asking for the oscillator's specification; with a late sweep, no λ.
+    #[test]
+    fn the_k59_facts_parse_as_the_targets_terms() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("interception");
+        std::fs::create_dir_all(&dir).unwrap();
+        let monitor = |late: u64| {
+            serde_json::json!({
+                "judges": true, "scheduling": "SCHED_FIFO 80", "period_ms": 10.0,
+                "delay_bound_ms": 12.0, "delay_p50_ms": 10.1, "delay_p99_ms": 10.9,
+                "delay_max_ms": 11.2, "outage_hold_max_ms": 0.8, "sweeps": 3000, "sweeps_late": late,
+                "sweeps_cut_short": 0, "cpu_ms": 1.0, "cpu_max_per_period_ms": 0.1,
+                "events": 10, "events_not_counted": 0
+            })
+            .to_string()
+        };
+        std::fs::write(dir.join("monitor.json"), monitor(0)).unwrap();
+        let clock = crate::interception::clock::ClockFacts {
+            format: 1,
+            monotonic_res_ns: Some(1),
+            tracking: crate::interception::clock::parse_chrony(
+                "3A,ref.example,2,1.0,0,0,0,-6.448,-0.038,0.493,0,0,1027.0,Normal",
+            )
+            .ok(),
+            tracking_unread: None,
+        };
+        std::fs::write(
+            dir.join("clock.json"),
+            serde_json::to_string(&clock).unwrap(),
+        )
+        .unwrap();
+        let fragment = with_k59(String::new(), tmp.path(), "posix");
+        let yaml = &fragment[fragment.find("measured:").expect(&fragment)..];
+        let measured: ros_launch_manifest_types::measured::Measured =
+            serde_yaml_ng::from_str(yaml.trim_start_matches("measured:\n").trim_end())
+                .unwrap_or_else(|e| panic!("{e}:\n{yaml}"));
+        let f = measured.targets["posix"].silence_facts();
+        assert_eq!(f.credit_lag_ms, Some(0.0));
+        assert!((f.check_latency_ms.unwrap() - 12.0).abs() < 1e-9, "{f:?}");
+        assert_eq!(f.granularity_ms, Some(1e-6));
+        assert!((f.drift_ms_per_s.unwrap() - 0.000531).abs() < 1e-9, "{f:?}");
+        assert!(
+            fragment.contains("play_launch's runtime monitor's facts"),
+            "{fragment}"
+        );
+
+        // No tracking: no drift, and the oscillator's specification asked for.
+        let clock = crate::interception::clock::ClockFacts {
+            tracking: None,
+            tracking_unread: Some("chrony is not synchronised".into()),
+            ..clock
+        };
+        std::fs::write(
+            dir.join("clock.json"),
+            serde_json::to_string(&clock).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("monitor.json"), monitor(2)).unwrap();
+        let fragment = with_k59(String::new(), tmp.path(), "posix");
+        assert!(!fragment.contains("\n      drift: {"), "{fragment}");
+        assert!(fragment.contains("cannot measure its own"), "{fragment}");
+        assert!(
+            !fragment.contains("\n      check_latency: {"),
+            "a late sweep: {fragment}"
+        );
+        assert!(
+            fragment.contains("2 of 3000 sweeps were late"),
+            "{fragment}"
+        );
+    }
 
     /// #375: a run that loaded a composable with intra-process comms off
     /// says so for each, found from the run directory or a file in it.

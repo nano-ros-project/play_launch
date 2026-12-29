@@ -421,10 +421,63 @@ mod tests {
             ),
             both(true)
         );
+        // Kinds that do not compare (a number against a string, an order on
+        // a string): unknown, so never excludes.
+        assert_eq!(
+            ex((Op::Equals, V::Int(0)), (Op::Lt, V::Str("A".into()))),
+            both(false)
+        );
+        assert_eq!(
+            ex((Op::Equals, V::Int(0)), (Op::Equals, V::Str("A".into()))),
+            both(false)
+        );
         // A value read from the launch tree is unknown: never excludes.
         let read = V::Read {
             read: "$(param x)".into(),
         };
         assert_eq!(ex((Op::Equals, V::Int(0)), (Op::Equals, read)), both(false));
+    }
+
+    /// #55 E2: two levels' commands can never hold together where, on one
+    /// topic and one field both command, a predicate of each excludes the
+    /// other's. Another topic or field each commands alone does not matter;
+    /// predicates on different fields never exclude each other.
+    #[test]
+    fn commands_are_disjoint_on_one_shared_field() {
+        use model::{CompareOp as Op, PredicateValueContract as V};
+        let p = |field: &str, op: Op, v: i64| model::PredicateContract {
+            field: field.into(),
+            op,
+            value: V::Int(v),
+        };
+        let level = |c: Vec<(&str, model::PredicateContract)>| {
+            let mut w = super::super::view::ModeWatch::default();
+            for (t, p) in c {
+                w.commands.entry(t.to_string()).or_default().push(p);
+            }
+            w
+        };
+        // A topic only the upper level commands.
+        let up = level(vec![
+            ("/cmd", p("v", Op::Equals, 1)),
+            ("/other", p("x", Op::Equals, 0)),
+        ]);
+        let down = level(vec![("/cmd", p("v", Op::Equals, 0))]);
+        assert!(commands_disjoint(&up, &down));
+        assert!(commands_disjoint(&down, &up));
+        // A field both state the same predicate on, beside one that excludes.
+        let up = level(vec![
+            ("/cmd", p("v", Op::Equals, 1)),
+            ("/cmd", p("gear", Op::Equals, 1)),
+        ]);
+        let down = level(vec![
+            ("/cmd", p("v", Op::Equals, 0)),
+            ("/cmd", p("gear", Op::Equals, 1)),
+        ]);
+        assert!(commands_disjoint(&up, &down));
+        // Values that would exclude, on different fields: no shared field.
+        let up = level(vec![("/cmd", p("v", Op::Equals, 1))]);
+        let down = level(vec![("/cmd", p("gear", Op::Equals, 0))]);
+        assert!(!commands_disjoint(&up, &down));
     }
 }

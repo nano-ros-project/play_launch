@@ -10,6 +10,7 @@
 
 pub(crate) mod calls;
 pub(crate) mod chains;
+pub mod clock;
 mod cpu_gap;
 pub(crate) mod discovery;
 pub(crate) mod endpoint_stats;
@@ -1060,6 +1061,10 @@ pub async fn run_interception_task(
     };
     if let Err(e) = shared.write(&interception_dir) {
         warn!("Interception: {} not written: {e}", monitor::FILE_NAME);
+    }
+    // #583: the clock facts K59 charges a silence's detection with.
+    if let Err(e) = clock::write(&interception_dir) {
+        warn!("Interception: {} not written: {e}", clock::FILE_NAME);
     }
     // play_launch #142: whether a verdict's timing can be taken for granted.
     if let Some(d) = shared.detection() {
