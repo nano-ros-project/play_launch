@@ -734,6 +734,10 @@ pub struct RuleEngine {
     /// The run has ended and every ring is drained ([`Self::finish`]): no
     /// event is still on its way, so nothing waits for one (#81).
     all_read: bool,
+    /// The longest a subscription's silence was held behind a take whose
+    /// publish was not yet read, ns: part of the check latency K59 charges
+    /// a silence (#583).
+    outage_hold_max_ns: u64,
     /// Every ring has been read up to this instant: the start of the last
     /// complete sweep, which [`Self::tick`] is called with (#33).
     read_to_ns: u64,
@@ -972,6 +976,7 @@ impl RuleEngine {
             recovery: recovery_book,
             realtime_offset_ns: realtime_minus_monotonic_ns(),
             all_read: false,
+            outage_hold_max_ns: 0,
             read_to_ns: 0,
             chain_jitter: HashMap::new(),
             chain_first_out: HashMap::new(),
@@ -2949,7 +2954,11 @@ impl RuleEngine {
             // on time, as the trace cannot say otherwise.
             let verdict = match verdict {
                 Some(v) => v,
-                None if self.all_read || now_ns.saturating_sub(at) >= drop::SETTLE_NS => Some(true),
+                None if self.all_read || now_ns.saturating_sub(at) >= drop::SETTLE_NS => {
+                    self.outage_hold_max_ns =
+                        self.outage_hold_max_ns.max(now_ns.saturating_sub(at));
+                    Some(true)
+                }
                 None => break,
             };
             o.pending.pop_front();
@@ -5407,6 +5416,13 @@ impl RuleEngine {
         self.violation_count += 1;
         self.trip_strict(&rule_id, &fqn, severity);
         self.note_violation(rule_id, severity, fqn, message, judged_ns, breach_ns);
+    }
+
+    /// The longest a subscription's silence was held behind a take whose
+    /// publish was not yet read, ns (#583): a silence over its bound in that
+    /// time is judged that much later than the sweep that could see it.
+    pub fn outage_hold_max_ns(&self) -> u64 {
+        self.outage_hold_max_ns
     }
 
     /// Events were lost from a ring between `from_ns` and `to_ns` (P22).
@@ -13051,6 +13067,25 @@ pub(crate) mod tests {
         // 40 ms to 200 ms with no take: past 50 ms.
         let finished = run(true, "held_finish");
         assert!(finished.contains("outage-runtime"), "{finished}");
+    }
+
+    /// #583: while a take waits for its publish, the silence after it is
+    /// not judged; the run records the longest such hold, which K59 adds to
+    /// the monitor's check latency. Nothing is held before the take settles,
+    /// and its hold is from its own time to the tick that settled it.
+    #[test]
+    fn the_longest_silence_held_behind_a_take_is_recorded() {
+        use crate::interception::EventKind::{SubscriptionInit, Take};
+        let v = sub_view(transmission(Some(5.0), Some(50.0)), false);
+        let (mut re, tmp) = trace_engine(v, "hold_583");
+        re.observe(&ev(SubscriptionInit, "/t", 9, 0, 0));
+        re.observe(&ev(Take, "/t", 9, 10, 1));
+        re.tick(500 * 1_000_000);
+        assert_eq!(re.outage_hold_max_ns(), 0);
+        let settled = 10 * 1_000_000 + drop::SETTLE_NS + 7 * 1_000_000;
+        re.tick(settled);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(re.outage_hold_max_ns(), settled - 10 * 1_000_000);
     }
 
     /// A lossless subscriber with no `max_latency` is not judged: a sample
