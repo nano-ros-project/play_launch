@@ -58,15 +58,27 @@ pub fn preload_library() -> eyre::Result<std::path::PathBuf> {
 }
 pub const FILE_NAME: &str = "locks.json";
 
+pub use super::lock_users::Levels;
+
 /// Whether this run measures lock holds (`interception.locks` is not off).
 static MEASURING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// And keeps the holder's CPU time (`interception.locks: cpu`), so a hold
+/// that spent time off the CPU is counted.
+static MEASURING_CPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The last second's longest counted holds, for the Health task's
 /// `middleware_locks` premise (#124).
 static LATEST: std::sync::Mutex<Option<LocksNow>> = std::sync::Mutex::new(None);
 
-/// Say that this run measures lock holds.
-pub fn measuring() {
+/// Say that this run measures lock holds, with the holder's CPU time where
+/// `cpu`.
+pub fn measuring(cpu: bool) {
     MEASURING.store(true, std::sync::atomic::Ordering::Relaxed);
+    MEASURING_CPU.store(cpu, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this run keeps the holder's CPU time (`interception.locks: cpu`).
+pub fn is_measuring_cpu() -> bool {
+    MEASURING_CPU.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether this run measures lock holds.
@@ -116,6 +128,15 @@ pub struct ProcessHold {
     pub site: Option<String>,
     /// Holds the process had no slot left for.
     pub lost: Option<u64>,
+    /// Holds of a middleware lock that spent more than 20 us off the CPU,
+    /// counted as `lost` is (only with `interception.locks: cpu`).
+    pub off_cpu: u64,
+    /// `sched_yield` calls made while holding a middleware lock, counted as
+    /// `lost` is; `None` before a reading in a counted phase, or where the
+    /// library does not count them (#124 B).
+    pub yields_holding: Option<u64>,
+    /// What `single_level_locks` reads of the process's threads (#124 B).
+    pub levels: Levels,
 }
 
 /// The middleware's libraries (`library`): Fast DDS, Cyclone DDS, rmw,
@@ -200,6 +221,10 @@ pub(super) struct LockBook {
     /// premise counts are those between the two.
     lost_startup: HashMap<usize, u64>,
     lost_counted: HashMap<usize, u64>,
+    /// As `lost_startup` and `lost_counted`, of `locks.c`'s
+    /// `yields_holding` (#124 B).
+    yields_startup: HashMap<usize, u64>,
+    yields_counted: HashMap<usize, u64>,
     /// Which threads held which locks (#124 B).
     users: super::lock_users::Users,
 }
@@ -315,6 +340,10 @@ impl LockBook {
         if e._pad[2] == 2 {
             return self.users.lost(ring, e);
         }
+        if e._pad[2] == 3 {
+            // A reading of the yields waits for its phase.
+            return self.pending.push_back((ring, *e));
+        }
         if e._pad[2] == 1 {
             *self.lost.entry(ring).or_default() = e.topic_hash;
         }
@@ -362,10 +391,15 @@ impl LockBook {
             );
             return self.users.holder(ring, phase, e);
         }
-        if e._pad[2] == 1 {
+        if e._pad[2] == 1 || e._pad[2] == 3 {
+            let (startup, counted) = if e._pad[2] == 1 {
+                (&mut self.lost_startup, &mut self.lost_counted)
+            } else {
+                (&mut self.yields_startup, &mut self.yields_counted)
+            };
             let into = match self.phases.of(e.monotonic_ns, e.monotonic_ns) {
-                Phase::Startup => &mut self.lost_startup,
-                Phase::Steady | Phase::GraphChange => &mut self.lost_counted,
+                Phase::Startup => startup,
+                Phase::Steady | Phase::GraphChange => counted,
                 Phase::Shutdown => return,
             };
             let v = into.entry(ring).or_default();
@@ -554,6 +588,7 @@ impl LockBook {
             .keys()
             .map(|k| k.0)
             .chain(self.lost.keys().copied())
+            .chain(self.yields_counted.keys().copied())
             .collect();
         rings.sort_unstable();
         rings.dedup();
@@ -587,6 +622,11 @@ impl LockBook {
                             c.saturating_sub(self.lost_startup.get(&ring).copied().unwrap_or(0))
                         })
                         .filter(|n| *n > 0),
+                    off_cpu: most.off_cpu,
+                    yields_holding: self.yields_counted.get(&ring).map(|c| {
+                        c.saturating_sub(self.yields_startup.get(&ring).copied().unwrap_or(0))
+                    }),
+                    levels: self.users.levels(ring),
                 }
             })
             .collect();
@@ -767,6 +807,44 @@ mod tests {
             200.0
         );
         assert_eq!(b.largest(), Some((Some(200.0), 2e6, "Fast DDS")));
+    }
+
+    /// #124 B: the yields while holding a middleware lock are counted as
+    /// `lost` is: what the counter grew by after startup's last reading;
+    /// `None` before a counted reading, or where the library sends none.
+    #[test]
+    fn yields_while_holding_are_counted_after_startup() {
+        let yields = |n: u64, at_ns: u64| InterceptionEvent {
+            kind: EventKind::LockHolds,
+            _pad: [0, 0, 3],
+            topic_hash: n,
+            monotonic_ns: at_ns,
+            ..holds(0, 0, 0, 0, 0)
+        };
+        let phases = Phases::new();
+        let mut b = LockBook::default();
+        b.watch(Some(phases.clone()));
+        phases.startup_completed(10 * S);
+        b.observe(0, &second(0x10, 1_000, 1, 9 * S));
+        b.observe(0, &yields(4, 9 * S));
+        b.observe(1, &second(0x10, 1_000, 1, 12 * S));
+        b.settle(9 * S + super::SETTLED_AFTER.as_nanos() as u64);
+        let of = |b: &LockBook, m: &str| {
+            let now = b.now(&|r| format!("m{r}"));
+            now.processes
+                .iter()
+                .find(|p| p.member == m)
+                .unwrap()
+                .yields_holding
+        };
+        assert_eq!(of(&b, "m0"), None, "startup's reading alone");
+        b.observe(0, &yields(4, 12 * S));
+        b.observe(0, &yields(7, 13 * S));
+        b.settle_all();
+        assert_eq!(of(&b, "m0"), Some(3));
+        assert_eq!(of(&b, "m1"), None, "never read");
+        // A reading of the yields is not a hold.
+        assert_eq!(b.file(&|_| "m".into()).processes[0].locks.len(), 1);
     }
 
     /// A graph change a process saw late is counted as one by the site of

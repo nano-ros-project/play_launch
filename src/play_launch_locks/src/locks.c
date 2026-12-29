@@ -24,6 +24,13 @@
 //
 // And per lock and thread (#124 B): the holds and the longest, so the reader
 // can tell which threads, at which priority, share a lock.
+//
+// And `sched_yield` (#124 B, the `single_level_locks` premise): how often a
+// thread yielded while it held a middleware lock. A plain lock is analysable
+// on one level only if no holder yields to a peer of its level. The wrapper
+// costs one thread-local load beyond the call it forwards, and a relaxed
+// increment where the thread holds such a lock; `sched_yield` is called in a
+// loop by executors, so it takes no lock and calls nothing else.
 
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -133,10 +140,18 @@ struct held {
     uint16_t site;
     uint8_t lib;
     uint8_t kind;
+    uint8_t mw; // counted in `mw_held`
 };
 static __thread struct held stack[PL_DEPTH] __attribute__((tls_model("initial-exec")));
 static __thread int depth __attribute__((tls_model("initial-exec")));
 static __thread int inside __attribute__((tls_model("initial-exec")));
+// The middleware locks on this thread's stack: pushed and popped with them,
+// so 0 whenever measuring is off.
+static __thread int mw_held __attribute__((tls_model("initial-exec")));
+// Calls of `sched_yield` made while holding a middleware lock, from the start.
+static _Atomic uint64_t yields_holding;
+typedef int (*yield_fn)(void);
+static _Atomic(yield_fn) r_yield;
 
 typedef int (*mutex_fn)(pthread_mutex_t *);
 typedef int (*mutex_timed_fn)(pthread_mutex_t *, const struct timespec *);
@@ -378,7 +393,7 @@ static void waited(const void *lock, uint8_t lib, int mode, uint64_t wait, int32
 
 static void push(const void *lock, uint64_t wall, uint64_t cpu, uint16_t site, uint8_t lib,
                  uint8_t kind) {
-    stack[depth++] = (struct held){lock, wall, cpu, site, lib, kind};
+    stack[depth++] = (struct held){lock, wall, cpu, site, lib, kind, 0};
 }
 
 // `lib`, `site`: the library and site to take it as, else 0xff to find them
@@ -397,6 +412,10 @@ static void taken_as(const void *lock, const void *caller, uint8_t kind, uint8_t
     if (lib != LIB_OTHER || (mode & 2)) {
         uint64_t cpu = (mode & 4) ? ns(CLOCK_THREAD_CPUTIME_ID) : 0;
         push(lock, ns(CLOCK_MONOTONIC), cpu, site, lib, kind);
+        if (middleware(lib, mode)) {
+            stack[depth - 1].mw = 1;
+            mw_held++;
+        }
     } else {
         push(lock, 0, 0, 0, LIB_UNTIMED, kind);
     }
@@ -436,6 +455,7 @@ static void given_as(const void *lock, uint8_t *lib_out, uint16_t *site_out) {
         inside = 0;
         return;
     }
+    if (h.mw) mw_held--;
     uint64_t wall = ns(CLOCK_MONOTONIC) - h.wall;
     int with_cpu = atomic_load_explicit(&on, memory_order_relaxed) & 4;
     uint64_t cpu = with_cpu ? ns(CLOCK_THREAD_CPUTIME_ID) - h.cpu : 0;
@@ -855,5 +875,13 @@ int pl_locks_holder_take(size_t i, struct pl_holder_row *out) {
 }
 
 // The forwarded calls, for measuring the wrappers' own cost.
+int sched_yield(void) {
+    if (mw_held > 0) atomic_fetch_add_explicit(&yields_holding, 1, memory_order_relaxed);
+    return REAL(r_yield, "sched_yield")();
+}
+
+uint64_t pl_locks_yields_holding(void) { return atomic_load(&yields_holding); }
+int pl_real_sched_yield(void) { return REAL(r_yield, "sched_yield")(); }
+
 int pl_real_mutex_lock(pthread_mutex_t *m) { return REAL(r_lock, "pthread_mutex_lock")(m); }
 int pl_real_mutex_unlock(pthread_mutex_t *m) { return REAL(r_unlock, "pthread_mutex_unlock")(m); }

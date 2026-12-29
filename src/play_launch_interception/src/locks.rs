@@ -50,6 +50,9 @@ struct Library {
     lost: unsafe extern "C" fn() -> u64,
     /// Absent from a library older than the (lock, thread) table.
     user: Option<Users>,
+    /// `sched_yield` calls made while holding a middleware lock (#124 B);
+    /// absent from a library older than its wrapper.
+    yields: Option<unsafe extern "C" fn() -> u64>,
 }
 
 /// The (lock, thread) table's entry points (#124 B).
@@ -122,6 +125,12 @@ fn find() -> Option<Library> {
                 unsafe extern "C" fn(u32) -> *const libc::c_void,
             >(site),
             lost: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> u64>(lost),
+            yields: {
+                let f = sym(b"pl_locks_yields_holding\0");
+                (!f.is_null()).then(|| {
+                    std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> u64>(f)
+                })
+            },
             user: {
                 let (row, thread, lost, generations) = (
                     sym(b"pl_locks_user_take\0"),
@@ -286,9 +295,28 @@ fn flush() {
     }
     // SAFETY: reads a counter.
     let lost = unsafe { (library.lost)() };
+    // SAFETY: reads a counter.
+    let yields = library.yields.map(|f| unsafe { f() });
     let mut sink = sink.lock();
     for e in &events {
         crate::drop_counter::push_or_count(&mut sink, e);
+    }
+    // Every reading, so the reader knows it was measured: the count since
+    // the start, `_pad[2]` 3 (#124 B).
+    if let Some(yields) = yields {
+        let e = InterceptionEvent {
+            kind: EventKind::LockHolds,
+            _pad: [0, 0, 3],
+            topic_hash: yields,
+            stamp_sec: 0,
+            stamp_nanosec: 0,
+            handle: 0,
+            monotonic_ns: now,
+            cpu_ns: 0,
+            tid: 0,
+            payload_bytes: 0,
+        };
+        crate::drop_counter::push_or_count(&mut sink, &e);
     }
     if lost > 0 {
         let e = InterceptionEvent {

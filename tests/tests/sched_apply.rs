@@ -3224,3 +3224,125 @@ fn a_real_time_plan_has_a_shutdown_watchdog_above_it() {
         "an idle CPU needs no ladder"
     );
 }
+
+/// #124 B: `single_level_locks` in `premises.json`, read on a talker and a
+/// listener under SCHED_FIFO 20, each its own process, on one CPU, with
+/// `interception.locks: cpu`. Returns the premise once the run has counted
+/// steady holds and a few steady seconds more.
+fn single_level_premise(rmw: &str, shared_memory: bool) -> serde_json::Value {
+    let env = fixtures::install_env();
+    let work = tempfile::TempDir::new().unwrap();
+    let launch = work.path().join("pair.launch.xml");
+    std::fs::write(
+        &launch,
+        "<launch><node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"talker\"/>\
+         <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"listener\"/></launch>",
+    )
+    .unwrap();
+    let sched = work.path().join("pair.system.posix.yaml");
+    std::fs::write(
+        &sched,
+        "target: posix\npriority_assignment: manual\noverrides:\n  \
+         talker: { sched_class: SCHED_FIFO, priority: 20, core: 0 }\n  \
+         listener: { sched_class: SCHED_FIFO, priority: 20, core: 0 }\n"
+            .replace("core: 0", &format!("core: {}", first_cpu())),
+    )
+    .unwrap();
+    let config = work.path().join("config.yaml");
+    std::fs::write(&config, "interception:\n  locks: cpu\n").unwrap();
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work.path())
+        .args(["launch", "--disable-web-ui", "--sched-apply", "warn"])
+        .args(["--interception", "on", "--config"])
+        .arg(&config)
+        .arg("--sched")
+        .arg(&sched)
+        .env(
+            "PLAY_LAUNCH_INTERCEPTION_SO",
+            fixtures::repo_root()
+                .join("src/play_launch_interception/target/release/libplay_launch_interception.so"),
+        )
+        .env("RMW_IMPLEMENTATION", rmw)
+        .arg(&launch)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if shared_memory {
+        cmd.env_remove("FASTRTPS_DEFAULT_PROFILES_FILE");
+    }
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+    let log = work.path().join("play_log/latest");
+    let premise = |name: &str| {
+        std::fs::read_to_string(log.join("premises.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|p| {
+                p["premises"]
+                    .as_array()?
+                    .iter()
+                    .find(|q| q["premise"] == name)
+                    .cloned()
+            })
+    };
+    let start = std::time::Instant::now();
+    while !premise("middleware_locks").is_some_and(|q| q["largest_ns"].is_u64()) {
+        assert!(
+            start.elapsed().as_secs() < 60,
+            "no steady lock hold was counted"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    // Steady seconds, then a write of the premises after them.
+    std::thread::sleep(Duration::from_secs(12));
+    let found = premise("single_level_locks").expect("single_level_locks is written");
+    // SAFETY: signals the play_launch this test started.
+    unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
+    let _ = proc.try_wait();
+    found
+}
+
+/// The parts of every process, as (process, part) -> status, printed.
+fn parts_of(p: &serde_json::Value) -> std::collections::BTreeMap<(String, String), String> {
+    let mut out = std::collections::BTreeMap::new();
+    for (member, parts) in p["processes"].as_object().expect("per process") {
+        for q in parts.as_array().unwrap() {
+            let (part, status) = (q["part"].as_str().unwrap(), q["status"].as_str().unwrap());
+            eprintln!("single_level_locks: {member} {part} {status}: {}", q["detail"]);
+            assert!(matches!(status, "held" | "failed" | "unknown"), "{q}");
+            out.insert((member.clone(), part.to_string()), status.to_string());
+        }
+    }
+    // Held only where every part is.
+    let all_held = out.values().all(|s| s == "held");
+    assert_eq!(p["status"] == "held", all_held, "{p:#}");
+    out
+}
+
+/// #124 B: on Cyclone DDS, one level and one CPU per process, no lock in
+/// shared memory, and the yields counted; a hold off the CPU, if any, is
+/// unknown, never failed. On Fast DDS with its shared-memory transport the
+/// port locks are in shared memory: that part fails (a negative control).
+#[test]
+fn the_single_level_lock_premise_is_read_part_by_part() {
+    let cyclone = single_level_premise("rmw_cyclonedds_cpp", false);
+    let parts = parts_of(&cyclone);
+    assert_eq!(parts.len(), 14, "two processes of seven parts: {cyclone:#}");
+    for ((member, part), status) in &parts {
+        match part.as_str() {
+            "complete" | "one_level" | "one_cpu" | "not_shared" => {
+                assert_eq!(status, "held", "{member} {part}: {cyclone:#}")
+            }
+            "no_yield" => assert_ne!(status, "unknown", "{member}: {cyclone:#}"),
+            "no_suspension" => assert_ne!(status, "failed", "{member}: {cyclone:#}"),
+            _ => {}
+        }
+    }
+    let fast = single_level_premise("rmw_fastrtps_cpp", true);
+    let parts = parts_of(&fast);
+    assert!(
+        parts
+            .iter()
+            .any(|((_, part), s)| part == "not_shared" && s == "failed"),
+        "{fast:#}"
+    );
+    assert_eq!(fast["status"], "failed", "{fast:#}");
+}
