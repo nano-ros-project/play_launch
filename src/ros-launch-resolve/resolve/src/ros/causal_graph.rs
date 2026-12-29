@@ -938,6 +938,7 @@ event_chains:
         };
 
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: vec![tmp.path().to_path_buf()],
             provider: false,

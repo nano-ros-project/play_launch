@@ -138,6 +138,7 @@ pub async fn export(inputs: ExportInputs) -> Result<ExportReport> {
                 composable_processes: inputs.composable_processes.clone(),
                 sched_apply: crate::config::SchedApplyMode::Warn,
                 accept_errors: &[],
+                observed: None,
             })?;
             (model, Some(dump))
         }
@@ -817,6 +818,7 @@ async fn verify(
         composable_processes: Default::default(),
         sched_apply: crate::config::SchedApplyMode::Warn,
         accept_errors: &[],
+        observed: None,
     })?;
     let mut out = Vec::new();
     let kept_set: HashSet<&str> = kept.iter().map(|s| s.as_str()).collect();

@@ -56,6 +56,9 @@ pub struct ResolveInputs {
     /// any writes a PARTIAL model (`meta.partial`, schema 8,
     /// [`super::missing_packages`]) and fails (#406).
     pub missing_packages: super::MissingPackages,
+    /// `--observed <run-dir>` (#576): wire what no contract declares from a
+    /// recorded run.
+    pub observed: Option<std::path::PathBuf>,
 }
 
 pub fn run(inputs: ResolveInputs) -> Result<()> {
@@ -144,6 +147,7 @@ pub(crate) fn run_to(inputs: ResolveInputs, stdout: &mut dyn std::io::Write) -> 
         composable_processes: inputs.composable_processes,
         sched_apply: crate::config::SchedApplyMode::Warn,
         accept_errors: &inputs.accept_errors,
+        observed: inputs.observed.as_deref(),
     });
     let (mut model, accepted) = match (built, &partial) {
         (Ok(built), _) => built,

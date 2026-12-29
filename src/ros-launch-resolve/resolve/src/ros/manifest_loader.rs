@@ -80,6 +80,9 @@ pub struct ContractSources {
     /// The target being checked and what its platform file measured
     /// (contract-semantics.md 2.3 rule 6: every verdict is per target).
     pub target: TargetFacts,
+    /// `--observed <run-dir>` (#576): a recorded run whose `endpoints.tsv`
+    /// wires the names no contract declares ([`super::observed`]).
+    pub observed: Option<PathBuf>,
 }
 
 /// The target a check judges the contracts for, and its measured facts.
@@ -248,11 +251,11 @@ pub struct ResolvedManifest {
 pub struct ResolvedTopic {
     /// Fully-qualified topic name (with namespace prefix).
     pub fqn: String,
-    /// Wiring inferred from launch REMAPS rather than declared in a contract
-    /// (phase 76). An inferred topic's counterpart side may simply be a
-    /// remap whose direction could not be read, so its absence is not a
-    /// finding — `dangling-entity` skips these.
-    pub derived_from_remaps: bool,
+    /// Wiring a recorded run created and no contract declares (`--observed`,
+    /// #576), written to the model with provenance `observed`. Only the
+    /// run's sides are known, so a missing side is not a finding:
+    /// `dangling-entity` skips these.
+    pub observed: bool,
     /// Message type (must agree across all declaring scopes).
     pub msg_type: String,
     /// QoS declaration (must agree across all declaring scopes if declared).
@@ -291,6 +294,9 @@ pub struct ResolvedTopic {
 pub struct ResolvedService {
     /// Fully-qualified service name (with namespace prefix).
     pub fqn: String,
+    /// Wiring a recorded run created and no contract declares (`--observed`,
+    /// #576), as [`ResolvedTopic::observed`].
+    pub observed: bool,
     /// Service type (must agree across all declaring scopes).
     pub srv_type: String,
     /// Server endpoint FQNs (merged).
@@ -1211,6 +1217,9 @@ pub fn load_manifests(
 
     // #575: what the launch tree names and no contract describes is
     // counted, never guessed. Runs after every contract is merged.
+    if let Some(run) = &sources.observed {
+        super::observed::apply(launch_dump, &mut index, run);
+    }
     report_unknown_wiring(launch_dump, &mut index);
 
     // Cross-scope post-merge checks
@@ -1472,7 +1481,7 @@ fn run_cross_scope_checks(index: &mut ManifestIndex) {
     for (fqn, topic) in &index.topics {
         // A derived topic (none since #575, when the remap derivation was
         // removed) is not judged on a missing side.
-        if topic.derived_from_remaps {
+        if topic.observed {
             continue;
         }
         let ext = index.externals.get(fqn).copied();
@@ -8743,7 +8752,7 @@ fn resolve_topics(manifest: &Manifest, scope: &ScopeEntry, index: &mut ManifestI
             index.topics.insert(
                 fqn.clone(),
                 ResolvedTopic {
-                    derived_from_remaps: false,
+                    observed: false,
                     fqn,
                     msg_type: topic_decl.msg_type.clone(),
                     qos: topic_decl.qos.clone(),
@@ -8809,9 +8818,9 @@ fn report_unknown_wiring(dump: &LaunchDump, index: &mut ManifestIndex) {
         return;
     }
     let mut message = format!(
-        "{} remapped name(s) that no contract declares: whether each is a topic, a service or \
-         an action, and who publishes, subscribes, serves or calls it, is not known, and no \
-         graph rule sees it. A contract states it, or a recorded run shows it (#575)",
+        "{} remapped name(s) that neither a contract nor a recorded run (`--observed`) \
+         declares: whether each is a topic, a service or an action, and who publishes, \
+         subscribes, serves or calls it, is not known, and no graph rule sees it (#575)",
         unknown.len()
     );
     if !type_only.is_empty() {
@@ -9014,6 +9023,7 @@ fn resolve_services(manifest: &Manifest, scope: &ScopeEntry, index: &mut Manifes
             index.services.insert(
                 fqn.clone(),
                 ResolvedService {
+                    observed: false,
                     fqn,
                     srv_type: service_decl.srv_type.clone(),
                     servers,
@@ -9094,6 +9104,7 @@ fn resolve_actions(manifest: &Manifest, scope: &ScopeEntry, index: &mut Manifest
             index.actions.insert(
                 fqn.clone(),
                 ResolvedService {
+                    observed: false,
                     fqn,
                     srv_type: action_decl.action_type.clone(),
                     servers,
@@ -9637,6 +9648,7 @@ mod tests {
             std::fs::copy(&src, dest_dir.join(format!("{stem}.contract.yaml"))).unwrap();
         }
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: vec![tmp.path().to_path_buf()],
             provider: false,
@@ -11390,6 +11402,7 @@ mod tests {
             std::fs::write(dir.join("manifest.contract.yaml"), yaml).unwrap();
         }
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: vec![tmp.path().to_path_buf()],
             provider: false,
@@ -12058,6 +12071,7 @@ mod tests {
 
         // Both channels present — overlay wins.
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: vec![overlay_root.clone()],
             provider: true,
@@ -12072,6 +12086,7 @@ mod tests {
 
         // Overlay removed — provider wins.
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: Vec::new(),
             provider: true,
@@ -12099,6 +12114,7 @@ mod tests {
         let scope = scope_with_path(0, Some("mypkg"), "bringup.launch.xml", None);
         let dump = make_dump(vec![scope]);
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: Vec::new(),
             provider: true,
@@ -12126,6 +12142,7 @@ mod tests {
         // provider: false emulates --no-provider-contracts — sidecar exists
         // on disk but must not be picked up.
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: Vec::new(),
             provider: false,
@@ -12151,6 +12168,7 @@ mod tests {
         let scope = scope_with_path(0, None, "bringup.launch.xml", None);
         let dump = make_dump(vec![scope]);
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: vec![overlay_root],
             provider: false,
@@ -12419,6 +12437,7 @@ event_chains:
             std::fs::write(dest_dir.join(format!("{stem}.contract.yaml")), yaml).unwrap();
         }
         let sources = ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: vec![tmp.path().to_path_buf()],
             provider: false,
@@ -13669,7 +13688,7 @@ mod unknown_wiring_tests {
             "/x/declared".into(),
             ResolvedTopic {
                 fqn: "/x/declared".into(),
-                derived_from_remaps: false,
+                observed: false,
                 msg_type: "std_msgs/msg/Header".into(),
                 qos: None,
                 publishers: vec!["/m/out".into()],

@@ -12,6 +12,7 @@ use ros_launch_resolve::verbs::{self, DumpInputs};
 pub fn handle_dump(args: &DumpArgs) -> Result<()> {
     let DumpSubcommand::Launch(launch_args) = &args.subcommand;
     verbs::dump::run(DumpInputs {
+        observed: args.observed.clone(),
         package_or_path: launch_args.package_or_path.clone(),
         launch_file: launch_args.launch_file.clone(),
         launch_arguments: launch_args.launch_arguments.clone(),

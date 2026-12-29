@@ -7274,3 +7274,125 @@ fn check_explain_names_what_keeps_a_response_time_from_being_a_bound() {
     assert_ne!(code, 0, "{out}");
     assert!(out.contains("interupts"), "{out}");
 }
+
+/// #576: `resolve --observed <run>` wires the names no contract declares
+/// from what a recorded run created. An observed topic, service and action
+/// carry their type and `provenance: observed`; a contract topic writes no
+/// provenance key, and takes nothing from the run; a name the run gave no
+/// type is reported, not wired.
+#[test]
+fn a_recorded_run_wires_what_no_contract_declares() {
+    let Some(bin) = ros_launch_resolve_bin() else {
+        return;
+    };
+    let launch = fixtures::repo_root()
+        .join("tests/fixtures/contract_call_rejected/launch/bringup.launch.xml");
+    let run = tempfile::TempDir::new().expect("temp dir");
+    std::fs::create_dir(run.path().join("interception")).unwrap();
+    let rows = [
+        ("/sys/gate", "pub", "/extra", "std_msgs/msg/String"),
+        ("/sys/handler", "sub", "/extra", ""),
+        ("/sys/watchdog", "pub", "/untyped", ""),
+        // A contract topic: the run's extra subscriber is not added.
+        (
+            "/sys/estop_op",
+            "sub",
+            "/availability",
+            "std_msgs/msg/String",
+        ),
+        (
+            "/sys/estop_op",
+            "srv",
+            "/op",
+            "example_interfaces/srv/Trigger",
+        ),
+        (
+            "/sys/watchdog",
+            "cli",
+            "/op",
+            "example_interfaces/srv/Trigger",
+        ),
+        (
+            "/sys/estop_op",
+            "srv",
+            "/go/_action/send_goal",
+            "pkg/action/Move_SendGoal",
+        ),
+    ];
+    let body: String = rows
+        .iter()
+        .map(|(node, kind, name, ty)| format!("{node}\t1\t{node}\t{kind}\t{name}\t{ty}\n"))
+        .collect();
+    std::fs::write(run.path().join("interception/endpoints.tsv"), body).unwrap();
+    let out_dir = tempfile::TempDir::new().expect("temp dir");
+    let model_path = out_dir.path().join("system_model.yaml");
+    let out = resolve_cmd(&bin)
+        .arg("resolve")
+        .arg(&launch)
+        .arg("--observed")
+        .arg(run.path())
+        .arg("-o")
+        .arg(&model_path)
+        .output()
+        .expect("ros-launch-resolve resolve runs");
+    assert!(
+        out.status.success(),
+        "resolve failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let yaml = std::fs::read_to_string(&model_path).expect("model written");
+    let model: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml).expect("model parses");
+    let structure = &model["structure"];
+    let extra = &structure["topics"]["/extra"];
+    assert_eq!(extra["provenance"].as_str(), Some("observed"), "{extra:?}");
+    assert_eq!(extra["type"].as_str(), Some("std_msgs/msg/String"));
+    assert_eq!(extra["pub"][0].as_str(), Some("/sys/gate/extra"));
+    assert_eq!(extra["sub"][0].as_str(), Some("/sys/handler/extra"));
+    // Every observed entity has a type.
+    for kind in ["topics", "services", "actions"] {
+        for (name, e) in structure[kind].as_mapping().into_iter().flatten() {
+            if e["provenance"].as_str() == Some("observed") {
+                assert!(
+                    e["type"].as_str().is_some_and(|t| !t.is_empty()),
+                    "{name:?}: {e:?}"
+                );
+            }
+        }
+    }
+    let raw = &structure["topics"]["/availability"];
+    assert!(
+        raw.get("provenance").is_none(),
+        "a contract topic writes no provenance: {raw:?}"
+    );
+    assert_eq!(
+        raw["sub"].as_sequence().map(Vec::len),
+        Some(2),
+        "the run adds nothing to it"
+    );
+    assert!(structure["topics"].get("/untyped").is_none());
+    let op = &structure["services"]["/op"];
+    assert_eq!(
+        (op["provenance"].as_str(), op["type"].as_str()),
+        (Some("observed"), Some("example_interfaces/srv/Trigger"))
+    );
+    let go = &structure["actions"]["/go"];
+    assert_eq!(
+        (go["provenance"].as_str(), go["type"].as_str()),
+        (Some("observed"), Some("pkg/action/Move"))
+    );
+    let notes = format!("{:?}", model["meta"]["diagnostics"]);
+    assert!(
+        notes.contains("graph-observed")
+            && notes.contains("1 topic(s), 1 service(s) and 1 action(s)"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("observed-untyped") && notes.contains("/untyped"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("observed-beyond-contract")
+            && notes.contains("/availability: subscriber /sys/estop_op"),
+        "{notes}"
+    );
+}

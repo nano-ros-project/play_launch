@@ -496,6 +496,41 @@ unsafe fn record_endpoint(
     endpoints::observe(&fqn, direction, &topic, msg_type.as_deref().unwrap_or(""));
 }
 
+/// Record a service client (`cli`) or server (`srv`) in `endpoints.tsv`
+/// (#576): the node, the service name as rcl resolved it (remaps applied)
+/// and the service type, empty where introspection cannot answer.
+///
+/// # Safety
+///
+/// `endpoint` is the handle the original init just initialized, and
+/// `type_support` what the caller passed it.
+unsafe fn record_call_endpoint(
+    rt: &Runtime,
+    endpoint: *const c_void,
+    node: *const rcl_node_t,
+    type_support: *const c_void,
+    direction: &str,
+) {
+    let get = if direction == "cli" {
+        rt.originals.client_get_service_name
+    } else {
+        rt.originals.service_get_service_name
+    };
+    let Some(get) = get else {
+        return;
+    };
+    let Some(fqn) = node_fqn(&rt.originals, node) else {
+        return;
+    };
+    let name_ptr = unsafe { get(endpoint) };
+    if name_ptr.is_null() {
+        return;
+    }
+    let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+    let srv_type = unsafe { introspection::find_service_type_identity(type_support) };
+    endpoints::observe(&fqn, direction, &name, srv_type.as_deref().unwrap_or(""));
+}
+
 /// The identity of an rcl publisher or subscription: its `impl` pointer,
 /// not the address of the handle struct.
 ///
@@ -2079,6 +2114,11 @@ pub unsafe extern "C" fn rcl_client_init(
         return RCL_RET_ERROR;
     };
     let ret = unsafe { original(client, node, type_support, service_name, options) };
+    // #576: the run's service wiring, as `endpoints.tsv` records topics.
+    // Ungated on plugins, like `record_endpoint`.
+    if ret == 0 {
+        unsafe { record_call_endpoint(rt, client, node, type_support, "cli") };
+    }
     if ret == 0 && !rt.plugins.is_empty() {
         unsafe { after_call_endpoint_init(rt, client, node, true) };
     }
@@ -2103,6 +2143,11 @@ pub unsafe extern "C" fn rcl_service_init(
         return RCL_RET_ERROR;
     };
     let ret = unsafe { original(service, node, type_support, service_name, options) };
+    // #576: the run's service wiring, as `endpoints.tsv` records topics.
+    // Ungated on plugins, like `record_endpoint`.
+    if ret == 0 {
+        unsafe { record_call_endpoint(rt, service, node, type_support, "srv") };
+    }
     if ret == 0 && !rt.plugins.is_empty() {
         unsafe { after_call_endpoint_init(rt, service, node, false) };
     }

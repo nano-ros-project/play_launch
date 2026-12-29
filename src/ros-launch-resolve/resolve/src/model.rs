@@ -47,6 +47,9 @@ pub struct ModelBuildInputs<'a> {
     /// returned by [`build_checked_model_accepting`]. Any other error still
     /// refuses. Empty, the default, accepts nothing.
     pub accept_errors: &'a [String],
+    /// `--observed <run-dir>` (#576): wire what no contract declares from a
+    /// recorded run ([`crate::ros::observed`]).
+    pub observed: Option<&'a Path>,
 }
 
 /// A contract error the model was emitted under, by `--accept-errors`.
@@ -99,6 +102,7 @@ pub fn build_checked_model_accepting(
         composable_processes,
         sched_apply,
         accept_errors,
+        observed,
     } = inputs;
 
     let overlays = manifest_loader::discover_overlay_roots(contracts)?;
@@ -138,6 +142,7 @@ pub fn build_checked_model_accepting(
         supervision,
         realization,
         target: target_facts,
+        observed: observed.map(Path::to_path_buf),
     };
     let mut index = manifest_loader::load_manifests(dump, &sources)?;
     // Phase 85 D8 on the model path: what a contract acknowledges is
@@ -560,6 +565,7 @@ mod tests {
             composable_processes: Default::default(),
             sched_apply: crate::config::SchedApplyMode::Warn,
             accept_errors: &[],
+            observed: None,
         })
         .expect("model builds");
         let paths: Vec<&str> = model.meta.inputs.iter().map(|i| i.path.as_str()).collect();
@@ -624,6 +630,7 @@ mod tests {
             composable_processes: Default::default(),
             sched_apply: crate::config::SchedApplyMode::Warn,
             accept_errors: &[],
+            observed: None,
         })
         .expect("model builds");
         let at = |file: &str, line: Option<u32>| {
@@ -715,6 +722,7 @@ topics:
             composable_processes: Default::default(),
             sched_apply: crate::config::SchedApplyMode::Warn,
             accept_errors: accept,
+            observed: None,
         })
     }
 
@@ -785,6 +793,7 @@ topics:
             composable_processes: Default::default(),
             sched_apply: crate::config::SchedApplyMode::Warn,
             accept_errors: accept,
+            observed: None,
         })
     }
 
@@ -868,6 +877,7 @@ topics:
             composable_processes: Default::default(),
             sched_apply: crate::config::SchedApplyMode::Warn,
             accept_errors: accept,
+            observed: None,
         })
     }
 

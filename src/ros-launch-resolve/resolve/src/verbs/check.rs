@@ -78,6 +78,9 @@ pub struct CheckInputs {
     pub deny: Vec<String>,
     /// Phase 91 E7: any resolution other than `rlm.lock` is an error.
     pub locked: bool,
+    /// `--observed <run-dir>` (#576): wire what no contract declares from a
+    /// recorded run.
+    pub observed: Option<PathBuf>,
     /// Phase 91 E7: resolve afresh and rewrite each contract's `rlm.lock`.
     pub update_lock: bool,
     /// Phase 85 D6: a recorded run whose created endpoints are compared with
@@ -168,6 +171,7 @@ impl CheckInputs {
             composable_processes: self.composable_processes.clone(),
             supervision: None,
             realization: None,
+            observed: self.observed.clone(),
         })
     }
 }
