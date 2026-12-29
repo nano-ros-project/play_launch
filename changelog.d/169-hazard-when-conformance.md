@@ -1,10 +1,16 @@
-- **Added:** the run time follows ros-contract v0.3.77's K26 definition of
-  a reported fault: with `reported` and no `when`, every guard message is
-  the fault; a fault inside the window of an earlier one is covered by it;
-  a guard value the `when` cannot judge, or a hazard with no `ftti`, is
-  unverified; a missing reaction's violation carries its breach instant.
-  rlm's `k26-hazard-when-*` trace cases run through the engine
-  (`TraceCheck::HazardWhen`), replacing the placeholder that skipped them.
+- **Changed:** at run time, a hazard with `reported` among its classes and
+  no `when` treats every guard message as the fault (ros-contract v0.3.77,
+  K26: "any message where it states none"), each owing a reaction linked
+  back to it within the `ftti`. An omitted `on:` includes `reported`, so a
+  contract that omits `on:` and states no `when` now gets reaction
+  findings (`hazard-reaction`, `reaction-unverified`) on every guard
+  message window; state `on:` to name the classes meant.
+- **Added:** the rest of K26's reported fault: a fault inside the window of
+  an earlier one is covered by it; a guard value the `when` cannot judge,
+  or a hazard with no `ftti`, is unverified; a missing reaction's violation
+  carries its breach instant. rlm's `k26-hazard-when-*` trace cases run
+  through the engine (`TraceCheck::HazardWhen`), replacing the placeholder
+  that skipped them.
 - **Added:** `predicate-quoted-constant-name` (warning): a quoted
   `equals`/`not_equals` value that names a constant of the field's message
   type is the name's text since v0.3.77; unquote it to mean the constant
