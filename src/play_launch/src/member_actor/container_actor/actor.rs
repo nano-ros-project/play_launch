@@ -400,6 +400,21 @@ impl ContainerActor {
             }
             warn!("{}: sched apply failed (pid {}): {}", self.name, pid, e);
         }
+        // #572: the threads the pinned executor makes for its mutually
+        // exclusive groups as composables load, one priority below.
+        let _exclusive_threads = (self.config.sched_mode
+            != crate::execution::sched_apply::SchedApplyMode::Off)
+            .then_some(self.config.sched.as_ref())
+            .flatten()
+            .filter(|t| t.workers_pinned)
+            .map(|task| {
+                crate::execution::pinned_workers::watch_exclusive_threads(
+                    self.config.sched_helper.clone(),
+                    self.name.clone(),
+                    pid,
+                    task.clone(),
+                )
+            });
 
         let mut loading_timeout_interval = tokio::time::interval(LOADING_CHECK_INTERVAL);
         loading_timeout_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
