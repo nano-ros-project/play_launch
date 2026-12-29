@@ -436,6 +436,7 @@ mod tests {
             subscribers: subs.iter().map(|s| s.to_string()).collect(),
             visibility: scope.map(str::to_string),
             closed,
+            provenance: Default::default(),
         }
     }
 
