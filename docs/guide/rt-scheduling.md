@@ -340,6 +340,22 @@ overrides:
 #   /planning/planner/replan: declared, but no matching traffic in this run
 ```
 
+A `budget` written this way holds the executor's work after the callback too
+(its *tail*). To charge that work apart, state it as `tail` (ros-contract
+v0.3.77) and leave it out of `budget`: `budget` then runs from the return of
+the executor's wait to the end of the callback, and `tail` from there to the
+return of its next wait.
+
+```yaml
+overrides:
+  /safety/brake_controller: { budget: 3108us, tail: 135us }
+```
+
+`check` charges the tail to every run of the node's callbacks, and the
+certificate states it apart (`tail_cost`, `R` to the end of the callback), so
+Lean judges a bound that ends with the callback rather than with its tail.
+`0us` is refused: leave `tail` out instead.
+
 It prints to stdout and never edits your platform file. Four things to know
 before pasting:
 
