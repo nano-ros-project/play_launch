@@ -444,7 +444,18 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             .as_ref()
             .zip(index.measured_target.as_deref())
             .and_then(|(m, t)| Some((t, m.targets.get(t)?)));
-        let host = crate::ros::host_terms::Host::read_with(&inputs.host, platform_host)?;
+        let mut host = crate::ros::host_terms::Host::read_with(&inputs.host, platform_host)?;
+        // #124 C: where the middleware's locks withhold a CPU's bounds, name
+        // what each real-time process there lacks.
+        if matches!(derived.target.as_str(), "posix" | "native") {
+            let model = crate::ros::sched_derive::pre_sched_model(&dump, Some(&index));
+            host.set_lock_reasons(crate::ros::lock_reasons::per_cpu(
+                &model,
+                &derived.plan,
+                &inputs.composable_processes,
+                |k| std::env::var(k).ok(),
+            ));
+        }
         for d in host.differences() {
             crate::say_raw!("warning[host-term-differs]: {d}\n");
         }

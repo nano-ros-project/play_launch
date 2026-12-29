@@ -44,6 +44,9 @@ pub struct Host {
     /// The stated release latency holds although no run has shown the kernel
     /// to be PREEMPT_RT. Only for comparing plans ([`Host::for_search`]).
     taken_as_stated: bool,
+    /// Per CPU, why each real-time process's middleware locks are not
+    /// analysable there (#124 C, [`super::lock_reasons`]).
+    lock_reasons: BTreeMap<u32, Vec<String>>,
 }
 
 /// Where each stated term was read, and what was not used.
@@ -854,6 +857,30 @@ impl Host {
     /// as sections (#134), unlike a lock or the release latency.
     pub fn sections(&self) -> Vec<Blocking> {
         self.platform_blocking.clone()
+    }
+
+    /// Name, for each CPU, why its real-time processes' middleware locks
+    /// are not analysable there (#124 C).
+    pub fn set_lock_reasons(&mut self, reasons: BTreeMap<u32, Vec<String>>) {
+        self.lock_reasons = reasons;
+    }
+
+    /// [`Self::lock_blocking`] on one CPU: where the locks are plain (or
+    /// their protocol unstated) and the bound is withheld, the reason names
+    /// what each real-time process there lacks (#124 C). No verdict changes.
+    pub fn lock_blocking_on(&self, cpu: u32) -> Blocking {
+        let mut b = self.lock_blocking();
+        let plain = self
+            .terms
+            .middleware_locks
+            .as_ref()
+            .is_none_or(|l| matches!(l.protocol, None | Some(Protocol::None)));
+        if let (true, Fact::Missing(m), Some(lines)) =
+            (plain, &b.longest, self.lock_reasons.get(&cpu))
+        {
+            b.longest = Fact::Missing(super::lock_reasons::explain(m, lines));
+        }
+        b
     }
 
     /// A middleware lock is charged once per job only under a protocol that
