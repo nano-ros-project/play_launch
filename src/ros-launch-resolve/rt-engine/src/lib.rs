@@ -1567,26 +1567,30 @@ pub fn analyse_timers_within(
             // window, which the pool has already. Counted from the nominal
             // tick: the timer's own release jitter, then its end from when it
             // fired (#549).
-            let own_jitter = |name: &str| -> Ns {
-                let at = places(&stated);
-                let Some(&(c, t, i)) = at.get(name) else {
-                    return 0;
-                };
-                stated[c].threads[t].callbacks[i]
-                    .releases
+            // Where the jitter is not known (no such callback, a release
+            // missing or by a message) no end is given, and the pool keeps
+            // its window.
+            let at = places(&stated);
+            let own_jitter = |name: &str| -> Option<Ns> {
+                let &(c, t, i) = at.get(name)?;
+                let releases = &stated[c].threads[t].callbacks[i].releases;
+                releases
                     .iter()
-                    .filter_map(|r| match r {
+                    .map(|r| match r {
                         Release::Every(Fact::Known(a)) => Some(a.jitter),
                         _ => None,
                     })
+                    .collect::<Option<Vec<Ns>>>()?
+                    .into_iter()
                     .max()
-                    .unwrap_or(0)
             };
             let mut analysis = analysis;
             analysis.from_tick = ends
                 .iter()
                 .filter(|(n, _)| late.contains_key(n.as_str()))
-                .map(|(n, e): (&String, &End)| (n.clone(), own_jitter(n).saturating_add(e.end)))
+                .filter_map(|(n, e): (&String, &End)| {
+                    Some((n.clone(), own_jitter(n)?.saturating_add(e.end)))
+                })
                 .collect();
             return Timed {
                 cores: timed,
