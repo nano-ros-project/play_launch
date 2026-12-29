@@ -2285,7 +2285,11 @@ fn the_reaction_walk_does_not_unroll_a_state_cycle() {
     // ros-contract v0.3.78 (K57): neither level below states a way back
     // up (`recovery-unstated`), two more warnings.
     assert!(out.contains("(0 errors, 3 warnings)"), "{out}");
-    assert_eq!(out.matches("warning[recovery-unstated]").count(), 2, "{out}");
+    assert_eq!(
+        out.matches("warning[recovery-unstated]").count(),
+        2,
+        "{out}"
+    );
 }
 
 /// Phase 83: `check` on a takeover fixture, with the fixture's own `.msg`
