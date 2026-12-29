@@ -81,8 +81,9 @@ install-deps:
     # it, so install it here. Not fatal: a machine without apt, or an image
     # that deliberately omits it, still gets a usable `just check`.
     if command -v apt-get >/dev/null 2>&1; then
-        # The helper that watches real-time CPUs compiles its program with it.
-        sudo apt-get install -y clang
+        # clang: the helper that watches real-time CPUs compiles its program
+        # with it. jq: the Claude Code hooks read their input with it.
+        sudo apt-get install -y clang jq
         sudo apt-get install -y ros-{{ros_distro}}-ament-clang-format ||
             echo 'WARNING: ament-clang-format not installed; just check will report that gate as not run.'
     fi
@@ -1589,6 +1590,7 @@ check:
     step "phase 98: no retired word in user-facing text" just check-terms
     step "guarantees ledgers: ros-contract's pointers here, and the Linux ledger and page" just check-guarantees
     step "changelog: entries go in changelog.d/, not CHANGELOG.md" just check-changelog
+    step_tool "Claude Code hooks: each in both directions, and registered" jq ./scripts/hooks/test.sh
 
     echo ""
     echo "──────────────────────────────────────────────────────────────────────"
