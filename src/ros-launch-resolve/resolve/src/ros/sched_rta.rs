@@ -34,7 +34,7 @@ use ros_launch_manifest_types::{CallMode, EffectiveTrigger};
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
-    certificate::{self, Case, Premises, Producer},
+    certificate::{self, Case, Premises, Producer, Stream, SystemCase},
     chains, cluster, pool,
 };
 use std::{
@@ -45,8 +45,9 @@ use std::{
 const MS: f64 = 1e6;
 
 /// What "proved" rests on beyond the plan, at the end of the table.
-const PROVED_NOTE: &str = "  Proved: the row names ros-contract's theorem answer_sound, and the plan \
-    meets its premises. The premises of a run (no callback suspends or yields partway through, \
+const PROVED_NOTE: &str = "  Proved: the row names ros-contract's theorem answer_sound (and \
+    system_sound where a message's releases are proved by a stream), and the plan meets its \
+    premises. The premises of a run (no callback suspends or yields partway through, \
     priorities as planned, no throttling engaged, at most one message on a topic in a run) are checked while it runs (Health). That the \
     stated costs include the executor's own work, and that it wakes up only for a callback, is \
     not checked.\n";
@@ -299,6 +300,12 @@ pub struct Responses {
     pub backed_by: Option<String>,
     /// Each CPU's certificate and the callback of each task.
     pub cases: Vec<(Case, Vec<String>)>,
+    /// The CPUs whose callbacks messages release, as one system with its
+    /// streams (ros-contract format 6, #234), with the callback of each task
+    /// of each case.
+    pub systems: Vec<(SystemCase, Vec<Vec<String>>)>,
+    /// What each stream that holds takes on trust, as the checker names it.
+    pub streams_assumed: Vec<String>,
     /// What [`Self::check_with_lean`] found, for the closing note.
     pub lean: Option<String>,
     /// Claims ros-contract's checker did not accept, and checker failures: errors.
@@ -486,11 +493,91 @@ struct Builder<'a> {
     messages: std::cell::RefCell<BTreeMap<String, Message>>,
     /// Each CPU's certificate, with the callback each claim's task is.
     cases: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
+    /// As [`Responses::systems`].
+    systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
     in_order: std::cell::Cell<bool>,
 }
 
+/// One CPU's case on its way to the checker: the case with the claims format
+/// 5 proves, every claim, the callback of each task, and each callback a
+/// message releases (task, sender, longest delivery).
+struct Part {
+    case: Case,
+    all: Vec<certificate::Claim>,
+    names: Vec<String>,
+    senders: Vec<(usize, String, Ns)>,
+}
+
+/// The callback `name` of `core`.
+fn core_orig_callback<'c>(
+    core: &'c Core,
+    name: &str,
+) -> Option<&'c ros_launch_rt_engine::Callback> {
+    core.threads
+        .iter()
+        .flat_map(|t| &t.callbacks)
+        .find(|c| c.name == name)
+}
+
 impl<'a> Builder<'a> {
+    /// The CPUs' cases, as a system where a message's sender has a case of
+    /// its own (#234, ros-contract format 6): a callback a message releases is
+    /// proved through a stream that holds, and the claims it holds up with it.
+    /// Where no callback's sender has a case, each case is written alone, as
+    /// format 5 gives it.
+    fn system_of(&self, parts: Vec<Part>) {
+        let mut streams = Vec::new();
+        for (p, part) in parts.iter().enumerate() {
+            for (task, sender, transit) in &part.senders {
+                let at = parts.iter().enumerate().find_map(|(q, other)| {
+                    let j = other.names.iter().position(|n| n == sender)?;
+                    Some((q, j))
+                });
+                if let Some((q, j)) = at {
+                    // The engine's jitter for the message counts the sender's
+                    // whole response and the delivery, so the best case and
+                    // the least delivery are stated as 0: the only premise is
+                    // the longest delivery.
+                    streams.push(Stream {
+                        consumer: certificate::End {
+                            case: p,
+                            task: *task,
+                        },
+                        producer: certificate::End { case: q, task: j },
+                        best: 0,
+                        dmin: 0,
+                        dmax: *transit,
+                    });
+                }
+            }
+        }
+        if streams.is_empty() {
+            let mut cases = self.cases.borrow_mut();
+            for part in parts {
+                if !part.case.claims.is_empty() {
+                    cases.push((part.case, part.names));
+                }
+            }
+            return;
+        }
+        let names: Vec<Vec<String>> = parts.iter().map(|p| p.names.clone()).collect();
+        let cases: Vec<Case> = parts
+            .into_iter()
+            .map(|p| Case {
+                claims: p.all,
+                ..p.case
+            })
+            .collect();
+        let producer = Producer {
+            name: "play_launch check".into(),
+            version: crate::producer::DEFAULT_VERSION.into(),
+        };
+        self.systems
+            .borrow_mut()
+            .push((SystemCase::new("system", producer, cases, streams), names));
+    }
+
     /// The real-time nodes whose stated execution times a bound of `node`
     /// rests on (#437): those that can run on a CPU `node` can, and,
     /// transitively, every node whose response feeds the release of one of
@@ -588,6 +675,7 @@ impl<'a> Builder<'a> {
             rows: Default::default(),
             messages: Default::default(),
             cases: Default::default(),
+            systems: Default::default(),
             shares: Default::default(),
             in_order: Default::default(),
         }
@@ -2304,6 +2392,10 @@ impl<'a> Builder<'a> {
     ) -> BTreeMap<String, (Option<u32>, Verdict)> {
         // From here on with each timer as late as its executor can set it.
         let (cores, found) = (&timed.cores, &timed.analysis);
+        // Each CPU's case for a system (#234, format 6): the case with every
+        // claim, the callback of each task, and each callback a message
+        // releases with what sends it and how long the message takes.
+        let mut parts: Vec<Part> = Vec::new();
         for (c, core) in cores.iter().enumerate() {
             let stated = found.stated(core);
             let late = core
@@ -2423,12 +2515,34 @@ impl<'a> Builder<'a> {
                     .filter(|(_, n)| messages.contains(&n.as_str()))
                     .map(|(i, _)| i)
                     .collect();
+                // A callback released by one callback's messages, whose
+                // delivery is known, may have its releases proved by a stream.
+                let senders: Vec<(usize, String, Ns)> = unproved
+                    .iter()
+                    .filter_map(|&task| {
+                        let cb = core_orig_callback(&cores[c], &names[task])?;
+                        match cb.releases.as_slice() {
+                            [
+                                Release::After {
+                                    callback,
+                                    transit: Fact::Known(t),
+                                },
+                            ] => Some((task, callback.clone(), *t)),
+                            _ => None,
+                        }
+                    })
+                    .collect();
+                let all = case.claims.clone();
                 let (case, given) = case.split_releases(&unproved);
-                for case in std::iter::once(case).chain(given) {
-                    if !case.claims.is_empty() {
-                        self.cases.borrow_mut().push((case, names.clone()));
-                    }
+                if let Some(twin) = given {
+                    self.cases.borrow_mut().push((twin, names.clone()));
                 }
+                parts.push(Part {
+                    case,
+                    all,
+                    names: names.clone(),
+                    senders,
+                });
             } else if changed.is_some() {
                 // Several windows of a host term that no one task states.
                 self.messages.borrow_mut().retain(|n, _| {
@@ -2439,6 +2553,7 @@ impl<'a> Builder<'a> {
                 });
             }
         }
+        self.system_of(parts);
         *self.shares.borrow_mut() = self.shares_of(cpus, cores, found, &limited);
         let mut out: BTreeMap<String, (Option<u32>, Verdict)> = cpus
             .iter()
@@ -2867,6 +2982,7 @@ pub(super) fn responses_of(
     }
     out.chains = chains(index, graph, &out.paths);
     out.cases = builder.cases.take();
+    out.systems = builder.systems.take();
     out.shares = builder.shares.take();
     out.in_order = builder.in_order.get();
     out.parameter_services = host.parameter_services().map(|(_, _, from)| from);
@@ -3190,10 +3306,26 @@ impl Responses {
     /// not proved, not that it will be missed.
     /// The certificates as JSON Lines, ros-contract's `rta-check` format.
     pub fn certificates(&self) -> String {
-        self.cases
+        let cases = self
+            .cases
             .iter()
-            .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n")
-            .collect()
+            .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
+        let systems = self
+            .systems
+            .iter()
+            .map(|(s, _)| serde_json::to_string(s).expect("a system serializes") + "\n");
+        cases.chain(systems).collect()
+    }
+
+    /// Every case, each with the callback of each task: those written alone,
+    /// then those of each system.
+    pub fn all_cases(&self) -> impl Iterator<Item = (&Case, &Vec<String>)> {
+        let alone = self.cases.iter().map(|(c, n)| (c, n));
+        let systems = self
+            .systems
+            .iter()
+            .flat_map(|(s, names)| s.cases.iter().zip(names));
+        alone.chain(systems)
     }
 
     /// Have ros-contract's Lean checker judge the certificate of every proved bound:
@@ -3219,7 +3351,7 @@ impl Responses {
             }
             Checker::Found(exe) => exe,
         };
-        let answers = match run_checker(exe, &self.certificates()) {
+        let (answers, assumed) = match run_checker(exe, &self.certificates()) {
             Ok(a) => a,
             Err(e) => {
                 self.lean_rejected
@@ -3239,6 +3371,62 @@ impl Responses {
                 if let Some(n) = names.get(claim.task) {
                     by_callback.insert(n, answer);
                 }
+            }
+        }
+        // A system's answers (#234, format 6): a claim beside a message is
+        // proved where the streams its releases need hold. A claim that only
+        // a stream can prove keeps its arithmetic answer (its `-given` twin)
+        // in `by_callback`.
+        let mut by_stream: BTreeMap<&str, String> = BTreeMap::new();
+        for (system, names) in &self.systems {
+            for (case, names) in system.cases.iter().zip(names) {
+                for claim in &case.claims {
+                    let answer = answers
+                        .get(&(case.id.clone(), claim.task))
+                        .cloned()
+                        .unwrap_or_else(|| "no answer".into());
+                    if let Some(n) = names.get(claim.task) {
+                        by_stream.insert(n, answer.clone());
+                        by_callback.entry(n).or_insert(answer);
+                    }
+                }
+            }
+            for (id, k, what) in &assumed {
+                if id != &system.id {
+                    continue;
+                }
+                let Some(st) = system.streams.get(*k) else {
+                    continue;
+                };
+                let name = |e: &certificate::End| {
+                    names
+                        .get(e.case)
+                        .and_then(|n| n.get(e.task))
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                self.streams_assumed.push(format!(
+                    "the messages of {} reach {} {what}",
+                    name(&st.producer),
+                    name(&st.consumer)
+                ));
+            }
+        }
+        // A path bounded only because a message releases one of its
+        // callbacks (`Message::Claimed`) is proved where the system proves
+        // each of them.
+        for p in &mut self.paths {
+            let (Kind::Bounded { row, .. }, Some(Message::Claimed)) = (&p.kind, p.message) else {
+                continue;
+            };
+            let row = *row;
+            let proved = !p.callbacks.is_empty()
+                && p.callbacks
+                    .iter()
+                    .all(|c| by_stream.get(c.as_str()).is_some_and(|a| a == "bounded"));
+            if proved {
+                p.kind = Kind::Proved { row };
+                p.message = None;
             }
         }
         // Of proved bounds, and of those with a message on their CPU.
@@ -3711,6 +3899,11 @@ impl Responses {
         {
             out.push_str(PROVED_NOTE);
         }
+        // What a proof of a message's releases takes on trust (#234, format
+        // 6): nothing checks it, so it is named.
+        for a in &self.streams_assumed {
+            out.push_str(&format!("  ASSUMED: {a}.\n"));
+        }
         if let Some(l) = &self.lean {
             out.push_str(&format!("  {l}.\n"));
         }
@@ -3723,7 +3916,14 @@ impl Responses {
 
 /// Run `rta-check` on `input`: each claim's answer by (case id, task), an
 /// `unanalysable` reason as `unanalysable: <why>`.
-fn run_checker(exe: &Path, input: &str) -> eyre::Result<BTreeMap<(String, usize), String>> {
+/// What a stream that holds takes on trust: (system id, stream, the premise in
+/// words).
+type Assumed = Vec<(String, usize, String)>;
+
+/// Each claim's answer by (case id, task).
+type Answers = BTreeMap<(String, usize), String>;
+
+fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed)> {
     use std::io::Write;
     let mut child = std::process::Command::new(exe)
         .stdin(std::process::Stdio::piped())
@@ -3739,8 +3939,24 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<BTreeMap<(String, usize)
         .map_err(|_| eyre::eyre!("writing to it panicked"))??;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut answers = BTreeMap::new();
+    let mut assumed = Assumed::new();
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
+        // Format 6: what a stream that holds takes on trust.
+        if let (Some(k), Some(a)) = (v["stream"].as_u64(), v.get("assumed")) {
+            let id = v["id"].as_str().unwrap_or_default().to_string();
+            let ms = |key: &str| a[key].as_u64().map(|ns| format!("{} ms", ns as f64 / MS));
+            let mut words = format!(
+                "within {} to {} of being sent",
+                ms("dmin").unwrap_or_else(|| "?".into()),
+                ms("dmax").unwrap_or_else(|| "?".into())
+            );
+            if let Some(b) = ms("best") {
+                words += &format!(", and its sender ends no sooner than {b} after its release");
+            }
+            assumed.push((id, k as usize, words));
+            continue;
+        }
         if let Some(e) = v.get("error") {
             // A checker built from another ros-contract revision may not know
             // the format: say which checker, and which tag the cases are for.
@@ -3765,7 +3981,7 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<BTreeMap<(String, usize)
     if !out.status.success() {
         eyre::bail!("it exited with {}", out.status);
     }
-    Ok(answers)
+    Ok((answers, assumed))
 }
 
 fn share(s: &Share) -> String {
@@ -3964,8 +4180,7 @@ overrides:
     /// releases.
     fn every_proof_has_its_claims(r: &Responses) {
         let claimed: BTreeSet<&str> = r
-            .cases
-            .iter()
+            .all_cases()
             .flat_map(|(case, names)| case.claims.iter().filter_map(|c| names.get(c.task)))
             .map(String::as_str)
             .collect();
@@ -6531,8 +6746,9 @@ overrides:
         std::fs::write(
             &exe,
             format!(
-                "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    c = \
-                 json.loads(line)\n    for k in c['claims']:\n        \
+                "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+                 json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
+                 c['claims']:\n            \
                  print(json.dumps({{'id': c['id'], 'task': k['task'], 'answer': '{answer}'}}))\n"
             ),
         )
@@ -6630,14 +6846,23 @@ overrides:
             "reject" => {
                 "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'unbounded'}))"
             }
+            // As format 6 answers where no stream holds: a claim refused
+            // `releases` at or below a task a stream releases.
+            "no-stream" => {
+                "t = c['facts']['tasks']; l = t[k['task']]['level']; a = \
+                 {'unanalysable': 'releases'} if any(x.get('releases') == 'stream' and \
+                 x['level'] <= l for x in t) else 'bounded'; print(json.dumps({'id': c['id'], \
+                 'task': k['task'], 'answer': a}))"
+            }
             _ => "pass",
         };
         let exit = if mode == "crash" { "sys.exit(1)" } else { "" };
         std::fs::write(
             &exe,
             format!(
-                "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    c = \
-                 json.loads(line)\n    for k in c['claims']:\n        {answer}\n{exit}\n"
+                "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+                 json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
+                 c['claims']:\n            {answer}\n{exit}\n"
             ),
         )
         .unwrap();
@@ -6668,7 +6893,10 @@ overrides:
         );
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         let note = r.lean.clone().unwrap();
-        assert!(note.contains("accepted 1 of 1 claims"), "{note}");
+        // lidar's, and brake's: a stub that answers every claim of a system
+        // `bounded` proves what a stream holds up (#234).
+        assert!(note.contains("accepted 2 of 2 claims"), "{note}");
+        assert!(matches!(kind(&r, "/brake"), Kind::Proved { .. }));
         // #429: with no claim beside a message, none is named.
         let mut r = timers(", budget: 3ms");
         r.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
@@ -6718,9 +6946,9 @@ overrides:
                 .collect()
         };
         let mut r = on_quiet(CONTRACT, PLAN);
-        r.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
+        r.check_with_lean(&Checker::Found(stub_checker(dir.path(), "no-stream")));
         // lidar, above both messages, is proved; one bound beside them is
-        // claimed in the twin case.
+        // claimed in the twin case, and no stream proves it.
         assert_eq!(claimed(&r), [true]);
         for p in r
             .paths
@@ -6863,29 +7091,45 @@ topics:
                 k => panic!("{node}: {k:?}"),
             }
         }
-        assert_eq!(r.cases.len(), 2, "{}", r.certificates());
-        assert_eq!(
-            r.cases[0].1.len(),
-            3,
-            "the callbacks; the host's loads follow"
-        );
-        // The proof case states the messages' releases unproved and claims
-        // lidar alone; the twin claims the others with the releases given.
-        let proof = &r.cases[0].0;
+        // One system (format 6, #234): the CPU's case states both messages'
+        // releases as streams, from lidar and from detect, and claims all
+        // three; the twin claims the two with the releases given.
+        assert_eq!(r.systems.len(), 1, "{}", r.certificates());
+        let (system, names) = &r.systems[0];
+        assert_eq!(system.format, 6);
+        assert_eq!(names[0].len(), 3, "the callbacks; the host's loads follow");
+        let proof = &system.cases[0];
         assert_eq!(proof.format, 5);
         assert_eq!(
             proof
                 .facts
                 .tasks
                 .iter()
-                .filter(|t| t.releases == Some("unproved"))
+                .filter(|t| t.releases == Some("stream"))
                 .count(),
             2
         );
-        assert_eq!(proof.claims.len(), 1);
-        assert!(r.cases[1].0.id.ends_with("-given"));
+        let claimed: Vec<&str> = proof
+            .claims
+            .iter()
+            .map(|c| names[0][c.task].as_str())
+            .collect();
+        // detect's bound is shorter run by run than a window states, so it
+        // has no claim (`Message::Unstated`).
+        assert_eq!(claimed, ["/brake/obstacles", "/lidar/sample"]);
+        let sender = |s: &certificate::Stream| names[0][s.producer.task].as_str();
+        let senders: Vec<&str> = system.streams.iter().map(sender).collect();
+        assert_eq!(senders, ["/detect/scan", "/lidar/sample"]);
         assert!(
-            r.cases[1]
+            system
+                .streams
+                .iter()
+                .all(|s| (s.best, s.dmin, s.dmax) == (0, 0, 1_000_000))
+        );
+        assert_eq!(r.cases.len(), 1, "{}", r.certificates());
+        assert!(r.cases[0].0.id.ends_with("-given"));
+        assert!(
+            r.cases[0]
                 .0
                 .facts
                 .tasks
@@ -6908,16 +7152,131 @@ topics:
             assert!(p.describe().starts_with("bounded, not proved"), "{p:?}");
         }
         assert!(r.render().contains("accepted the arithmetic"));
+        // brake is more urgent than detect, which sends its messages: that
+        // stream never holds, and detect's claim reads brake's releases, so
+        // neither is proved. lidar's stream to detect holds, and what it
+        // takes on trust is named.
+        assert_eq!(r.streams_assumed.len(), 1, "{:?}", r.streams_assumed);
+        assert!(
+            r.render().contains(
+                "ASSUMED: the messages of /lidar/sample reach /detect/scan within 0 ms to 1 ms"
+            ),
+            "{}",
+            r.render()
+        );
         eprintln!("lean-plan: {}", r.lean.as_deref().unwrap_or_default());
 
         // A claim too low is refused here too, and is an error.
         let mut r = on_quiet(CONTRACT, PLAN);
-        for claim in r.cases.iter_mut().flat_map(|c| &mut c.0.claims) {
+        for claim in r
+            .cases
+            .iter_mut()
+            .map(|c| &mut c.0)
+            .chain(r.systems.iter_mut().flat_map(|s| &mut s.0.cases))
+            .flat_map(|c| &mut c.claims)
+        {
             claim.r = 1;
         }
         r.check_with_lean(&Checker::Found(exe));
         assert!(!r.lean_rejected.is_empty());
         assert!(r.paths.iter().all(|p| !p.lean));
+    }
+
+    /// #234, format 6: detect on a CPU of its own is released by lidar's
+    /// messages, brake on a third by detect's. Each stream holds, so both are
+    /// proved, and what each takes on trust is named. Each twin is refused:
+    /// - a delivery longer than the jitter allows: that stream fails, and so
+    ///   does every stream after it;
+    /// - a sender the checker does not bound: the same.
+    ///
+    /// With no proof, nothing is named as assumed.
+    #[test]
+    fn a_stream_that_holds_proves_what_a_message_releases() {
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let fresh = || on_quiet(CONTRACT, &apart);
+        let r = fresh();
+        for node in ["/detect", "/brake"] {
+            assert!(
+                matches!(&kind(&r, node), Kind::Bounded { why, .. } if why.contains("released by a message")),
+                "{node}: {:?}",
+                kind(&r, node)
+            );
+        }
+        assert_eq!(r.systems.len(), 1, "{}", r.certificates());
+        assert_eq!(r.systems[0].0.streams.len(), 2);
+        let Some(exe) = real_checker("a_stream_that_holds_proves_what_a_message_releases") else {
+            return;
+        };
+        let checked = |mut r: Responses| {
+            r.check_with_lean(&Checker::Found(exe.clone()));
+            assert!(r.lean_rejected.is_empty() || r.paths.iter().any(|p| !p.lean));
+            r
+        };
+        let r = checked(fresh());
+        for node in ["/lidar", "/detect", "/brake"] {
+            let p = r.paths.iter().find(|p| p.node == node).unwrap();
+            assert!(matches!(p.kind, Kind::Proved { .. }) && p.lean, "{p:?}");
+        }
+        // Every stream that holds is named, in what `check --explain` prints.
+        assert_eq!(r.streams_assumed.len(), 2, "{:?}", r.streams_assumed);
+        let table = r.render();
+        for a in &r.streams_assumed {
+            assert!(table.contains(&format!("ASSUMED: {a}.")), "{table}");
+        }
+        assert!(
+            table.contains("the messages of /lidar/sample reach /detect/scan within 0 ms to 1 ms")
+        );
+
+        // Twin: lidar's messages take longer than detect's jitter allows.
+        let mut late = fresh();
+        late.systems[0].0.streams.iter_mut().for_each(|s| {
+            if s.producer.task == 0 {
+                s.dmax += 1_000_000_000;
+            }
+        });
+        let late = checked(late);
+        for node in ["/detect", "/brake"] {
+            assert!(
+                matches!(kind(&late, node), Kind::Bounded { .. }),
+                "{node}: {:?}",
+                kind(&late, node)
+            );
+        }
+        assert!(
+            late.streams_assumed
+                .iter()
+                .all(|a| !a.contains("/detect/scan")),
+            "{:?}",
+            late.streams_assumed
+        );
+
+        // Twin: the checker does not bound lidar, the sender.
+        let mut unbounded = fresh();
+        let names = unbounded.systems[0].1.clone();
+        for (case, names) in unbounded.systems[0].0.cases.iter_mut().zip(&names) {
+            case.claims.retain(|c| names[c.task] != "/lidar/sample");
+        }
+        let unbounded = checked(unbounded);
+        for node in ["/detect", "/brake"] {
+            assert!(
+                matches!(kind(&unbounded, node), Kind::Bounded { .. }),
+                "{node}: {:?}",
+                kind(&unbounded, node)
+            );
+        }
+        assert!(
+            unbounded.streams_assumed.is_empty(),
+            "{:?}",
+            unbounded.streams_assumed
+        );
     }
 
     /// A certificate claiming less than the busy period is refused by ros-contract's
@@ -6929,7 +7288,12 @@ topics:
         };
         let mut r = proved_plan();
         let mut tampered = 0;
-        for (case, names) in &mut r.cases {
+        let alone = r.cases.iter_mut().map(|(c, n)| (c, &*n));
+        let systems = r
+            .systems
+            .iter_mut()
+            .flat_map(|(s, names)| s.cases.iter_mut().zip(names.iter()));
+        for (case, names) in alone.chain(systems) {
             for claim in &mut case.claims {
                 if names[claim.task].starts_with("/lidar/") {
                     claim.r = 1;
