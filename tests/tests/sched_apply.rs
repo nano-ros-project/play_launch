@@ -3227,10 +3227,27 @@ fn a_real_time_plan_has_a_shutdown_watchdog_above_it() {
 
 /// #124 B: `single_level_locks` in `premises.json`, read on a talker and a
 /// listener under SCHED_FIFO 20, each its own process, on one CPU, with
-/// `interception.locks: cpu`. Returns the premise once the run has counted
-/// steady holds and a few steady seconds more.
-fn single_level_premise(rmw: &str, shared_memory: bool) -> serde_json::Value {
+/// `interception.locks: cpu`. Returns the premise once every process's
+/// yields were read in the steady state; `None` (with a SKIP line) where the
+/// host cannot apply real-time scheduling or `rmw` is not installed. Its own
+/// waits end well inside nextest's limit, with a message.
+fn single_level_premise(rmw: &str, shared_memory: bool) -> Option<serde_json::Value> {
+    if !fixtures::host_can_apply_rt_sched() {
+        eprintln!("SKIP: single_level_locks ({rmw}): needs `just setcap`");
+        return None;
+    }
     let env = fixtures::install_env();
+    let have = std::process::Command::new("ros2")
+        .envs(&env)
+        .args(["pkg", "prefix", rmw])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !have {
+        eprintln!("SKIP: single_level_locks: {rmw} is not installed");
+        return None;
+    }
     let work = tempfile::TempDir::new().unwrap();
     let launch = work.path().join("pair.launch.xml");
     std::fs::write(
@@ -3283,21 +3300,40 @@ fn single_level_premise(rmw: &str, shared_memory: bool) -> serde_json::Value {
                     .cloned()
             })
     };
+    // Until both processes' yields were read in the steady state (startup
+    // ends 5 s after the graph's last change; a reading is judged 3 s after
+    // it; the premises are written every 5 s): about 15 s unloaded.
+    let read = |q: &serde_json::Value| {
+        q["processes"].as_object().is_some_and(|ps| {
+            ps.len() == 2
+                && ps.values().all(|parts| {
+                    parts.as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|p| p["part"] == "no_yield" && p["status"] != "unknown")
+                    })
+                })
+        })
+    };
     let start = std::time::Instant::now();
-    while !premise("middleware_locks").is_some_and(|q| q["largest_ns"].is_u64()) {
-        assert!(
-            start.elapsed().as_secs() < 60,
-            "no steady lock hold was counted"
-        );
+    let found = loop {
+        if let Some(q) = premise("single_level_locks").filter(read) {
+            break q;
+        }
+        if start.elapsed() > Duration::from_secs(40) {
+            // SAFETY: signals the play_launch this test started.
+            unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
+            panic!(
+                "single_level_locks did not read both processes' steady yields in 40 s: {:#}",
+                premise("single_level_locks").unwrap_or_default()
+            );
+        }
         std::thread::sleep(Duration::from_millis(250));
-    }
-    // Steady seconds, then a write of the premises after them.
-    std::thread::sleep(Duration::from_secs(12));
-    let found = premise("single_level_locks").expect("single_level_locks is written");
+    };
     // SAFETY: signals the play_launch this test started.
     unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
     let _ = proc.try_wait();
-    found
+    Some(found)
 }
 
 /// The parts of every process, as (process, part) -> status, printed.
@@ -3322,11 +3358,12 @@ fn parts_of(p: &serde_json::Value) -> std::collections::BTreeMap<(String, String
 
 /// #124 B: on Cyclone DDS, one level and one CPU per process, no lock in
 /// shared memory, and the yields counted; a hold off the CPU, if any, is
-/// unknown, never failed. On Fast DDS with its shared-memory transport the
-/// port locks are in shared memory: that part fails (a negative control).
+/// unknown, never failed.
 #[test]
 fn the_single_level_lock_premise_is_read_part_by_part() {
-    let cyclone = single_level_premise("rmw_cyclonedds_cpp", false);
+    let Some(cyclone) = single_level_premise("rmw_cyclonedds_cpp", false) else {
+        return;
+    };
     let parts = parts_of(&cyclone);
     assert_eq!(parts.len(), 14, "two processes of seven parts: {cyclone:#}");
     for ((member, part), status) in &parts {
@@ -3339,7 +3376,15 @@ fn the_single_level_lock_premise_is_read_part_by_part() {
             _ => {}
         }
     }
-    let fast = single_level_premise("rmw_fastrtps_cpp", true);
+}
+
+/// #124 B, the negative control: on Fast DDS with its shared-memory
+/// transport the port locks are in shared memory, so `not_shared` fails.
+#[test]
+fn a_lock_in_shared_memory_fails_the_single_level_lock_premise() {
+    let Some(fast) = single_level_premise("rmw_fastrtps_cpp", true) else {
+        return;
+    };
     let parts = parts_of(&fast);
     assert!(
         parts
