@@ -1,4 +1,4 @@
-- **Changed:** ros-contract is pinned at v0.3.79. A hazard that omits `on:`
+- **Changed:** ros-contract is pinned at v0.3.80. A hazard that omits `on:`
   now claims `reported` only when it states a `when`
   (`FaultKind::defaults`). A fault-reaction interval that counted `reported`
   on a plain data topic no longer does.
