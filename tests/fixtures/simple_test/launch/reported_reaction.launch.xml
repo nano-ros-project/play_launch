@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- The reaction to a reported fault (play_launch #545); see the script. -->
+<launch>
+  <executable cmd="python3 $(dirname)/../scripts/reported_reaction.py guard" name="vr_guard" output="screen"/>
+  <executable cmd="python3 $(dirname)/../scripts/reported_reaction.py answers" name="vr_answers" output="screen"/>
+  <executable cmd="python3 $(dirname)/../scripts/reported_reaction.py stale" name="vr_stale" output="screen"/>
+  <executable cmd="python3 $(dirname)/../scripts/reported_reaction.py react" name="vr_react" output="screen"/>
+  <executable cmd="python3 $(dirname)/../scripts/reported_reaction.py relay" name="vr_relay" output="screen"/>
+</launch>

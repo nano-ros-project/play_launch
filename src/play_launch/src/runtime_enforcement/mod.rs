@@ -212,9 +212,51 @@ struct HazardRuntime {
     reaction_ns: Option<u64>,
     within_judged: bool,
     /// #55 M2 (b): guards whose last declared field satisfied the hazard's
-    /// `when`, a `reported` fault in progress on that guard. It ends at the
-    /// first message that does not satisfy it.
-    reported_open: std::collections::HashSet<String>,
+    /// `when`, a `reported` fault in progress on that guard, with when its
+    /// first satisfying message came. It ends at the first message that does
+    /// not satisfy it (`hazard-recovered`).
+    reported_open: HashMap<String, u64>,
+    /// #545: the reported fault not yet served by a reaction.
+    obligation: Option<Obligation>,
+    /// #545: the stamps of the last guard messages read for a `when`, so a
+    /// sink message carrying one from before a fault is known to answer
+    /// data older than it.
+    guard_stamps: std::collections::VecDeque<u64>,
+    /// #545: an unverified reported reaction was named; it is named once.
+    reported_unverified: bool,
+}
+
+/// #545: a reported fault's obligation (contract-semantics 4.3,
+/// `hazards.ftti`): from the earliest fault not yet served, `t0`, some
+/// reaction by `t0 + ftti - settle`. Faults that recur while it is open
+/// share it, since a reaction serves every fault at or before it.
+#[derive(Debug, Default)]
+struct Obligation {
+    t0: u64,
+    guard: String,
+    /// The `header.stamp`s of the satisfying guard messages: a sink publish
+    /// carrying one of them answers the fault.
+    stamps: std::collections::HashSet<u64>,
+    /// The stamps of guard messages from before the fault: a sink message
+    /// carrying one answers data older than the fault. Only these prove it;
+    /// a stamp merely lower than the fault's may come from another source.
+    older: std::collections::HashSet<u64>,
+    /// A satisfying guard message carried no stamp: nothing can link to it.
+    unstamped: bool,
+    /// A sink publish came in the window that neither links to the fault
+    /// nor is provably older than it: a reaction may have happened.
+    unlinked: Option<String>,
+}
+
+/// #545: how a sink publish stands to an open reported fault: `Some(true)`
+/// it answers the fault, `Some(false)` its data is older than the fault,
+/// `None` neither can be told.
+fn link_of(o: &Obligation, stamp: Option<u64>) -> Option<bool> {
+    match stamp {
+        Some(k) if o.stamps.contains(&k) => Some(true),
+        Some(k) if o.older.contains(&k) => Some(false),
+        _ => None,
+    }
 }
 
 /// Per-topic aggregated state used by the runtime rules.
@@ -5369,6 +5411,15 @@ impl RuleEngine {
                     }
                 }
                 EventKind::Publish if is_sink => {
+                    // #545: the reaction to a reported fault, linked by stamp.
+                    pending.extend(reported_link(
+                        rt,
+                        watch,
+                        event.monotonic_ns,
+                        stamp,
+                        &fqn,
+                        None,
+                    ));
                     rt.sink_host_pub.insert(fqn.clone());
                     rt.sink_pubs
                         .push_back((event.monotonic_ns, stamp, fqn.clone()));
@@ -5395,6 +5446,18 @@ impl RuleEngine {
                         .push_back((event.monotonic_ns, stamp, fqn.clone()));
                     if rt.sink_takes.len() > 256 {
                         rt.sink_takes.pop_front();
+                    }
+                    // #545: a sink no host process publishes is seen at its
+                    // first host take, as the silence path does.
+                    if !rt.sink_host_pub.contains(&fqn) {
+                        pending.extend(reported_link(
+                            rt,
+                            watch,
+                            event.monotonic_ns,
+                            stamp,
+                            &fqn,
+                            Some("take"),
+                        ));
                     }
                     if rt.fault.is_some()
                         && !rt.reacted
@@ -5706,7 +5769,8 @@ impl RuleEngine {
         // #55 M2 (b): a hazard's `when` on its guard is the fault, the
         // `reported` class (contract-semantics 4.3). Detected here, once per
         // run of satisfying messages; the reaction and FTTI of such a fault
-        // are not judged at run time yet (#545), and the finding says so.
+        // are judged by stamp (#545).
+        let mut reacted: Vec<Pending> = Vec::new();
         for (i, watch) in self.view.hazards.iter().enumerate() {
             let Some(when) = self.view.hazard_whens.get(&watch.key) else {
                 continue;
@@ -5715,23 +5779,75 @@ impl RuleEngine {
                 continue;
             }
             let rt = &mut self.hazards[i];
-            match levels::eval(when, kind, bits) {
-                Some(true) if rt.reported_open.insert(topic.clone()) => pending.push((
-                    Severity::Error,
-                    "hazard-detected".into(),
-                    watch.key.clone(),
-                    format!(
-                        "hazard '{}': '{topic}' reported the fault: a message carried {path} = \
-                         {}, which satisfies its when ({path} {} {}). The reaction and the FTTI \
-                         of a reported fault are not judged at run time yet (play_launch #545)",
-                        watch.key,
-                        levels::show(kind, bits),
-                        op_symbol(when.op),
-                        predicate_constant(&when.value),
-                    ),
-                )),
+            let satisfied = levels::eval(when, kind, bits);
+            if satisfied == Some(true) && watch.ftti_ms.is_some() {
+                let stamp = (event.stamp_sec != 0 || event.stamp_nanosec != 0)
+                    .then(|| pack_stamp(event.stamp_sec, event.stamp_nanosec));
+                let older = &rt.guard_stamps;
+                let o = rt.obligation.get_or_insert_with(|| Obligation {
+                    t0: now,
+                    guard: topic.clone(),
+                    older: older.iter().copied().collect(),
+                    ..Default::default()
+                });
+                match stamp {
+                    Some(k) => {
+                        o.stamps.insert(k);
+                    }
+                    None => o.unstamped = true,
+                }
+                // The reacting node's ring can be drained before the guard's:
+                // a sink publish already seen since t0 may answer this fault.
+                let t0 = o.t0;
+                let seen: Vec<(u64, Option<u64>, String)> = rt
+                    .sink_pubs
+                    .iter()
+                    .filter(|(t, _, _)| *t >= t0)
+                    .cloned()
+                    .collect();
+                for (t, k, sink) in seen {
+                    reacted.extend(reported_link(rt, watch, t, k, &sink, None));
+                }
+            }
+            if event.stamp_sec != 0 || event.stamp_nanosec != 0 {
+                rt.guard_stamps
+                    .push_back(pack_stamp(event.stamp_sec, event.stamp_nanosec));
+                if rt.guard_stamps.len() > 64 {
+                    rt.guard_stamps.pop_front();
+                }
+            }
+            let fresh = !rt.reported_open.contains_key(&topic);
+            match satisfied {
+                Some(true) if fresh => {
+                    rt.reported_open.insert(topic.clone(), now);
+                    pending.push((
+                        Severity::Error,
+                        "hazard-detected".into(),
+                        watch.key.clone(),
+                        format!(
+                            "hazard '{}': '{topic}' reported the fault: a message carried {path} = \
+                         {}, which satisfies its when ({path} {} {})",
+                            watch.key,
+                            levels::show(kind, bits),
+                            op_symbol(when.op),
+                            predicate_constant(&when.value),
+                        ),
+                    ));
+                }
                 Some(false) => {
-                    rt.reported_open.remove(&topic);
+                    if let Some(since) = rt.reported_open.remove(&topic) {
+                        pending.push((
+                            Severity::Warning,
+                            "hazard-recovered".into(),
+                            watch.key.clone(),
+                            format!(
+                                "hazard '{}': '{topic}' no longer satisfies its when, {:.2}ms \
+                                 after it first reported the fault",
+                                watch.key,
+                                now.saturating_sub(since) as f64 / 1e6
+                            ),
+                        ));
+                    }
                 }
                 // Satisfied again within the same run, or a constant the
                 // model could not resolve (said once at startup).
@@ -5795,6 +5911,9 @@ impl RuleEngine {
                     ),
                 ));
             }
+        }
+        for (rule, sev, key, msg, at) in reacted {
+            self.emit_repeatable_at(rule, sev, key, msg, now, at);
         }
         for (sev, rule, key, msg) in pending {
             self.emit_repeatable(rule, sev, key, msg, now);
@@ -5939,6 +6058,11 @@ impl RuleEngine {
         let mut pending: Vec<Pending> = Vec::new();
         for (i, watch) in self.view.hazards.iter().enumerate() {
             pending.extend(within_of(&mut self.hazards[i], watch, now_ns));
+            match reported_due(&mut self.hazards[i], watch, now_ns) {
+                Some(Ok(p)) => pending.push(p),
+                Some(Err(note)) => self.sink.note(Note::Warn(note)),
+                None => {}
+            }
         }
         let mut unverified: Vec<(String, String)> = Vec::new();
         for (i, watch) in self.view.hazards.iter().enumerate() {
@@ -6212,6 +6336,128 @@ impl RuleEngine {
 /// A diagnostic waiting to be emitted: rule, severity, hazard key, message,
 /// and where the event was observed when it was not a publish.
 type Pending = (String, Severity, String, String, Option<&'static str>);
+
+/// #545: a sink message at `t` carrying `stamp`, against the open reported
+/// fault: the verdict when it answers the fault, else nothing (an
+/// undecided one is remembered, so the fault cannot be called unanswered).
+fn reported_link(
+    rt: &mut HazardRuntime,
+    watch: &crate::runtime_enforcement::view::HazardWatch,
+    t: u64,
+    stamp: Option<u64>,
+    sink: &str,
+    at: Option<&'static str>,
+) -> Option<Pending> {
+    let o = rt.obligation.as_mut()?;
+    if t < o.t0 {
+        return None;
+    }
+    match link_of(o, stamp) {
+        Some(true) => {
+            let o = rt.obligation.take()?;
+            Some(reported_reaction(watch, &o, t, sink, at))
+        }
+        Some(false) => None,
+        None => {
+            o.unlinked.get_or_insert_with(|| sink.to_string());
+            None
+        }
+    }
+}
+
+/// #545: the verdict on a reported fault's reaction, linked to it by stamp.
+fn reported_reaction(
+    watch: &crate::runtime_enforcement::view::HazardWatch,
+    o: &Obligation,
+    t: u64,
+    sink: &str,
+    at: Option<&'static str>,
+) -> Pending {
+    let react_ms = t.saturating_sub(o.t0) as f64 / 1e6;
+    let settle = watch.settle_ms.unwrap_or(0.0);
+    let total = react_ms + settle;
+    let (sev, verdict) = match watch.ftti_ms {
+        Some(ftti) if total <= ftti => (
+            Severity::Warning,
+            format!("fits ftti {ftti:.2}ms with {:.2}ms of slack", ftti - total),
+        ),
+        Some(ftti) => (
+            Severity::Error,
+            format!("EXCEEDS ftti {ftti:.2}ms by {:.2}ms", total - ftti),
+        ),
+        None => (Severity::Warning, "no ftti declared".to_string()),
+    };
+    (
+        "hazard-reaction".to_string(),
+        sev,
+        watch.key.clone(),
+        format!(
+            "hazard '{}': reaction on '{sink}' {react_ms:.2}ms after '{}' reported the fault \
+             (it carries the reported message's stamp); + settle {settle:.2}ms = {total:.2}ms \
+             — {verdict}",
+            watch.key, o.guard
+        ),
+        at,
+    )
+}
+
+/// #545: a reported fault whose window ran out with no linked reaction.
+/// A violation only where the run shows none happened: no sink publish in
+/// the window, or only messages carrying the stamp of a guard message from
+/// before the fault. Where a sink published
+/// something that neither links to the fault nor is older than it (a node
+/// that stamps its output fresh), or the fault's message carried no stamp,
+/// a reaction may have happened: unverified, a note, never a violation.
+fn reported_due(
+    rt: &mut HazardRuntime,
+    watch: &crate::runtime_enforcement::view::HazardWatch,
+    now: u64,
+) -> Option<Result<Pending, String>> {
+    let ftti = watch.ftti_ms?;
+    let settle = watch.settle_ms.unwrap_or(0.0);
+    let o = rt.obligation.as_ref()?;
+    let deadline = o.t0 + ((ftti - settle).max(0.0) * 1e6) as u64;
+    // One sweep of grace: a reaction made by the deadline may sit in another
+    // process's ring until the next drain. It is judged by its own instant.
+    let grace = crate::interception::monitor::PERIOD.as_nanos() as u64;
+    if now <= deadline + grace {
+        return None;
+    }
+    let o = rt.obligation.take()?;
+    if (o.unstamped || o.unlinked.is_some()) && std::mem::replace(&mut rt.reported_unverified, true)
+    {
+        return None;
+    }
+    if o.unstamped {
+        return Some(Err(format!(
+            "[runtime] hazard '{}': '{}' reported the fault in a message with no header.stamp, \
+             so no reaction can be linked to it: its FTTI is unverified at run time \
+             (reaction-unverified; named once)",
+            watch.key, o.guard
+        )));
+    }
+    if let Some(sink) = &o.unlinked {
+        return Some(Err(format!(
+            "[runtime] hazard '{}': '{sink}' published after '{}' reported the fault, but \
+             nothing it carried links to the fault's message or is older than it (a node \
+             on the way may stamp its output fresh): its FTTI is unverified at run time \
+             (reaction-unverified; named once)",
+            watch.key, o.guard
+        )));
+    }
+    Some(Ok((
+        "hazard-reaction".to_string(),
+        Severity::Error,
+        watch.key.clone(),
+        format!(
+            "hazard '{}': no reaction within ftti {ftti:.2}ms (settle {settle:.2}ms) after '{}' \
+             reported the fault: no sink published after it, or only answers to guard \
+             messages from before it",
+            watch.key, o.guard
+        ),
+        None,
+    )))
+}
 
 /// The reaction to the fault in progress, if a provenance-free sink publish
 /// after the fault has been seen — looking BACK through the sink buffer,
@@ -8012,7 +8258,7 @@ mod tests {
     /// #55 M2 (b): a hazard's `when` on its guard is the fault (the
     /// `reported` class). A message that does not satisfy it starts nothing;
     /// one that does is `hazard-detected`, once per run of satisfying
-    /// messages, and says its reaction is not judged at run time yet (#545).
+    /// messages, and the run's end is `hazard-recovered`.
     /// With no `when` claimed (an `on:` without `reported`), or a constant
     /// the model could not resolve, nothing is detected.
     #[test]
@@ -8085,22 +8331,20 @@ mod tests {
         // Below the threshold: nothing. At and above it: one finding for the
         // run of satisfying messages; it ends below the threshold and a new
         // run is a new finding.
+        // The run's first message not satisfying it is `hazard-recovered`.
         let (counts, log) = run(
             view(Some(PredicateValueContract::Int(2))),
             "int",
             &[0, 1, 2, 3, 2, 0, 1, 2],
         );
-        assert_eq!(counts, [0, 0, 1, 1, 1, 1, 1, 2], "{log}");
+        assert_eq!(counts, [0, 0, 1, 1, 1, 2, 2, 3], "{log}");
+        assert!(log.contains("hazard-recovered"), "{log}");
         assert!(log.contains("hazard-detected"), "{log}");
         assert!(
             log.contains("'/status' reported the fault: a message carried level = 2"),
             "{log}"
         );
         assert!(log.contains("level >= 2"), "{log}");
-        assert!(
-            log.contains("not judged at run time yet (play_launch #545)"),
-            "{log}"
-        );
         // Never satisfied: never a fault.
         let (counts, _) = run(
             view(Some(PredicateValueContract::Int(2))),
@@ -8121,6 +8365,221 @@ mod tests {
             &[3, 3],
         );
         assert_eq!(counts, [0, 0]);
+    }
+
+    /// #545: the reaction to a reported fault is the sink message carrying the
+    /// stamp of a guard message that satisfied the hazard's `when`; faults
+    /// that recur while it is owed share it (contract-semantics 4.3). No
+    /// reaction is a violation only when the sink published nothing after
+    /// the fault, or only answers to guard messages from before it; a sink
+    /// message that neither links to the fault nor answers older data (a
+    /// node that stamps fresh), or a fault message with no stamp, leaves the
+    /// FTTI unverified: a note, never a violation.
+    #[test]
+    fn a_reported_faults_reaction_is_linked_by_the_reported_messages_stamp() {
+        use crate::{
+            interception::{EventKind, InterceptionEvent},
+            runtime_enforcement::{sink::Note, view::TopicView},
+        };
+        use ros_launch_manifest_model::{CompareOp, PredicateContract, PredicateValueContract};
+        let mut v = ContractView::default();
+        for t in ["/status", "/cmd"] {
+            v.topics.insert(
+                t.into(),
+                TopicView {
+                    msg_type: "x".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        v.fields = vec![("/status".into(), "level".into())];
+        v.hazards
+            .push(crate::runtime_enforcement::view::HazardWatch {
+                key: "s/high".into(),
+                guards: vec!["/status".into()],
+                sinks: vec!["/cmd".into()],
+                ftti_ms: Some(500.0),
+                ..Default::default()
+            });
+        v.hazard_whens.insert(
+            "s/high".into(),
+            PredicateContract {
+                field: "level".into(),
+                op: CompareOp::Ge,
+                value: PredicateValueContract::Int(3),
+            },
+        );
+        let v = Arc::new(v);
+        let ms = 1_000_000u64;
+        let t0 = 1_000 * ms;
+        // A guard message at `t` ms: its level, with stamp `k` (0: none).
+        enum Ev {
+            Guard(u64, i64, i32),
+            Sink(u64, i32),
+            Tick(u64),
+        }
+        use Ev::*;
+        let run = |tag: &str, evs: &[Ev]| -> (Vec<(String, Severity, String)>, Vec<String>) {
+            let tmp =
+                std::env::temp_dir().join(format!("play_launch_545_{tag}_{}", std::process::id()));
+            let mut re = RuleEngine::new(Arc::clone(&v), EnforceMode::Warn, &tmp);
+            let (notes, _writer) = re.divert().expect("divert");
+            for ev in evs {
+                match *ev {
+                    Guard(t, level, k) => re.observe(&InterceptionEvent {
+                        kind: EventKind::FieldValue,
+                        _pad: [0, 2, 0],
+                        topic_hash: fnv1a(b"/status"),
+                        stamp_sec: k,
+                        stamp_nanosec: 0,
+                        handle: 1,
+                        monotonic_ns: t0 + t * ms,
+                        cpu_ns: level as u64,
+                        tid: 0,
+                        payload_bytes: 0,
+                    }),
+                    Sink(t, k) => re.observe(&InterceptionEvent {
+                        kind: EventKind::Publish,
+                        _pad: [0; 3],
+                        topic_hash: fnv1a(b"/cmd"),
+                        stamp_sec: k,
+                        stamp_nanosec: 0,
+                        handle: 2,
+                        monotonic_ns: t0 + t * ms,
+                        cpu_ns: 0,
+                        tid: 0,
+                        payload_bytes: 0,
+                    }),
+                    Tick(t) => re.tick(t0 + t * ms),
+                }
+            }
+            drop(re);
+            let (mut found, mut warns) = (Vec::new(), Vec::new());
+            for n in notes.try_iter() {
+                match n {
+                    Note::Violation(x) if x.rule_id != "hazard-detected" => {
+                        found.push((x.rule_id, x.severity, x.message))
+                    }
+                    Note::Warn(w) => warns.push(w),
+                    _ => {}
+                }
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            (found, warns)
+        };
+        let reactions = |f: &[(String, Severity, String)]| {
+            f.iter()
+                .filter(|(r, _, _)| r == "hazard-reaction")
+                .map(|(_, s, m)| (*s, m.clone()))
+                .collect::<Vec<_>>()
+        };
+        let unverified = |w: &[String]| w.iter().any(|w| w.contains("reaction-unverified"));
+
+        // Answers the fault: its stamp, 50 ms on. Fits.
+        let (f, w) = run(
+            "fits",
+            &[Guard(0, 0, 1), Guard(10, 3, 2), Sink(60, 2), Tick(900)],
+        );
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert_eq!(r[0].0, Severity::Warning, "{r:?}");
+        assert!(
+            r[0].1
+                .contains("50.00ms after '/status' reported the fault"),
+            "{r:?}"
+        );
+        assert!(r[0].1.contains("fits ftti 500.00ms"), "{r:?}");
+        assert!(!unverified(&w), "{w:?}");
+
+        // Answers the fault, late: EXCEEDS.
+        let (f, _) = run("late", &[Guard(10, 3, 2), Sink(610, 2)]);
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert_eq!(r[0].0, Severity::Error);
+        assert!(
+            r[0].1.contains("EXCEEDS ftti 500.00ms by 100.00ms"),
+            "{r:?}"
+        );
+
+        // The reacting node's events drained first: linked looking back.
+        let (f, _) = run("back", &[Sink(60, 2), Guard(10, 3, 2), Tick(900)]);
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert!(r[0].1.contains("50.00ms after"), "{r:?}");
+
+        // The sink answers only the message before the fault, then nothing:
+        // no reaction, a violation.
+        let (f, w) = run(
+            "stale",
+            &[Guard(0, 0, 1), Guard(10, 3, 2), Sink(60, 1), Tick(900)],
+        );
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert_eq!(r[0].0, Severity::Error);
+        assert!(r[0].1.contains("no reaction within ftti 500.00ms"), "{r:?}");
+        assert!(!unverified(&w), "{w:?}");
+
+        // Nothing at all on the sink: a violation, once.
+        let (f, _) = run("none", &[Guard(10, 3, 2), Tick(900), Tick(2000)]);
+        assert_eq!(reactions(&f).len(), 1, "{f:?}");
+
+        // Not judged before the deadline.
+        let (f, _) = run("early", &[Guard(10, 3, 2), Tick(400)]);
+        assert!(reactions(&f).is_empty(), "{f:?}");
+
+        // A sink message stamped fresh (99), or answering a later guard
+        // message (a node that latches may react on it): unverified, not a
+        // violation.
+        for (tag, evs) in [
+            ("fresh", vec![Guard(10, 3, 2), Sink(60, 99), Tick(900)]),
+            (
+                "later",
+                vec![Guard(10, 3, 2), Guard(20, 0, 3), Sink(60, 3), Tick(900)],
+            ),
+        ] {
+            let (f, w) = run(tag, &evs);
+            assert!(reactions(&f).is_empty(), "{tag}: {f:?}");
+            assert!(unverified(&w), "{tag}: {w:?}");
+            assert!(
+                w.iter().any(|w| w.contains("'/cmd' published after")),
+                "{tag}: {w:?}"
+            );
+        }
+
+        // The fault's message carries no stamp: unverified.
+        let (f, w) = run("unstamped", &[Guard(10, 3, 0), Tick(900)]);
+        assert!(reactions(&f).is_empty(), "{f:?}");
+        assert!(w.iter().any(|w| w.contains("no header.stamp")), "{w:?}");
+
+        // Recurring faults share one reaction, timed from the first: the
+        // answer to the second serves both, and nothing is owed after it.
+        let (f, _) = run(
+            "recur",
+            &[Guard(10, 3, 2), Guard(20, 4, 3), Sink(80, 3), Tick(900)],
+        );
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert!(r[0].1.contains("70.00ms after"), "{r:?}");
+
+        // A fault after the reaction is a new one, owed its own.
+        let (f, _) = run(
+            "again",
+            &[
+                Guard(10, 3, 2),
+                Sink(60, 2),
+                Guard(100, 0, 3),
+                Guard(200, 3, 4),
+                Tick(900),
+            ],
+        );
+        let r = reactions(&f);
+        assert_eq!(r.len(), 2, "{f:?}");
+        assert!(r[1].1.contains("no reaction within"), "{r:?}");
+        assert!(
+            f.iter()
+                .any(|(rule, _, m)| rule == "hazard-recovered" && m.contains("90.00ms after")),
+            "{f:?}"
+        );
     }
 
     /// Register K27: a commanded topic whose external consumer states
