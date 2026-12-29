@@ -8790,13 +8790,39 @@ fn derive_topics_from_remaps(dump: &LaunchDump, index: &mut ManifestIndex) {
         .map(|t| t.fqn.clone())
         .collect();
     let mut ambiguous = 0usize;
+    let mut not_topics = 0usize;
     let mut derived_topics = 0usize;
     let mut derived_ends = 0usize;
+    // Every service and action endpoint a contract declares, as
+    // `<node>/<endpoint>`.
+    let call_ends: std::collections::BTreeSet<&str> = index
+        .services
+        .values()
+        .chain(index.actions.values())
+        .flat_map(|s| s.servers.iter().chain(&s.clients))
+        .map(String::as_str)
+        .collect();
 
     for record in scheduled_records_from_dump(dump) {
         for (from, to) in &record.remaps {
             // A remap whose target is not a topic path cannot be wired.
             if !to.starts_with('/') {
+                continue;
+            }
+            // A remap renames any kind of name. One a contract shows to be a
+            // service or an action is not a topic, and reading it as one
+            // invents an endpoint: a subscription nothing bounds, in an
+            // image built from the model (#575, nano-ros #8081). Either the
+            // target is a declared service or action, or the remapping
+            // node's own endpoint of that name is a declared server, client
+            // or action end.
+            let key = from.trim_start_matches('~').trim_start_matches('/');
+            if index.services.contains_key(to)
+                || index.actions.contains_key(to)
+                || call_ends.contains(format!("{}/{key}", record.fqn).as_str())
+                || call_ends.contains(format!("{}/{}", record.fqn, key.replace('/', "_")).as_str())
+            {
+                not_topics += 1;
                 continue;
             }
             let Some(is_pub) = remap_direction(from) else {
@@ -8857,16 +8883,18 @@ fn derive_topics_from_remaps(dump: &LaunchDump, index: &mut ManifestIndex) {
         }
     }
 
-    if derived_topics > 0 || ambiguous > 0 {
+    if derived_topics > 0 || ambiguous > 0 || not_topics > 0 {
         index.merge_diagnostics.push(Diagnostic {
             rule_id: "graph-from-remaps".to_string(),
             severity: Severity::Info,
             message: format!(
                 "{derived_topics} topic(s) and {derived_ends} endpoint(s) derived from launch \
                  remaps that no contract declares; {ambiguous} remap(s) name a topic but not a \
-                 direction and were left out. A derived edge is an inference from the \
-                 `~/input/`–`~/output/` convention, not a declaration: it fills the graph the \
-                 causal rules walk, and a contract always overrides it"
+                 direction and were left out; {not_topics} remap(s) name a service or action a \
+                 contract declares and were not read as topics. A derived edge is an inference \
+                 from the `~/input/`–`~/output/` convention, not a declaration: it fills the \
+                 graph the causal rules walk, and a contract always overrides it. A service or \
+                 action no contract declares cannot be told from a topic by its remap"
             ),
             path: "topics".to_string(),
             span: None,
@@ -13671,6 +13699,100 @@ mod chain_route_tests {
             b.checked_by.iter().any(|c| c == "chain-latency"),
             "{:?}",
             b.checked_by
+        );
+    }
+}
+
+#[cfg(test)]
+mod remap_kind_tests {
+    use super::*;
+
+    /// One node, `/n`, with each remap given.
+    fn dump(remaps: &[(&str, &str)]) -> LaunchDump {
+        let remaps: Vec<[&str; 2]> = remaps.iter().map(|(a, b)| [*a, *b]).collect();
+        serde_json::from_value(serde_json::json!({
+            "node": [{
+                "executable": "n", "name": "n", "exec_name": "n",
+                "params_files": [], "cmd": [], "scope": 0, "remaps": remaps,
+            }],
+            "load_node": [], "container": [], "lifecycle_node": [], "file_data": {},
+            "scopes": [{
+                "id": 0, "ns": "/", "parent": null,
+                "origin": {"file": "a.launch.xml", "path": "/nowhere/a.launch.xml"}
+            }]
+        }))
+        .expect("valid LaunchDump")
+    }
+
+    fn call(fqn: &str, servers: &[&str], clients: &[&str]) -> ResolvedService {
+        ResolvedService {
+            fqn: fqn.into(),
+            srv_type: "std_srvs/srv/Trigger".into(),
+            servers: servers.iter().map(|s| s.to_string()).collect(),
+            clients: clients.iter().map(|s| s.to_string()).collect(),
+            scope_ids: vec![0],
+            client_calls: BTreeMap::new(),
+        }
+    }
+
+    fn note(index: &ManifestIndex) -> String {
+        index
+            .merge_diagnostics
+            .iter()
+            .find(|d| d.rule_id == "graph-from-remaps")
+            .map(|d| d.message.clone())
+            .unwrap_or_default()
+    }
+
+    /// #575 (nano-ros #8081): a remapped service or action is not a topic.
+    /// A target a contract declares as either, or a remap of the node's own
+    /// declared server, client or action end, derives no topic and no
+    /// endpoint; a plain remapped topic still derives, and so does the
+    /// service's remap where no contract says it is one (the control).
+    #[test]
+    fn a_remapped_service_or_action_derives_no_topic() {
+        let remaps = [
+            ("~/input/operate", "/x/operate"),
+            ("~/output/goal", "/x/goal"),
+            ("~/input/mrm/stop", "/x/elsewhere"),
+            ("~/input/scan", "/x/scan"),
+        ];
+        let mut index = ManifestIndex::default();
+        index.services.insert(
+            "/x/operate".into(),
+            call("/x/operate", &[], &["/m/operate"]),
+        );
+        index
+            .actions
+            .insert("/x/goal".into(), call("/x/goal", &["/m/goal"], &[]));
+        // Declared under another name: the node's own end is the client.
+        index.services.insert(
+            "/y/stop".into(),
+            call("/y/stop", &["/m/stop"], &["/n/input/mrm/stop"]),
+        );
+        derive_topics_from_remaps(&dump(&remaps), &mut index);
+        for t in ["/x/operate", "/x/goal", "/x/elsewhere"] {
+            assert!(!index.topics.contains_key(t), "{t}");
+        }
+        let scan = &index.topics["/x/scan"];
+        assert!(scan.derived_from_remaps);
+        assert_eq!(scan.subscribers, ["/n/input_scan"]);
+        assert!(
+            note(&index).contains("3 remap(s) name a service or action"),
+            "{}",
+            note(&index)
+        );
+
+        // No contract says any of them is a call: each is read as a topic.
+        let mut bare = ManifestIndex::default();
+        derive_topics_from_remaps(&dump(&remaps), &mut bare);
+        assert_eq!(bare.topics["/x/operate"].subscribers, ["/n/input_operate"]);
+        assert_eq!(bare.topics["/x/goal"].publishers, ["/n/output_goal"]);
+        assert!(bare.topics.contains_key("/x/elsewhere"));
+        assert!(
+            note(&bare).contains("0 remap(s) name a service or action"),
+            "{}",
+            note(&bare)
         );
     }
 }
