@@ -1973,20 +1973,23 @@ time the analysis gave (#407). The table still prints that time as `over ... ms`
 `priority_assignment: response_time` choose the CPUs: it places every node on one.
 (Until 2026-12-28 `check` gave a bound here, which was not safe.)
 
-**Executors with several threads have no bound (#572).** Every bound below
-assumes the executor is *work-conserving*: no worker idles while a callback it
-may run is ready. rclcpp's `MultiThreadedExecutor` does not keep that: it can
-starve a callback indefinitely, even at low load (Teper et al., "Thread
-Carefully", IEEE TCAD 2024, which refutes two published analyses of it on that
-ground). Every such executor play_launch runs uses it, `play_launch_container`'s
-pinned one included. So `check --explain` prints such an executor's callbacks,
-and every callback whose bound charges its work or is released by its
-messages, as NOT BOUNDED, naming the executor and this reason, with the figure
-each would have *if the executor were work-conserving*. That figure is not a
-bound, and it is never compared with a `max_latency`. A callback released by a
-stated `arrival_curve` rather than by the executor's response keeps its bound,
-and so does one above the executor that it does not release. What follows
-describes how that figure is computed. (Until 2026-12-29 `check` printed it as
+**A callback group of two or more callbacks: no bound (#572).** rclcpp's
+`MultiThreadedExecutor` does not run a callback that a busy member of its
+mutually exclusive callback group blocks: it drops it at the next wait, and
+can then pass it over for ever in favour of the group's other callbacks, even
+at low load (Teper et al., "Thread Carefully", IEEE TCAD 2024, which refutes
+two published analyses of that executor on this ground). Every bound below
+assumes no callback is starved this way. So where such an executor holds a
+mutually exclusive group of two or more callbacks (a node that states no
+`concurrency:` has all its callbacks in rclcpp's default group; one that does
+groups the paths its `exclusive:` sets name; a service's, a response's or the
+parameter services' callbacks are in a group no contract states), `check
+--explain` prints the executor's callbacks, and every callback whose bound
+charges its work or is released by its messages, as NOT BOUNDED, naming that,
+with the figure each would have *if the executor were work-conserving*. That
+figure is not a bound and is never compared with a `max_latency`. A node with
+`concurrency: { exclusive: [] }` and no services is not affected, nor is a
+composable with one callback. (Until 2026-12-29 `check` printed that figure as
 a bound.)
 
 rclcpp's `MultiThreadedExecutor` runs a
@@ -2058,10 +2061,9 @@ whole window. That jitter counted it once too often.
 In `examples/rt_av_demo`, with `obstacle_detector` free on CPUs 2 and 3,
 `lidar_driver` on CPU 2, `brake_controller` on CPU 4 and the detector's
 `budgets: { detect: 8ms, declare_lost: 50us }`, `brake` is bounded at 9.05 ms
-by its stated `arrival_curve`. The detector and lidar, which the detector's work
-delays on CPU 2, are NOT BOUNDED (#572), at 17.80 ms and 18.85 ms were the
-executor work-conserving, and the `lidar_to_brake` chain with them, which would
-be 33.85 ms against 60 ms. `just pool` in
+and the `lidar_to_brake` chain at 33.85 ms, against 60 ms. `just pool` states
+`concurrency: { exclusive: [] }` for the detector, so no group can starve one of
+its callbacks (#572). `just pool` in
 `examples/rt_av_demo` reproduces it. `detect` runs in the detector's `scan`
 callback and `declare_lost` in its 200 Hz watchdog timer. `just pool` states
 an `arrival_curve` of 50 Hz with a burst of 2 on the brake's `obstacles`,

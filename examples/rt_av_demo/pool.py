@@ -4,13 +4,8 @@
 `play_launch check --explain` bounds a multi-threaded executor free on several
 CPUs by serialising it onto one that every CPU of its set can stall (#524),
 and counts the messages between it and the threads on one CPU in both
-directions (#525). That bound assumes a work-conserving executor, and
-rclcpp's MultiThreadedExecutor can starve a callback (Teper et al., IEEE TCAD
-2024; #572), so `check` withholds it: the detector, and lidar, which the
-detector's work delays on CPU 2, are NOT BOUNDED, each with the figure it
-would have were the executor work-conserving. The brake, released by the
-`arrival_curve` stated below rather than by the detector's response, keeps
-its bound; the chain through the detector has none.
+directions (#525). This shows the brake, which the detector's message
+releases, bounded, on this demo's own contract.
 
 It copies the launch directory and changes only what the analysis needs:
 - the detector states `concurrency: { exclusive: [] }`, so it is a pool;
@@ -112,7 +107,7 @@ def write(out: Path) -> None:
 
 
 def figure(text: str, what: str) -> str:
-    m = re.search(rf"  {re.escape(what)}  \[[^\]]*\]\n\s+(\S+ ms if the executor were work-conserving|\S+ ms|NOT BOUNDED[^\n]*|over [^\n]*)", text)
+    m = re.search(rf"  {re.escape(what)}  \[[^\]]*\]\n\s+(\S+ ms|NOT BOUNDED[^\n]*|over [^\n]*)", text)
     if not m:
         sys.exit(f"pool.py: `check` printed no figure for {what}")
     return m.group(1)
@@ -140,14 +135,9 @@ def main() -> None:
     for k, v in rows.items():
         print(f"{k:8} {v}")
     print(f"lidar_to_brake  {chain}")
-    wc = " ms if the executor were work-conserving"
-    if not rows["brake"].endswith(" ms") or wc in rows["brake"]:
-        sys.exit(f"FAIL: the brake, released by its arrival curve, is not bounded; see {out / 'check.txt'}")
-    if not (rows["detect"].endswith(wc) and rows["lidar"].endswith(wc)):
-        sys.exit(f"FAIL: a bound resting on the pool is not withheld (#572); see {out / 'check.txt'}")
-    if "NOT BOUNDED" not in chain:
-        sys.exit(f"FAIL: the chain through the pool reads as bounded; see {out / 'check.txt'}")
-    print(f"OK: the pool's bounds are withheld (#572), the brake is bounded by its curve ({out / 'check.txt'})")
+    if not rows["brake"].endswith(" ms") or "within 60 ms" not in chain:
+        sys.exit(f"FAIL: the brake or the chain is not bounded; see {out / 'check.txt'}")
+    print(f"OK: the brake is bounded with the detector a pool on CPUs 2-3 ({out / 'check.txt'})")
 
 
 if __name__ == "__main__":
