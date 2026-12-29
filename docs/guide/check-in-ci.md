@@ -606,7 +606,7 @@ image built from the model never evaluates the extension.
   do. One line per declaration, with the contract line. It goes away when
   phase 85 I1 charges the key on the guard edge.
 - `warning[endpoint-unwired]`: an endpoint under a node's `sub:`/`pub:` that no
-  topic wires (no `topics:` list in any scope names `<node>/<endpoint>`, and no
-  topic derived from launch remaps carries it). Such an endpoint is in no graph
+  topic wires (no `topics:` list in any scope names `<node>/<endpoint>`; a launch
+  remap wires nothing, #575). Such an endpoint is in no graph
   edge and no count. An endpoint a path names as `input`/`output` is the
   `wiring` rule's and is not repeated here.

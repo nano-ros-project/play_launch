@@ -478,43 +478,35 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Phase 76: the launch file's own remaps become a topic graph. Before this
-/// the Autoware model resolved to 119 nodes and ZERO topics, so every graph
-/// rule — criticality propagation, chain-latency, the fault-reaction walk —
-/// was computing over nothing and reporting clean.
+/// #575: a remap is a rename, not a fact about kind or direction, so the
+/// launch tree alone puts no topic in the model. Phase 76 read the
+/// `~/input/`-`~/output/` convention as one and wired 110 topics on
+/// Autoware, among them the MRM `operate` services as topics. With no
+/// contract and no run, Autoware's model has no topic, and says how many
+/// remapped names it cannot describe.
 #[test]
-fn test_autoware_topic_graph_derived_from_remaps() {
-    if !autoware_present("test_autoware_topic_graph_derived_from_remaps") {
+fn test_autoware_topic_graph_is_not_guessed_from_remaps() {
+    if !autoware_present("test_autoware_topic_graph_is_not_guessed_from_remaps") {
         return;
     }
     let (model, _tmp) = resolve_autoware("rust");
     let topics = model["structure"]["topics"]
         .as_object()
-        .expect("structure.topics");
-    assert!(
-        topics.len() > 80,
-        "expected the remap-derived graph, got {} topics",
-        topics.len()
-    );
-    let both = topics
-        .values()
-        .filter(|t| {
-            !t["pub"].as_array().is_none_or(|a| a.is_empty())
-                && !t["sub"].as_array().is_none_or(|a| a.is_empty())
-        })
-        .count();
-    assert!(
-        both > 30,
-        "a graph needs edges, not just endpoints: {both} topics wired on both sides"
-    );
-    // The wiring is real: the command gate reads the trajectory follower.
-    let gate_in = topics["/control/trajectory_follower/control_cmd"]["sub"]
+        .map_or(0, |t| t.len());
+    assert_eq!(topics, 0, "no topic without a contract or a run");
+    let notes: Vec<&str> = model["meta"]["diagnostics"]
         .as_array()
-        .expect("sub side");
-    assert!(
-        gate_in
-            .iter()
-            .any(|s| s.as_str().is_some_and(|s| s.contains("vehicle_cmd_gate"))),
-        "{gate_in:?}"
-    );
+        .expect("meta.diagnostics")
+        .iter()
+        .filter_map(|d| d.as_str())
+        .filter(|d| d.contains("graph-unknown"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let count: usize = notes[0]
+        .split("remapped name(s)")
+        .next()
+        .and_then(|h| h.split_whitespace().last())
+        .and_then(|n| n.parse().ok())
+        .expect("a count");
+    assert!(count > 80, "{}", notes[0]);
 }
