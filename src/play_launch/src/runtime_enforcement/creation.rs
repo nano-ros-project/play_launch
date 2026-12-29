@@ -50,8 +50,15 @@ impl Kind {
 /// What a creation or a first spin breached.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Finding {
-    /// `endpoint-count-runtime` (error).
-    Violation { ep_ref: String, message: String },
+    /// `endpoint-count-runtime` (error). `absent`: concluded from a
+    /// creation not seen (under the count at the first spin), which a lost
+    /// event could cause; otherwise from creations and a spin that were
+    /// seen, which a lost event cannot (P22).
+    Violation {
+        ep_ref: String,
+        message: String,
+        absent: bool,
+    },
     /// Logged once per node, never a violation.
     Unverified { node: String, message: String },
 }
@@ -194,6 +201,7 @@ impl Creations {
                     ts as f64 / 1e9
                 ),
                 ep_ref: first.ep_ref,
+                absent: false,
             });
         }
         if init && self.spun.contains(&node) {
@@ -207,6 +215,7 @@ impl Creations {
                     self.hint(node)
                 ),
                 ep_ref: first.ep_ref,
+                absent: false,
             });
         }
         None
@@ -260,6 +269,7 @@ impl Creations {
                         kind.noun().1,
                         d.topic
                     ),
+                    absent: true,
                 });
             }
         }

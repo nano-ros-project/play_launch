@@ -117,6 +117,7 @@ const LOSSES_KEPT: usize = 256;
 const LOSS_PROOF: &[&str] = &[
     "arbiter-bypass",
     "arrival-curve-runtime",
+    "consistency-runtime",
     "deadline-runtime",
     "graph-deviation-runtime",
     "liveliness-runtime",
@@ -2658,6 +2659,9 @@ impl RuleEngine {
                 }
             }
             transport::Timed::Over(ns) => {
+                // P22: drawn from this sample, its publish to its take (the
+                // clock offset on the side of a wider window).
+                self.judging_since(ts.saturating_sub(ns).saturating_sub(bound.offset_ns));
                 let message = format!(
                     "topic '{topic}': subscriber '{sub_ref}' took a message {:.2} ms after its \
                      publish, past link '{link}''s max_transport {:.2} ms{}",
@@ -3429,6 +3433,9 @@ impl RuleEngine {
             }
             return;
         }
+        // P22: drawn from the stamp's instant to the judging; an earlier
+        // publish of the stamp lost in between is what could make it false.
+        self.judging_since(pub_ns.saturating_sub((age_ms * 1e6) as u64));
         self.emit_breach_episode(
             "publish-age-runtime".to_string(),
             Severity::Error,
@@ -3699,6 +3706,8 @@ impl RuleEngine {
         } else {
             "a job took, from its input's take to its output's publish,"
         };
+        // P22: drawn from this job, its start to its output.
+        self.judging_since(job.end_ns.saturating_sub(job.response_ns));
         self.emit_breach_episode(
             "path-latency-runtime".to_string(),
             Severity::Error,
@@ -4316,6 +4325,8 @@ impl RuleEngine {
                 .min()
         });
         for b in self.chain_outage.judge(now_ns) {
+            // P22: drawn from the outage, as `outage-runtime`.
+            self.judging_since(b.since_ns);
             self.emit_breach_episode(
                 "chain-outage-runtime".to_string(),
                 Severity::Error,
@@ -4446,6 +4457,9 @@ impl RuleEngine {
                     self.note_counted_miss("max-latency-runtime", &name, &message);
                     continue;
                 }
+                // P22: drawn from the input's publish to now; an output
+                // lost in between is what could make it false.
+                self.judging_since(t_in);
                 self.emit(
                     "max-latency-runtime".to_string(),
                     Severity::Error,
@@ -4570,6 +4584,9 @@ impl RuleEngine {
                 self.note_counted_miss("max-latency-runtime", &sp.name, &message);
                 return;
             }
+            // P22: drawn from this instance, its input's publish to its
+            // output.
+            self.judging_since(input_pub_ns);
             self.emit(
                 "max-latency-runtime".to_string(),
                 Severity::Error,
@@ -4591,14 +4608,26 @@ impl RuleEngine {
         match f {
             // Decided at the event that breaks the count (a creation over
             // it, or the first spin under it): that is the breach (#32).
-            creation::Finding::Violation { ep_ref, message } => self.emit_breach(
-                "endpoint-count-runtime".to_string(),
-                Severity::Error,
+            creation::Finding::Violation {
                 ep_ref,
                 message,
-                ts,
-                Some(ts),
-            ),
+                absent,
+            } => {
+                // P22: a count over, or a creation after the first spin,
+                // rests only on events that arrived; under the count rests
+                // on creations not seen, judged on the whole run.
+                if !absent {
+                    self.judging_on_arrival();
+                }
+                self.emit_breach(
+                    "endpoint-count-runtime".to_string(),
+                    Severity::Error,
+                    ep_ref,
+                    message,
+                    ts,
+                    Some(ts),
+                );
+            }
             creation::Finding::Unverified { node, message } => {
                 let key = ("endpoint-count-unverified".to_string(), node);
                 if self.seen.insert(key, ts).is_none() {
@@ -4764,6 +4793,8 @@ impl RuleEngine {
                     return;
                 }
                 tally.late += 1;
+                // P22: drawn from the request's take to its response.
+                self.judging_since(t.take_ns);
                 self.emit_breach_episode(
                     "max-response-runtime".to_string(),
                     Severity::Error,
@@ -4850,6 +4881,9 @@ impl RuleEngine {
                 .entry(t.service.clone())
                 .or_default()
                 .unanswered += 1;
+            // P22: drawn from the request's take to now; a response lost in
+            // between is what could make it false.
+            self.judging_since(t.take_ns);
             self.emit_breach_episode(
                 "max-response-runtime".to_string(),
                 Severity::Error,
@@ -5023,6 +5057,9 @@ impl RuleEngine {
                     w.timeout_ms
                 )
             };
+            // P22: drawn from the call's first send to now; a response or a
+            // reaction lost in between is what could make it false.
+            self.judging_since(t.sends.first().copied().unwrap_or(0));
             self.emit_breach_episode(
                 "on-timeout-runtime".to_string(),
                 Severity::Error,
@@ -5393,6 +5430,12 @@ impl RuleEngine {
     /// The next verdict was drawn from events at or after `since_ns`.
     fn judging_since(&mut self, since_ns: u64) {
         self.window_since = Some(since_ns);
+    }
+
+    /// The next verdict rests only on events that arrived, so a lost one can
+    /// hide it but not make it: no loss makes it unverified.
+    fn judging_on_arrival(&mut self) {
+        self.window_since = Some(u64::MAX);
     }
 
     /// Whether a verdict of `rule_id` judged at `judged_ns` may rest on lost
@@ -6377,8 +6420,11 @@ impl RuleEngine {
             }
             self.origins = Some(rx);
         }
+        // P22: each `within` verdict with the fault it is drawn from.
+        let mut within: Vec<(Pending, Option<u64>)> = Vec::new();
         for (i, watch) in self.view.hazards.iter().enumerate() {
-            pending.extend(within_of(&mut self.hazards[i], watch, now_ns));
+            let since = self.hazards[i].fault.as_ref().map(|f| f.1);
+            within.extend(within_of(&mut self.hazards[i], watch, now_ns).map(|p| (p, since)));
             match reported_due(&mut self.hazards[i], watch, now_ns, self.origins_through) {
                 // K26: the breach is the deadline that passed.
                 Some(Ok(((rule, sev, key, msg, _), breach))) => {
@@ -6467,6 +6513,15 @@ impl RuleEngine {
                      detection by silence is unverified at run time (detection-unverified)"
                 )));
             }
+        }
+        // Drawn from the guard's fault (the start of the silence that
+        // detected it) to now; a reaction lost in between is what could make
+        // it false.
+        for ((rule, sev, key, msg, at), since) in within {
+            if let Some(since) = since {
+                self.judging_since(since);
+            }
+            self.emit_repeatable_at(rule, sev, key, msg, now_ns, at);
         }
         for (rule, sev, key, msg, at) in pending {
             self.emit_repeatable_at(rule, sev, key, msg, now_ns, at);
@@ -7767,6 +7822,11 @@ pub(crate) mod tests {
     /// sends a publisher init with a type hash that matches nothing, and
     /// returns how many violations the engine counted and the violations file.
     fn consistency_run(msg_type: &str, tag: &str) -> (u64, String) {
+        consistency_run_lost(msg_type, tag, None)
+    }
+
+    /// [`consistency_run`], with a loss noted before the event (P22).
+    fn consistency_run_lost(msg_type: &str, tag: &str, loss: Option<(u64, u64)>) -> (u64, String) {
         use crate::interception::{EventKind, InterceptionEvent};
         use ros_launch_resolve::ros::manifest_loader::ResolvedTopic;
 
@@ -7801,6 +7861,9 @@ pub(crate) mod tests {
             EnforceMode::Warn,
             &tmp,
         );
+        if let Some((from, to)) = loss {
+            re.note_loss(from, to);
+        }
 
         // Send a PublisherInit with the wrong runtime type hash —
         // declared is std_msgs/msg/String. Use a deliberately wrong
@@ -11532,6 +11595,348 @@ pub(crate) mod tests {
         let out = violations(&mut re, &tmp);
         assert!(!out.contains("endpoint-count-runtime"), "{out}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// P22, narrowed further (#236): eight more rules state the window their
+    /// verdict rests on. For each, a loss before the window leaves the
+    /// violation (the negative control: the whole-run window made it
+    /// unverified), and a loss inside it makes it `<rule>-unverified`, not
+    /// written. Times in ns.
+    #[test]
+    fn a_loss_before_each_rules_window_leaves_its_verdict() {
+        use crate::interception::EventKind::{
+            EndpointOwner, Publish, ServiceRequestSent as Sent, ServiceRequestTaken as STake,
+            ServiceResponseSent as SSend, SubscriptionInit, Take,
+        };
+        const MS: u64 = 1_000_000;
+        type Make = Box<dyn Fn(&str) -> (RuleEngine, std::path::PathBuf)>;
+        type Run = Box<dyn Fn(&mut RuleEngine)>;
+        let check = |rule: &str, make: Make, run: Run, outside: (u64, u64), inside: (u64, u64)| {
+            let once = |loss: Option<(u64, u64)>, tag: &str| {
+                let (mut re, tmp) = make(&format!("lw2-{}-{tag}", &rule[..8]));
+                if let Some((from, to)) = loss {
+                    re.note_loss(from, to);
+                }
+                run(&mut re);
+                let out = violations(&mut re, &tmp);
+                let _ = std::fs::remove_dir_all(&tmp);
+                let note = format!("{rule}-unverified");
+                (
+                    out.contains(rule),
+                    re.seen.keys().any(|(r, _)| *r == note),
+                    out,
+                )
+            };
+            let (v, u, out) = once(None, "none");
+            assert!(v && !u, "{rule}: no loss is a violation: {out}");
+            let (v, u, out) = once(Some(outside), "out");
+            assert!(
+                v && !u,
+                "{rule}: a loss at {outside:?}, before its window, leaves it: {out}"
+            );
+            let (v, u, out) = once(Some(inside), "in");
+            assert!(
+                !v && u,
+                "{rule}: a loss at {inside:?} is inside its window: {out}"
+            );
+        };
+        let ms = |a: u64, b: u64| (a * MS, b * MS);
+
+        // An event chain with max_latency 12 ms; instance 1 on time.
+        let chain = |tag: &str| {
+            let mut view = ContractView::default();
+            for t in ["/in", "/out"] {
+                view.topics.insert(
+                    t.into(),
+                    view::TopicView {
+                        msg_type: "std_msgs/msg/Header".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+            view.scope_paths.push(view::ScopePathView {
+                earliest: false,
+                name: "c".into(),
+                input_topics: vec!["/in".into()],
+                output_topics: vec!["/out".into()],
+                max_latency_ms: Some(12.0),
+                max_jitter_ms: None,
+                miss: None,
+            });
+            trace_engine(view, tag)
+        };
+        // Late output: instance 2 from 200 to 214 ms.
+        check(
+            "max-latency-runtime",
+            Box::new(chain),
+            Box::new(|re| {
+                for (k, lat) in [(1u32, 10u64), (2, 14)] {
+                    re.observe(&ev(Publish, "/in", 1, u64::from(k) * 100, k));
+                    re.observe(&ev(Publish, "/out", 2, u64::from(k) * 100 + lat, k));
+                }
+            }),
+            ms(150, 151),
+            ms(205, 206),
+        );
+        // No output by the deadline: instance 2 from 200 ms to its deadline
+        // at 212 ms.
+        check(
+            "max-latency-runtime",
+            Box::new(chain),
+            Box::new(|re| {
+                re.observe(&ev(Publish, "/in", 1, 100, 1));
+                re.observe(&ev(Publish, "/out", 2, 110, 1));
+                re.observe(&ev(Publish, "/in", 1, 200, 2));
+                re.tick(300 * MS);
+            }),
+            ms(150, 151),
+            ms(205, 206),
+        );
+        // max_response 5 ms: a request taken at 110 ms answered at 118.
+        check(
+            "max-response-runtime",
+            Box::new(|tag| trace_engine(call_view(), tag)),
+            Box::new(|re| {
+                re.observe(&sev(STake, 9, 2, 1, 110));
+                re.observe(&sev(SSend, 9, 2, 1, 118));
+            }),
+            ms(50, 60),
+            ms(112, 113),
+        );
+        // max_transport 5 ms, synced: published at 100 ms, taken at 109.
+        check(
+            "transport-runtime",
+            Box::new(|tag| {
+                let mut view = ContractView::default();
+                view.topics.insert(
+                    "/t".into(),
+                    view::TopicView {
+                        msg_type: "std_msgs/msg/Header".into(),
+                        publishers: vec![],
+                        subscribers: vec!["/n/in".into()],
+                        lossless: false,
+                    },
+                );
+                view.sub_transport.insert(
+                    "/n/in".into(),
+                    view::SubTransport {
+                        link: "hop".into(),
+                        max_transport_ms: 5.0,
+                        synced: true,
+                        clock_offset_ms: None,
+                    },
+                );
+                trace_engine(view, tag)
+            }),
+            Box::new(|re| {
+                re.observe(&ev(SubscriptionInit, "/t", 5, 0, 0));
+                re.observe(&ev(Publish, "/t", 1, 100, 1));
+                re.observe(&ev(Take, "/t", 5, 109, 1));
+            }),
+            ms(50, 60),
+            ms(104, 105),
+        );
+        // A chain's end keeps the stamp of the input published at 10 ms;
+        // max_outage 50 ms.
+        check(
+            "chain-outage-runtime",
+            Box::new(|tag| {
+                let mut view = ContractView::default();
+                for (t, p, s) in [
+                    ("/in", "/src/out", "/mid/in"),
+                    ("/out", "/mid/out", "/end/in"),
+                ] {
+                    view.topics.insert(
+                        t.into(),
+                        view::TopicView {
+                            msg_type: "std_msgs/msg/Header".into(),
+                            publishers: vec![p.into()],
+                            subscribers: vec![s.into()],
+                            lossless: false,
+                        },
+                    );
+                }
+                view.sub_transmission.insert(
+                    "/end/in".into(),
+                    view::SubTransmission {
+                        max_outage_ms: Some(50.0),
+                        ..Default::default()
+                    },
+                );
+                view.scope_paths.push(view::ScopePathView {
+                    name: "c".into(),
+                    input_topics: vec!["/in".into()],
+                    output_topics: vec!["/out".into()],
+                    max_latency_ms: None,
+                    max_jitter_ms: None,
+                    miss: None,
+                    earliest: false,
+                });
+                trace_engine(view, tag)
+            }),
+            Box::new(|re| {
+                re.observe(&ev(EndpointOwner, "/end", 9, 0, 0));
+                re.observe(&ev(SubscriptionInit, "/out", 9, 0, 0));
+                for k in 1..=8u32 {
+                    let at = k as u64 * 10;
+                    re.observe(&ev(Publish, "/in", 1, at, k));
+                    re.observe(&ev(Take, "/out", 9, at + 2, 1));
+                    re.tick((at + 3) * MS);
+                }
+            }),
+            (MS / 4, MS / 2),
+            ms(40, 41),
+        );
+        // on_timeout: timeout 10 ms, backoff 5; the retry at 112 ms is early.
+        check(
+            "on-timeout-runtime",
+            Box::new(|tag| {
+                let mut view = call_view();
+                view.srv_max_response_ms.clear();
+                view.cli_on_timeout.insert(
+                    "/c/cli".into(),
+                    call_timeout::OnTimeoutWatch {
+                        timeout_ms: 10.0,
+                        attempts: 2,
+                        backoff_ms: 5.0,
+                        reaction: ros_launch_manifest_check::conformance::CallReaction::None,
+                        route_ms: None,
+                        outputs: vec!["/stop".into()],
+                        inputs: Vec::new(),
+                        unlinked: Some("no input in this test".into()),
+                        epsilon_ms: None,
+                    },
+                );
+                view.topics
+                    .insert("/stop".into(), view::TopicView::default());
+                trace_engine(view, tag)
+            }),
+            Box::new(|re| {
+                re.observe(&sev(Sent, 4, 1, 0, 100));
+                re.observe(&sev(Sent, 4, 2, 0, 112));
+                re.tick(113 * MS);
+            }),
+            ms(50, 60),
+            ms(105, 106),
+        );
+        // A hazard: /scan silent from 60 ms (silence 100), within 50 ms, no
+        // reaction.
+        check(
+            "reaction-within-runtime",
+            Box::new(|tag| {
+                let mut view = ContractView::default();
+                for t in ["/scan", "/brake"] {
+                    view.topics.insert(
+                        t.into(),
+                        view::TopicView {
+                            msg_type: "std_msgs/msg/Header".into(),
+                            ..Default::default()
+                        },
+                    );
+                }
+                view.hazards.push(view::HazardWatch {
+                    key: "s/blind".into(),
+                    guards: vec!["/scan".into()],
+                    sinks: vec!["/brake".into()],
+                    ftti_ms: None,
+                    settle_ms: None,
+                    silence_ms: Some(100.0),
+                    via_diagnostics: false,
+                    detectors: vec![view::Detector {
+                        guard: "/scan".into(),
+                        subscriber: "/ctl/scan".into(),
+                        silence_ms: Some(100.0),
+                        within_ms: Some(50.0),
+                    }],
+                    off_host_sinks: vec![],
+                });
+                trace_engine(view, tag)
+            }),
+            Box::new(|re| {
+                for k in 1..=6u32 {
+                    re.observe(&ev(Publish, "/scan", 1, u64::from(k) * 10, k));
+                }
+                re.tick(250 * MS);
+                re.tick(400 * MS);
+            }),
+            ms(20, 25),
+            ms(100, 101),
+        );
+        // A path's job from its take at 2 ms to its output at 10 ms.
+        check(
+            "path-latency-runtime",
+            Box::new(|tag| trace_engine(path_view(), tag)),
+            Box::new(|re| {
+                re.observe(&tev(Take, "/i", 7, 2_000, 1));
+                re.observe(&tev(Publish, "/o", 7, 10_000, 1));
+                re.finish(100 * MS);
+            }),
+            (MS / 4, MS / 2),
+            ms(5, 6),
+        );
+        // publish_age 4 ms: the sample stamped at 104 ms (on this clock) is
+        // published at 110, 6 ms old.
+        check(
+            "publish-age-runtime",
+            Box::new(|tag| {
+                let mut view = sub_view(view::SubTransmission::default(), false);
+                view.sub_publish_age_ms.insert("/s/in".into(), 4.0);
+                trace_engine(view, tag)
+            }),
+            Box::new(|re| {
+                re.realtime_offset_ns = 1_000_000_000 + 2 - 110 * MS as i128 + 6 * MS as i128;
+                re.observe(&ev(Take, "/t", 2, 111, 2));
+                re.observe(&ev(Publish, "/t", 1, 110, 2));
+            }),
+            ms(50, 60),
+            ms(106, 107),
+        );
+    }
+
+    /// P22: two verdicts that rest only on events that arrived are members
+    /// of `LOSS_PROOF` in effect, so a loss over the whole run leaves them:
+    /// a type mismatch (`consistency-runtime`), and a creation over the
+    /// declared count (`endpoint-count-runtime`). Under the count, decided
+    /// at the first spin from creations not seen, is not: the same loss
+    /// makes it unverified.
+    #[test]
+    fn a_verdict_from_events_that_arrived_stands_after_any_loss() {
+        let everything = (0, 3_600 * 1_000_000_000);
+        let (count, out) =
+            consistency_run_lost("std_msgs/msg/String", "lw2-consistency", Some(everything));
+        assert!(count >= 1 && out.contains("consistency-runtime"), "{out}");
+
+        // Over: two creations against count 1.
+        let (mut re, tmp) = k36_engine(1, false, "lw2-k36-over");
+        re.note_loss(everything.0, everything.1);
+        k36_create(&mut re, 9, 0);
+        k36_create(&mut re, 10, 1);
+        let out = violations(&mut re, &tmp);
+        assert!(
+            out.contains("endpoint-count-runtime") && out.contains("2 times"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Under: one creation against count 2, then the first spin.
+        let under = |loss: bool, tag: &str| {
+            let (mut re, tmp) = k36_engine(2, false, tag);
+            if loss {
+                re.note_loss(everything.0, everything.1);
+            }
+            k36_create(&mut re, 9, 0);
+            k36_spin(&mut re, "/s", 2);
+            re.judge_unspun(3_000_000);
+            let out = violations(&mut re, &tmp);
+            let _ = std::fs::remove_dir_all(&tmp);
+            let unverified = re
+                .seen
+                .keys()
+                .any(|(r, _)| r == "endpoint-count-runtime-unverified");
+            (out.contains("endpoint-count-runtime"), unverified)
+        };
+        assert_eq!(under(false, "lw2-k36-under"), (true, false));
+        assert_eq!(under(true, "lw2-k36-under-lost"), (false, true));
     }
 
     /// P22, narrowed: `rate-hierarchy-runtime`, `sub-rate-runtime`,
