@@ -289,6 +289,7 @@ impl LossMonitor {
     /// detection delay there). With `all_read` (the run has ended and every
     /// ring is drained, #81) the window is not waited for either; a bound
     /// that has not passed by the end is left unjudged.
+    #[cfg(test)]
     pub fn settle(
         &mut self,
         now_ns: u64,
@@ -296,6 +297,21 @@ impl LossMonitor {
         all_read: bool,
         bound_of: impl Fn(u64) -> Option<LateBound>,
     ) -> Vec<(u64, u64, Lost, Option<u64>)> {
+        self.settle_from(now_ns, read_to_ns, all_read, bound_of)
+            .into_iter()
+            .map(|(sub, stamp, l, breach, _)| (sub, stamp, l, breach))
+            .collect()
+    }
+
+    /// [`Self::settle`], each loss with its sample's publish, from which the
+    /// verdict is drawn (P22).
+    pub fn settle_from(
+        &mut self,
+        now_ns: u64,
+        read_to_ns: u64,
+        all_read: bool,
+        bound_of: impl Fn(u64) -> Option<LateBound>,
+    ) -> Vec<(u64, u64, Lost, Option<u64>, u64)> {
         let bounds: HashMap<u64, Option<LateBound>> =
             self.subs.keys().map(|&s| (s, bound_of(s))).collect();
         let due_for = |b: &LateBound, pub_ns: u64| {
@@ -380,7 +396,7 @@ impl LossMonitor {
                     let breach = bound
                         .timed
                         .then(|| pub_ns.saturating_add(bound.max_latency_ns));
-                    out.push((sub, stamp, l, breach));
+                    out.push((sub, stamp, l, breach, pub_ns));
                 }
             }
             if open == 0 {

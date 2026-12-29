@@ -585,7 +585,9 @@ impl Monitor {
         self.ring = 0;
         self.began_ns = None;
         let lost = self.lost();
-        LOST.store(lost, Ordering::Relaxed);
+        // One monitor per run: the largest is its count, and a test's
+        // other monitors cannot lower it.
+        LOST.fetch_max(lost, Ordering::Relaxed);
         // Where this does not fit, the next sweep's says as much.
         let _ = self.to.try_send(Forwarded::Swept {
             began_ns: began,
@@ -863,6 +865,7 @@ mod tests {
         assert!(m.sweep(|| false));
         m.engine.as_mut().unwrap().flush();
         assert!(!outage(dir.path()), "a lost take read as silence");
+        assert!(events_lost() >= 2, "Health is told of the loss");
 
         // The same events with the drops ignored: a false outage.
         let ignored = tempfile::tempdir().unwrap();
@@ -880,6 +883,7 @@ mod tests {
     #[test]
     fn a_loss_time_the_ring_did_not_record_ends_the_span_now() {
         assert_eq!(loss_end(100, 150, 200), 150);
+        assert_eq!(loss_end(100, 100, 200), 100);
         assert_eq!(loss_end(100, 0, 200), 200);
         assert_eq!(loss_end(100, 99, 200), 200);
         assert_eq!(loss_end(100, 250, 200), 200);

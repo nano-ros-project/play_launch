@@ -238,6 +238,37 @@ pub(super) struct Waits {
     longest_on_lower: Vec<WaitRow>,
 }
 
+/// What the `single_level_locks` premise reads of one process (#124 B),
+/// over the steady state and graph changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Levels {
+    /// The levels its threads held a middleware lock at, each with those
+    /// threads ("name (tid)"); `None`: a thread whose policy was not read in
+    /// a phase it held one in.
+    pub levels: BTreeMap<Option<String>, Vec<String>>,
+    /// The locks it held that lie in memory shared with other processes.
+    pub shared: Vec<String>,
+    /// Its threads' waits for a middleware lock whose holder was another
+    /// process's thread or ran at another level than the waiter.
+    pub waits_elsewhere: Vec<String>,
+    /// Its threads' waits whose holder, or the level of either, is not known,
+    /// by reason.
+    pub waits_unknown: BTreeMap<&'static str, u64>,
+    /// The ids of its threads that took or waited for a middleware lock, by
+    /// which the audit's process is found.
+    pub tids: std::collections::BTreeSet<i32>,
+}
+
+fn level_text(policy: u8, priority: u8) -> Option<String> {
+    match policy {
+        1 => Some(format!("fifo {priority}")),
+        2 => Some(format!("rr {priority}")),
+        6 => Some("deadline".into()),
+        0 | 3 | 5 => Some("not real-time".into()),
+        _ => None,
+    }
+}
+
 fn counted(phase: Phase) -> bool {
     matches!(phase, Phase::Steady | Phase::GraphChange)
 }
@@ -619,6 +650,96 @@ impl Users {
             .entry((ring, e.topic_hash, e.cpu_ns as u32))
             .or_insert_with(|| TopicNameAssembly::new(total.max(1)))
             .add(idx, &buf[..n]);
+    }
+
+    /// What `single_level_locks` reads of process `ring` (#124 B).
+    pub(super) fn levels(&self, ring: usize) -> Levels {
+        let mut out = Levels::default();
+        let level_in = |serial: u32, phase: Phase| -> Option<String> {
+            let t = self.threads.get(&(ring, serial))?;
+            let p = t.by_phase.get(&phase)?;
+            level_text(p.0, p.1)
+        };
+        let name = |serial: u32| {
+            let t = self
+                .threads
+                .get(&(ring, serial))
+                .cloned()
+                .unwrap_or_default();
+            format!("{} ({})", t.name, t.tid)
+        };
+        for (key, by_thread) in self.by_lock.iter().filter(|(k, _)| k.0 == ring) {
+            let mut held = false;
+            for (serial, u) in by_thread {
+                for phase in u
+                    .holds
+                    .iter()
+                    .filter(|(p, c)| counted(**p) && c.0 > 0)
+                    .map(|(p, _)| *p)
+                {
+                    held = true;
+                    let threads = out.levels.entry(level_in(*serial, phase)).or_default();
+                    let n = name(*serial);
+                    if !threads.contains(&n) {
+                        threads.push(n);
+                    }
+                }
+            }
+            if held && let Some(m) = self.mappings.get(key) {
+                let text = m.assembled().unwrap_or_else(|| "a shared mapping".into());
+                if !out.shared.contains(&text) {
+                    out.shared.push(text);
+                }
+            }
+        }
+        for (key, by_phase) in self.holders.iter().filter(|(k, _)| k.0 == ring) {
+            let &(_, lock, generation, waiter, holder) = key;
+            let members: Vec<LockKey> = self
+                .by_lock
+                .keys()
+                .filter(|k| k.0 == ring && k.1 == lock && k.2 & 0xffff == generation)
+                .copied()
+                .collect();
+            for (phase, w) in by_phase.iter().filter(|(p, w)| counted(**p) && w.n > 0) {
+                let mut unknown = |why: &'static str| {
+                    *out.waits_unknown.entry(why).or_default() += w.n;
+                };
+                let held_by = match self.resolve(&members, ring, holder, w) {
+                    Ok(k) => k,
+                    Err(why) => {
+                        unknown(why);
+                        continue;
+                    }
+                };
+                let (Some(mine), Some(theirs)) =
+                    (level_in(waiter, *phase), level_in(held_by.1, *phase))
+                else {
+                    unknown(NO_POLICY);
+                    continue;
+                };
+                if held_by.0 != ring || mine != theirs {
+                    out.waits_elsewhere.push(format!(
+                        "{} at {mine} waited {} time(s) for {} at {theirs}",
+                        name(waiter),
+                        w.n,
+                        if held_by.0 == ring {
+                            name(held_by.1)
+                        } else {
+                            "a thread of another process".to_string()
+                        }
+                    ));
+                }
+            }
+        }
+        out.tids = self
+            .threads
+            .iter()
+            .filter(|((r, _), t)| *r == ring && t.tid != 0)
+            .map(|(_, t)| t.tid)
+            .collect();
+        out.shared.sort();
+        out.waits_elsewhere.sort();
+        out
     }
 
     /// Holds and waits of process `ring` the (lock, thread) table had no
@@ -1128,6 +1249,56 @@ mod tests {
     }
 
     const S: u64 = 1_000_000_000;
+
+    /// #124 B: the levels a process's threads held its middleware locks at,
+    /// its locks in shared memory, and its waits on a holder elsewhere, over
+    /// the steady state and graph changes only.
+    #[test]
+    fn a_processs_levels_are_read_from_its_holds_and_waits() {
+        let mut u = Users::default();
+        for (serial, tid) in [(1, 1001), (2, 1002), (3, 1003)] {
+            named(&mut u, 0, serial, tid, 77);
+        }
+        // One level: two threads at FIFO 50, and a startup hold at OTHER
+        // that does not count.
+        u.count(0, Phase::Steady, &user(0x10, 1, 1, 50, 1_000));
+        u.count(0, Phase::GraphChange, &user(0x10, 2, 1, 50, 1_000));
+        u.count(0, Phase::Startup, &user(0x10, 3, 0, 0, 1_000));
+        let l = u.levels(0);
+        assert_eq!(l.levels.len(), 1, "{l:?}");
+        assert_eq!(
+            l.levels[&Some("fifo 50".to_string())],
+            ["t (1001)", "t (1002)"]
+        );
+        assert!(l.shared.is_empty() && l.waits_elsewhere.is_empty() && l.waits_unknown.is_empty());
+        // A third thread holds in the steady state at FIFO 60, and the FIFO
+        // 50 one waits for it there; a lock in shared memory.
+        u.count(0, Phase::Steady, &user(0x10, 3, 1, 60, 1_000));
+        u.holder(
+            0,
+            Phase::Steady,
+            &held_by(0x10, 1, (1, 50), 1003, 2_000, 2 * S),
+        );
+        mapped(&mut u, 0, 0x20, 0, "00:1a:7+0x40 /dev/shm/fastrtps_port1");
+        u.count(0, Phase::Steady, &user(0x20, 1, 1, 50, 1_000));
+        // A wait whose holder was not read.
+        u.holder(
+            0,
+            Phase::Steady,
+            &held_by(0x10, 2, (1, 50), 0, 2_000, 2 * S),
+        );
+        let l = u.levels(0);
+        assert_eq!(l.levels.len(), 2, "{l:?}");
+        assert_eq!(l.levels[&Some("fifo 60".to_string())], ["t (1003)"]);
+        assert_eq!(l.shared, ["00:1a:7+0x40 /dev/shm/fastrtps_port1"]);
+        assert_eq!(
+            l.waits_elsewhere,
+            ["t (1001) at fifo 50 waited 1 time(s) for t (1003) at fifo 60"]
+        );
+        assert_eq!(l.waits_unknown[NOT_READ], 1);
+        // Another process's are its own.
+        assert_eq!(u.levels(1), Levels::default());
+    }
 
     /// Option 4: each real-time wait by the thread found holding the lock. A
     /// holder is a measured thread of the waiter's namespace that took the

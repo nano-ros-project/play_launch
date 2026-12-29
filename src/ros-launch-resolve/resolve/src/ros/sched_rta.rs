@@ -358,6 +358,9 @@ const RUN_PREMISES: [&str; 4] = ["priorities", "throttling", "suspension", "sing
 /// One that no proof needs: the figures that count a callback's runs one by one,
 /// in the order their messages were sent (`Analysis::shorter`, #359).
 const RUN_ORDER: &str = "message_order";
+/// Evidence only, until a platform file states the middleware's threads as
+/// tasks (play_launch #124 B, ros-contract #171): no bound rests on it.
+const SINGLE_LEVEL_PREMISE: &str = "single_level_locks";
 
 /// `premises.json` of a run (play_launch's `health::premises`, format 1).
 #[derive(Debug, serde::Deserialize)]
@@ -2546,13 +2549,11 @@ impl<'a> Builder<'a> {
                 .flat_map(|t| &t.callbacks)
                 .map(|c| c.name.clone())
                 .collect();
-            let n = pool.callbacks.len();
             case.claims.retain(|c| {
-                c.task < n
-                    && matches!(
-                        (&verdicts.get(c.task).map(|v| &v.outcome), &found.verdicts[0][c.task].outcome),
-                        (Some(Outcome::Bounded(a)), Outcome::Bounded(b)) if a == b
-                    )
+                matches!(
+                    (&verdicts.get(c.task).map(|v| &v.outcome), &found.verdicts[0][c.task].outcome),
+                    (Some(Outcome::Bounded(a)), Outcome::Bounded(b)) if a == b
+                )
             });
             if !case.claims.is_empty() {
                 self.pool_twins.borrow_mut().push((case, names));
@@ -3429,6 +3430,7 @@ impl Responses {
                             && q.premise != RUN_ORDER
                             && q.premise != LOCK_PREMISE
                             && q.premise != COSTS_PREMISE
+                            && q.premise != SINGLE_LEVEL_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
@@ -7447,6 +7449,9 @@ overrides:
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         assert!(r.paths.iter().find(|p| p.node == "/lidar").unwrap().lean);
         eprintln!("lean-plan: {}", r.lean.as_deref().unwrap_or_default());
+        // No pool: the note names none.
+        let note = r.lean.as_deref().unwrap_or_default();
+        assert!(!note.contains("multi-threaded executor"), "{note}");
     }
 
     /// Two timer composables in one container beside lidar.
@@ -7992,8 +7997,11 @@ topics:
             )
         };
         let held_costs = costs("held", "held", "held");
+        // play_launch #124 B: `single_level_locks` is evidence only, so a
+        // failed one lowers nothing.
         let held_locks = format!(
-            r#",{{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}}{held_costs}"#
+            r#",{{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}}{held_costs},
+            {{"premise":"single_level_locks","status":"failed","detail":"not held by /lidar","processes":{{"/lidar":[{{"part":"no_yield","status":"failed","detail":"2"}}]}}}}"#
         );
         let write = |suspension: &str, last: &str| write_with(suspension, last, &held_locks);
 
@@ -8783,6 +8791,16 @@ overrides:
         host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
         let pinned = run_in(launch, contract, plan, &host, false, false);
         let stock = run_in(launch, contract, plan, &host, false, true);
+        // The serialised core's certificate claims a bound it gives: the
+        // stock container's, not the pinned one's lower bound (#35).
+        assert!(pinned.pool_twins.is_empty(), "{}", pinned.certificates());
+        let claims = |r: &Responses| {
+            r.pool_twins
+                .iter()
+                .map(|(c, _)| c.claims.len())
+                .sum::<usize>()
+        };
+        assert_eq!(claims(&stock), 2, "{}", stock.certificates());
         for n in ["/a", "/b"] {
             assert_eq!(figure(&stock, n), Some(16.2), "{n}: serialised");
             assert_eq!(

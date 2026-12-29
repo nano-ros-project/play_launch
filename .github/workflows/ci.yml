@@ -40,6 +40,11 @@ jobs:
     - name: Submodule pins are on their tracking branches
       run: scripts/check_submodule_pins.sh
 
+    # Here, not only in `just check`: that runs in the builder image, which has
+    # no jq and needs none for a developer's tool. The runner has it.
+    - name: Claude Code hooks
+      run: scripts/hooks/test.sh
+
     - name: Confirm the runner really has no ROS
       run: |
         if command -v ros2 >/dev/null 2>&1 || [ -d /opt/ros ]; then

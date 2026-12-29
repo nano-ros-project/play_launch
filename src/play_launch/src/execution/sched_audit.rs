@@ -218,6 +218,37 @@ pub fn real_time_processes() -> Vec<u32> {
         .collect()
 }
 
+/// A real-time process the audit compares, with its threads now and the
+/// CPUs the plan pins it to (#124 B).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlannedCpus {
+    /// As the audit names it.
+    pub member: String,
+    pub tids: BTreeSet<u32>,
+    /// `None` where the plan pins it to none, or where a reservation's
+    /// partition gives them.
+    pub cpus: Option<Vec<u32>>,
+}
+
+/// Every real-time process the audit compares, with [`PlannedCpus`].
+pub fn planned_cpus() -> Vec<PlannedCpus> {
+    let audit = AUDIT.lock().unwrap();
+    audit
+        .planned
+        .iter()
+        .filter(|(pid, p)| {
+            p.task.policy.is_real_time() && proc_start_time(**pid) == Some(p.start_time)
+        })
+        .map(|(pid, p)| PlannedCpus {
+            member: p.member.clone(),
+            tids: crate::sched::thread_ids(*pid).into_iter().collect(),
+            cpus: (p.task.policy != crate::sched::SchedPolicy::Deadline)
+                .then(|| p.task.cpus.as_ref().map(|c| c.cpus().to_vec()))
+                .flatten(),
+        })
+        .collect()
+}
+
 /// Compare every process entered so far.
 pub fn sweep() -> Vec<Finding> {
     AUDIT.lock().unwrap().sweep()
