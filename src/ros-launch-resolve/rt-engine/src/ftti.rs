@@ -257,23 +257,31 @@ impl RealizedLevel {
 
 /// What a level waits for the dwelling levels run above it: each one's
 /// realized route plus its dwell (`dwell_ms`, by level). Unbounded, naming
-/// the level, when one of them has no realized route.
+/// the level, when one of them has no realized route; else Unstated when one
+/// of them states no dwell (a level dwells because it has a minimum dwell,
+/// so a missing one is never read as 0, an under-bound).
 #[must_use]
 pub fn waited(above: &[RealizedLevel], dwell_ms: impl Fn(&str) -> Option<f64>) -> Fact {
     let mut us = 0u64;
+    let mut unstated: Option<Fact> = None;
     for a in above.iter().filter(|a| a.role == Role::Dwell) {
-        let dwell = dwell_ms(&a.level).map_or(0, ms_to_us);
-        match a.route_us() {
-            Some(r) => us = us.saturating_add(r).saturating_add(dwell),
+        let Some(r) = a.route_us() else {
+            return Fact::Unbounded {
+                subject: a.level.clone(),
+                why: "a dwelling level above has no realized route".to_string(),
+            };
+        };
+        match dwell_ms(&a.level) {
+            Some(d) => us = us.saturating_add(r).saturating_add(ms_to_us(d)),
             None => {
-                return Fact::Unbounded {
-                    subject: a.level.clone(),
-                    why: "a dwelling level above has no realized route".to_string(),
-                };
+                unstated.get_or_insert_with(|| Fact::Unstated {
+                    dim: "dwell",
+                    reason: format!("`{}` dwells but states no minimum dwell", a.level),
+                });
             }
         }
     }
-    Fact::known(us, "the dwelling levels run above")
+    unstated.unwrap_or_else(|| Fact::known(us, "the dwelling levels run above"))
 }
 
 /// ms to µs, rounded up, so a bound is never shortened; NaN or a negative
@@ -290,7 +298,11 @@ pub fn ms_to_us(ms: f64) -> u64 {
 pub struct RealizedFtti {
     pub hazard: String,
     pub ftti_ms: Option<f64>,
-    /// `None` when the realizer has no detector for the hazard.
+    /// `None` when the realizer has no detector for the hazard. The levels
+    /// may still be listed then (nano-ros lists the declared ladder), each
+    /// with no total; [`Self::missing`] names no detection term for it, so
+    /// the realizer reports the absent detector itself (nano-ros: the
+    /// budget's unobserved guards and its detector remedy).
     pub detection: Option<Detection>,
     pub levels: Vec<RealizedLevel>,
 }
@@ -309,8 +321,10 @@ impl RealizedFtti {
     }
 
     /// Every term of the hazard with no bound, with the level it belongs to
-    /// (`None` for a detection term), in breakdown order. `waited` repeats an
-    /// upper level's missing term, so it is named once, at its own level.
+    /// (`None` for a detection term), in breakdown order. An Unbounded
+    /// `waited` repeats an upper level's missing route, so that is named
+    /// once, at its own level; an Unstated `waited` (a dwell nobody states)
+    /// is named at the level that waits.
     #[must_use]
     pub fn missing(&self) -> Vec<(Option<&str>, &'static str, &Fact)> {
         let mut out: Vec<(Option<&str>, &'static str, &Fact)> = Vec::new();
@@ -326,6 +340,9 @@ impl RealizedFtti {
                 if f.us().is_none() {
                     out.push((Some(l.level.as_str()), name, f));
                 }
+            }
+            if matches!(l.waited, Fact::Unstated { .. }) {
+                out.push((Some(l.level.as_str()), "waited", &l.waited));
             }
         }
         out
@@ -565,6 +582,52 @@ mod tests {
             "waited repeats warn's release: named once, at warn"
         );
         assert!(r.totals_ms().is_empty());
+    }
+
+    /// nros 241's review of #557: a dwelling level with no dwell is never a
+    /// dwell of 0.
+    #[test]
+    fn a_dwelling_level_with_no_dwell_leaves_the_level_below_unstated() {
+        let det = Fact::known(1_000, "d");
+        let warn = level(
+            "warn",
+            Role::Dwell,
+            Fact::known(100, "T"),
+            Fact::known(50, "R"),
+            &det,
+        );
+        let w = waited(std::slice::from_ref(&warn), |_| None);
+        assert_eq!(
+            w,
+            Fact::Unstated {
+                dim: "dwell",
+                reason: "`warn` dwells but states no minimum dwell".into()
+            }
+        );
+        let stop = RealizedLevel::new("stop".into(), Role::Mrc, na(), na(), w, 0, None, &det);
+        assert_eq!(stop.total_us, None);
+        let r = RealizedFtti {
+            hazard: "h".into(),
+            ftti_ms: Some(10.0),
+            detection: None,
+            levels: vec![warn, stop],
+        };
+        let names: Vec<(Option<&str>, &str)> =
+            r.missing().iter().map(|(l, n, _)| (*l, *n)).collect();
+        assert_eq!(names, [(Some("stop"), "waited")]);
+        assert_eq!(r.totals_ms(), [(0, 1.65)], "no row for `stop`");
+        // A missing route above still wins, and is named at its own level.
+        let lost = level(
+            "warn",
+            Role::Dwell,
+            unstated("period"),
+            Fact::known(50, "R"),
+            &det,
+        );
+        assert!(matches!(
+            waited(std::slice::from_ref(&lost), |_| None),
+            Fact::Unbounded { .. }
+        ));
     }
 
     #[test]
