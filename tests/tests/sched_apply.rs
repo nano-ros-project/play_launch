@@ -3306,7 +3306,10 @@ fn parts_of(p: &serde_json::Value) -> std::collections::BTreeMap<(String, String
     for (member, parts) in p["processes"].as_object().expect("per process") {
         for q in parts.as_array().unwrap() {
             let (part, status) = (q["part"].as_str().unwrap(), q["status"].as_str().unwrap());
-            eprintln!("single_level_locks: {member} {part} {status}: {}", q["detail"]);
+            eprintln!(
+                "single_level_locks: {member} {part} {status}: {}",
+                q["detail"]
+            );
             assert!(matches!(status, "held" | "failed" | "unknown"), "{q}");
             out.insert((member.clone(), part.to_string()), status.to_string());
         }
