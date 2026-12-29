@@ -77,6 +77,42 @@ fn predicate_constant(v: &ros_launch_manifest_model::PredicateValueContract) -> 
 }
 pub use view::ContractView;
 
+/// #552: the data-age origin of a publish on a reported hazard's sink, as
+/// the interception task's chains tracker resolved it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SinkOrigin {
+    pub topic: u64,
+    /// The publish, as the engine saw it (`monotonic_ns`).
+    pub at_ns: u64,
+    /// The topic and stamp of the publish the data began as.
+    pub source: u64,
+    pub source_stamp: Option<u64>,
+    /// A sampled hop, or an input whose publish was not seen, on the way:
+    /// the attribution may be wrong, and the age is a lower bound.
+    pub estimated: bool,
+}
+
+/// #552: what the interception task tells the engine about origins.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OriginNote {
+    Sink(SinkOrigin),
+    /// Every watched publish before `through_ns` has had its origin sent
+    /// (or lost to a full queue).
+    Settled {
+        through_ns: u64,
+    },
+}
+
+/// #552: how long past its deadline a reported fault waits for the origins
+/// of its unlinked sink messages.
+const ORIGIN_WAIT_NS: u64 = 2_000_000_000;
+/// #552: unlinked sink messages an obligation keeps for origin matching.
+const UNLINKED_MAX: usize = 64;
+/// #552: recent origins kept for an obligation that opens after them.
+const RECENT_ORIGINS: usize = 256;
+/// #552: the origin queue's capacity, and the most read in one tick.
+const ORIGIN_QUEUE: usize = 4096;
+
 /// One runtime violation entry written to the jsonl log.
 #[derive(Debug, Clone, Serialize)]
 pub struct RuntimeViolation {
@@ -243,9 +279,26 @@ struct Obligation {
     older: std::collections::HashSet<u64>,
     /// A satisfying guard message carried no stamp: nothing can link to it.
     unstamped: bool,
-    /// A sink publish came in the window that neither links to the fault
-    /// nor is provably older than it: a reaction may have happened.
-    unlinked: Option<String>,
+    /// Sink messages in the window that neither link to the fault nor are
+    /// provably older than it, (publish time, sink), oldest first: a
+    /// reaction may be among them. Their origins may still settle it (#552).
+    unlinked: std::collections::VecDeque<(u64, String)>,
+    /// More unlinked messages came than [`UNLINKED_MAX`]: some were dropped.
+    unlinked_overflow: bool,
+    /// Some sink message came in the window at all.
+    any_sink: bool,
+}
+
+/// #552: how a reaction was linked to the fault it answers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Linked {
+    /// It carries the reported message's stamp.
+    Stamp,
+    /// Its data-age origin is the reported message, through carried hops.
+    Origin,
+    /// As `Origin`, through a sampled hop or an unseen input: the
+    /// attribution may be wrong and the time is a lower bound.
+    Estimated,
 }
 
 /// #545: how a sink publish stands to an open reported fault: `Some(true)`
@@ -714,6 +767,12 @@ pub struct RuleEngine {
     /// Runtime-discovered msg-type identity per topic_hash. Dumped to
     /// `play_log/<ts>/discovered_topic_types.tsv` on flush.
     discovered_types: HashMap<u64, String>,
+    /// #552: origins of sink publishes from the interception task.
+    origins: Option<std::sync::mpsc::Receiver<OriginNote>>,
+    /// #552: the interception task's origin watermark, once one came.
+    origins_through: Option<u64>,
+    /// #552: the latest origins, for an obligation opening after them.
+    recent_origins: std::collections::VecDeque<SinkOrigin>,
 }
 
 // `TopicNameAssembly` (multi-chunk string reassembly) and
@@ -812,6 +871,9 @@ impl RuleEngine {
                 .iter()
                 .map(|_| HazardRuntime::default())
                 .collect(),
+            origins: None,
+            origins_through: None,
+            recent_origins: std::collections::VecDeque::with_capacity(RECENT_ORIGINS),
             silent_topics: std::collections::HashSet::new(),
             modes_lost: std::collections::HashSet::new(),
             levels: levels::Levels::default(),
@@ -5412,14 +5474,19 @@ impl RuleEngine {
                 }
                 EventKind::Publish if is_sink => {
                     // #545: the reaction to a reported fault, linked by stamp.
-                    pending.extend(reported_link(
+                    match reported_link(
                         rt,
                         watch,
                         event.monotonic_ns,
                         stamp,
                         &fqn,
                         None,
-                    ));
+                        &self.recent_origins,
+                    ) {
+                        Some(Ok(p)) => pending.push(p),
+                        Some(Err(n)) => self.sink.note(Note::Warn(n)),
+                        None => {}
+                    }
                     rt.sink_host_pub.insert(fqn.clone());
                     rt.sink_pubs
                         .push_back((event.monotonic_ns, stamp, fqn.clone()));
@@ -5450,14 +5517,19 @@ impl RuleEngine {
                     // #545: a sink no host process publishes is seen at its
                     // first host take, as the silence path does.
                     if !rt.sink_host_pub.contains(&fqn) {
-                        pending.extend(reported_link(
+                        match reported_link(
                             rt,
                             watch,
                             event.monotonic_ns,
                             stamp,
                             &fqn,
                             Some("take"),
-                        ));
+                            &self.recent_origins,
+                        ) {
+                            Some(Ok(p)) => pending.push(p),
+                            Some(Err(n)) => self.sink.note(Note::Warn(n)),
+                            None => {}
+                        }
                     }
                     if rt.fault.is_some()
                         && !rt.reacted
@@ -5806,7 +5878,11 @@ impl RuleEngine {
                     .cloned()
                     .collect();
                 for (t, k, sink) in seen {
-                    reacted.extend(reported_link(rt, watch, t, k, &sink, None));
+                    match reported_link(rt, watch, t, k, &sink, None, &self.recent_origins) {
+                        Some(Ok(p)) => reacted.push(p),
+                        Some(Err(n)) => self.sink.note(Note::Warn(n)),
+                        None => {}
+                    }
                 }
             }
             if event.stamp_sec != 0 || event.stamp_nanosec != 0 {
@@ -6027,6 +6103,62 @@ impl RuleEngine {
         self.all_read
     }
 
+    /// #552: the sink topics whose publish origins the engine wants, and
+    /// the queue to send them on; `None` with no reported hazard to judge.
+    /// The engine reads the queue on its tick without waiting.
+    pub fn wire_origins(
+        &mut self,
+    ) -> Option<(
+        std::collections::HashSet<u64>,
+        std::sync::mpsc::SyncSender<OriginNote>,
+    )> {
+        let topics: std::collections::HashSet<u64> = self
+            .view
+            .hazards
+            .iter()
+            .filter(|w| w.ftti_ms.is_some() && self.view.hazard_whens.contains_key(&w.key))
+            .flat_map(|w| w.sinks.iter().map(|s| fnv1a(s.as_bytes())))
+            .collect();
+        if topics.is_empty() {
+            return None;
+        }
+        let (to, rx) = std::sync::mpsc::sync_channel(ORIGIN_QUEUE);
+        self.origins = Some(rx);
+        Some((topics, to))
+    }
+
+    /// #552: one note from the interception task's chains tracker.
+    fn observe_origin(&mut self, note: OriginNote) {
+        let so = match note {
+            OriginNote::Settled { through_ns } => {
+                self.origins_through = Some(self.origins_through.unwrap_or(0).max(through_ns));
+                return;
+            }
+            OriginNote::Sink(so) => so,
+        };
+        if self.recent_origins.len() >= RECENT_ORIGINS {
+            self.recent_origins.pop_front();
+        }
+        self.recent_origins.push_back(so);
+        let Some(sink) = self.topic_hash_to_fqn.get(&so.topic).cloned() else {
+            return;
+        };
+        let mut pending: Vec<Pending> = Vec::new();
+        for (i, watch) in self.view.hazards.iter().enumerate() {
+            if !watch.sinks.contains(&sink) {
+                continue;
+            }
+            match origin_link(&mut self.hazards[i], watch, &so, &sink) {
+                Some(Ok(p)) => pending.push(p),
+                Some(Err(n)) => self.sink.note(Note::Warn(n)),
+                None => {}
+            }
+        }
+        for (rule, sev, key, msg, at) in pending {
+            self.emit_repeatable_at(rule, sev, key, msg, so.at_ns, at);
+        }
+    }
+
     pub fn tick(&mut self, now_ns: u64) {
         if matches!(self.mode, EnforceMode::Off) {
             return;
@@ -6056,9 +6188,17 @@ impl RuleEngine {
             return;
         }
         let mut pending: Vec<Pending> = Vec::new();
+        // #552: origins first, so a reaction linked by one is not called
+        // unanswered below.
+        if let Some(rx) = self.origins.take() {
+            for note in rx.try_iter().take(ORIGIN_QUEUE) {
+                self.observe_origin(note);
+            }
+            self.origins = Some(rx);
+        }
         for (i, watch) in self.view.hazards.iter().enumerate() {
             pending.extend(within_of(&mut self.hazards[i], watch, now_ns));
-            match reported_due(&mut self.hazards[i], watch, now_ns) {
+            match reported_due(&mut self.hazards[i], watch, now_ns, self.origins_through) {
                 Some(Ok(p)) => pending.push(p),
                 Some(Err(note)) => self.sink.note(Note::Warn(note)),
                 None => {}
@@ -6347,22 +6487,69 @@ fn reported_link(
     stamp: Option<u64>,
     sink: &str,
     at: Option<&'static str>,
-) -> Option<Pending> {
+    recent: &std::collections::VecDeque<SinkOrigin>,
+) -> Option<Result<Pending, String>> {
     let o = rt.obligation.as_mut()?;
     if t < o.t0 {
         return None;
     }
+    o.any_sink = true;
     match link_of(o, stamp) {
         Some(true) => {
             let o = rt.obligation.take()?;
-            Some(reported_reaction(watch, &o, t, sink, at))
+            Some(reported_reaction(watch, &o, t, sink, at, Linked::Stamp))
         }
         Some(false) => None,
         None => {
-            o.unlinked.get_or_insert_with(|| sink.to_string());
-            None
+            if o.unlinked.len() < UNLINKED_MAX {
+                o.unlinked.push_back((t, sink.to_string()));
+            } else {
+                o.unlinked_overflow = true;
+            }
+            // Its origin may already be in (#552).
+            let hash = fnv1a(sink.as_bytes());
+            let so = recent
+                .iter()
+                .rev()
+                .find(|so| so.topic == hash && so.at_ns == t)
+                .copied()?;
+            origin_link(rt, watch, &so, sink)
         }
     }
+}
+
+/// #552: a sink publish's origin, against the open reported fault: it links
+/// the reaction when it began as a reported message on the guard, and shows
+/// older data when it began, through carried hops only, as a guard message
+/// from before the fault.
+fn origin_link(
+    rt: &mut HazardRuntime,
+    watch: &crate::runtime_enforcement::view::HazardWatch,
+    so: &SinkOrigin,
+    sink: &str,
+) -> Option<Result<Pending, String>> {
+    let o = rt.obligation.as_mut()?;
+    let i = o
+        .unlinked
+        .iter()
+        .position(|(t, s)| *t == so.at_ns && s == sink)?;
+    if so.source != fnv1a(o.guard.as_bytes()) {
+        return None;
+    }
+    let k = so.source_stamp?;
+    if o.stamps.contains(&k) {
+        let o = rt.obligation.take()?;
+        let how = if so.estimated {
+            Linked::Estimated
+        } else {
+            Linked::Origin
+        };
+        return Some(reported_reaction(watch, &o, so.at_ns, sink, None, how));
+    }
+    if !so.estimated && o.older.contains(&k) {
+        o.unlinked.remove(i);
+    }
+    None
 }
 
 /// #545: the verdict on a reported fault's reaction, linked to it by stamp.
@@ -6372,7 +6559,8 @@ fn reported_reaction(
     t: u64,
     sink: &str,
     at: Option<&'static str>,
-) -> Pending {
+    how: Linked,
+) -> Result<Pending, String> {
     let react_ms = t.saturating_sub(o.t0) as f64 / 1e6;
     let settle = watch.settle_ms.unwrap_or(0.0);
     let total = react_ms + settle;
@@ -6387,18 +6575,33 @@ fn reported_reaction(
         ),
         None => (Severity::Warning, "no ftti declared".to_string()),
     };
-    (
+    let link = match how {
+        Linked::Stamp => "it carries the reported message's stamp",
+        Linked::Origin => "its data began as the reported message, through carried hops",
+        Linked::Estimated => {
+            "its data began as the reported message, through a sampled hop: the link is \
+             an estimate"
+        }
+    };
+    let message = format!(
+        "hazard '{}': reaction on '{sink}' {react_ms:.2}ms after '{}' reported the fault \
+         ({link}); + settle {settle:.2}ms = {total:.2}ms — {verdict}",
+        watch.key, o.guard
+    );
+    // An estimated link that fits is no pass: the attribution may be wrong.
+    // One that EXCEEDS is a violation either way, its time a lower bound.
+    if how == Linked::Estimated && sev != Severity::Error {
+        return Err(format!(
+            "[runtime] {message}: fits on an estimate, not judged a pass (reaction-estimated)"
+        ));
+    }
+    Ok((
         "hazard-reaction".to_string(),
         sev,
         watch.key.clone(),
-        format!(
-            "hazard '{}': reaction on '{sink}' {react_ms:.2}ms after '{}' reported the fault \
-             (it carries the reported message's stamp); + settle {settle:.2}ms = {total:.2}ms \
-             — {verdict}",
-            watch.key, o.guard
-        ),
+        message,
         at,
-    )
+    ))
 }
 
 /// #545: a reported fault whose window ran out with no linked reaction.
@@ -6412,6 +6615,7 @@ fn reported_due(
     rt: &mut HazardRuntime,
     watch: &crate::runtime_enforcement::view::HazardWatch,
     now: u64,
+    origins_through: Option<u64>,
 ) -> Option<Result<Pending, String>> {
     let ftti = watch.ftti_ms?;
     let settle = watch.settle_ms.unwrap_or(0.0);
@@ -6423,9 +6627,36 @@ fn reported_due(
     if now <= deadline + grace {
         return None;
     }
+    // #552: the origins of unlinked sink messages may still be on their way
+    // from the interception task: wait for its watermark, at most
+    // ORIGIN_WAIT_NS.
+    let last = o.unlinked.back().map(|(t, _)| *t);
+    let waited_out = match (origins_through, last) {
+        (Some(through), Some(last)) if through < last => {
+            if now <= deadline + grace + ORIGIN_WAIT_NS {
+                return None;
+            }
+            true
+        }
+        _ => false,
+    };
     let o = rt.obligation.take()?;
-    if (o.unstamped || o.unlinked.is_some()) && std::mem::replace(&mut rt.reported_unverified, true)
-    {
+    // Silence through the window: no reaction, whatever the fault carried.
+    if !o.any_sink {
+        return Some(Ok((
+            "hazard-reaction".to_string(),
+            Severity::Error,
+            watch.key.clone(),
+            format!(
+                "hazard '{}': no reaction within ftti {ftti:.2}ms (settle {settle:.2}ms) after \
+                 '{}' reported the fault: no sink published after it",
+                watch.key, o.guard
+            ),
+            None,
+        )));
+    }
+    let unlinked = !o.unlinked.is_empty() || o.unlinked_overflow;
+    if (o.unstamped || unlinked) && std::mem::replace(&mut rt.reported_unverified, true) {
         return None;
     }
     if o.unstamped {
@@ -6436,11 +6667,17 @@ fn reported_due(
             watch.key, o.guard
         )));
     }
-    if let Some(sink) = &o.unlinked {
+    if unlinked {
+        let sink = o.unlinked.front().map_or("a sink", |(_, s)| s.as_str());
+        let late = if waited_out {
+            " (its data-age origin was not resolved in time)"
+        } else {
+            ""
+        };
         return Some(Err(format!(
             "[runtime] hazard '{}': '{sink}' published after '{}' reported the fault, but \
-             nothing it carried links to the fault's message or is older than it (a node \
-             on the way may stamp its output fresh): its FTTI is unverified at run time \
+             neither its stamp nor its data-age origin links it to the fault's message or \
+             shows it older{late}: its FTTI is unverified at run time \
              (reaction-unverified; named once)",
             watch.key, o.guard
         )));
@@ -6451,8 +6688,8 @@ fn reported_due(
         watch.key.clone(),
         format!(
             "hazard '{}': no reaction within ftti {ftti:.2}ms (settle {settle:.2}ms) after '{}' \
-             reported the fault: no sink published after it, or only answers to guard \
-             messages from before it",
+             reported the fault: the sink published only answers to guard messages from \
+             before it",
             watch.key, o.guard
         ),
         None,
@@ -8417,6 +8654,10 @@ mod tests {
             Guard(u64, i64, i32),
             Sink(u64, i32),
             Tick(u64),
+            // #552: the origin of the sink publish at `t`: it began as the
+            // guard message stamped `k`, estimated or not.
+            Origin(u64, i32, bool),
+            Settled(u64),
         }
         use Ev::*;
         let run = |tag: &str, evs: &[Ev]| -> (Vec<(String, Severity, String)>, Vec<String>) {
@@ -8451,6 +8692,16 @@ mod tests {
                         payload_bytes: 0,
                     }),
                     Tick(t) => re.tick(t0 + t * ms),
+                    Origin(t, k, estimated) => re.observe_origin(OriginNote::Sink(SinkOrigin {
+                        topic: fnv1a(b"/cmd"),
+                        at_ns: t0 + t * ms,
+                        source: fnv1a(b"/status"),
+                        source_stamp: Some(pack_stamp(k, 0)),
+                        estimated,
+                    })),
+                    Settled(t) => re.observe_origin(OriginNote::Settled {
+                        through_ns: t0 + t * ms,
+                    }),
                 }
             }
             drop(re);
@@ -8546,10 +8797,137 @@ mod tests {
             );
         }
 
-        // The fault's message carries no stamp: unverified.
-        let (f, w) = run("unstamped", &[Guard(10, 3, 0), Tick(900)]);
+        // The fault's message carries no stamp: a sink message cannot be
+        // linked, unverified; but a silent sink is no reaction all the same.
+        let (f, w) = run("unstamped", &[Guard(10, 3, 0), Sink(60, 99), Tick(900)]);
         assert!(reactions(&f).is_empty(), "{f:?}");
         assert!(w.iter().any(|w| w.contains("no header.stamp")), "{w:?}");
+        let (f, _) = run("unstamped_silent", &[Guard(10, 3, 0), Tick(900)]);
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert!(r[0].1.contains("no sink published after it"), "{r:?}");
+
+        // #552: the data-age origin. A fresh stamp whose data began as the
+        // reported message, through carried hops: a plain fit.
+        let fresh_via = |o: Ev| vec![Guard(0, 0, 1), Guard(10, 3, 2), Sink(60, 99), o, Tick(900)];
+        let (f, w) = run("origin", &fresh_via(Origin(60, 2, false)));
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert_eq!(r[0].0, Severity::Warning);
+        assert!(r[0].1.contains("through carried hops"), "{r:?}");
+        assert!(r[0].1.contains("fits ftti"), "{r:?}");
+        assert!(!unverified(&w), "{w:?}");
+        // Through a sampled hop: a fit on an estimate is no pass.
+        let (f, w) = run("estimated", &fresh_via(Origin(60, 2, true)));
+        assert!(reactions(&f).is_empty(), "{f:?}");
+        assert!(
+            w.iter()
+                .any(|w| w.contains("reaction-estimated") && w.contains("fits ftti")),
+            "{w:?}"
+        );
+        // ... but EXCEEDS on an estimate is a violation: a lower bound.
+        let (f, _) = run(
+            "estimated_late",
+            &[Guard(10, 3, 2), Sink(610, 99), Origin(610, 2, true)],
+        );
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert_eq!(r[0].0, Severity::Error);
+        assert!(
+            r[0].1.contains("an estimate") && r[0].1.contains("EXCEEDS"),
+            "{r:?}"
+        );
+        // The origin read before the fault's own event: linked on opening.
+        let (f, _) = run(
+            "origin_first",
+            &[
+                Sink(60, 99),
+                Origin(60, 2, false),
+                Guard(10, 3, 2),
+                Tick(900),
+            ],
+        );
+        assert_eq!(reactions(&f).len(), 1, "{f:?}");
+        assert!(reactions(&f)[0].1.contains("fits ftti"), "{f:?}");
+        // Began as the guard message before the fault, through carried
+        // hops: older data, so no reaction, a violation.
+        let (f, w) = run("origin_older", &fresh_via(Origin(60, 1, false)));
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert!(
+            r[0].1
+                .contains("only answers to guard messages from before"),
+            "{r:?}"
+        );
+        assert!(!unverified(&w), "{w:?}");
+        // ... through a sampled hop, it proves nothing: unverified.
+        let (f, w) = run("origin_older_estimated", &fresh_via(Origin(60, 1, true)));
+        assert!(reactions(&f).is_empty(), "{f:?}");
+        assert!(unverified(&w), "{w:?}");
+        // Began as a later "ok" message: unverified, as by stamp.
+        let (f, w) = run(
+            "origin_later",
+            &[
+                Guard(10, 3, 2),
+                Guard(20, 0, 3),
+                Sink(60, 99),
+                Origin(60, 3, false),
+                Tick(900),
+            ],
+        );
+        assert!(reactions(&f).is_empty(), "{f:?}");
+        assert!(unverified(&w), "{w:?}");
+        // The deadline waits for the interception task's watermark ...
+        let (f, w) = run(
+            "wait",
+            &[
+                Settled(0),
+                Guard(10, 3, 2),
+                Sink(60, 99),
+                Tick(900),
+                Origin(60, 2, false),
+                Tick(1000),
+            ],
+        );
+        let r = reactions(&f);
+        assert_eq!(r.len(), 1, "{f:?}");
+        assert!(r[0].1.contains("fits ftti"), "{r:?}");
+        assert!(!unverified(&w), "{w:?}");
+        // ... at most ORIGIN_WAIT_NS: then unverified, and it says why.
+        let (f, w) = run(
+            "wait_capped",
+            &[
+                Settled(0),
+                Guard(10, 3, 2),
+                Sink(60, 99),
+                Tick(900),
+                Tick(2400),
+            ],
+        );
+        assert!(reactions(&f).is_empty(), "{f:?}");
+        assert!(w.is_empty(), "still waiting at 2400 ms: {w:?}");
+        let (f, w) = run(
+            "wait_out",
+            &[
+                Settled(0),
+                Guard(10, 3, 2),
+                Sink(60, 99),
+                Tick(900),
+                Tick(2600),
+            ],
+        );
+        assert!(reactions(&f).is_empty(), "{f:?}");
+        assert!(
+            w.iter().any(|w| w.contains("not resolved in time")),
+            "{w:?}"
+        );
+        // A watermark past the message: no wait.
+        let (f, w) = run(
+            "no_wait",
+            &[Guard(10, 3, 2), Sink(60, 99), Settled(100), Tick(900)],
+        );
+        assert!(reactions(&f).is_empty(), "{f:?}");
+        assert!(unverified(&w), "{w:?}");
 
         // Recurring faults share one reaction, timed from the first: the
         // answer to the second serves both, and nothing is owed after it.
