@@ -5366,9 +5366,16 @@ impl RuleEngine {
 
     /// Whether events were lost between `since_ns` and `judged_ns` (P22).
     fn lost_in(&self, since_ns: u64, judged_ns: u64) -> bool {
+        self.loss_in(since_ns, judged_ns).is_some()
+    }
+
+    /// The first loss span that meets `since_ns` to `judged_ns`, edges
+    /// included (P22).
+    fn loss_in(&self, since_ns: u64, judged_ns: u64) -> Option<(u64, u64)> {
         self.losses
             .iter()
-            .any(|&(from, to)| from <= judged_ns && to >= since_ns)
+            .find(|&&(from, to)| from <= judged_ns && to >= since_ns)
+            .copied()
     }
 
     /// The next verdict was drawn from events at or after `since_ns`.
@@ -5393,14 +5400,7 @@ impl RuleEngine {
         if LOSS_PROOF.contains(&rule_id) {
             return false;
         }
-        if !self.lost_in(since, judged_ns) {
-            return false;
-        }
-        let Some(&(from, to)) = self
-            .losses
-            .iter()
-            .find(|&&(from, to)| from <= judged_ns && to >= since)
-        else {
+        let Some((from, to)) = self.loss_in(since, judged_ns) else {
             return false;
         };
         let note = format!("{rule_id}-unverified");
@@ -11546,6 +11546,98 @@ pub(crate) mod tests {
         assert_eq!(run(Some((60, 70)), "loss1"), (false, 0));
         // One before the window: the outage stands.
         assert_eq!(run(Some((10, 20)), "loss2"), (true, 1));
+    }
+
+    /// P22: a loss counts against a verdict where its span meets the
+    /// verdict's window, edges included, and not where it lies wholly before
+    /// or after it.
+    #[test]
+    fn a_loss_meets_a_window_at_its_edges() {
+        let (mut re, tmp) = trace_engine(ContractView::default(), "lossedge");
+        re.note_loss(100, 200);
+        assert!(re.lost_in(200, 300), "touching its end");
+        assert!(re.lost_in(0, 100), "touching its start");
+        assert!(re.lost_in(150, 160), "inside it");
+        assert!(re.lost_in(0, 1000), "holding it");
+        assert!(!re.lost_in(201, 300), "after it");
+        assert!(!re.lost_in(0, 99), "before it");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// P22: the spans kept are bounded; the oldest is folded into the next,
+    /// so its start is not forgotten.
+    #[test]
+    fn the_oldest_loss_is_folded_not_forgotten() {
+        let (mut re, tmp) = trace_engine(ContractView::default(), "lossfold");
+        for k in 0..=LOSSES_KEPT as u64 {
+            re.note_loss(1000 * k + 10, 1000 * k + 20);
+        }
+        assert_eq!(re.losses.len(), LOSSES_KEPT);
+        assert_eq!(re.losses.front(), Some(&(10, 1020)));
+        assert_eq!(
+            re.losses.back(),
+            Some(&(
+                1000 * LOSSES_KEPT as u64 + 10,
+                1000 * LOSSES_KEPT as u64 + 20
+            ))
+        );
+        assert!(re.lost_in(0, 15), "the first span still counts");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// P22: a rule judged from what was not seen, whose window meets a loss,
+    /// is said unverified once per rule and subject and not counted; a rule
+    /// that concludes from what arrived is not; nor is one whose window the
+    /// loss does not meet. The window is the one stated just before, then
+    /// the whole run.
+    #[test]
+    fn a_verdict_that_rests_on_lost_events_is_said_unverified_once() {
+        use crate::runtime_enforcement::sink::Note;
+        let (mut re, tmp) = trace_engine(ContractView::default(), "lossunv");
+        let (notes, _writer) = re.divert().unwrap();
+        re.note_loss(100, 200);
+        assert!(re.unverified_by_loss("lossless-runtime", "/s", "m", 150));
+        assert!(re.unverified_by_loss("lossless-runtime", "/s", "m", 300));
+        assert!(!re.unverified_by_loss("max-rate-runtime", "/s", "m", 150));
+        re.judging_since(201);
+        assert!(!re.unverified_by_loss("lossless-runtime", "/t", "m", 300));
+        // The window is taken once; the next defaults to the whole run.
+        assert!(re.unverified_by_loss("lossless-runtime", "/t", "m", 300));
+        assert!(!re.unverified_by_loss("outage-runtime", "/u", "m", 50));
+        let said: Vec<String> = notes
+            .try_iter()
+            .filter_map(|n| match n {
+                Note::Warn(t) if t.contains("unverified: events lost") => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("lossless-runtime-unverified"), "{said:?}");
+        assert_eq!(re.violation_count, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// P22: a loss episode's line gives its span in seconds.
+    #[test]
+    fn a_loss_episode_says_its_span_in_seconds() {
+        use crate::runtime_enforcement::sink::Note;
+        let (mut re, tmp) = trace_engine(ContractView::default(), "losssay");
+        let (notes, _writer) = re.divert().unwrap();
+        re.say_loss("/s", None, 1_500_000_000, 0);
+        re.say_loss("/s", Some(3), 1_500_000_000, 2_250_000_000);
+        let said: Vec<String> = notes
+            .try_iter()
+            .filter_map(|n| match n {
+                Note::Warn(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(said[0].contains("since 1.500 s"), "{said:?}");
+        assert!(
+            said[1].contains("lost 3 event(s)") && said[1].contains("between 1.500 s and 2.250 s"),
+            "{said:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// max_outage 50 ms: takes 40 ms apart hold; a 70 ms gap does not.
