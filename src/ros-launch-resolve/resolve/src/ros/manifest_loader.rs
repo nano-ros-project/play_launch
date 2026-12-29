@@ -2329,8 +2329,9 @@ fn upstream_topics(
 /// What a hazard's FDTI charges for one subscriber's detection of `kind`
 /// (ros-contract v0.3.79, #177, register K59): `consequence::detection_charge`
 /// over the same detectors as [`detector_interval_ms`], with the target's
-/// silence facts. A silence timed by `max_outage` is charged `max_outage + κ
-/// + λ + ε`, a QoS event its time `+ ε`, `late` its `max_latency`; a charge
+/// silence facts. A silence timed by `max_outage` is charged
+/// `max_outage + κ + λ + ε`, a QoS event its time `+ ε`, `late` its
+/// `max_latency`; a charge
 /// whose facts are unstated is `Unverified`, never 0. The classes
 /// `detection_charge` does not time keep [`detector_interval_ms`]'s value.
 fn detector_charge(
@@ -13146,8 +13147,8 @@ topics:
         assert!(rule_messages(&index, "fdti-unverified").is_empty());
     }
 
-    /// K59: a silence timed by `max_outage` is charged max_outage + κ + λ
-    /// + ε, with λ = 0 for a timer path that polls the input (the reaction
+    /// K59: a silence timed by `max_outage` is charged
+    /// `max_outage + κ + λ + ε`, with λ = 0 for a timer path that polls the input (the reaction
     /// hop charges its wait): 200 + 2 + 0 + (201 · 5e-5 / (1 − 5e-5) + 1) =
     /// 203.01 ms, where the bare `max_outage` would have been 200.
     #[test]

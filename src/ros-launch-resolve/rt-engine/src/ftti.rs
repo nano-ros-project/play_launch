@@ -587,10 +587,12 @@ mod tests {
     /// over several facts; and L and R_take add on top of it.
     #[test]
     fn the_silence_part_is_ros_contracts_detection_charge() {
-        use ros_launch_manifest_types::consequence::{
-            DetectionCharge, Detectors, SilenceFacts, clock_error_ms, detection_charge,
+        use ros_launch_manifest_types::{
+            DetectMechanism, FaultKind,
+            consequence::{
+                DetectionCharge, Detectors, SilenceFacts, clock_error_ms, detection_charge,
+            },
         };
-        use ros_launch_manifest_types::{DetectMechanism, FaultKind};
         let us = |ms: f64| (ms * 1000.0).round() as u64;
         for (w, k, l, r, g) in [
             (200.0, 2.0, 3.0, 0.05, 1.0),
