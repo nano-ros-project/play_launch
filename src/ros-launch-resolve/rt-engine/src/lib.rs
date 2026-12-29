@@ -1552,7 +1552,7 @@ pub fn analyse_timers_within(
                     Some((name.clone(), end))
                 })
                 .collect();
-            let late = threads
+            let late: BTreeMap<String, Ns> = threads
                 .iter()
                 .zip(&late)
                 .filter(|(_, late)| **late > 0)
@@ -1562,9 +1562,12 @@ pub fn analyse_timers_within(
                         .map(|cb| (cb.name.clone(), *late))
                 })
                 .collect();
+            // Only for a timer set late: for any other the end is its
+            // window, which the pool has already.
             let mut analysis = analysis;
             analysis.from_tick = ends
                 .iter()
+                .filter(|(n, _)| late.contains_key(n.as_str()))
                 .map(|(n, e): (&String, &End)| (n.clone(), e.end))
                 .collect();
             return Timed {
