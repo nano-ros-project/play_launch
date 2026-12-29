@@ -9,11 +9,20 @@
 //! keeps: when M was entered, M''s availability, and the `mode` events
 //! entering M'.
 //!
-//! play_launch infers which level the system should be in from its guards;
-//! it does not observe which mode the system is in. A `mode` event is fed
-//! only where something reports it ([`Book::moved`]; the conformance traces
-//! do). With none fed, a move that would be due is not called late: the
-//! obligation is `recovery-unverified`, never a violation.
+//! play_launch infers which level the system should be in from its guards.
+//! Which mode the system is in, it sees in two ways:
+//! - a `mode` event fed by something that reports it ([`Book::moved`]; the
+//!   conformance traces do);
+//! - for a pair of levels that both state `commands`, and whose predicates
+//!   can never hold together, the upper level's commands holding while the
+//!   lower's do not ([`Book::moved_between`], `super::levels`): each level's
+//!   own statement of what being in it looks like (#55 E2).
+//!
+//! A move between a pair observed neither way is never called late: the
+//! obligation is `recovery-unverified`, never a violation. Commands that
+//! both levels' predicates can satisfy at once (a stop level's `velocity ==
+//! 0` is also a red light in nominal driving) tell nothing, so such a pair is
+//! not observed.
 
 use std::collections::BTreeMap;
 
@@ -28,11 +37,19 @@ struct Level {
     moves: Vec<u64>,
 }
 
+/// (level above, level below).
+type Pair = (String, String);
+
 #[derive(Debug, Default)]
 pub struct Book {
     levels: BTreeMap<String, Level>,
     /// A `mode` event was ever fed, so a move not fed did not happen.
     observed: bool,
+    /// Pairs whose moves are seen in their levels' `commands`, so a move
+    /// between one not seen did not happen.
+    observable: std::collections::BTreeSet<Pair>,
+    /// The moves seen that way, per pair, ns.
+    between: BTreeMap<Pair, Vec<u64>>,
     /// The (level, below, entry of below) obligations already judged.
     judged: std::collections::BTreeSet<(String, String, u64)>,
 }
@@ -140,7 +157,14 @@ impl Book {
             if available.is_empty() {
                 continue;
             }
-            let moves: Vec<u64> = above.moves.iter().map(|&m| ms(m)).collect();
+            let pair = (level.clone(), below.clone());
+            let mut moves: Vec<u64> = above
+                .moves
+                .iter()
+                .chain(self.between.get(&pair).into_iter().flatten())
+                .map(|&m| ms(m))
+                .collect();
+            moves.sort_unstable();
             let (verdict, due) = recovery_verdict(
                 up.recovery_within_ms,
                 down.dwell_min_ms,
@@ -153,6 +177,42 @@ impl Book {
             out.push(((level, below, entered), verdict, due));
         }
         out
+    }
+
+    /// A book for `modes`, each pair whose levels' `commands` can never
+    /// hold together observable (#55 E2).
+    pub fn for_modes(modes: &[super::view::ModeWatch]) -> Self {
+        let mut book = Self::default();
+        for (up, down) in pairs(modes) {
+            let find = |k: &str| modes.iter().find(|m| m.key == k);
+            if let (Some(a), Some(b)) = (find(&up), find(&down))
+                && super::levels::commands_disjoint(a, b)
+            {
+                book.observable(&up, &down);
+            }
+        }
+        book
+    }
+
+    /// A move from `below` into `level` is seen in their `commands`.
+    pub fn observable(&mut self, level: &str, below: &str) {
+        self.observable
+            .insert((level.to_string(), below.to_string()));
+    }
+
+    /// Whether a move from `below` into `level` is seen in their `commands`.
+    pub fn is_observable(&self, level: &str, below: &str) -> bool {
+        self.observable
+            .contains(&(level.to_string(), below.to_string()))
+    }
+
+    /// The system moved from `below` into `level` at `ns`, as their
+    /// `commands` show: `level`'s began to hold while `below`'s did not.
+    pub fn moved_between(&mut self, level: &str, below: &str, ns: u64) {
+        self.between
+            .entry((level.to_string(), below.to_string()))
+            .or_default()
+            .push(ns);
     }
 
     /// A `mode` event entering `level` at `ns`.
@@ -182,7 +242,7 @@ impl Book {
             let finding = match (verdict, up.recovery_within_ms, due) {
                 (Verdict::Violated, Some(within_ms), Some(due)) => {
                     let due_ns = (due * 1e6) as u64;
-                    if self.observed {
+                    if self.observed || self.observable.contains(&(level.clone(), below.clone())) {
                         Finding::Late {
                             level: level.clone(),
                             below: below.clone(),
