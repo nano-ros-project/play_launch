@@ -11827,6 +11827,14 @@ mod tests {
                 // K52: the engine's judging of one call. play_launch's
                 // timeout is computed at send + timeout, so a trace that
                 // records it elsewhere cannot arise here.
+                // rlm v0.3.77 (#169, K26): a guard message satisfying a
+                // hazard's `when` is a reported fault. The monitor arm is
+                // contract 142's follow-up to the pin; until then each case
+                // is listed as not realized here, never passed.
+                TraceCheck::HazardWhen { .. } => {
+                    not_realized.push(case.dir.display().to_string());
+                    continue;
+                }
                 TraceCheck::CallTimeout {
                     timeout_ms,
                     attempts,
