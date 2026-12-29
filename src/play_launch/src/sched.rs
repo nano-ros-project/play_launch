@@ -544,33 +544,6 @@ pub fn thread_state(tid: u32) -> Option<ThreadState> {
     })
 }
 
-/// The name prefix of a thread `play_launch_container`'s pinned executor
-/// runs a mutually exclusive group of two or more callbacks on, outside its
-/// pool (#572). Such a thread takes the container's priority minus one, so it
-/// never delays the pinned workers the analysis bounds.
-pub const EXCLUSIVE_THREAD_PREFIX: &str = "pl-excl-";
-
-/// What `task` gives thread `tid` of `pid`: a pinned container's
-/// [`EXCLUSIVE_THREAD_PREFIX`] thread runs one priority below it (#572),
-/// every other thread as `task` says. play_launch pins no container at a
-/// fixed priority of 1 (`pinned_workers::cpus_for`), so the priority below is
-/// always one.
-pub fn for_thread(pid: u32, tid: u32, task: &AppliedTask) -> std::borrow::Cow<'_, AppliedTask> {
-    if task.workers_pinned
-        && matches!(task.policy, SchedPolicy::Fifo | SchedPolicy::Rr)
-        && task.priority > 1
-        && tid != pid
-        && thread_name(pid, tid).starts_with(EXCLUSIVE_THREAD_PREFIX)
-    {
-        std::borrow::Cow::Owned(AppliedTask {
-            priority: task.priority - 1,
-            ..task.clone()
-        })
-    } else {
-        std::borrow::Cow::Borrowed(task)
-    }
-}
-
 /// A thread's name, empty when unreadable.
 pub fn thread_name(pid: u32, tid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm"))
@@ -636,7 +609,6 @@ pub fn deviations(pid: u32, task: &AppliedTask) -> Vec<Deviation> {
 
 /// [`deviations`] for one thread of `pid`.
 pub fn thread_deviations(pid: u32, tid: u32, task: &AppliedTask) -> Vec<Deviation> {
-    let task = &*for_thread(pid, tid, task);
     let mut out = Vec::new();
     let attr = read_attr(tid);
     // A reserved node's other threads have a fixed priority.
@@ -1231,7 +1203,7 @@ pub fn apply_task(pid: u32, task: &AppliedTask) -> Result<(), SchedApplyError> {
     }
 
     for tid in tids {
-        match apply_to_tid(tid, &for_thread(pid, tid, task)) {
+        match apply_to_tid(tid, task) {
             Ok(()) => {}
             Err(SchedApplyError::Syscall {
                 errno: libc::ESRCH, ..
@@ -2075,51 +2047,5 @@ mod tests {
         // PID 0 is never a real process (reserved), and /proc/0/stat doesn't
         // exist, so this reliably exercises the "gone/unreadable" path.
         assert_eq!(proc_start_time(0), None);
-    }
-
-    /// #572: a pinned container's `pl-excl-*` thread is applied and audited
-    /// one priority below the container; another thread, or the same thread
-    /// of a container whose workers are not pinned, at the container's.
-    #[test]
-    fn an_exclusive_group_s_thread_runs_one_priority_below_the_pool() {
-        let pid = std::process::id();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let spawn = |name: &str| {
-            let tx = tx.clone();
-            std::thread::Builder::new()
-                .name(name.into())
-                .spawn(move || {
-                    // SAFETY: gettid has no preconditions.
-                    tx.send(unsafe { libc::gettid() } as u32).unwrap();
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                })
-                .unwrap()
-        };
-        let excl = spawn("pl-excl-0");
-        let other = spawn("pl-rclrs");
-        let (a, b) = (rx.recv().unwrap(), rx.recv().unwrap());
-        let names = [thread_name(pid, a), thread_name(pid, b)];
-        let (excl_tid, other_tid) = if names[0].starts_with(EXCLUSIVE_THREAD_PREFIX) {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        let mut task = AppliedTask {
-            policy: SchedPolicy::Fifo,
-            priority: 20,
-            nice: 0,
-            cpus: None,
-            uclamp: None,
-            reservation: None,
-            task_name: "box".into(),
-            workers_pinned: true,
-        };
-        assert_eq!(for_thread(pid, excl_tid, &task).priority, 19);
-        assert_eq!(for_thread(pid, other_tid, &task).priority, 20);
-        assert_eq!(for_thread(pid, pid, &task).priority, 20);
-        task.workers_pinned = false;
-        assert_eq!(for_thread(pid, excl_tid, &task).priority, 20);
-        excl.join().unwrap();
-        other.join().unwrap();
     }
 }
