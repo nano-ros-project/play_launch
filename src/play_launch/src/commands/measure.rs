@@ -1182,8 +1182,8 @@ fn with_k59(alarm: String, run_arg: &Path, target: &str) -> String {
 
 /// The K59 facts of a run (ros-contract v0.3.79, #583), as comments and
 /// the lines under `measured.<target>`:
-/// - `monitor.credit_lag`: 0, stated. play_launch's runtime monitor times a
-///   window from the take's own timestamp, never from when it read it.
+/// - `monitor.credit_lag`: 0, by construction of play_launch's monitor,
+///   which credits a take at its own timestamp, never when it read it.
 /// - `monitor.check_latency`: `monitor.json`'s `delay_max_ms`, measured:
 ///   each sweep's delay runs from the previous sweep's start to this one's
 ///   end, the longest anything, a take or a window closing, waited to be
@@ -1229,8 +1229,8 @@ fn render_k59(run_arg: &Path) -> (String, String) {
             .push_str("# monitor: the run judged no contract, so its monitor checked nothing\n"),
         Some(m) => {
             monitor.push(
-                "      credit_lag: { max: 0ms, source: stated, run: \"play_launch's runtime \
-                 monitor times a window from the take's own timestamp\" }"
+                "      credit_lag: { max: 0ms, source: stated, run: \"by construction of \
+                 play_launch's monitor (credits at the take's timestamp)\" }"
                     .to_string(),
             );
             match m.delay_max_ms {

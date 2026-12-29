@@ -1422,7 +1422,7 @@ read from `measured.<target>.monitor` and `.clock` in the platform file.
 
 | Term | What `measure` prints | From |
 |---|---|---|
-| `monitor.credit_lag` | 0, stated | the monitor credits a take at the take's own time |
+| `monitor.credit_lag` | 0, by construction (`source: stated`) | the monitor credits a take at the take's own timestamp |
 | `monitor.check_latency` | measured | `monitor.json`'s longest sweep delay plus `outage_hold_max_ms`, the longest a silence was held behind a take whose publish was not yet read |
 | `clock.granularity` | measured | `clock_getres(CLOCK_MONOTONIC)`, in `interception/clock.json` |
 | `clock.drift` | measured only under chrony | chrony's tracking, residual plus skew, against the reference it names |
