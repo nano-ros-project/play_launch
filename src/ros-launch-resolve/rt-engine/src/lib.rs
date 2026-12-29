@@ -1408,6 +1408,18 @@ impl Timed {
 /// takes from reading the clock to the start of its wait, or 0 where it waits
 /// until a point in time. Without it no thread at or below that one has a bound.
 pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Timed {
+    analyse_timers_within(ROUNDS, cores, timers)
+}
+
+/// [`analyse_timers`], giving a timer up after `rounds` rounds in which how
+/// late it is set still moves: its thread has no bound then, and what it
+/// delays is told so. Rounds start again from 0 for the rest each time one is
+/// given up.
+pub fn analyse_timers_within(
+    rounds: usize,
+    cores: &[Core],
+    timers: &BTreeMap<String, Fact<Ns>>,
+) -> Timed {
     let mut stated = cores.to_vec();
     let mut threads = Vec::new();
     // The longest section of each: one executor serves all of a thread's timers.
@@ -1558,7 +1570,7 @@ pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Ti
         let lost: Vec<usize> = (0..threads.len())
             .filter(|&i| {
                 next[i] > shortest[i].saturating_mul(LATEST)
-                    || (round > ROUNDS && next[i] != late[i])
+                    || (round > rounds && next[i] != late[i])
             })
             .collect();
         round += 1;
