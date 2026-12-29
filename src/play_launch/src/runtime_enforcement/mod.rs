@@ -84,9 +84,9 @@ pub struct SinkOrigin {
     pub topic: u64,
     /// The publish, as the engine saw it (`monotonic_ns`).
     pub at_ns: u64,
-    /// The topic and stamp of the publish the data began as.
+    /// The topic and stamp (sec, nanosec) of the publish the data began as.
     pub source: u64,
-    pub source_stamp: Option<u64>,
+    pub source_stamp: Option<(i32, u32)>,
     /// A sampled hop, or an input whose publish was not seen, on the way:
     /// the attribution may be wrong, and the age is a lower bound.
     pub estimated: bool,
@@ -6536,7 +6536,8 @@ fn origin_link(
     if so.source != fnv1a(o.guard.as_bytes()) {
         return None;
     }
-    let k = so.source_stamp?;
+    let (sec, nsec) = so.source_stamp?;
+    let k = pack_stamp(sec, nsec);
     if o.stamps.contains(&k) {
         let o = rt.obligation.take()?;
         let how = if so.estimated {
@@ -8696,7 +8697,7 @@ mod tests {
                         topic: fnv1a(b"/cmd"),
                         at_ns: t0 + t * ms,
                         source: fnv1a(b"/status"),
-                        source_stamp: Some(pack_stamp(k, 0)),
+                        source_stamp: Some((k, 0)),
                         estimated,
                     })),
                     Settled(t) => re.observe_origin(OriginNote::Settled {

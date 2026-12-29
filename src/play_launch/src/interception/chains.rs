@@ -457,7 +457,10 @@ impl ChainBook {
                 topic,
                 at_ns,
                 source: origin.source,
-                source_stamp: origin.source_stamp,
+                // The engine keys a stamp its own way: send it whole.
+                source_stamp: origin
+                    .source_stamp
+                    .map(|k| ((k >> 32) as u32 as i32, k as u32)),
                 estimated: origin.estimated,
             }));
         }
@@ -1055,14 +1058,14 @@ mod tests {
                     topic: mid,
                     at_ns: 102 * MS,
                     source: guard,
-                    source_stamp: Some(7),
+                    source_stamp: Some((0, 7)),
                     estimated: false,
                 }),
                 OriginNote::Sink(SinkOrigin {
                     topic: cmd,
                     at_ns: 104 * MS,
                     source: guard,
-                    source_stamp: Some(7),
+                    source_stamp: Some((0, 7)),
                     estimated: true,
                 }),
                 OriginNote::Settled {
@@ -1090,7 +1093,7 @@ mod tests {
                 topic: mid,
                 at_ns: 111 * MS,
                 source: guard,
-                source_stamp: Some(8),
+                source_stamp: Some((0, 8)),
                 estimated: false,
             })),
             "{notes:?}"
