@@ -8,13 +8,15 @@
 
 use ros_launch_rt_engine::{
     Analysis, Arrival, Blocking, Callback, Core, Dispatch, Fact, Ns, Outcome, Release, Thread,
-    analyse,
+    Timed, analyse, analyse_timers,
     pool::{Pool, settle, settle_within},
     simulate::{
         Random,
         cpus::{Other, Placement, System, Work, simulate},
     },
 };
+
+use std::collections::BTreeMap;
 
 const POOL: i32 = 10;
 
@@ -222,7 +224,14 @@ fn feeding(r: &mut Random) -> System {
         },
         after: None,
         also: Vec::new(),
+        setup: 0,
     }];
+    // Half the time its executor reads the clock and sets up its wait (#336),
+    // so its timer can be set late; such a timer has no jitter of its own.
+    if r.below(2) == 0 {
+        others[0].setup = 1 + r.below(period / 20);
+        others[0].arrival.jitter = 0;
+    }
     if r.below(2) == 0 {
         let a = arrival(r);
         others.push(Other {
@@ -233,6 +242,7 @@ fn feeding(r: &mut Random) -> System {
             arrival: a,
             after: None,
             also: Vec::new(),
+            setup: 0,
         });
     }
     let mut work = vec![Work {
@@ -266,6 +276,7 @@ fn feeding(r: &mut Random) -> System {
             },
             after: Some((0, r.below(60))),
             also: Vec::new(),
+            setup: 0,
         });
     }
     let placement = if r.below(2) == 0 {
@@ -307,6 +318,9 @@ enum Leave {
     /// The pool's callbacks left over as a window of their producer starts:
     /// its runs alone count them (P15).
     Left,
+    /// How late a timer's executor sets it (#336): analysed as if it waited
+    /// until a point in time.
+    Setup,
 }
 
 fn callback(name: String, cost: Ns, releases: Vec<Release>, tail: Ns) -> Callback {
@@ -414,6 +428,14 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
     });
     for (s, mut r) in systems {
         let (cores, pool) = model(&s, leave);
+        // Each timer an executor sets after reading the clock, and its setup.
+        let timers: BTreeMap<String, Fact<Ns>> = s
+            .others
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.setup > 0 && leave != Leave::Setup)
+            .map(|(i, o)| (format!("o{i}"), Fact::Known(o.setup)))
+            .collect();
         let found = settle(
             &cores,
             std::slice::from_ref(&pool),
@@ -426,29 +448,29 @@ fn attack(seeds: std::ops::Range<u64>, leave: Leave) -> (usize, Ns, usize) {
                         }
                     }
                 }
-                (analyse(&c), c)
+                analyse_timers(&c, &timers)
             },
-            |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
-            |(a, _): &mut (Analysis, Vec<Core>)| a,
+            |t: &Timed| (&t.analysis, t.cores.as_slice()),
+            |t: &mut Timed| &mut t.analysis,
         );
-        // A thread's least bound: its window, or its runs counted one by one.
-        let analysis = &found.cpus.0;
-        let bound = |v: &ros_launch_rt_engine::Verdict| match v.outcome {
+        // A thread's least bound: its window, or its runs counted one by one,
+        // timed from its timer's time where an executor can set it late.
+        let timed = &found.cpus;
+        let analysis = &timed.analysis;
+        let least = |v: &ros_launch_rt_engine::Verdict| match v.outcome {
             Outcome::Bounded(b) => Some(analysis.shorter(v).map_or(b, |run| run.end)),
             _ => None,
         };
-        let work: Vec<Option<Ns>> = found.pools[0].iter().map(bound).collect();
+        let work: Vec<Option<Ns>> = found.pools[0].iter().map(least).collect();
         let others: Vec<Option<Ns>> = (0..s.others.len())
             .map(|i| {
                 let name = format!("o{i}");
-                found
-                    .cpus
-                    .0
+                let v = analysis
                     .verdicts
                     .iter()
                     .flatten()
-                    .find(|v| v.callback == name)
-                    .and_then(bound)
+                    .find(|v| v.callback == name)?;
+                least(v).map(|x| timed.from_timer(v, x).end)
             })
             .collect();
         for dense in [true, false] {
@@ -493,6 +515,7 @@ fn the_attack_notices_a_message_s_window_or_transit_left_out() {
             "the pool's callbacks left over as their producer's window starts",
             Leave::Left,
         ),
+        ("how late a timer's executor sets it", Leave::Setup),
     ] {
         let (_, over, _) = attack(1..1500, leave);
         assert!(over > 0, "leaving out {what} went unnoticed");
@@ -679,6 +702,7 @@ fn lidar_like(tick: Ns) -> System {
             },
             after: None,
             also: vec![],
+            setup: 0,
         }],
         priority: POOL,
         workers: 2,
@@ -757,11 +781,19 @@ fn a_thread_below_a_pool_it_releases_settles() {
 /// the lesser of the two counts is kept.
 #[test]
 fn counting_by_the_producer_s_runs_only_lowers_a_bound() {
-    let (mut with, mut without, mut lower) = (0, 0, 0);
+    let (mut with, mut without, mut lower, mut timed, mut late_lower) = (0, 0, 0, 0, 0);
     for seed in 1..1500 {
         let mut f = Random::new(seed + 1_000_000);
         let s = feeding(&mut f);
         let (cores, pool) = model(&s, Leave::Nothing);
+        let timers: BTreeMap<String, Fact<Ns>> = s
+            .others
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.setup > 0)
+            .map(|(i, o)| (format!("o{i}"), Fact::Known(o.setup)))
+            .collect();
+        timed += usize::from(!timers.is_empty());
         let run = |off: bool| {
             let found = settle(
                 &cores,
@@ -773,12 +805,13 @@ fn counting_by_the_producer_s_runs_only_lowers_a_bound() {
                             l.after = None;
                         }
                     }
-                    (analyse(&c), c)
+                    analyse_timers(&c, &timers)
                 },
-                |(a, c): &(Analysis, Vec<Core>)| (a, c.as_slice()),
-                |(a, _): &mut (Analysis, Vec<Core>)| a,
+                |t: &Timed| (&t.analysis, t.cores.as_slice()),
+                |t: &mut Timed| &mut t.analysis,
             );
-            let a = &found.cpus.0;
+            let t = &found.cpus;
+            let a = &t.analysis;
             let v = a
                 .verdicts
                 .iter()
@@ -786,7 +819,7 @@ fn counting_by_the_producer_s_runs_only_lowers_a_bound() {
                 .find(|v| v.callback == "o0")
                 .unwrap();
             match v.outcome {
-                Outcome::Bounded(b) => Some(a.shorter(v).map_or(b, |run| run.end)),
+                Outcome::Bounded(b) => Some(t.from_timer(v, a.shorter(v).map_or(b, |r| r.end)).end),
                 _ => None,
             }
         };
@@ -798,10 +831,17 @@ fn counting_by_the_producer_s_runs_only_lowers_a_bound() {
         if let (Some(a), Some(b)) = (a, b) {
             assert!(a <= b, "seed {seed}: {a} over {b}");
             lower += usize::from(a < b);
+            late_lower += usize::from(a < b && s.others[0].setup > 0);
         }
         with += usize::from(a.is_some());
         without += usize::from(b.is_some());
     }
-    eprintln!("bounded {with} with, {without} without; {lower} lower");
-    assert!(with > without && lower > 100, "{with} {without} {lower}");
+    eprintln!(
+        "bounded {with} with, {without} without; {lower} lower, {late_lower} of them \
+         among the {timed} whose timer an executor sets late"
+    );
+    assert!(
+        with > without && lower > 100 && late_lower > 50,
+        "{with} {without} {lower} {late_lower}"
+    );
 }
