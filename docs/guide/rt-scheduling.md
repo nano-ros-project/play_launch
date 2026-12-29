@@ -1974,23 +1974,30 @@ time the analysis gave (#407). The table still prints that time as `over ... ms`
 (Until 2026-12-28 `check` gave a bound here, which was not safe.)
 
 **A callback group of two or more callbacks: no bound (#572).** rclcpp's
-`MultiThreadedExecutor` does not run a callback that a busy member of its
+`MultiThreadedExecutor` does not run a callback that a busy member of its own
 mutually exclusive callback group blocks: it drops it at the next wait, and
 can then pass it over for ever in favour of the group's other callbacks, even
 at low load (Teper et al., "Thread Carefully", IEEE TCAD 2024, which refutes
-two published analyses of that executor on this ground). Every bound below
-assumes no callback is starved this way. So where such an executor holds a
-mutually exclusive group of two or more callbacks (a node that states no
-`concurrency:` has all its callbacks in rclcpp's default group; one that does
-groups the paths its `exclusive:` sets name; a service's, a response's or the
-parameter services' callbacks are in a group no contract states), `check
---explain` prints the executor's callbacks, and every callback whose bound
-charges its work or is released by its messages, as NOT BOUNDED, naming that,
-with the figure each would have *if the executor were work-conserving*. That
-figure is not a bound and is never compared with a `max_latency`. A node with
-`concurrency: { exclusive: [] }` and no services is not affected, nor is a
-composable with one callback. (Until 2026-12-29 `check` printed that figure as
-a bound.)
+two published analyses of that executor on this ground). So `check --explain`
+gives no bound to a callback of such an executor whose own group holds two or
+more callbacks, nor to any callback its messages release, directly or through
+others. It prints each as NOT BOUNDED, naming the group, with the figure it
+would have *if the executor were work-conserving*; that figure is not a bound
+and is never compared with a `max_latency`. A starved callback's work, when it
+runs, still counts against the others, so they keep their bounds.
+
+Which groups hold two or more: a node that states no `concurrency:` has its
+callbacks and its parameter services (every rclcpp node has them) in rclcpp's
+default group, so none of its callbacks has a bound, however few paths it has.
+That is most composables of a `component_container_mt` today: state
+`concurrency:` for a node to give its callbacks a bound. With `concurrency:`,
+its `exclusive:` sets decide, a server's handler and a client's response
+included; the parameter services stay in the default group, which holds
+several of them, and so have no bound of their own. A bound kept for a
+callback of such an executor says what it assumes: that the stock executor is
+work-conserving where no mutually exclusive group holds two or more callbacks.
+That is an argument from the paper, not a proof, so such a bound is never
+proved. (Until 2026-12-29 `check` printed every such figure as a bound.)
 
 rclcpp's `MultiThreadedExecutor` runs a
 `component_container_mt` (or a container given `--use_multi_threaded_executor`),

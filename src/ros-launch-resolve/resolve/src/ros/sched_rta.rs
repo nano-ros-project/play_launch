@@ -507,13 +507,13 @@ struct Builder<'a> {
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
     in_order: std::cell::Cell<bool>,
-    /// Whether a multi-threaded executor's bounds are withheld (#572): set
-    /// for the run that finds what rests on one.
-    strict_pools: std::cell::Cell<bool>,
-    /// The multi-threaded executors that can starve a callback (#572), by
-    /// thread name, with why: a mutually exclusive group of two or more
-    /// callbacks.
-    pooled: std::cell::RefCell<BTreeMap<String, String>>,
+    /// The callbacks of a multi-threaded executor that it can starve (#572),
+    /// with why: their own mutually exclusive group holds two or more.
+    starvable: std::cell::RefCell<BTreeMap<String, String>>,
+    /// Every callback of a multi-threaded executor.
+    in_pool: std::cell::RefCell<BTreeSet<String>>,
+    /// The callbacks whose messages release each callback.
+    released_by: std::cell::RefCell<BTreeMap<String, Vec<String>>>,
 }
 
 /// One CPU's case on its way to the checker: the case with the claims format
@@ -696,8 +696,9 @@ impl<'a> Builder<'a> {
             pool_twins: Default::default(),
             shares: Default::default(),
             in_order: Default::default(),
-            strict_pools: Default::default(),
-            pooled: Default::default(),
+            starvable: Default::default(),
+            in_pool: Default::default(),
+            released_by: Default::default(),
         }
     }
 
@@ -1448,47 +1449,61 @@ impl<'a> Builder<'a> {
         out
     }
 
-    /// Two or more of `node`'s callbacks in one mutually exclusive group, if
-    /// any may be (#572): with no `concurrency:`, rclcpp's default group
-    /// holds them all; with one, an `exclusive:` set over the paths of two
-    /// callbacks, or a callback no path names (a service's, a response's,
-    /// the parameter services'), whose group the contract does not say.
-    fn shared_group(&self, node: &str, callbacks: &[Released]) -> Option<String> {
-        let names = |cs: Vec<&Released>| {
-            cs.iter()
-                .map(|c| format!("{node}/{}", c.name))
-                .collect::<Vec<_>>()
-                .join(" and ")
-        };
-        let g = self.graph.nodes.get(node);
-        let others = g.is_some_and(|n| !n.servers.is_empty() || !n.clients.is_empty())
-            || self.host.parameter_services().is_some();
-        match g.and_then(|n| n.concurrency.as_ref()) {
-            None => (callbacks.len() + usize::from(others) >= 2).then(|| {
-                format!(
-                    "{node} states no `concurrency:`, so its callbacks share rclcpp's default \
-                     mutually exclusive group"
-                )
-            }),
-            Some(decl) => decl
-                .exclusive
-                .iter()
-                .find_map(|set| {
-                    let in_set: Vec<&Released> = callbacks
+    /// The callbacks of a pooled `node` whose own mutually exclusive group
+    /// holds two or more callbacks, with why (#572, as ros-contract's owner
+    /// ruled). With no `concurrency:`, rclcpp's default group holds every
+    /// callback of the node and its parameter services, which every rclcpp
+    /// node has: all of them. With one, `concurrency:` speaks for the node's
+    /// paths, a server's handler and a client's response included: a path's
+    /// callback whose `exclusive:` set covers two or more callbacks. The
+    /// parameter services are in the default group, which holds several of
+    /// them, and no path.
+    fn starvable_of(
+        &self,
+        node: &str,
+        callbacks: &[Released],
+        mine: &[Callback],
+    ) -> Vec<(String, String)> {
+        let params = format!("{node}/parameter services");
+        match self
+            .graph
+            .nodes
+            .get(node)
+            .and_then(|n| n.concurrency.as_ref())
+        {
+            None => {
+                let why = format!(
+                    "{node} states no `concurrency:`, so its callbacks and its parameter services \
+                     share rclcpp's default mutually exclusive group"
+                );
+                mine.iter().map(|c| (c.name.clone(), why.clone())).collect()
+            }
+            Some(decl) => {
+                let mut out: Vec<(String, String)> = Vec::new();
+                for set in &decl.exclusive {
+                    let in_set: Vec<String> = callbacks
                         .iter()
                         .filter(|c| c.paths.iter().any(|p| set.contains(p)))
+                        .map(|c| format!("{node}/{}", c.name))
                         .collect();
-                    (in_set.len() >= 2)
-                        .then(|| format!("{} share a mutually exclusive group", names(in_set)))
-                })
-                .or_else(|| {
-                    (others && !callbacks.is_empty()).then(|| {
-                        format!(
-                            "{node}'s services, responses or parameter services are in a group \
-                             its `concurrency:` does not state"
-                        )
-                    })
-                }),
+                    if in_set.len() >= 2 {
+                        let why =
+                            format!("{} share a mutually exclusive group", in_set.join(" and "));
+                        for n in in_set {
+                            if !out.iter().any(|(m, _)| m == &n) {
+                                out.push((n, why.clone()));
+                            }
+                        }
+                    }
+                }
+                if mine.iter().any(|c| c.name == params) {
+                    out.push((
+                        params,
+                        format!("{node}'s parameter services share rclcpp's default mutually exclusive group"),
+                    ));
+                }
+                out
+            }
         }
     }
 
@@ -1595,16 +1610,6 @@ impl<'a> Builder<'a> {
                     },
                 })
                 .collect();
-            // #572: rclcpp's MultiThreadedExecutor drops a ready callback
-            // its group's busy member blocks, and can then pass it over for
-            // ever (Teper et al., TCAD 2024, section III-B). Only a mutually
-            // exclusive group of two or more callbacks can block one.
-            let shared_group = if pooled {
-                self.shared_group(node, callbacks)
-            } else {
-                None
-            };
-
             // Every rclcpp node answers its parameter services on its own
             // executor; counted where a term states what that costs.
             if let Some((cost, arrival, _)) = self.host.parameter_services() {
@@ -1665,14 +1670,29 @@ impl<'a> Builder<'a> {
                 self.woken_late(&mut c.releases);
                 c.tail += handoff;
             }
+            // What releases each callback, for #572's walk.
+            for c in &mine {
+                let by: Vec<String> = c
+                    .releases
+                    .iter()
+                    .filter_map(|r| match r {
+                        Release::After { callback, .. } => Some(callback.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                self.released_by.borrow_mut().insert(c.name.clone(), by);
+            }
             if pooled {
                 entry.1.dispatch = Dispatch::Pooled;
-                if let Some(why) = shared_group {
-                    self.pooled
-                        .borrow_mut()
-                        .entry(entry.1.name.clone())
-                        .or_insert(why);
-                }
+                // #572: rclcpp's MultiThreadedExecutor drops a ready callback
+                // its group's busy member blocks, and can pass it over for
+                // ever (Teper et al., TCAD 2024, section III-B).
+                self.in_pool
+                    .borrow_mut()
+                    .extend(mine.iter().map(|c| c.name.clone()));
+                self.starvable
+                    .borrow_mut()
+                    .extend(self.starvable_of(node, callbacks, &mine));
             }
             entry.1.callbacks.extend(mine);
             entry.1.missing.extend(missing);
@@ -1692,17 +1712,6 @@ impl<'a> Builder<'a> {
                      callback, which is not analysed; give it SCHED_FIFO",
                     t.name
                 ));
-            }
-            // Every bound of a pool rests on work conservation: no worker
-            // idles while a callback it may run is ready. rclcpp's own
-            // `MultiThreadedExecutor`, which every pool runs today, does not
-            // keep it: it can starve a callback indefinitely (Teper et al.,
-            // TCAD 2024; #572). The analysis takes it; `responses_of` then
-            // withholds every bound that rests on it.
-            if self.strict_pools.get()
-                && let Some(why) = self.pooled.borrow().get(&t.name)
-            {
-                t.missing.push(work_conserving(&t.name, why));
             }
             // On several CPUs a pool is serialised onto one that takes the
             // interference of all of them (#35, case 2), in `solve`.
@@ -2870,45 +2879,74 @@ fn unfit_why(u: &ros_launch_rt_engine::certificate::Unfit) -> String {
     }
 }
 
-/// #572: no multi-threaded executor play_launch runs keeps work
-/// conservation, which every bound of one rests on, so each such bound, and
-/// each that charges its work or its messages, is withheld. `strict` analyses
-/// again with each executor's response missing, and the engine's own
-/// propagation of a missing fact names every bound that rests on one. Such a
-/// path is NOT BOUNDED, naming the executors; its figure is kept as known,
-/// what it would be were they work-conserving.
-fn withhold_pool_bounds(
-    builder: &Builder<'_>,
-    out: &mut Responses,
-    strict: impl FnOnce() -> BTreeMap<String, (Option<u32>, Verdict)>,
-) {
-    let pooled = builder.pooled.borrow();
-    if pooled.is_empty() {
+/// #572, as ros-contract's owner ruled: rclcpp's MultiThreadedExecutor can
+/// pass over, for ever, a callback whose own mutually exclusive group holds
+/// two or more callbacks (Teper et al., TCAD 2024). Such a callback has no
+/// bound, and neither has one its messages release, directly or through
+/// others. Its work, when it runs, is still charged to the others as
+/// interference, so they keep their bounds. Each such path is NOT BOUNDED,
+/// naming the callbacks that can starve, with its figure kept as known. A
+/// pool's callback that keeps a bound says what that assumes.
+fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
+    let in_pool = builder.in_pool.borrow();
+    if in_pool.is_empty() {
         return;
     }
-    let strict = strict();
-    let why: Vec<String> = pooled.iter().map(|(n, w)| work_conserving(n, w)).collect();
+    let starvable = builder.starvable.borrow();
+    let released_by = builder.released_by.borrow();
+    // Each callback, with the starvable callbacks its release rests on.
+    let mut roots: BTreeMap<String, BTreeSet<String>> = starvable
+        .keys()
+        .map(|c| (c.clone(), BTreeSet::from([c.clone()])))
+        .collect();
+    loop {
+        let mut changed = false;
+        for (c, by) in released_by.iter() {
+            let from: BTreeSet<String> = by
+                .iter()
+                .filter_map(|p| roots.get(p))
+                .flatten()
+                .cloned()
+                .collect();
+            let mine = roots.entry(c.clone()).or_default();
+            let before = mine.len();
+            mine.extend(from);
+            changed |= mine.len() != before;
+        }
+        if !changed {
+            break;
+        }
+    }
     for p in &mut out.paths {
-        let rests = p.callbacks.iter().any(|c| {
-            strict
-                .get(c)
-                .is_some_and(|(_, v)| !matches!(v.outcome, Outcome::Bounded(_)))
-        });
-        if !rests {
+        let rests: BTreeSet<&String> = p
+            .callbacks
+            .iter()
+            .filter_map(|c| roots.get(c))
+            .flatten()
+            .collect();
+        if rests.is_empty() {
+            if p.callbacks.iter().any(|c| in_pool.contains(c))
+                && let Kind::Bounded { why, .. } = &mut p.kind
+            {
+                why.push_str(&format!("; {POOL_ASSUMPTION}"));
+            }
             continue;
         }
+        let why: Vec<String> = rests
+            .iter()
+            .map(|r| work_conserving(r, &starvable[*r]))
+            .collect();
         p.outcome = match std::mem::replace(&mut p.outcome, Outcome::Overloaded) {
             Outcome::Bounded(x) => Outcome::Unbounded {
-                missing: why.clone(),
+                missing: why,
                 known: Some(x),
             },
             Outcome::Unbounded { mut missing, known } => {
-                missing.extend(
-                    why.iter()
-                        .filter(|w| !missing.contains(w))
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                );
+                for w in why {
+                    if !missing.contains(&w) {
+                        missing.push(w);
+                    }
+                }
                 Outcome::Unbounded { missing, known }
             }
             other => other,
@@ -2918,15 +2956,20 @@ fn withhold_pool_bounds(
     }
 }
 
-/// How [`work_conserving`] begins.
-pub(crate) const WORK_CONSERVING: &str = "a work-conserving executor for ";
+/// What a pool's bound assumes where no callback of it can starve (#572).
+pub(crate) const POOL_ASSUMPTION: &str = "assuming the stock MultiThreadedExecutor is \
+     work-conserving where no mutually exclusive group holds two or more callbacks (Teper et al. \
+     2024)";
 
-/// Why a multi-threaded executor has no bound (#572).
-pub(crate) fn work_conserving(name: &str, why: &str) -> String {
+/// How [`work_conserving`] begins.
+pub(crate) const WORK_CONSERVING: &str = "that rclcpp's MultiThreadedExecutor does not starve ";
+
+/// Why a callback that can be starved, or one it releases, has no bound
+/// (#572).
+pub(crate) fn work_conserving(callback: &str, why: &str) -> String {
     format!(
-        "{WORK_CONSERVING}{name}: {why}, and rclcpp's MultiThreadedExecutor can starve a \
-         callback of such a group indefinitely, which its bound does not allow (Teper et al., \
-         IEEE TCAD 2024; #572)"
+        "{WORK_CONSERVING}{callback}: {why}, and it can pass over a callback of such a group \
+         indefinitely (Teper et al., IEEE TCAD 2024; #572)"
     )
 }
 
@@ -3202,11 +3245,7 @@ pub(super) fn responses_of(
             });
         }
     }
-    withhold_pool_bounds(&builder, &mut out, || {
-        let strict = Builder::new(graph, index, plan, costs, host, containers, ranks);
-        strict.strict_pools.set(true);
-        strict.solve()
-    });
+    withhold_pool_bounds(&builder, &mut out);
     if builder
         .callbacks
         .keys()
@@ -3902,10 +3941,10 @@ impl Responses {
                         "response-time",
                         at,
                         format!(
-                            "{}/{} has no response time: it rests on the multi-threaded \
-                             executor{} {}, whose bound assumes a work-conserving executor, and \
-                             rclcpp's MultiThreadedExecutor can starve a callback indefinitely \
-                             (Teper et al., IEEE TCAD 2024; #572){}",
+                            "{}/{} has no response time: it rests on the callback{} {}, which rclcpp's \
+                             MultiThreadedExecutor can pass over indefinitely, a busy member of \
+                             its mutually exclusive group blocking it (Teper et al., IEEE TCAD \
+                             2024; #572){}",
                             p.node,
                             p.path,
                             if names.len() > 1 { "s" } else { "" },
@@ -8536,62 +8575,74 @@ topics:
         assert!(said.iter().any(|m| m.starts_with("/brake/")), "{said:?}");
         assert!(said.iter().any(|m| m.starts_with("/detect/")), "{said:?}");
         assert!(!said.iter().any(|m| m.starts_with("/lidar/")), "{said:?}");
-        // With no group that can block a callback, nothing names it.
-        assert!(!bounds.render().contains("work-conserving"));
+        // With no group that can block a callback, nothing names it, and
+        // the pool's bound says what it assumes.
+        assert!(
+            !bounds
+                .render()
+                .contains("if the executor were work-conserving")
+        );
+        assert!(
+            matches!(kind(&bounds, "/detect"), Kind::Bounded { why, .. } if why.contains(POOL_ASSUMPTION)),
+            "{:?}",
+            kind(&bounds, "/detect")
+        );
         assert!(
             !bounds
                 .diagnostics()
                 .iter()
                 .any(|d| d.message.contains("#572"))
         );
-        // A composable of a multi-threaded container that states no
-        // `concurrency:`: rclcpp's default group holds both its callbacks.
-        // Its sibling, one callback alone, is bounded no more: they share
-        // the executor.
+        // Composables of a multi-threaded container. `a` states no
+        // `concurrency:`: rclcpp's default group holds its callback and its
+        // parameter services, so even one path is withheld. `b` states
+        // `exclusive: []`: its callback is alone in its group and keeps its
+        // bound, which charges a's work as interference, and says what it
+        // assumes.
         let launch = r#"<launch>
   <node_container pkg="rclcpp_components" exec="component_container_mt" name="box" namespace="/">
     <composable_node pkg="p" plugin="p::A" name="a"/>
     <composable_node pkg="p" plugin="p::B" name="b"/>
   </node_container>
 </launch>"#;
-        let two = |a_paths: &str| {
-            format!(
-                "nodes:\n  a:\n    pub: {{ x: {{}} }}\n    paths:\n{a_paths}  b:\n    pub: {{ y: {{}} }}\n    \
-                 paths:\n      tick: {{ trigger: {{ timer: {{ rate: 50Hz }} }}, output: [y], max_latency: 20ms }}\n\
-                 topics:\n  /x: {{ type: std_msgs/msg/Header, pub: [a/x] }}\n  /y: {{ type: std_msgs/msg/Header, pub: [b/y] }}\n"
-            )
-        };
-        let one_path =
-            "      tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }\n";
-        let two_paths = "      tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }\n      \
-                         slow: { trigger: { timer: { rate: 10Hz } }, output: [x], max_latency: 50ms }\n";
+        let boxed = "nodes:
+  a:
+    pub: { x: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }
+  b:
+    concurrency: { exclusive: [] }
+    pub: { y: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [y], max_latency: 20ms }
+topics:
+  /x: { type: std_msgs/msg/Header, pub: [a/x] }
+  /y: { type: std_msgs/msg/Header, pub: [b/y] }
+";
         let box_plan = "target: posix
 priority_assignment: manual
 resources: { rt_priority_band: { min: 10, max: 40 } }
 overrides:
   box: { sched_class: SCHED_FIFO, priority: 20, core: 2, sleep_setup: 0us }
-  a: { budgets: { tick: 4ms, slow: 2ms }, sleep_setup: 0us }
+  a: { budget: 4ms, sleep_setup: 0us }
   b: { budget: 4ms, sleep_setup: 0us }
 ";
-        let alone = run(
-            launch,
-            &two(one_path),
-            &box_plan.replace("budgets: { tick: 4ms, slow: 2ms }", "budget: 4ms"),
-            &host,
-            false,
+        let r = run(launch, boxed, box_plan, &host, false);
+        assert_eq!(kind(&r, "/a"), Kind::NotBounded);
+        assert!(
+            missing(&r, "/a")
+                .iter()
+                .any(|m| m.contains("/a states no `concurrency:`")),
+            "{:?}",
+            missing(&r, "/a")
         );
-        let paired = run(launch, &two(two_paths), box_plan, &host, false);
-        for n in ["/a", "/b"] {
-            assert!(ms(&alone, n).is_some(), "{n}: {:?}", missing(&alone, n));
-            assert_eq!(kind(&paired, n), Kind::NotBounded, "{n}");
-            assert!(
-                missing(&paired, n)
-                    .iter()
-                    .any(|m| m.contains("/a states no `concurrency:`")),
-                "{n}: {:?}",
-                missing(&paired, n)
-            );
-        }
+        assert!(pooled(&r, "/a").is_some(), "{:?}", missing(&r, "/a"));
+        assert!(ms(&r, "/b").is_some(), "{:?}", kind(&r, "/b"));
+        assert!(
+            matches!(kind(&r, "/b"), Kind::Bounded { why, .. } if why.contains(POOL_ASSUMPTION)),
+            "{:?}",
+            kind(&r, "/b")
+        );
         // On one CPU as on several.
         let one = PLAN
             .replace(
@@ -8706,10 +8757,12 @@ overrides:
         let contract = r#"
 nodes:
   a:
+    concurrency: { exclusive: [] }
     pub: { x: {} }
     paths:
       tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }
   b:
+    concurrency: { exclusive: [] }
     pub: { y: {} }
     paths:
       tick: { trigger: { timer: { rate: 50Hz } }, output: [y], max_latency: 20ms }
