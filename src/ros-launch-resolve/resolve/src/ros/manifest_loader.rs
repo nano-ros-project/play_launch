@@ -11791,10 +11791,7 @@ mod tests {
         assert_eq!(hazard_fault_kinds(&[], true), (F::DEFAULT.to_vec(), false));
         assert_eq!(
             hazard_fault_kinds(&[], false),
-            (
-                vec![F::Omission, F::Late, F::Loss, F::Overrun],
-                false
-            )
+            (vec![F::Omission, F::Late, F::Loss, F::Overrun], false)
         );
         assert_eq!(
             hazard_fault_kinds(&[F::Omission, F::Reported], false),

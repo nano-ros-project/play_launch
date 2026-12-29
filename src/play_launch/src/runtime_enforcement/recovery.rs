@@ -93,12 +93,14 @@ impl Book {
 
     /// Which mode the system is in is observed from now on, so a move not
     /// fed did not happen (a conformance trace states every move).
+    #[cfg(test)]
     pub fn observing(&mut self) {
         self.observed = true;
     }
 
     /// Is an obligation still open at `now_ns`: due later than now, or with
     /// no `recovery.within` to make it due?
+    #[cfg(test)]
     pub fn open(&self, modes: &[super::view::ModeWatch], now_ns: u64) -> bool {
         self.verdicts(modes, now_ns).iter().any(|(k, v, _)| {
             *v == ros_launch_manifest_check::conformance::Verdict::Unverified

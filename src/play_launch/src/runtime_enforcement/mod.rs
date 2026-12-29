@@ -9758,7 +9758,6 @@ pub(crate) mod tests {
     /// `guard_ms`, stamped 1, 2, ...; the reaction's output `/out` comes at
     /// `outputs_ms`, carrying the stamp of the latest fault before it when
     /// it is in `traced_ms` (linked back), a fresh one otherwise.
-    #[allow(clippy::too_many_arguments)]
     /// A K57 trace through the engine (ros-contract v0.3.78): `below`
     /// entered, `level` available over each interval, and the `mode` events
     /// entering it, ticked every 10 ms to the trace's end.
@@ -9846,6 +9845,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn hazard_when_played(
         hazard: &str,
         when: Option<&ros_launch_manifest_types::types::ValuePredicate>,
