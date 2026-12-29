@@ -81,7 +81,7 @@ impl Executor {
     /// From the wait result: the first entity of a free group, in its order.
     /// The fair rule takes a group's blocked entities first; an entity it
     /// passes over because its group is busy is skipped, and remembered.
-    fn from_result(&mut self, busy: &BTreeSet<usize>) -> Option<usize> {
+    fn take_from_result(&mut self, busy: &BTreeSet<usize>) -> Option<usize> {
         if self.rule == Rule::Fair
             && let Some(e) = self.blocked_first(busy)
         {
@@ -103,7 +103,7 @@ impl Executor {
         busy: &BTreeSet<usize>,
         ready: impl FnOnce() -> Vec<(usize, usize)>,
     ) -> Option<usize> {
-        if let Some(e) = self.from_result(busy) {
+        if let Some(e) = self.take_from_result(busy) {
             return Some(e);
         }
         let left = std::mem::take(&mut self.result);
@@ -121,7 +121,7 @@ impl Executor {
             .into_iter()
             .filter(|(e, g)| !busy.contains(g) && !skipped.contains(e))
             .collect();
-        self.from_result(busy)
+        self.take_from_result(busy)
     }
 }
 
