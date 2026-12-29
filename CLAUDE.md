@@ -655,16 +655,20 @@ Composable nodes don't have separate directories — metadata in parent containe
   fails a branch that writes `## Unreleased` directly (`changelog.d/README.md`).
 
 ### Building & Testing
-- **ALWAYS** use `just build` (never `colcon build` directly)
-- **ALWAYS** use Bash tool's `timeout` parameter (never `timeout` command prefix)
-- Temp files in `tmp/` (gitignored), never `/tmp`. Avoid writing large shell scripts in Bash tool — create files using Write/Edit tool instead of `cat` + EOF heredoc.
+- Claude Code hooks (`scripts/hooks/`, one file per rule, registered in
+  `.claude/settings.json`) refuse `colcon build`, the `timeout` command,
+  SIGKILL to a single process, `play_launch` from `PATH`, writes to `/tmp`,
+  files written with a heredoc, edits to `CHANGELOG.md` and new
+  files in `docs/issues/`, naming what to do instead, and ask before
+  `git submodule update`. A new rule a script can
+  decide goes there, with cases in `test.sh`, not here.
+- Set the Bash tool's `timeout` parameter on a command that can run long.
+- Build with `just build`; temp files go in `tmp/` (gitignored), never `/tmp`. Avoid writing large shell scripts in Bash tool — create files using Write/Edit tool instead of `cat` + EOF heredoc.
 - **External source exploration**: download source repos to `external/` (gitignored) for deep exploration. Use `gh api` only for quick peeks or GitHub-specific features (issues, PRs, actions).
 - **Standalone crates** (outside the workspace, with their own `[workspace]` in Cargo.toml) must have a `/target/` `.gitignore` — e.g. `play_launch_interception`, `rcl_interception_sys`, `spsc_shm`
-- **Test CLI verbs against `install/play_launch/lib/play_launch/play_launch`,
-  not whatever `play_launch` is on `PATH`.** A pip-installed copy in
-  `~/.local/bin` shadows the build and fails a new verb with
-  `error: unrecognized subcommand 'check'` — which reads as "the feature is
-  missing" rather than "you ran last month's binary" (issue #0020).
+- Test CLI verbs against `install/play_launch/lib/play_launch/play_launch`; the
+  one on `PATH` may be an old pip install, which fails a new verb with
+  `error: unrecognized subcommand` (issue #0020).
 - **A truncated pipeline is not a negative result.** `… | grep X | head -30` on
   a diagnostic that prints source excerpts drops later matches, and the absence
   then looks like a finding. Confirmed the hard way this session: a
@@ -790,9 +794,13 @@ install shadowing the real one) and #0015 (a capability dropped by a rebuild):
 the artifact looks right and behaves wrong.
 
 ### Process Management
-- **NEVER** `kill -9` individual processes — kill the process group (PGID):
+- **NEVER** `kill -9` individual processes — kill the process group (PGID),
+  once it is known to be neither 1 (`kill -9 -1` is every process) nor your own:
   ```bash
-  PGID=$(ps -o pgid= -p $PID | tr -d ' '); kill -TERM -$PGID; sleep 2; kill -9 -$PGID
+  PGID=$(ps -o pgid= -p $PID | tr -d ' '); OWN=$(ps -o pgid= -p $$ | tr -d ' ')
+  if [ "$PGID" -gt 1 ] && [ "$PGID" != "$OWN" ]; then
+    kill -TERM -$PGID; sleep 2; kill -9 -$PGID
+  fi
   ```
 - Use `just kill-orphans` to clean up stray ROS processes
 
