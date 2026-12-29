@@ -306,6 +306,14 @@ pub struct Responses {
     pub systems: Vec<(SystemCase, Vec<Vec<String>>)>,
     /// What each stream that holds takes on trust, as the checker names it.
     pub streams_assumed: Vec<String>,
+    /// Each multi-threaded executor's serialised core as a case (#35,
+    /// ros-contract #172), with the callback of each task. Its claims are the
+    /// executor's callbacks whose bound the core gives; the checker judges
+    /// their arithmetic only, since the reduction to that core is not proved
+    /// yet, so each stays bounded.
+    pub pool_twins: Vec<(Case, Vec<String>)>,
+    /// Of the claims of [`Self::pool_twins`]: accepted, and claimed.
+    pub pool_arithmetic: (usize, usize),
     /// What [`Self::check_with_lean`] found, for the closing note.
     pub lean: Option<String>,
     /// Claims ros-contract's checker did not accept, and checker failures: errors.
@@ -495,6 +503,8 @@ struct Builder<'a> {
     cases: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     /// As [`Responses::systems`].
     systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
+    /// As [`Responses::pool_twins`].
+    pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
     in_order: std::cell::Cell<bool>,
 }
@@ -676,6 +686,7 @@ impl<'a> Builder<'a> {
             messages: Default::default(),
             cases: Default::default(),
             systems: Default::default(),
+            pool_twins: Default::default(),
             shares: Default::default(),
             in_order: Default::default(),
         }
@@ -2355,6 +2366,7 @@ impl<'a> Builder<'a> {
             |(timed, _)| &mut timed.analysis,
         );
         let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        self.pool_twins(&pool_verdicts, &settled.serialised);
         self.solve_on(&cpus, timed, limited, pool_verdicts, &settled.fed)
     }
 
@@ -2396,6 +2408,70 @@ impl<'a> Builder<'a> {
 
     /// What follows the CPUs' analysis: the rows, the certificates, the
     /// clusters, the wake-up and the reservations.
+    /// Each pool's serialised core as a case whose arithmetic the checker
+    /// judges (#35, ros-contract #172): the pool's callbacks as one level of
+    /// equal ranks, served in any order, as the serialised analysis takes
+    /// them. A claim is kept only where the core, analysed so,
+    /// gives exactly the pool's bound; a pinned pool's lower bound, or one
+    /// that settled no bound, is not the core's.
+    fn pool_twins(&self, verdicts: &[Vec<Verdict>], serialised: &[Core]) {
+        for (verdicts, core) in verdicts.iter().zip(serialised) {
+            let Some(pool) = core.threads.first() else {
+                continue;
+            };
+            // One thread per callback at the pool's priority: tasks of one
+            // level in different slots, which the checker serves in any
+            // order, charging each the others as ranked ahead of it.
+            let mut twin = core.clone();
+            let split: Vec<_> = pool
+                .callbacks
+                .iter()
+                .map(|cb| {
+                    let mut t = pool.clone();
+                    t.name = cb.name.clone();
+                    t.dispatch = Dispatch::AnyOrder;
+                    t.callbacks = vec![cb.clone()];
+                    t
+                })
+                .collect();
+            twin.threads.splice(0..1, split);
+            let found = ros_launch_rt_engine::analyse(std::slice::from_ref(&twin));
+            let producer = Producer {
+                name: "play_launch check".into(),
+                version: crate::producer::DEFAULT_VERSION.into(),
+            };
+            let premises = Premises {
+                budgeted: false,
+                suspends: false,
+            };
+            let id = format!(
+                "{}-serialised",
+                pool.name.trim_start_matches('/').replace('/', "-")
+            );
+            let made = certificate::case(&twin, &found.verdicts[0], &id, producer, premises);
+            let Ok(mut case) = made else {
+                continue;
+            };
+            let names: Vec<String> = twin
+                .threads
+                .iter()
+                .flat_map(|t| &t.callbacks)
+                .map(|c| c.name.clone())
+                .collect();
+            let n = pool.callbacks.len();
+            case.claims.retain(|c| {
+                c.task < n
+                    && matches!(
+                        (&verdicts.get(c.task).map(|v| &v.outcome), &found.verdicts[0][c.task].outcome),
+                        (Some(Outcome::Bounded(a)), Outcome::Bounded(b)) if a == b
+                    )
+            });
+            if !case.claims.is_empty() {
+                self.pool_twins.borrow_mut().push((case, names));
+            }
+        }
+    }
+
     fn solve_on(
         &self,
         cpus: &[Option<u32>],
@@ -2997,6 +3073,7 @@ pub(super) fn responses_of(
     out.chains = chains(index, graph, &out.paths);
     out.cases = builder.cases.take();
     out.systems = builder.systems.take();
+    out.pool_twins = builder.pool_twins.take();
     out.shares = builder.shares.take();
     out.in_order = builder.in_order.get();
     out.parameter_services = host.parameter_services().map(|(_, _, from)| from);
@@ -3328,7 +3405,11 @@ impl Responses {
             .systems
             .iter()
             .map(|(s, _)| serde_json::to_string(s).expect("a system serializes") + "\n");
-        cases.chain(systems).collect()
+        let pools = self
+            .pool_twins
+            .iter()
+            .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
+        cases.chain(systems).chain(pools).collect()
     }
 
     /// Every case, each with the callback of each task: those written alone,
@@ -3352,6 +3433,7 @@ impl Responses {
             .paths
             .iter()
             .any(|p| matches!(p.kind, Kind::Proved { .. }) || p.message == Some(Message::Claimed))
+            && self.pool_twins.is_empty()
         {
             return;
         }
@@ -3443,6 +3525,31 @@ impl Responses {
                 p.message = None;
             }
         }
+        // A pool's serialised core: arithmetic only, the pool stays bounded
+        // (#35, ros-contract #172). A claim refused is the engine's error.
+        let mut pool = (0, 0);
+        for (case, names) in &self.pool_twins {
+            for claim in &case.claims {
+                let answer = answers
+                    .get(&(case.id.clone(), claim.task))
+                    .cloned()
+                    .unwrap_or_else(|| "no answer".into());
+                pool.1 += 1;
+                if answer == "bounded" {
+                    pool.0 += 1;
+                    continue;
+                }
+                let name = names.get(claim.task).cloned().unwrap_or_default();
+                self.lean_rejected.push((
+                    case.id.clone(),
+                    format!(
+                        "{name}: ros-contract's Lean checker did not accept the arithmetic of its \
+                         bound on its executor's serialised core ({answer})"
+                    ),
+                ));
+            }
+        }
+        self.pool_arithmetic = pool;
         // Of proved bounds, and of those with a message on their CPU.
         let (mut accepted, mut claimed) = ([0, 0], [0, 0]);
         for p in &mut self.paths {
@@ -3491,6 +3598,14 @@ impl Responses {
             note += &format!(
                 ", and the arithmetic of {} of {} claims beside a message",
                 accepted[1], claimed[1]
+            );
+        }
+        if pool.1 > 0 {
+            note += &format!(
+                ", and the arithmetic of {} of {} claims of a multi-threaded executor serialised \
+                 onto one CPU, which stays bounded until that reduction is proved \
+                 (ros-contract #172)",
+                pool.0, pool.1
             );
         }
         self.lean = Some(note);
@@ -8312,6 +8427,86 @@ overrides:
     /// bound counted `detect` with a jitter that held its own window, so the
     /// two raised each other and lidar had none (the demo at a 500 us tick,
     /// #532). Counted by lidar's runs in its own window, it settles.
+    /// #35, ros-contract #172: a multi-threaded executor's serialised core
+    /// is written as a case whose arithmetic the pinned checker judges, with
+    /// a claim for each of its callbacks whose bound the core gives. The
+    /// executor stays bounded, naming the reduction, and so does lidar, which
+    /// shares a CPU with its work.
+    #[test]
+    fn a_pool_s_serialised_core_has_its_arithmetic_checked() {
+        let contract = CONTRACT
+            .replace("  detect:\n", "  detect:\n    concurrency: { exclusive: [] }\n")
+            .replace(
+                "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }\n",
+                "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }\n      \
+                 watch: { trigger: { timer: { rate: 200Hz } }, output: [obstacles], max_latency: 1ms }\n",
+            );
+        let plan = PLAN
+            .replace(
+                "priority: 30, core: 2, budget: 2ms",
+                "priority: 15, core: 2, budget: 2ms",
+            )
+            .replace(
+                "priority: 20, core: 2, budget: 8ms",
+                "priority: 20, cpus: [2, 3], budgets: { detect: 8ms, watch: 500us }",
+            )
+            .replace("priority: 25, core: 2,", "priority: 25, core: 5,");
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let mut r = run(LAUNCH, &contract, &plan, &host, false);
+        assert_eq!(r.pool_twins.len(), 1, "{}", r.certificates());
+        let (case, names) = &r.pool_twins[0];
+        assert!(case.id.ends_with("-serialised"), "{}", case.id);
+        let claimed: Vec<String> = case.claims.iter().map(|c| names[c.task].clone()).collect();
+        assert!(
+            !claimed.is_empty() && claimed.iter().all(|n| n.starts_with("/detect")),
+            "{claimed:?}"
+        );
+        for node in ["/detect", "/lidar"] {
+            assert!(
+                matches!(kind(&r, node), Kind::Bounded { .. }),
+                "{node}: {:?}",
+                kind(&r, node)
+            );
+        }
+        let Some(exe) = real_checker("a_pool_s_serialised_core_has_its_arithmetic_checked") else {
+            return;
+        };
+        // Controls, each refused: a claim of half the bound, and the
+        // window stated as it was with the pool's first cost raised.
+        let mut short = r.clone();
+        short.pool_twins[0].0.claims[0].r /= 2;
+        short.check_with_lean(&Checker::Found(exe.clone()));
+        assert_eq!(short.pool_arithmetic, (claimed.len() - 1, claimed.len()));
+        assert_eq!(short.lean_rejected.len(), 1, "{:?}", short.lean_rejected);
+        let mut costly = r.clone();
+        costly.pool_twins[0].0.facts.tasks[0].cost += 3_000_000;
+        costly.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(
+            costly.pool_arithmetic.0 < claimed.len(),
+            "{:?}",
+            costly.pool_arithmetic
+        );
+        r.check_with_lean(&Checker::Found(exe));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        assert_eq!(r.pool_arithmetic, (claimed.len(), claimed.len()));
+        assert!(
+            r.lean
+                .as_deref()
+                .is_some_and(|l| l.contains("serialised onto one CPU")),
+            "{:?}",
+            r.lean
+        );
+        for node in ["/detect", "/lidar"] {
+            assert!(
+                matches!(kind(&r, node), Kind::Bounded { .. }),
+                "{node}: {:?}",
+                kind(&r, node)
+            );
+        }
+    }
+
     #[test]
     fn a_thread_below_a_pool_it_releases_is_bounded() {
         let contract = CONTRACT

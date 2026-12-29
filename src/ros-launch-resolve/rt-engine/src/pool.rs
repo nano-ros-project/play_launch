@@ -35,7 +35,11 @@
 //! (`SCHED_RR` is refused by the realizer); a set that does not change; no
 //! throttling; every other thread of the set confined to one CPU; no callback
 //! waiting mid-run. It is standard analysis, not proved, and no certificate
-//! states it ([`crate::certificate::Unfit::Pooled`]).
+//! states the pool as such ([`crate::certificate::Unfit::Pooled`]). The
+//! serialised core is stated, its pool split into tasks of one level served
+//! in any order, and ros-contract's checker judges its arithmetic: that the
+//! core gives the pool's bound, not that the core bounds the pool, which is
+//! ros-contract #172 ([`Settled::serialised`]).
 
 use crate::{
     Analysis, Arrival, Blocking, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release,
@@ -305,6 +309,10 @@ pub struct Settled<T> {
     /// state them released by a period and a jitter, which nothing proves a
     /// run keeps: a proof has to take those as given, as for any message.
     pub fed: BTreeSet<String>,
+    /// Each pool's serialised core, as its verdicts were found on it
+    /// ([`serialized`]): what a certificate of the reduction states
+    /// (ros-contract #172).
+    pub serialised: Vec<Core>,
 }
 
 /// How many rounds [`settle`] takes before it says the windows do not settle.
@@ -360,6 +368,7 @@ pub fn settle_within<T>(
             cpus: analyse_cpus(cores),
             pools: Vec::new(),
             fed: BTreeSet::new(),
+            serialised: Vec::new(),
         };
     }
     let in_pool: BTreeMap<&str, usize> = pools
@@ -453,7 +462,7 @@ pub fn settle_within<T>(
         if repeated || round > rounds {
             let unsettled = !repeated;
             let mut cpus = analyse_cpus(&patched);
-            let mut verdicts = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
+            let (mut verdicts, serialised) = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
             if unsettled {
                 let why = "response times that settle: a multi-threaded executor on several \
                            CPUs and the threads it exchanges messages with keep raising each \
@@ -476,10 +485,11 @@ pub fn settle_within<T>(
                 cpus,
                 pools: verdicts,
                 fed,
+                serialised,
             };
         }
         let cpus = analyse_cpus(&patched);
-        let verdicts = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
+        let (verdicts, _) = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
         let (analysis, _) = view(&cpus);
         let own = stated_of(&cpus, &view);
         // A CPU callback's window is the least it has: the busy window, or its
@@ -697,7 +707,7 @@ fn pool_verdicts<T>(
     arrivals: &BTreeMap<String, Fact<Arrival>>,
     cpus: &T,
     view: &impl Fn(&T) -> (&Analysis, &[Core]),
-) -> Vec<Vec<Verdict>> {
+) -> (Vec<Vec<Verdict>>, Vec<Core>) {
     let (analysis, ran) = view(cpus);
     pools
         .iter()
@@ -752,7 +762,9 @@ fn pool_verdicts<T>(
                 .collect();
             let n = t.callbacks.len();
             let core = serialized(&t, &set, pool.wake.clone());
-            let mut v = crate::analyse(&[core]).verdicts.swap_remove(0);
+            let mut v = crate::analyse(std::slice::from_ref(&core))
+                .verdicts
+                .swap_remove(0);
             v.truncate(n);
             if let Some(groups) = &pool.pinned {
                 let found = pinned_all(
@@ -772,9 +784,9 @@ fn pool_verdicts<T>(
                     }
                 }
             }
-            v
+            (v, core)
         })
-        .collect()
+        .unzip()
 }
 
 #[cfg(test)]
