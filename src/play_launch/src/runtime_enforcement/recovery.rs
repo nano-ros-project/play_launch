@@ -17,6 +17,7 @@
 //!   can never hold together, the upper level's commands holding while the
 //!   lower's do not ([`Book::moved_between`], `super::levels`): each level's
 //!   own statement of what being in it looks like (#55 E2).
+//!
 //! A move between a pair observed neither way is never called late: the
 //! obligation is `recovery-unverified`, never a violation. Commands that
 //! both levels' predicates can satisfy at once (a stop level's `velocity ==
