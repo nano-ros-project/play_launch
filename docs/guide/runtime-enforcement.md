@@ -265,7 +265,7 @@ a rule with none is comparing the running system against itself.
 
 | rule id | severity | reads | fires when |
 |---|---|---|---|
-| `graph-deviation-runtime` | warning | the model's topic set — `structure.topics` (declared `topics:` plus topics derived from the launch file's own remaps) and `contracts.externals` | a publisher or subscription is created on a topic that set does not contain. The three rcl-internal topics are exempt |
+| `graph-deviation-runtime` | warning | the model's topic set — `structure.topics` (the declared `topics:`; a launch remap adds none, #575) and `contracts.externals` | a publisher or subscription is created on a topic that set does not contain. The three rcl-internal topics are exempt |
 | `consistency-runtime` | error | `topics.<t>.type` | the runtime message type (from rosidl introspection) disagrees with the declared one |
 | `qos-match-runtime` | error | — (observed QoS on both sides) | an observed publisher's reliability or durability cannot satisfy an observed subscriber's, at endpoint creation; and on every DDS `OFFERED_QOS_INCOMPATIBLE` / `REQUESTED_QOS_INCOMPATIBLE` |
 | `rate-hierarchy-runtime` | error | `nodes.<n>.pub.<e>.min_rate` | a publisher left a gap between two publishes, or has been silent, longer than `1 / min_rate` plus the release jitter of the timer producing it. The gap counts only time while a mode publishes the topic, as an outage does, and starts at the publisher's first publish. Without a stated jitter the bound is unverified: logged once as `rate-unverified`, never counted as a violation |
