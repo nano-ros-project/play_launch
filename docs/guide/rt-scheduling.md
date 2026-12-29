@@ -1999,6 +1999,33 @@ work-conserving where no mutually exclusive group holds two or more callbacks.
 That is an argument from the paper, not a proof, so such a bound is never
 proved. (Until 2026-12-29 `check` printed every such figure as a bound.)
 
+**In play_launch's pinned container, such a group leaves the pool.** A
+real-time multi-threaded container on several CPUs pins its workers, one per
+CPU (#522). It runs each mutually exclusive group of two or more callbacks on
+a thread of its own instead, named `pl-excl-<n>`, free on the container's CPUs
+and one priority below the workers. play_launch gives it that priority when it
+appears, so it never delays the pool, and the audit holds it there. It is a
+`SingleThreadedExecutor`, so no member of the group can starve another. The
+container logs one line for each group it moves. `check --explain` prints such
+a callback, and any callback its messages release, as NOT BOUNDED, because
+that lower thread is not analysed; it does not report it as starved.
+
+Every rclcpp node's default group holds two or more callbacks of rclcpp's own:
+its parameter services, and even without them the `/parameter_events`
+subscription of its time source and that subscription's QoS event. So the
+default group always leaves the pool, with every callback a node does not put
+elsewhere. To keep a callback in the pool, give it a callback group of its own
+(reentrant, or mutually exclusive with one callback) and state that in the
+contract's `concurrency:`. The default group then holds only rclcpp's own
+callbacks, and only those run on the lower thread.
+
+Two limits. A group a node creates after it is loaded goes to the pool as
+rclcpp adds it, and may be starved there. The analysis cannot see it either,
+so it keeps treating every callback a contract does not place in a group of
+its own as in the default group. And at real-time priority 1 there is no
+priority below, so play_launch does not pin such a container and says why;
+the analysis then bounds it as rclcpp's own pool.
+
 rclcpp's `MultiThreadedExecutor` runs a
 `component_container_mt` (or a container given `--use_multi_threaded_executor`),
 each of its composables that has a process of its own under

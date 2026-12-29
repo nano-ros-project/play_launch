@@ -1588,12 +1588,29 @@ pub(crate) async fn play(
                         .chain(&cmdline.user_args)
                         .cloned()
                         .collect();
+                    let forks = forking.get(fqn.as_str()).copied().unwrap_or(false);
+                    let setting = runtime_config.realtime.executor;
+                    if pinned_workers::refused_at_bottom(
+                        plan.for_fqn(&fqn),
+                        &args,
+                        forks,
+                        container_mode,
+                        setting,
+                    ) {
+                        warn!(
+                            "{fqn} runs at real-time priority 1, so its executor workers are \
+                             not pinned: the pinned executor runs each mutually exclusive \
+                             callback group of two or more callbacks one priority below its \
+                             workers (#572), and below 1 there is none. Give the container a \
+                             priority of 2 or more to pin its workers"
+                        );
+                    }
                     let Some(cpus) = pinned_workers::cpus_for(
                         plan.for_fqn(&fqn),
                         &args,
-                        forking.get(fqn.as_str()).copied().unwrap_or(false),
+                        forks,
                         container_mode,
-                        runtime_config.realtime.executor,
+                        setting,
                     ) else {
                         continue;
                     };
