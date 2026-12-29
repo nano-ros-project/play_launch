@@ -2046,10 +2046,12 @@ naming what the case assumes.
 
 A thread below such a pool, on one of its CPUs, is certified the same way:
 `check` writes its CPU as a second case that names the pool's, and the checker
-charges the pool there by its certified bound. That charge is looser than the
-one `check` computes for itself, so the certified bound can be higher than the
-figure printed; `check --explain` names both. A thread with a tail, or one
-released by a message the case cannot state, keeps the figure alone.
+charges the pool there by its certified bound: each run of the pool carried
+into a window by that bound less its cost, as `check` charges it itself. The
+pool's certified bound can exceed the window `check` carried by, so the
+certified figure can be the higher one, and then it is the one printed, with
+`check`'s own named beside it. A thread released by a message the case cannot
+state keeps `check`'s figure alone, and says why.
 
 rclcpp's own `component_container_mt`, and any container play_launch does not
 pin, keeps the stock rule, and what follows applies to it.

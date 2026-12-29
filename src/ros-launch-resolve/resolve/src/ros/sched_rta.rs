@@ -2854,14 +2854,15 @@ impl<'a> Builder<'a> {
     /// Each core below a pool case's pool, on each CPU of its set, as
     /// ros-contract's below-pool case (format 14, ros-contract #208): the
     /// threads below the pool on that CPU, analysed again with the pool's
-    /// charge the checker proves (`carryCharge`): what of the pool's `above`
-    /// and `equal` work is on the CPU, and every job of the pool released in
-    /// a window `R - 1` longer, `R` the pool's bound. That charge is looser
-    /// than the one the CPU's own analysis made (a carried run counted by
-    /// its response less its cost), so the core's claims are the ones it
-    /// gives, which are no lower. A core the case cannot state (a tail, a
-    /// fact missing, several callbacks in rclcpp's order) is not written,
-    /// and keeps the CPU's own analysis.
+    /// charge the checker proves (v0.3.86): what of the pool's `above` and
+    /// `equal` work is on the CPU, and each job of the pool carried into the
+    /// window by the pool's bound `R` less its cost (within(C + handoff, T,
+    /// R + J, L)), or, for a job longer than its period or `R`, every one
+    /// released in a window `R - 1` longer. `R` is the pool case's claim,
+    /// which can exceed the window the CPU's own analysis carried by, so the
+    /// core's claims are the ones this charge gives, which are no lower. A
+    /// core the case cannot state (a fact missing, several callbacks in
+    /// rclcpp's order) is not written, and keeps the CPU's own analysis.
     fn below_cases(
         &self,
         pools: &[pool::Pool],
@@ -2912,14 +2913,22 @@ impl<'a> Builder<'a> {
                     charged.push(charge(a.name.clone(), a.cost, a.period, jitter));
                 }
                 for j in &pool_case.facts.jobs {
+                    // Carried into the window by its bound less its cost,
+                    // as play_launch's own charge: within(C + handoff, T,
+                    // R + J, L), which the checker takes where the run fits
+                    // its period and the bound; else every job released in
+                    // a window R - 1 longer.
+                    let c = j.cost + handoff;
+                    let carry = if c <= j.period && c <= r {
+                        r - c
+                    } else {
+                        r.saturating_sub(1)
+                    };
                     charged.push(charge(
-                        format!(
-                            "{} (in {}, released up to its bound before)",
-                            j.task, p.thread.name
-                        ),
-                        j.cost + handoff,
+                        format!("{} (in {}, carried in by its bound)", j.task, p.thread.name),
+                        c,
                         j.period,
-                        j.jitter + r.saturating_sub(1),
+                        j.jitter + carry,
                     ));
                 }
                 let n = charged.len();
@@ -3288,8 +3297,8 @@ fn unfit_why(u: &ros_launch_rt_engine::certificate::Unfit) -> String {
             "{t} is a multi-threaded executor, which is analysed by standard analysis and not \
              proved"
         ),
-        Unfit::Tail => "below a pool, ros-contract's checker covers no core with a tail yet \
-                        (format 14)"
+        Unfit::Tail => "below a pool, a level of this CPU would not be below the pool's \
+                        charge (format 14)"
             .to_string(),
     }
 }
@@ -4639,11 +4648,28 @@ impl Responses {
                 continue;
             }
             if let Kind::Bounded { why, .. } = &mut p.kind {
-                why.push_str(&format!(
-                    "; certified within {} ms by ros-contract's checker below its CPU's pool \
-                     (format 14), never proved: {POOL_CASE_ASSUMES}",
-                    r as f64 / MS
-                ));
+                // The certified bound is the one printed where it is the
+                // looser: its charge is the checker's, not this analysis's.
+                let own = match p.outcome {
+                    Outcome::Bounded(x) => Some(x),
+                    _ => None,
+                };
+                if own.is_some_and(|x| x < r) {
+                    p.outcome = Outcome::Bounded(r);
+                    why.push_str(&format!(
+                        "; {} ms as certified by ros-contract's checker below its CPU's pool \
+                         (format 14), never proved, where this analysis found {} ms: \
+                         {POOL_CASE_ASSUMES}",
+                        r as f64 / MS,
+                        own.unwrap_or_default() as f64 / MS
+                    ));
+                } else {
+                    why.push_str(&format!(
+                        "; certified within {} ms by ros-contract's checker below its CPU's \
+                         pool (format 14), never proved: {POOL_CASE_ASSUMES}",
+                        r as f64 / MS
+                    ));
+                }
             }
         }
         // Of proved bounds, and of those with a message on their CPU.
@@ -11006,8 +11032,9 @@ overrides:
             "{tasks:?}"
         );
         assert_eq!(names, &vec!["/lo/tick".to_string()]);
-        // The pool's charge is looser than the CPU's own: no lower.
-        assert!(case.core.claims[0].r as f64 / MS >= figure(&r, "/lo").unwrap());
+        // Charged by the pool case's bound, no lower than the CPU's own.
+        let own = figure(&r, "/lo").unwrap();
+        assert!(case.core.claims[0].r as f64 / MS >= own);
         let Some(exe) =
             real_checker("a_thread_below_a_pinned_pool_is_certified_with_the_pool_s_charge")
         else {
@@ -11027,10 +11054,14 @@ overrides:
             kind(&checked, "/lo")
         );
         assert!(!checked.below_certified.contains_key("/far/tick"));
-        let mut short = r.clone();
-        short.below_cases[0].0.core.claims[0].r /= 2;
-        short.check_with_lean(&Checker::Found(exe));
-        assert!(short.below_certified.is_empty(), "{:?}", short.lean);
+        // Tight both ways: half the claim, and one nanosecond under it, are
+        // refused.
+        for less in [case.core.claims[0].r / 2, 1] {
+            let mut short = r.clone();
+            short.below_cases[0].0.core.claims[0].r -= less;
+            short.check_with_lean(&Checker::Found(exe.clone()));
+            assert!(short.below_certified.is_empty(), "{less}: {:?}", short.lean);
+        }
     }
 
     /// #236: a thread released by two of a pool's callbacks, as rt_av_demo's

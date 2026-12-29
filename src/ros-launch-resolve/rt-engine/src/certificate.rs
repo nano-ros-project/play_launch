@@ -185,8 +185,8 @@ pub struct BelowCase {
 /// loads that state the pool's charge there, at no priority (above every
 /// thread); its claims are `verdicts`, found with that charge. The charge's
 /// loads are left out of the case, since the checker charges the pool
-/// itself, at level 0. A core with a tail, or its claims judged with one,
-/// is not yet a below-pool case (`Unfit::Tail`).
+/// itself, at level 0 (`Unfit::Tail` where a level of the core would not be
+/// below it). A core with tails keeps them (v0.3.86).
 pub fn below_case(
     core: &Core,
     verdicts: &[Verdict],
@@ -204,9 +204,6 @@ pub fn below_case(
         producer.clone(),
         premises,
     )?;
-    if case.facts.tail {
-        return Err(Unfit::Tail);
-    }
     let kept = case.facts.tasks.len() - charged;
     case.facts.tasks.truncate(kept);
     case.facts.slot.truncate(kept);
@@ -223,9 +220,12 @@ pub fn below_case(
         t.releases = Some("proved");
     }
     case.claims.retain(|c| c.task < kept);
+    if let Some(tails) = &mut case.facts.tail_cost {
+        tails.retain(|t| t.task < kept);
+    }
     case.format = FORMAT_RELEASES;
     case.check = "answer";
-    case.r_ends = Some("tail");
+    case.r_ends.get_or_insert("tail");
     Ok(BelowCase {
         format: FORMAT_BELOW,
         id: id.to_string(),
@@ -511,8 +511,8 @@ pub enum Unfit {
     /// proof covers it, and its work delays every other task of the core, so
     /// the whole core is refused.
     Pooled(String),
-    /// Below a pool (format 14), a core with a tail, or a level the pool's
-    /// charge does not stay above: the checker does not cover it yet.
+    /// Below a pool (format 14), a level of the core the pool's charge does
+    /// not stay above.
     Tail,
 }
 
