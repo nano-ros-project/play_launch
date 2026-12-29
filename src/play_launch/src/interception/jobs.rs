@@ -482,6 +482,7 @@ mod tests {
             cpu_ns: cpu,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 

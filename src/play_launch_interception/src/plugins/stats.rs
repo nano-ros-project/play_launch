@@ -50,6 +50,7 @@ impl InterceptionPlugin for StatsPlugin {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
     }
@@ -74,6 +75,7 @@ impl InterceptionPlugin for StatsPlugin {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
     }
@@ -120,6 +122,7 @@ impl InterceptionPlugin for StatsPlugin {
             cpu_ns: thread_cpu_ns(),
             tid: tid(),
             payload_bytes,
+            recv_ns: 0,
         };
         crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
     }
@@ -156,6 +159,8 @@ impl InterceptionPlugin for StatsPlugin {
             cpu_ns: thread_cpu_ns(),
             tid: tid(),
             payload_bytes,
+            // #168: when the middleware received it, from the take hook.
+            recv_ns: crate::sample::take_received(),
         };
         crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
     }

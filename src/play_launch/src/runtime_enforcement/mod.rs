@@ -33,6 +33,7 @@ use crate::{
     interception::{EventKind, InterceptionEvent, TopicNameAssembly, decode_topic_name_chunk},
 };
 use sink::{Note, Sink};
+mod arrival;
 mod call_response;
 mod call_timeout;
 mod cap;
@@ -375,8 +376,6 @@ struct TopicRuntimeState {
     /// No mode publishes the topic now ([`RuleEngine::set_expected`]), so
     /// no `min_rate` gap accrues (4.3, rlm 7a41e50).
     unexpected: bool,
-    /// Subscription handle -> its arrival-curve monitor (register K13).
-    arrivals: HashMap<u64, timing::ArrivalMonitor>,
     /// Publisher handle -> its `max_rate` monitor (4.3, rlm f7354ef).
     pub_max_rate: HashMap<u64, timing::ArrivalMonitor>,
     /// Subscription handle -> its `max_rate` monitor, per instance.
@@ -676,6 +675,16 @@ pub struct RuleEngine {
     calls: call_response::CallResponseBook,
     /// (service hash, server handle) -> its request arrivals.
     server_arrivals: HashMap<(u64, u64), timing::ArrivalMonitor>,
+    /// K58 per subscription (#168), keyed (topic hash, handle): judged on
+    /// each take's reception where the middleware reports it.
+    arrival_judges: HashMap<(u64, u64), arrival::Judge>,
+    /// Where it does not: the publishes and the link's delivery range.
+    arrival_fallback: HashMap<(u64, u64), arrival::Fallback>,
+    /// When each subscription was created, ns, for the allowance's end.
+    sub_created_ns: HashMap<(u64, u64), u64>,
+    /// The take being handled reported no reception: its arrival is judged
+    /// from its publish once that is matched (#168).
+    pending_arrival: Option<((u64, u64), timing::ArrivalCurve)>,
     /// Node FQNs by hash, from `NodeNameDeclared` chunks (phase 102 M2), so
     /// a finding about an endpoint can name its node.
     node_names: HashMap<u64, String>,
@@ -941,6 +950,10 @@ impl RuleEngine {
             client_owner: HashMap::new(),
             calls: call_response::CallResponseBook::default(),
             server_arrivals: HashMap::new(),
+            arrival_judges: HashMap::new(),
+            arrival_fallback: HashMap::new(),
+            sub_created_ns: HashMap::new(),
+            pending_arrival: None,
             node_names: HashMap::new(),
             node_name_chunks: HashMap::new(),
             publisher_reported: HashSet::new(),
@@ -1465,36 +1478,27 @@ impl RuleEngine {
                         )
                     })
                 {
-                    let found = entry
-                        .arrivals
-                        .entry(event.handle)
-                        .or_default()
-                        .arrive(event.monotonic_ns, &curve);
-                    if !found.is_empty() {
-                        let fqn = self.topic_hash_to_fqn[&event.topic_hash].clone();
-                        for v in found {
-                            let message = match v {
-                                timing::ArrivalViolation::Curve { burst, rate_hz } => format!(
-                                    "topic '{fqn}': a subscriber took more messages in a window \
-                                     than its arrival_curve ({rate_hz} Hz, burst {burst}) allows"
-                                ),
-                                timing::ArrivalViolation::Interarrival { gap_ns, min_ns } => {
-                                    format!(
-                                        "topic '{fqn}': two takes {:.2} ms apart, under the \
-                                         declared min_interarrival ({:.2} ms)",
-                                        gap_ns as f64 / 1e6,
-                                        min_ns as f64 / 1e6
-                                    )
-                                }
-                            };
-                            self.emit_breach(
-                                "arrival-curve-runtime".to_string(),
-                                Severity::Error,
-                                fqn.clone(),
-                                message,
-                                event.monotonic_ns,
-                                Some(event.monotonic_ns),
-                            );
+                    // K58 (#168): the arrival is the sample's reception at
+                    // the endpoint, never the take. Where the middleware
+                    // does not report it, the publishes bound it, judged
+                    // below once this take's publish is known.
+                    let key = (event.topic_hash, event.handle);
+                    match arrival::recv_mono_ns(
+                        event.recv_ns,
+                        event.monotonic_ns,
+                        self.realtime_offset_ns,
+                    ) {
+                        Some(arrival_ns) => {
+                            let a = self.allowance_end_ns(key);
+                            let found = self
+                                .arrival_judges
+                                .entry(key)
+                                .or_insert_with(|| arrival::Judge::new(curve, a))
+                                .arrive(arrival_ns, event.monotonic_ns);
+                            self.emit_arrivals(event.topic_hash, found, event.monotonic_ns);
+                        }
+                        None => {
+                            self.arrival_fallback_take(key, curve);
                         }
                     }
                 }
@@ -1553,6 +1557,14 @@ impl RuleEngine {
                 };
 
                 drop_borrow(&mut self.state);
+                if let Some((key, curve)) = self.pending_arrival.take() {
+                    self.arrival_from_publish(
+                        key,
+                        curve,
+                        published.and_then(|(_, p)| p),
+                        event.monotonic_ns,
+                    );
+                }
                 self.transport_take(
                     event.topic_hash,
                     event.handle,
@@ -1730,6 +1742,9 @@ impl RuleEngine {
                 }
                 if matches!(event.kind, EventKind::SubscriptionInit) {
                     drop_borrow(&mut self.state);
+                    self.sub_created_ns
+                        .entry((event.topic_hash, event.handle))
+                        .or_insert(event.monotonic_ns);
                     self.subscription_created(
                         event.topic_hash,
                         event.handle,
@@ -6335,6 +6350,145 @@ impl RuleEngine {
     pub fn finish(&mut self, end_ns: u64) {
         self.all_read = true;
         self.tick(end_ns);
+        // K58: a run that ended before a subscription's allowance did, with
+        // its curve from creation broken, cannot say whether the allowance
+        // applied.
+        let undecided: Vec<(u64, u64)> = self
+            .arrival_judges
+            .iter()
+            .filter(|(_, j)| j.undecided_at(end_ns))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in undecided {
+            self.arrival_unverified(
+                key,
+                "the run ended before the discovery allowance did, and its arrivals since \
+                 creation break the curve: whether the startup backlog drained in time is \
+                 not known",
+                end_ns,
+            );
+        }
+    }
+
+    /// The end of the discovery allowance for a subscription (K58): its
+    /// creation plus the target's `discovery.allowance`. `None` with no
+    /// allowance stated, so the curve is judged from creation.
+    fn allowance_end_ns(&self, key: (u64, u64)) -> Option<u64> {
+        let ms = self.view.discovery_allowance_ms?;
+        Some(self.sub_created_ns.get(&key).copied().unwrap_or(0) + (ms * 1e6) as u64)
+    }
+
+    /// Each arrival-curve breach K58 decided, at its breach instant.
+    fn emit_arrivals(
+        &mut self,
+        topic_hash: u64,
+        found: Vec<(timing::ArrivalViolation, u64)>,
+        judged_ns: u64,
+    ) {
+        if found.is_empty() {
+            return;
+        }
+        let Some(fqn) = self.topic_hash_to_fqn.get(&topic_hash).cloned() else {
+            return;
+        };
+        for (v, at) in found {
+            let message = match v {
+                timing::ArrivalViolation::Curve { burst, rate_hz } => format!(
+                    "topic '{fqn}': more samples reached a subscriber in a window than its \
+                     arrival_curve ({rate_hz} Hz, burst {burst}) allows"
+                ),
+                timing::ArrivalViolation::Interarrival { gap_ns, min_ns } => format!(
+                    "topic '{fqn}': two samples reached a subscriber {:.2} ms apart, under the \
+                     declared min_interarrival ({:.2} ms)",
+                    gap_ns as f64 / 1e6,
+                    min_ns as f64 / 1e6
+                ),
+            };
+            self.emit_breach(
+                "arrival-curve-runtime".to_string(),
+                Severity::Error,
+                fqn.clone(),
+                message,
+                judged_ns,
+                Some(at),
+            );
+        }
+    }
+
+    /// A take that reported no reception (#168): its arrival is bounded by
+    /// its publish and the link's delivery range. A breach counts only the
+    /// publishes this subscriber took, against the curve loosened by the
+    /// range; holding is never concluded, so the subscription is
+    /// `arrival-curve-unverified`, said once.
+    fn arrival_from_publish(
+        &mut self,
+        key: (u64, u64),
+        curve: timing::ArrivalCurve,
+        pub_ns: Option<u64>,
+        taken_ns: u64,
+    ) {
+        let refs: Vec<String> = self
+            .topic_hash_to_fqn
+            .get(&key.0)
+            .and_then(|fqn| self.view.topics.get(fqn))
+            .map(|t| {
+                refs_of(&self.handle_owner, &t.subscribers, key.0, key.1)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let j_ms = refs
+            .iter()
+            .filter_map(|r| self.view.sub_transport.get(r).map(|t| t.max_transport_ms))
+            .reduce(f64::max);
+        let Some(j_ms) = j_ms else {
+            self.arrival_unverified(
+                key,
+                "the middleware reports no reception time, and no link states the delivery \
+                 range its publishes would be judged by",
+                taken_ns,
+            );
+            return;
+        };
+        self.arrival_unverified(
+            key,
+            "the middleware reports no reception time: judged from the publishes this \
+             subscriber took and its link's max_transport, which can show a breach but never \
+             that the curve holds",
+            taken_ns,
+        );
+        let Some(pub_ns) = pub_ns else {
+            return;
+        };
+        let a = self.allowance_end_ns(key);
+        let found = self
+            .arrival_fallback
+            .entry(key)
+            .or_insert_with(|| arrival::Fallback::new(curve, (j_ms * 1e6) as u64, a))
+            .taken(pub_ns, taken_ns);
+        self.emit_arrivals(key.0, found, taken_ns);
+    }
+
+    fn arrival_unverified(&mut self, key: (u64, u64), why: &str, now_ns: u64) {
+        let Some(fqn) = self.topic_hash_to_fqn.get(&key.0).cloned() else {
+            return;
+        };
+        let seen = (
+            "arrival-curve-unverified".to_string(),
+            format!("{fqn}#{}", key.1),
+        );
+        if self.seen.insert(seen, now_ns).is_none() {
+            self.sink.note(Note::Warn(format!(
+                "[runtime] topic '{fqn}': a subscriber's arrival_curve is not shown: {why} \
+                 (arrival-curve-unverified)"
+            )));
+        }
+    }
+
+    /// A take with no reported reception, judged once its publish is known.
+    fn arrival_fallback_take(&mut self, key: (u64, u64), curve: timing::ArrivalCurve) {
+        self.pending_arrival = Some((key, curve));
     }
 
     /// Whether [`Self::finish`] has run.
@@ -7691,6 +7845,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         re.observe(&pub_event);
         // Subscriber with reliability=reliable
@@ -7705,6 +7860,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         re.observe(&sub_event);
         re.flush();
@@ -7754,6 +7910,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         re.observe(&event(EventKind::EndpointOwner, fnv1a(owner.as_bytes())));
         re.observe(&event(EventKind::PublisherInit, 0xDEADBEEFu64));
@@ -7800,6 +7957,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         re.observe(&event);
         re.flush();
@@ -7917,6 +8075,7 @@ pub(crate) mod tests {
                 cpu_ns: 0,
                 tid: 0,
                 payload_bytes: 0,
+                recv_ns: 0,
             });
         }
         re.flush();
@@ -7990,6 +8149,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         re.observe(&event);
         re.flush();
@@ -8101,6 +8261,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         re.observe(&event);
         re.tick(20_000_000);
@@ -8233,6 +8394,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         });
         assert_eq!(re.violation_count, 1, "the warning is still a violation");
         assert!(
@@ -8256,6 +8418,7 @@ pub(crate) mod tests {
                 cpu_ns: 0,
                 tid: 0,
                 payload_bytes: 0,
+                recv_ns: 0,
             });
         }
         re.flush();
@@ -8305,6 +8468,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         });
         assert!(handle.load(Ordering::Acquire));
         assert_eq!(
@@ -8346,6 +8510,7 @@ pub(crate) mod tests {
                 cpu_ns: 0,
                 tid: 0,
                 payload_bytes: 0,
+                recv_ns: 0,
             });
         }
         assert_eq!(
@@ -8404,6 +8569,7 @@ pub(crate) mod tests {
                 cpu_ns: 0,
                 tid: 1,
                 payload_bytes: 0,
+                recv_ns: 0,
             });
         }
         re.tick(1_000_000_000 + 19 * 20_000_000 + 150_000_000);
@@ -8462,6 +8628,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         // 20ms cadence; the brake answers each scan 7ms later with its stamp.
         for i in 0..20u64 {
@@ -8552,6 +8719,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         for i in 0..20u64 {
             re.observe(&ev(
@@ -8627,6 +8795,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         for i in 0..20u64 {
             let t = 1_000_000_000 + i * 20_000_000;
@@ -8692,6 +8861,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         re.observe(&publish(1_000_000_000));
         re.observe(&publish(1_020_000_000));
@@ -8707,6 +8877,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         });
         // Two lines for one event: phase 36's `liveliness-runtime` (the DDS
         // fact) and phase 74's `hazard-detected` (what it means).
@@ -8778,6 +8949,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         for i in 0..10u64 {
             re.observe(&pubev(1_000_000_000 + i * 20_000_000, 100 + i as u32));
@@ -8892,6 +9064,7 @@ pub(crate) mod tests {
             cpu_ns: bits,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         let ms = 1_000_000u64;
         let t0 = 1_000 * ms;
@@ -8980,6 +9153,7 @@ pub(crate) mod tests {
             cpu_ns: level as u64,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         let ms = 1_000_000u64;
         let t0 = 1_000 * ms;
@@ -9112,6 +9286,7 @@ pub(crate) mod tests {
                         cpu_ns: level as u64,
                         tid: 0,
                         payload_bytes: 0,
+                        recv_ns: 0,
                     }),
                     Sink(t, k) => re.observe(&InterceptionEvent {
                         kind: EventKind::Publish,
@@ -9124,6 +9299,7 @@ pub(crate) mod tests {
                         cpu_ns: 0,
                         tid: 0,
                         payload_bytes: 0,
+                        recv_ns: 0,
                     }),
                     Tick(t) => re.tick(t0 + t * ms),
                     Origin(t, k, estimated) => re.observe_origin(OriginNote::Sink(SinkOrigin {
@@ -9430,6 +9606,7 @@ pub(crate) mod tests {
             cpu_ns: bits,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         let ms = 1_000_000u64;
         let t0 = 1_000 * ms;
@@ -9531,6 +9708,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         let (cmd, scan) = (fnv1a(b"/cmd"), fnv1a(b"/scan"));
         let owned = |re: &mut RuleEngine, node: &str, topic: u64, handle: u64| {
@@ -9649,6 +9827,7 @@ pub(crate) mod tests {
                 cpu_ns: 0,
                 tid: 1,
                 payload_bytes: 0,
+                recv_ns: 0,
             };
             for i in 0..10u64 {
                 for t in ["/scan", "/odd"] {
@@ -9690,6 +9869,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         });
         assert!(!re.levels.active.contains_key("hold"));
         assert!(re.levels.active.contains_key("constrained"));
@@ -9756,6 +9936,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 1,
             payload_bytes: 0,
+            recv_ns: 0,
         };
         for i in 0..10u64 {
             re.observe(&ev(
@@ -9813,6 +9994,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -9821,6 +10003,75 @@ pub(crate) mod tests {
     /// `guard_ms`, stamped 1, 2, ...; the reaction's output `/out` comes at
     /// `outputs_ms`, carrying the stamp of the latest fault before it when
     /// it is in `traced_ms` (linked back), a fresh one otherwise.
+    /// A K58 trace through the engine (#168): the subscription is created
+    /// at 0, and each sample is taken at its `taken_ms` with its arrival as
+    /// the reception the take reports; a sample never taken is not seen,
+    /// as on a real run. Ticked every 10 ms to the trace's end.
+    fn arrival_played(
+        rate_hz: f64,
+        burst: u32,
+        allowance_ms: Option<f64>,
+        arrivals_ms: &[u64],
+        taken_ms: &[Option<u64>],
+        end_ms: u64,
+        tag: &str,
+    ) -> ros_launch_manifest_check::conformance::Verdict {
+        use crate::interception::EventKind::{SubscriptionInit, Take};
+        use ros_launch_manifest_check::conformance::Verdict;
+        let mut v = sub_view(view::SubTransmission::default(), false);
+        v.sub_arrival.insert(
+            "/s/in".into(),
+            timing::ArrivalCurve {
+                rate_hz: Some(rate_hz),
+                burst: Some(burst),
+                min_interarrival_ns: None,
+            },
+        );
+        v.discovery_allowance_ms = allowance_ms;
+        let (mut re, tmp) = trace_engine(v, tag);
+        let (notes, _writer) = re.divert().expect("divert");
+        re.observe(&ev(SubscriptionInit, "/t", 9, 0, 0));
+        let mut takes: Vec<(u64, u64, u32)> = arrivals_ms
+            .iter()
+            .zip(taken_ms)
+            .enumerate()
+            .filter_map(|(i, (&a, t))| t.map(|t| (t, a, i as u32 + 1)))
+            .collect();
+        takes.sort_unstable();
+        let mut next = takes.into_iter().peekable();
+        let ticks = (0..end_ms).step_by(10).chain(std::iter::once(end_ms));
+        for ms in ticks {
+            while let Some((t, a, k)) = next.next_if(|(t, _, _)| *t <= ms) {
+                let mut e = ev(Take, "/t", 9, t, k);
+                e.recv_ns = (a * 1_000_000) as i64;
+                re.observe(&e);
+            }
+            re.tick(ms * 1_000_000);
+        }
+        re.finish(end_ms * 1_000_000);
+        drop(re);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (mut out, mut unverified) = (String::new(), false);
+        for n in notes.try_iter() {
+            match n {
+                sink::Note::Violation(x) => {
+                    out.push_str(&serde_json::to_string(&x).unwrap_or_default());
+                    out.push('\n');
+                }
+                sink::Note::Warn(w) => unverified |= w.contains("arrival-curve-unverified"),
+                _ => {}
+            }
+        }
+        LAST_VIOLATIONS.with(|l| l.borrow_mut().clone_from(&out));
+        if out.contains("arrival-curve-runtime") {
+            Verdict::Violated
+        } else if unverified {
+            Verdict::Unverified
+        } else {
+            Verdict::Holds
+        }
+    }
+
     /// A K57 trace through the engine (ros-contract v0.3.78): `below`
     /// entered, `level` available over each interval, and the `mode` events
     /// entering it, ticked every 10 ms to the trace's end.
@@ -9996,6 +10247,7 @@ pub(crate) mod tests {
                 cpu_ns: bits,
                 tid: 0,
                 payload_bytes: 0,
+                recv_ns: 0,
             }
         };
         // (time, order, event): a guard message before an output at the
@@ -11004,6 +11256,7 @@ pub(crate) mod tests {
             cpu_ns: seq,
             tid: 0,
             payload_bytes: writer,
+            recv_ns: 0,
         }
     }
 
@@ -11426,6 +11679,7 @@ pub(crate) mod tests {
             cpu_ns: 0,
             tid,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -13623,12 +13877,23 @@ pub(crate) mod tests {
                     *end_ms,
                     &tag,
                 ),
-                // K58 (#168): the arrival-curve startup allowance is its own
-                // change; until then its cases are listed as not realized.
-                TraceCheck::ArrivalCurve { .. } => {
-                    not_realized.push(case.dir.display().to_string());
-                    continue;
-                }
+                TraceCheck::ArrivalCurve {
+                    rate_hz,
+                    burst,
+                    allowance_ms,
+                    arrivals_ms,
+                    taken_ms,
+                    end_ms,
+                    ..
+                } => arrival_played(
+                    *rate_hz,
+                    *burst,
+                    *allowance_ms,
+                    arrivals_ms,
+                    taken_ms,
+                    *end_ms,
+                    &tag,
+                ),
                 TraceCheck::Recovery {
                     level,
                     below,
@@ -13866,6 +14131,7 @@ pub(crate) mod tests {
                 TraceCheck::Creations { .. } => "endpoint-count-runtime",
                 TraceCheck::HazardWhen { .. } => "hazard-reaction",
                 TraceCheck::Recovery { .. } => "recovery-late",
+                TraceCheck::ArrivalCurve { .. } => "arrival-curve-runtime",
                 _ => continue,
             };
             if let Some(want) = case.breach_ms {
@@ -13887,8 +14153,9 @@ pub(crate) mod tests {
         assert!(breaches.is_empty(), "{}", breaches.join("\n"));
     }
 
-    /// `min_interarrival` at a subscriber (register K13): two takes 5 ms
-    /// apart break a 10 ms bound; 10 ms apart do not.
+    /// `min_interarrival` at a subscriber (register K13): two samples
+    /// received 5 ms apart break a 10 ms bound; 10 ms apart do not. Since
+    /// #168 the arrival is the reception the take reports, not the take.
     #[test]
     fn f4_min_interarrival_at_the_subscriber() {
         use crate::interception::EventKind::Take;
@@ -13904,16 +14171,53 @@ pub(crate) mod tests {
             );
             v
         };
+        let take = |t_ms: u64, recv_ms: u64, stamp: u32| {
+            let mut e = ev(Take, "/t", 9, t_ms, stamp);
+            e.recv_ns = (recv_ms * 1_000_000) as i64;
+            e
+        };
         for (gap, fires, tag) in [(10u64, false, "ia1"), (5, true, "ia2")] {
             let (mut re, tmp) = trace_engine(view(), tag);
-            re.observe(&ev(Take, "/t", 9, 100, 1));
-            re.observe(&ev(Take, "/t", 9, 100 + gap, 2));
+            re.observe(&take(101, 100, 1));
+            re.observe(&take(101 + gap, 100 + gap, 2));
             let out = violations(&mut re, &tmp);
             assert_eq!(
                 out.contains("arrival-curve-runtime"),
                 fires,
                 "gap {gap}: {out}"
             );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+    }
+
+    /// #168: a subscriber that drains its own queue in a burst has not had
+    /// samples arrive in a burst. Received 20 ms apart, taken 1 ms apart:
+    /// the curve holds, which judging the takes broke. The control: the same
+    /// takes received 1 ms apart breach it.
+    #[test]
+    fn a_queue_drained_in_a_burst_is_not_an_arrival_burst() {
+        use crate::interception::EventKind::Take;
+        let view = || {
+            let mut v = sub_view(view::SubTransmission::default(), false);
+            v.sub_arrival.insert(
+                "/s/in".into(),
+                timing::ArrivalCurve {
+                    rate_hz: Some(50.0),
+                    burst: Some(2),
+                    min_interarrival_ns: None,
+                },
+            );
+            v
+        };
+        for (spacing, fires, tag) in [(20u64, false, "drain1"), (1, true, "drain2")] {
+            let (mut re, tmp) = trace_engine(view(), tag);
+            for i in 0..5u64 {
+                let mut e = ev(Take, "/t", 9, 200 + i, i as u32 + 1);
+                e.recv_ns = ((100 + i * spacing) * 1_000_000) as i64;
+                re.observe(&e);
+            }
+            let out = violations(&mut re, &tmp);
+            assert_eq!(out.contains("arrival-curve-runtime"), fires, "{out}");
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }

@@ -263,7 +263,7 @@ pub enum EventKind {
     LockHolder = 43,
 }
 
-/// A single interception event (56 bytes, `#[repr(C)]`).
+/// A single interception event (64 bytes, `#[repr(C)]`).
 ///
 /// Written by plugins in the interception `.so`, read by play_launch's
 /// `InterceptionListener` on the consumer side of the SPSC ring buffer.
@@ -311,9 +311,17 @@ pub struct InterceptionEvent {
     /// size, a typed message is serialized only when its endpoint is due a
     /// size sample (once a second by default), so most typed events carry 0.
     pub payload_bytes: u32,
+    /// When the middleware received this sample, on a `Take`: the
+    /// `received_timestamp` of the `rmw_message_info_t` the take filled
+    /// (#168, the arrival K58 judges: delivery at the endpoint, after
+    /// transport and before the queue), in the middleware's own clock, ns.
+    /// Fast DDS stamps it with the system's realtime clock; play_launch
+    /// converts it as it does a stamp. 0 when the take had no message info
+    /// or the middleware does not report it, and on every other kind.
+    pub recv_ns: i64,
 }
 
-const _: () = assert!(size_of::<InterceptionEvent>() == 56);
+const _: () = assert!(size_of::<InterceptionEvent>() == 64);
 
 impl InterceptionEvent {
     /// Build an `EndpointQos` event. See `EventKind::EndpointQos`.
@@ -345,6 +353,7 @@ impl InterceptionEvent {
             cpu_ns: ns(qos.liveliness_lease_duration),
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -381,6 +390,7 @@ impl InterceptionEvent {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 }
@@ -413,6 +423,7 @@ impl InterceptionEvent {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -443,6 +454,7 @@ impl InterceptionEvent {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -471,6 +483,7 @@ impl InterceptionEvent {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -493,6 +506,7 @@ impl InterceptionEvent {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 }
@@ -547,6 +561,7 @@ impl InterceptionEvent {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -598,6 +613,7 @@ impl InterceptionEvent {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 }
@@ -642,6 +658,7 @@ impl InterceptionEvent {
             cpu_ns: seq as u64,
             tid: (guid_hash >> 32) as u32,
             payload_bytes: guid_hash as u32,
+            recv_ns: 0,
         }
     }
 }

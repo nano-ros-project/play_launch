@@ -772,6 +772,7 @@ mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: bytes,
+            recv_ns: 0,
         }
     }
 

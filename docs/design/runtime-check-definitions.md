@@ -37,7 +37,7 @@ and no test notices.
 | `pub.min_rate` | `rate-hierarchy-runtime` | `rate-hierarchy-runtime` | `MinRate` (nano-ros runs it) |
 | `sub.min_rate` | `sub-rate-runtime` | none | `SubMinRate` |
 | `max_rate` | `max-rate-runtime` | none | none |
-| `arrival_curve`, `srv.min_interarrival` | `arrival-curve-runtime` | none | none |
+| `arrival_curve`, `srv.min_interarrival` | `arrival-curve-runtime` (each take's reception, `received_timestamp`, K58 with the discovery allowance; never the take) | a run ending before the allowance with the curve broken from creation | `arrival-curve-unverified` where no reception is reported (a breach of the publishes taken, loosened by `max_transport`, still violates) |
 | node path `max_latency` (one job) | `path-latency-runtime` (input path: take to the same thread's publish of the take's stamp; timer path: one callback, from `JobEnd`) | none | none |
 | event chain `max_latency` | `max-latency-runtime` | `max-latency-runtime` (path), `route-latency-runtime` (route) | none |
 | `max_jitter` | `max-jitter-runtime` | none (`release-jitter-runtime` is a timer's) | none |

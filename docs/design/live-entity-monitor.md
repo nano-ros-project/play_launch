@@ -77,7 +77,7 @@ original succeeds, call `rcl_publisher_get_actual_qos` /
 `rcl_subscription_get_actual_qos` and emit one `EndpointQos` event keyed by the
 same rcl id the stats use (`lib.rs::rcl_id`). "Actual" matters: the declared
 profile may say `SYSTEM_DEFAULT`, the actual one says what the middleware
-chose. The 56-byte event fits it: `_pad` = reliability, durability, history;
+chose. The 64-byte event fits it: `_pad` = reliability, durability, history;
 `stamp_sec` = depth; `stamp_nanosec` = liveliness kind; `monotonic_ns` =
 deadline (ns); `cpu_ns` = lease duration (ns). Once per endpoint, cold path.
 This replaces the rmw-keyed `QosDeclared*` events for this purpose and closes

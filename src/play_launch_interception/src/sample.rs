@@ -81,6 +81,40 @@ const SEQUENCE_UNSUPPORTED: u64 = u64::MAX;
 const SEQ_OFFSET: usize = 16;
 const GID_DATA_OFFSET: usize = 40;
 
+/// `received_timestamp`'s offset in `rmw_message_info_t` (#168).
+const RECEIVED_OFFSET: usize = 8;
+
+/// When the middleware received the sample just taken (#168): the
+/// `received_timestamp` its take filled, ns in the middleware's clock
+/// (Fast DDS: the realtime clock). 0 for a null `info`, and where the
+/// middleware does not report it (it leaves 0).
+///
+/// # Safety
+///
+/// `info` is null or the `rmw_message_info_t` a successful take filled.
+pub unsafe fn received(info: *const rmw_message_info_t) -> i64 {
+    if info.is_null() {
+        return 0;
+    }
+    unsafe { std::ptr::read_unaligned((info as *const u8).add(RECEIVED_OFFSET) as *const i64) }
+}
+
+thread_local! {
+    /// The take hook's `received` for the take being dispatched on this
+    /// thread, read once by the plugin that writes its event.
+    static RECEIVED: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// Set before a take is dispatched to the plugins.
+pub fn set_received(ns: i64) {
+    RECEIVED.with(|r| r.set(ns));
+}
+
+/// The take being dispatched's `received`, once: 0 after it is read.
+pub fn take_received() -> i64 {
+    RECEIVED.with(|r| r.replace(0))
+}
+
 /// Bytes of a GID that identify a writer: a DDS GUID is 16 bytes, and
 /// Humble's 24-byte storage pads it with zeros.
 pub const GID_BYTES: usize = 16;
@@ -159,6 +193,20 @@ mod tests {
             data,
             from_intra_process: false,
         }
+    }
+
+    /// #168: the reception is `received_timestamp`, the second field; a
+    /// null info is no reading, and the thread-local is read once.
+    #[test]
+    fn a_take_reports_when_the_middleware_received_it() {
+        let mut i = info(42);
+        i.received = 1_700_000_000_123_456_789;
+        let p = &i as *const Info as *const rmw_message_info_t;
+        assert_eq!(unsafe { received(p) }, 1_700_000_000_123_456_789);
+        assert_eq!(unsafe { received(std::ptr::null()) }, 0);
+        set_received(5);
+        assert_eq!(take_received(), 5);
+        assert_eq!(take_received(), 0);
     }
 
     #[test]

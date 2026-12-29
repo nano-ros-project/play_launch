@@ -207,7 +207,7 @@ pub enum EventKind {
     LockHolder = 43,
 }
 
-/// Interception event (56 bytes, matches play_launch_interception::event::InterceptionEvent).
+/// Interception event (64 bytes, matches play_launch_interception::event::InterceptionEvent).
 ///
 /// This is a private ABI: the `.so` and this binary ship together, so the
 /// struct can grow when there is something worth carrying. It grew from 40
@@ -235,9 +235,17 @@ pub struct InterceptionEvent {
     /// size, a typed message is serialized only when its endpoint is due a
     /// size sample (once a second by default), so most typed events carry 0.
     pub payload_bytes: u32,
+    /// When the middleware received this sample, on a `Take`: the
+    /// `received_timestamp` of the `rmw_message_info_t` the take filled
+    /// (#168, the arrival K58 judges: delivery at the endpoint, after
+    /// transport and before the queue), in the middleware's own clock, ns.
+    /// Fast DDS stamps it with the system's realtime clock; play_launch
+    /// converts it as it does a stamp. 0 when the take had no message info
+    /// or the middleware does not report it, and on every other kind.
+    pub recv_ns: i64,
 }
 
-const _: () = assert!(size_of::<InterceptionEvent>() == 56);
+const _: () = assert!(size_of::<InterceptionEvent>() == 64);
 
 // ---------------------------------------------------------------------------
 // Per-child consumer
@@ -1660,6 +1668,7 @@ mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -1682,6 +1691,7 @@ mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
@@ -1697,6 +1707,7 @@ mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+            recv_ns: 0,
         }
     }
 
