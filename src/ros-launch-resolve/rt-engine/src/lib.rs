@@ -1427,6 +1427,23 @@ pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Ti
     analyse_timers_within(ROUNDS, cores, timers)
 }
 
+/// The release jitter `name` states in `cores`, the most of its releases:
+/// none where it is not there or any release is not a known period and
+/// jitter (missing, or by a message). Unknown is never 0 (#549).
+fn own_jitter(cores: &[Core], name: &str) -> Option<Ns> {
+    let &(c, t, i) = places(cores).get(name)?;
+    cores[c].threads[t].callbacks[i]
+        .releases
+        .iter()
+        .map(|r| match r {
+            Release::Every(Fact::Known(a)) => Some(a.jitter),
+            _ => None,
+        })
+        .collect::<Option<Vec<Ns>>>()?
+        .into_iter()
+        .max()
+}
+
 /// How many times [`analyse_timers`] takes the timers' ends from their
 /// nominal tick again (#549). Each time is safe to stop at.
 const TICK_ROUNDS: usize = 8;
@@ -1607,20 +1624,7 @@ pub fn analyse_timers_taking(
             // Where the jitter is not known (no such callback, a release
             // missing or by a message) no end is given, and the pool keeps
             // its window.
-            let at = places(&stated);
-            let own_jitter = |name: &str| -> Option<Ns> {
-                let &(c, t, i) = at.get(name)?;
-                let releases = &stated[c].threads[t].callbacks[i].releases;
-                releases
-                    .iter()
-                    .map(|r| match r {
-                        Release::Every(Fact::Known(a)) => Some(a.jitter),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<Ns>>>()?
-                    .into_iter()
-                    .max()
-            };
+            let own_jitter = |name: &str| own_jitter(&stated, name);
             let bounded: BTreeSet<&str> = analysis
                 .verdicts
                 .iter()
@@ -2094,6 +2098,43 @@ mod tests {
         }
     }
 
+    /// A timer's own jitter is the most its releases state, and none
+    /// where any release is not a known period and jitter, or the callback
+    /// is not there: an unknown jitter is never read as 0 (#549).
+    #[test]
+    fn a_timer_s_own_jitter_is_none_where_any_release_is_unknown() {
+        let core = |releases: Vec<Release>| {
+            let mut t = cb("t", 2, 10, 0);
+            t.releases = releases;
+            vec![Core {
+                threads: vec![thread("t", 2, vec![t])],
+                ..Default::default()
+            }]
+        };
+        let every = |jitter: Ns| {
+            Release::Every(Fact::Known(Arrival {
+                period: 10 * MS,
+                jitter,
+            }))
+        };
+        assert_eq!(own_jitter(&core(vec![every(3)]), "t"), Some(3));
+        assert_eq!(own_jitter(&core(vec![every(3), every(5)]), "t"), Some(5));
+        assert_eq!(own_jitter(&core(vec![every(0)]), "t"), Some(0));
+        assert_eq!(own_jitter(&core(vec![every(3)]), "u"), None);
+        assert_eq!(own_jitter(&core(vec![]), "t"), None);
+        let missing = Release::Every(Fact::Missing("its period".into()));
+        assert_eq!(
+            own_jitter(&core(vec![every(3), missing.clone()]), "t"),
+            None
+        );
+        assert_eq!(own_jitter(&core(vec![missing]), "t"), None);
+        let message = Release::After {
+            callback: "p".into(),
+            transit: Fact::Known(0),
+        };
+        assert_eq!(own_jitter(&core(vec![every(3), message]), "t"), None);
+    }
+
     /// The guard the rule rests on: a timer whose release is missing (one a
     /// pool's callback releases while that callback's own release waits on
     /// the timer, #549's first run) is not bounded, so its end from its tick,
@@ -2236,6 +2277,79 @@ mod tests {
                 transit: Fact::Known(transit * MS),
             }],
         }
+    }
+
+    /// A callback that messages from `STREAMS` producers on another CPU
+    /// release is bounded; one stream more is refused, naming why (#34).
+    #[test]
+    fn a_callback_released_by_more_than_streams_producers_has_no_bound() {
+        let system = |producers: usize| {
+            let senders = Core {
+                threads: (0..producers)
+                    .map(|i| {
+                        let name = format!("p{i}");
+                        thread(&name, 2, vec![cb(&name, 0, 1000, 0)])
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut c = after("c", 1, "p0", 0);
+            c.releases = (0..producers)
+                .map(|i| Release::After {
+                    callback: format!("p{i}"),
+                    transit: Fact::Known(0),
+                })
+                .collect();
+            let receiver = Core {
+                threads: vec![thread("c", 2, vec![c])],
+                ..Default::default()
+            };
+            analyse(&[senders, receiver]).verdicts[1][0].outcome.clone()
+        };
+        assert!(
+            matches!(system(STREAMS), Outcome::Bounded(_)),
+            "{:?}",
+            system(STREAMS)
+        );
+        match system(STREAMS + 1) {
+            Outcome::Unbounded { missing, .. } => {
+                assert!(missing.iter().any(|m| m.contains("ways")), "{missing:?}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A message whose transit is not stated is not stated as a period and a
+    /// jitter: the certificate keeps the callback released by the message
+    /// (#34).
+    #[test]
+    fn a_message_with_a_fact_missing_is_not_stated() {
+        let core = |transit: Fact<Ns>| Core {
+            threads: vec![
+                thread("p", 3, vec![cb("p", 1, 10, 0)]),
+                thread(
+                    "c",
+                    2,
+                    vec![Callback {
+                        releases: vec![Release::After {
+                            callback: "p".into(),
+                            transit,
+                        }],
+                        ..after("c", 1, "p", 0)
+                    }],
+                ),
+            ],
+            ..Default::default()
+        };
+        let released = |core: &Core| {
+            let stated = analyse(std::slice::from_ref(core)).stated(core);
+            matches!(
+                stated.threads[1].callbacks[0].releases.as_slice(),
+                [Release::Every(_)]
+            )
+        };
+        assert!(released(&core(Fact::Known(MS))));
+        assert!(!released(&core(Fact::Missing("its transit".into()))));
     }
 
     /// `last` follows `mid` and is more urgent, so each delays the other. By
