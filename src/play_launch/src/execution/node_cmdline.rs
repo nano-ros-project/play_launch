@@ -2526,8 +2526,16 @@ mod tests {
                 Ok(())
             });
         }
-        let mut other = other.spawn().expect("a helper in a session of its own");
-        let group = other.id() as i32;
+        /// Kills and reaps the helper however the test ends.
+        struct Reaped(std::process::Child);
+        impl Drop for Reaped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let other = Reaped(other.spawn().expect("a helper in a session of its own"));
+        let group = other.0.id() as i32;
         // SAFETY: plain reads of process ids.
         assert_ne!(unsafe { libc::getsid(group) }, unsafe { libc::getsid(0) });
 
@@ -2539,8 +2547,7 @@ mod tests {
         let err = command
             .spawn()
             .expect_err("joining another session's process group must be refused");
-        let _ = other.kill();
-        let _ = other.wait();
+        drop(other);
         assert_eq!(err.raw_os_error(), Some(libc::EPERM), "{err}");
 
         let recorded = std::fs::read_to_string(&err_path).unwrap();
