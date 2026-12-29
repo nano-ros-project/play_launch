@@ -10343,6 +10343,78 @@ pub(crate) mod tests {
         }
     }
 
+    /// #55 E2: a move is the upper level's commands beginning to hold, on
+    /// every field they state. Up commands `v == 1` and `gear == 1`, down
+    /// `v == 0`; down is entered at 10 ms and up is available from 100 ms,
+    /// within 200 ms.
+    /// - `v` turns 1 at 150 ms, but `gear` is never seen: up does not hold,
+    ///   so no move, and the move is late;
+    /// - up held from 5 ms, before down was entered, and keeps holding: it
+    ///   never began to hold after the entry, so no move either.
+    #[test]
+    fn a_move_needs_every_command_to_begin_to_hold() {
+        let p = |field: &str, v: i64| ros_launch_manifest_model::PredicateContract {
+            field: field.into(),
+            op: ros_launch_manifest_model::CompareOp::Equals,
+            value: ros_launch_manifest_model::PredicateValueContract::Int(v),
+        };
+        let view = || {
+            let mut v = ContractView::default();
+            v.modes.push(view::ModeWatch {
+                key: "up".into(),
+                fallback: vec!["down".into()],
+                recovery_within_ms: Some(200.0),
+                commands: [("/cmd".to_string(), vec![p("v", 1), p("gear", 1)])].into(),
+                ..Default::default()
+            });
+            v.modes.push(view::ModeWatch {
+                key: "down".into(),
+                commands: [("/cmd".to_string(), vec![p("v", 0)])].into(),
+                ..Default::default()
+            });
+            v.fields.push(("/cmd".into(), "v".into()));
+            v.fields.push(("/cmd".into(), "gear".into()));
+            v
+        };
+        let value = |field: u8, value: i64, t_ms: u64| crate::interception::InterceptionEvent {
+            _pad: [field, 2, 0],
+            cpu_ns: value as u64,
+            ..ev(
+                crate::interception::EventKind::FieldValue,
+                "/cmd",
+                9,
+                t_ms,
+                0,
+            )
+        };
+        type Seq = Vec<(u8, i64, u64)>;
+        let late = |tag: &str, messages: Seq| {
+            let (mut re, tmp) = trace_engine(view(), tag);
+            assert!(re.recovery.is_observable("up", "down"), "{tag}");
+            for &(f, v, t) in messages.iter().filter(|m| m.2 < 10) {
+                re.observe(&value(f, v, t));
+            }
+            re.recovery_facts(Some("down"), None, 10_000_000);
+            re.recovery_facts(None, Some(("up", true)), 100_000_000);
+            for &(f, v, t) in messages.iter().filter(|m| m.2 >= 10) {
+                re.observe(&value(f, v, t));
+            }
+            let found = re.recovery.judge(&re.view.modes.clone(), 1_000_000_000);
+            let _ = std::fs::remove_dir_all(&tmp);
+            matches!(found.as_slice(), [recovery::Finding::Late { .. }])
+        };
+        assert!(late("e2_unseen_field", vec![(0, 0, 20), (0, 1, 150)]));
+        assert!(late(
+            "e2_held_before",
+            vec![(1, 1, 5), (0, 1, 5), (0, 1, 150), (1, 1, 160)]
+        ));
+        // Control: both fields begin to hold after the entry: a move in time.
+        assert!(!late(
+            "e2_both_fields",
+            vec![(0, 0, 20), (1, 1, 140), (0, 1, 150)]
+        ));
+    }
+
     /// `v == value` on a commanded field.
     fn v_is(value: i64) -> ros_launch_manifest_model::PredicateContract {
         ros_launch_manifest_model::PredicateContract {
