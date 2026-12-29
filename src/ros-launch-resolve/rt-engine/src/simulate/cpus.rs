@@ -101,6 +101,10 @@ pub struct Seen {
     pub others: Vec<Ns>,
     /// How many runs each other thread ended.
     pub runs: Vec<usize>,
+    /// The latest a message each other thread sent into the pool was
+    /// released, from the time its run counts from (for a timer, its tick)
+    /// (#549).
+    pub sent: Vec<Ns>,
     /// The most callbacks seen running at one instant.
     pub most_at_once: usize,
     /// Whether two runs of one group were ever seen running at once.
@@ -262,6 +266,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
         longest: vec![0; s.work.len()],
         others: vec![0; s.others.len()],
         runs: vec![0; s.others.len()],
+        sent: vec![0; s.others.len()],
         ..Seen::default()
     };
     let prefer: Vec<u64> = (0..s.workers + s.others.len())
@@ -415,6 +420,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
                     job.1 -= 1;
                     if job.1 == 0 {
                         let (at, _) = other_jobs[i].pop_front().unwrap();
+                        let job_at = at;
                         seen.others[i] = seen.others[i].max(now + 1 - at);
                         seen.runs[i] += 1;
                         other_since[i] = now + 1;
@@ -431,6 +437,7 @@ pub fn simulate(s: &System, dense: bool, length: Ns, r: &mut Random) -> Seen {
                                 && now < length
                             {
                                 let at = now + 1 + transit(most, r);
+                                seen.sent[i] = seen.sent[i].max(at - job_at);
                                 send(&mut work_rel[w], at);
                             }
                         }
