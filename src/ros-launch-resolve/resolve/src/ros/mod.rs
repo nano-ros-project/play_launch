@@ -32,6 +32,7 @@ pub mod manifest_graph;
 pub mod manifest_loader;
 pub mod middleware_env;
 pub mod model_builder;
+pub mod observed;
 pub mod param_check;
 pub mod period_range;
 pub mod premises;

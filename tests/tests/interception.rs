@@ -704,6 +704,18 @@ interception:
         Some("std_msgs/msg/Int32"),
         "a subscription that never received must still carry its type; rows were {rows:?}"
     );
+    // #576: a service server is recorded too, with its service type, so
+    // `resolve --observed` can wire services as it wires topics.
+    assert_eq!(
+        typed(
+            "/silent_test/talker",
+            "srv",
+            "/silent_test/talker/get_parameters"
+        )
+        .as_deref(),
+        Some("rcl_interfaces/srv/GetParameters"),
+        "rows were {rows:?}"
+    );
     // The exercised topic, for contrast: this one the summaries could also
     // describe, and it must not have regressed.
     assert_eq!(

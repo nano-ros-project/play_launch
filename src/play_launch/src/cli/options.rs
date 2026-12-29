@@ -474,6 +474,14 @@ pub struct MigrateArgs {
 /// re-apply them (Task 8), so dropping one hands the checker an empty string.
 #[derive(Args)]
 pub struct CheckArgs {
+    /// A recorded run (`play_log/<timestamp>`, made with `--interception
+    /// on`) whose topics, services and actions wire the model where no
+    /// contract declares them. Each carries its type and the provenance
+    /// `observed`; a name whose type the run did not record is reported,
+    /// not wired.
+    #[arg(long, value_name = "RUN_DIR")]
+    pub observed: Option<std::path::PathBuf>,
+
     /// The container mode the system runs under. Under `isolated` every
     /// composable is a process of its own, which `independence`'s `process`
     /// and `interference-shared-process` read; the default assumes
@@ -678,6 +686,14 @@ pub struct CheckArgs {
 /// defaults below are load-bearing (the library does not re-apply them).
 #[derive(Args)]
 pub struct ResolveArgs {
+    /// A recorded run (`play_log/<timestamp>`, made with `--interception
+    /// on`) whose topics, services and actions wire the model where no
+    /// contract declares them. Each carries its type and the provenance
+    /// `observed`; a name whose type the run did not record is reported,
+    /// not wired.
+    #[arg(long, value_name = "RUN_DIR")]
+    pub observed: Option<std::path::PathBuf>,
+
     /// The container mode the system runs under. Under `isolated` every
     /// composable is a process of its own, which `independence`'s `process`
     /// and `interference-shared-process` read; the default assumes
@@ -1008,6 +1024,14 @@ pub struct LaunchCommandArgs {
 /// Arguments for dump command
 #[derive(Args)]
 pub struct DumpArgs {
+    /// A recorded run (`play_log/<timestamp>`, made with `--interception
+    /// on`) whose topics, services and actions wire the model where no
+    /// contract declares them. Each carries its type and the provenance
+    /// `observed`; a name whose type the run did not record is reported,
+    /// not wired.
+    #[arg(long, value_name = "RUN_DIR")]
+    pub observed: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub subcommand: DumpSubcommand,
 
@@ -1603,6 +1627,7 @@ impl CommonOptions {
             supervision: None,
             realization: None,
             target: Default::default(),
+            observed: None,
         })
     }
 }

@@ -529,6 +529,9 @@ struct Builder<'a> {
     starvable: std::cell::RefCell<BTreeMap<String, String>>,
     /// Every callback of a multi-threaded executor.
     in_pool: std::cell::RefCell<BTreeSet<String>>,
+    /// Of [`Self::starvable`], those of a pinned pool (#572): its executor
+    /// runs them on a thread of their own below the workers.
+    below_pool: std::cell::RefCell<BTreeSet<String>>,
     /// The callbacks whose messages release each callback.
     released_by: std::cell::RefCell<BTreeMap<String, Vec<String>>>,
 }
@@ -715,11 +718,29 @@ impl<'a> Builder<'a> {
             in_order: Default::default(),
             starvable: Default::default(),
             in_pool: Default::default(),
+            below_pool: Default::default(),
             released_by: Default::default(),
         }
     }
 
     /// The policy of the thread named `executor`.
+    /// Whether `executor` is a pinned pool (#522): play_launch's container
+    /// pins its workers one per CPU, and runs each mutually exclusive group
+    /// of two or more callbacks on a thread one priority below them (#572).
+    /// play_launch refuses the pins at a fixed priority of 1, where there is
+    /// no priority below, so such a container is a pool like any other, as
+    /// is one on a single CPU or not real-time, which it does not pin.
+    fn pinned_pool(&self, executor: &str) -> bool {
+        // play_launch pins only a real-time container on several CPUs
+        // (`pinned_workers::cpus_for`).
+        self.containers.pinned(executor, self.index)
+            && matches!(self.class_of(executor), Some("SCHED_FIFO" | "SCHED_RR"))
+            && self.place(executor).is_some_and(|p| {
+                p.cluster.as_ref().is_some_and(|c| c.len() > 1)
+                    && p.task.priority.level().is_some_and(|l| l > 1)
+            })
+    }
+
     fn class_of(&self, executor: &str) -> Option<&str> {
         self.placed
             .get(executor)
@@ -1707,9 +1728,13 @@ impl<'a> Builder<'a> {
                 self.in_pool
                     .borrow_mut()
                     .extend(mine.iter().map(|c| c.name.clone()));
-                self.starvable
-                    .borrow_mut()
-                    .extend(self.starvable_of(node, callbacks, &mine));
+                let starvable = self.starvable_of(node, callbacks, &mine);
+                if self.pinned_pool(&self.executor(node)) {
+                    self.below_pool
+                        .borrow_mut()
+                        .extend(starvable.iter().map(|(c, _)| c.clone()));
+                }
+                self.starvable.borrow_mut().extend(starvable);
             }
             entry.1.callbacks.extend(mine);
             entry.1.missing.extend(missing);
@@ -2426,7 +2451,7 @@ impl<'a> Builder<'a> {
                 // #522: a pinned container's workers run one per CPU. Each
                 // composable's callbacks are one group: sound whatever its
                 // own groups, since a group is counted in full.
-                let pinned = self.containers.pinned(&t.name, self.index).then(|| {
+                let pinned = self.pinned_pool(&t.name).then(|| {
                     let nodes: Vec<&str> = self
                         .index
                         .executor_of
@@ -2806,7 +2831,7 @@ impl<'a> Builder<'a> {
             .map(|(_, t)| t)
             .zip(&pool_verdicts)
         {
-            let pinned = self.containers.pinned(&pool.name, self.index);
+            let pinned = self.pinned_pool(&pool.name);
             let mut rows = self.rows.borrow_mut();
             for v in verdicts {
                 let why = if pinned {
@@ -2908,6 +2933,7 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
         return;
     }
     let starvable = builder.starvable.borrow();
+    let below = builder.below_pool.borrow();
     let released_by = builder.released_by.borrow();
     // Each callback, with the starvable callbacks its release rests on.
     let mut roots: BTreeMap<String, BTreeSet<String>> = starvable
@@ -2949,12 +2975,21 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
         }
         let why: Vec<String> = rests
             .iter()
-            .map(|r| work_conserving(r, &starvable[*r]))
+            .map(|r| {
+                if below.contains(*r) {
+                    below_the_pool(r, &starvable[*r])
+                } else {
+                    work_conserving(r, &starvable[*r])
+                }
+            })
             .collect();
+        // A callback on the thread below the pool has no figure: the pool's
+        // is not its own.
+        let figure = |x| (!rests.iter().any(|r| below.contains(*r))).then_some(x);
         p.outcome = match std::mem::replace(&mut p.outcome, Outcome::Overloaded) {
             Outcome::Bounded(x) => Outcome::Unbounded {
                 missing: why,
-                known: Some(x),
+                known: figure(x),
             },
             Outcome::Unbounded { mut missing, known } => {
                 for w in why {
@@ -2962,7 +2997,10 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
                         missing.push(w);
                     }
                 }
-                Outcome::Unbounded { missing, known }
+                Outcome::Unbounded {
+                    missing,
+                    known: known.and_then(figure),
+                }
             }
             other => other,
         };
@@ -2985,6 +3023,25 @@ pub(crate) fn work_conserving(callback: &str, why: &str) -> String {
     format!(
         "{WORK_CONSERVING}{callback}: {why}, and it can pass over a callback of such a group \
          indefinitely (Teper et al., IEEE TCAD 2024; #572)"
+    )
+}
+
+/// How [`below_the_pool`] begins.
+pub(crate) const BELOW_POOL: &str = "a bound for a callback below a pinned pool: ";
+
+/// The remedy for a callback that leaves the pool (#572).
+pub(crate) const KEEP_IN_POOL: &str = "To keep a callback in the pool, give it a callback group \
+     of its own (reentrant, or mutually exclusive with one callback) and state that in the \
+     contract's `concurrency:`";
+
+/// Why a callback of a pinned pool's mutually exclusive group of two or
+/// more, or one it releases, has no bound (#572): the container runs that
+/// group on a thread one priority below its workers, which is not analysed.
+pub(crate) fn below_the_pool(callback: &str, why: &str) -> String {
+    format!(
+        "{BELOW_POOL}{callback} runs on a thread of its own one priority below the pinned \
+         workers, since {why} and rclcpp's MultiThreadedExecutor could starve it there (Teper \
+         et al., IEEE TCAD 2024; #572). {KEEP_IN_POOL}"
     )
 }
 
@@ -3956,6 +4013,30 @@ impl Responses {
                         reasons()
                     ),
                 )),
+                // #572: a pinned pool runs the group below its workers.
+                Outcome::Unbounded { missing, .. }
+                    if missing.iter().any(|m| m.starts_with(BELOW_POOL)) =>
+                {
+                    let names: Vec<&str> = missing
+                        .iter()
+                        .filter_map(|m| m.strip_prefix(BELOW_POOL))
+                        .filter_map(|m| m.split(" runs on").next())
+                        .collect();
+                    out.push(warning(
+                        "response-time",
+                        at,
+                        format!(
+                            "{}/{} has no response time: it rests on the callback{} {}, which \
+                             runs on a thread one priority below its container's pinned \
+                             workers, since its mutually exclusive group holds two or more \
+                             callbacks (#572), and that thread is not analysed. {KEEP_IN_POOL}",
+                            p.node,
+                            p.path,
+                            if names.len() > 1 { "s" } else { "" },
+                            names.join(", "),
+                        ),
+                    ));
+                }
                 // #572: the figure is what it would be, not a least time, so
                 // it is never compared with max_latency.
                 Outcome::Unbounded { missing, known }
@@ -4516,6 +4597,7 @@ overrides:
         let index = crate::ros::manifest_loader::load_manifests(
             &dump,
             &crate::ros::manifest_loader::ContractSources {
+                observed: None,
                 target: crate::ros::manifest_loader::TargetFacts {
                     discovery_allowance_ms: ALLOWANCE_MS.get(),
                     ..Default::default()
@@ -4618,6 +4700,7 @@ overrides:
         let index = crate::ros::manifest_loader::load_manifests(
             &dump,
             &crate::ros::manifest_loader::ContractSources {
+                observed: None,
                 target: Default::default(),
                 overlays: Vec::new(),
                 provider: true,
@@ -6154,6 +6237,7 @@ topics:
         let index = crate::ros::manifest_loader::load_manifests(
             &dump,
             &crate::ros::manifest_loader::ContractSources {
+                observed: None,
                 target: Default::default(),
                 overlays: Vec::new(),
                 provider: true,
@@ -8881,6 +8965,109 @@ overrides:
                 kind(&pinned, n)
             );
         }
+    }
+
+    /// #572: play_launch's pinned container runs a mutually exclusive group
+    /// of two or more callbacks on a thread of its own, one priority below
+    /// its workers. `a` states no `concurrency:`, so its timer shares
+    /// rclcpp's default group with its parameter services: NOT BOUNDED for
+    /// that placement, with no figure (the pool's is not its own) and the
+    /// remedy named. `b` states `exclusive: []` and keeps its bound in the
+    /// pool. In rclcpp's own container `a` is withheld for starvation
+    /// instead. At priority 1 there is no priority below, so play_launch
+    /// does not pin the container and it is bounded as a stock pool.
+    #[test]
+    fn a_pinned_pool_runs_a_group_of_several_below_its_workers() {
+        let launch = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container_mt" name="box" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+</launch>"#;
+        let contract = r#"
+nodes:
+  a:
+    pub: { x: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }
+  b:
+    concurrency: { exclusive: [] }
+    pub: { y: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [y], max_latency: 20ms }
+topics:
+  /x: { type: std_msgs/msg/Header, pub: [a/x] }
+  /y: { type: std_msgs/msg/Header, pub: [b/y] }
+"#;
+        let plan = |priority: u32| {
+            format!(
+                "target: posix
+priority_assignment: manual
+resources: {{ rt_priority_band: {{ min: 1, max: 40 }} }}
+overrides:
+  box: {{ sched_class: SCHED_FIFO, priority: {priority}, cpus: [2, 3], sleep_setup: 0us }}
+  a: {{ budget: 8ms, sleep_setup: 0us }}
+  b: {{ budget: 8ms, sleep_setup: 0us }}
+"
+            )
+        };
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let missing =
+            |r: &Responses, n: &str| match &r.paths.iter().find(|p| p.node == n).unwrap().outcome {
+                Outcome::Unbounded { missing, .. } => missing.join("; "),
+                other => panic!("{n}: {other:?}"),
+            };
+        let pinned = run_in(launch, contract, &plan(20), &host, false, false);
+        assert_eq!(kind(&pinned, "/a"), Kind::NotBounded);
+        let why = missing(&pinned, "/a");
+        assert!(
+            why.starts_with(BELOW_POOL) && why.contains(KEEP_IN_POOL),
+            "{why}"
+        );
+        assert!(
+            !why.contains(WORK_CONSERVING),
+            "not starvable below the pool: {why}"
+        );
+        assert_eq!(figure(&pinned, "/a"), None, "no figure of its own");
+        assert!(
+            matches!(kind(&pinned, "/b"), Kind::Bounded { why, .. } if why.contains("pinned one per CPU")),
+            "{:?}",
+            kind(&pinned, "/b")
+        );
+        let said = pinned.render();
+        assert!(
+            said.contains("one priority below the pinned workers"),
+            "{said}"
+        );
+        let warned: Vec<String> = pinned
+            .diagnostics()
+            .iter()
+            .map(|d| d.message.clone())
+            .filter(|m| m.starts_with("/a/tick has no response time"))
+            .collect();
+        assert!(
+            warned.len() == 1
+                && warned[0].contains("one priority below")
+                && warned[0].contains(KEEP_IN_POOL),
+            "{warned:?}"
+        );
+        // rclcpp's own container: starvable, as #577.
+        let stock = run_in(launch, contract, &plan(20), &host, false, true);
+        assert!(missing(&stock, "/a").contains(WORK_CONSERVING));
+        // Priority 1: not pinned, a stock pool.
+        let bottom = run_in(launch, contract, &plan(1), &host, false, false);
+        let why = missing(&bottom, "/a");
+        assert!(
+            why.contains(WORK_CONSERVING) && !why.contains(BELOW_POOL),
+            "{why}"
+        );
+        assert!(
+            !matches!(kind(&bottom, "/b"), Kind::Bounded { why, .. } if why.contains("pinned one per CPU")),
+            "{:?}",
+            kind(&bottom, "/b")
+        );
     }
 
     /// #236: a thread released by two of a pool's callbacks, as rt_av_demo's

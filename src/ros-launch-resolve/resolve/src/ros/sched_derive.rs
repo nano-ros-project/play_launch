@@ -305,7 +305,7 @@ mod tests {
             index.topics.insert(
                 fqn.to_string(),
                 ResolvedTopic {
-                    derived_from_remaps: false,
+                    observed: false,
                     fqn: fqn.to_string(),
                     msg_type: "std_msgs/msg/String".to_string(),
                     qos: None,
@@ -646,7 +646,7 @@ mod tests {
         index.topics.insert(
             "/chatter".to_string(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: "/chatter".to_string(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 qos: None,
@@ -664,7 +664,7 @@ mod tests {
         index.topics.insert(
             "/reaction".to_string(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: "/reaction".to_string(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 qos: None,
@@ -1051,6 +1051,7 @@ mod tests {
     /// launch, exactly as `check` and `resolve` do without `--contracts`.
     fn index_of(dump: &LaunchDump, name: &str) -> ManifestIndex {
         let sources = crate::ros::manifest_loader::ContractSources {
+            observed: None,
             target: Default::default(),
             overlays: Vec::new(),
             provider: true,
@@ -1827,7 +1828,7 @@ mod tests {
         index.topics.insert(
             "/diag".to_string(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: "/diag".to_string(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 qos: None,

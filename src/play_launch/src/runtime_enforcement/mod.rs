@@ -7804,7 +7804,7 @@ pub(crate) mod tests {
         index.topics.insert(
             fqn.clone(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: fqn.clone(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 publishers: vec!["/test/pub_node/out".to_string()],
@@ -8018,7 +8018,7 @@ pub(crate) mod tests {
         index.topics.insert(
             "/chatter".to_string(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: "/chatter".to_string(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 publishers: vec!["/talker/chatter".to_string()],
@@ -8104,7 +8104,7 @@ pub(crate) mod tests {
         index.topics.insert(
             fqn.clone(),
             ResolvedTopic {
-                derived_from_remaps: msg_type.is_empty(),
+                observed: msg_type.is_empty(),
                 fqn: fqn.clone(),
                 msg_type: msg_type.to_string(),
                 publishers: vec!["/talker/out".to_string()],
@@ -8220,7 +8220,7 @@ pub(crate) mod tests {
         index.topics.insert(
             fqn.clone(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: fqn.clone(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 publishers: vec![],
@@ -8354,7 +8354,7 @@ pub(crate) mod tests {
         index.topics.insert(
             "/chatter".to_string(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: "/chatter".to_string(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 publishers: vec!["/talker/chatter".to_string()],

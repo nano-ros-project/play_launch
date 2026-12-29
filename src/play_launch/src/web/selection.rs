@@ -77,6 +77,7 @@ impl LaunchSource {
         .await?;
         let model = ros_launch_resolve::model::build_checked_model(
             ros_launch_resolve::model::ModelBuildInputs {
+                observed: None,
                 dump: &dump,
                 launch_path: Some(&launch_path),
                 bringup_root: None,

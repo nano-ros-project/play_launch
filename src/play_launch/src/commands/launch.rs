@@ -82,6 +82,7 @@ pub fn handle_launch(cmd_args: &LaunchCommandArgs) -> Result<()> {
             |processes: ros_launch_resolve::ros::composable_processes::ComposableProcesses| {
                 ros_launch_resolve::model::build_checked_model_accepting(
                     ros_launch_resolve::model::ModelBuildInputs {
+                        observed: None,
                         dump: &dump,
                         launch_path: Some(&launch_path),
                         // `launch` builds the model in memory and never writes it,
