@@ -5,7 +5,22 @@ target: posix
 priority_assignment: manual
 supervision: { tick: 1ms, switch: 0.05ms }
 
+# ros-contract v0.3.79 (K59): a silence's detection is charged what its
+# monitor adds. This fixture is about supervision, not K59, so its target
+# states a monitor that adds nothing: no credit lag or check latency, and an
+# exact clock. K59's own arithmetic is tested in manifest_loader's k59_*
+# tests.
+measured:
+  posix:
+    monitor:
+      credit_lag: { max: 0ms, source: stated, run: "fixture premise, not K59" }
+      check_latency: { max: 0ms, source: stated, run: "fixture premise, not K59" }
+    clock:
+      drift: { max: 0ms, source: stated, run: "fixture premise, not K59" }
+      granularity: { max: 0ms, source: stated, run: "fixture premise, not K59" }
+
 realization:
   nodes:
     handler:
       supervise: { paths.call_mrm.max_latency: { mechanism: timer } }
+

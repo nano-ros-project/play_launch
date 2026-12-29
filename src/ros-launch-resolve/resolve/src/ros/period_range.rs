@@ -773,7 +773,8 @@ mod tests {
             &dump,
             &ContractSources {
                 observed: None,
-                target: Default::default(),
+                // Not K59's subject: a monitor that adds nothing.
+                target: crate::ros::manifest_loader::exact_monitor_target(),
                 overlays: Vec::new(),
                 provider: true,
                 lock: Default::default(),

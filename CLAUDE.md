@@ -1709,7 +1709,7 @@ gate. `rt_workspace` is a real colcon workspace (`rt_demo` package) exercising R
   while its rows change); a contract topic declared with only a type was
   dropped by ros-contract's conditional cleanup and, once kept, not wired from the
   remaps (fixed in ros-contract v0.3.14, which play_launch pins, and in
-  `derive_topics_from_remaps`); and `reaction-unguarded` called a
+  `derive_topics_from_remaps`, removed since by #575); and `reaction-unguarded` called a
   mode a reaction. Two things a later change must keep: the sentence
   leaves out levels the fault removes and overrun rows; and a predicate
   value in upper snake case is a constant name even when quoted (a known
@@ -2619,7 +2619,9 @@ gate. `rt_workspace` is a real colcon workspace (`rt_demo` package) exercising R
   `docs/issues/archived/0023-*`, `archived/0024-*`.
 
 - **2026-09-08**: Phase 76 — **the topic graph the launch file already
-  states.** Found while reviewing R6: the Autoware model resolved to 119
+  states.** *Superseded 2026-12-29 (#575): the remap-name derivation is
+  removed; graph facts come only from contracts or a recorded run
+  (`--observed`, #576).* Found while reviewing R6: the Autoware model resolved to 119
   nodes and **0 topics**, because `structure.topics` came only from
   contracts (four scopes of eighty-three) while **62 nodes carried 371
   remaps** nothing read. Every graph rule — criticality propagation,
@@ -2912,7 +2914,9 @@ gate. `rt_workspace` is a real colcon workspace (`rt_demo` package) exercising R
   `docs/roadmap/phase-70-consumer-census.md` §W2.
 
 - **2026-09-09**: Phase 77 — **the inferred graph, measured; and the
-  interceptor could not see a remap.** Phase 76 filled the topic graph from
+  interceptor could not see a remap.** *Superseded 2026-12-29 (#575) for
+  the inferred graph, which is removed; the interceptor's remap fix
+  stands.* Phase 76 filled the topic graph from
   the launch file's remaps and nothing had checked an edge of it against a
   running system. `interception/endpoints.tsv` now records every publisher and
   subscription CREATED (from the two init hooks), and

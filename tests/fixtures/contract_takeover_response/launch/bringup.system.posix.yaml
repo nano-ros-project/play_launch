@@ -1,0 +1,18 @@
+# A target with no schedule: `manual` with no overrides derives no plan.
+target: posix
+priority_assignment: manual
+
+# Fixture premise: exact monitor and clock, not K59. This fixture tests
+# something other than how a silence's detection is charged (ros-contract
+# v0.3.79, K59), so its target states a monitor that adds nothing: no credit
+# lag or check latency, and an exact clock. `check` prints the facts it used
+# (`info[fdti-facts]`). K59's own arithmetic is tested by manifest_loader's
+# k59_* tests and the contract_fdti_unstated control.
+measured:
+  posix:
+    monitor:
+      credit_lag: { max: 0ms, source: stated, run: "fixture premise, not K59" }
+      check_latency: { max: 0ms, source: stated, run: "fixture premise, not K59" }
+    clock:
+      drift: { max: 0ms, source: stated, run: "fixture premise, not K59" }
+      granularity: { max: 0ms, source: stated, run: "fixture premise, not K59" }
