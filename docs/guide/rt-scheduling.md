@@ -1412,6 +1412,35 @@ longest delay, and the thread's CPU time (about 0.5 us an event on a
 Neoverse-N1, for topics without a contract; more for judged ones). It is written for every run with
 interception, also when the thread is an ordinary one.
 
+#### The detection facts `measure` prints (K59)
+
+ros-contract charges a silence's detection with what its monitor and clock
+add to `max_outage`: the credit lag, the check latency and the clock error,
+read from `measured.<target>.monitor` and `.clock` in the platform file.
+`play_launch measure` prints those it can take from a run, under the same
+`measured.<target>` block as the timer alarm:
+
+| Term | What `measure` prints | From |
+|---|---|---|
+| `monitor.credit_lag` | 0, by construction (`source: stated`) | the monitor credits a take at the take's own timestamp |
+| `monitor.check_latency` | measured | `monitor.json`'s longest sweep delay plus `outage_hold_max_ms`, the longest a silence was held behind a take whose publish was not yet read |
+| `clock.granularity` | measured | `clock_getres(CLOCK_MONOTONIC)`, in `interception/clock.json` |
+| `clock.drift` | measured only under chrony | chrony's tracking, residual plus skew, against the reference it names |
+
+These are play_launch's own runtime monitor's facts. A hazard whose detector
+is a node's own watchdog is charged that node's credit lag and check latency,
+which a run does not show: state those from the node.
+
+The check latency is what the run did, not a bound. It is not printed when a
+sweep was late or cut short, or when `monitor.json` predates the hold record.
+A verdict that rests on it holds assuming that figure.
+
+A clock's rate error shows only against a reference, so a free-running host
+cannot measure its own drift. Without a synchronised chrony, `measure` prints
+no drift. State the oscillator's specification instead, for example
+`drift: { max: 50us, source: stated, run: "<board> datasheet" }` for 50 ppm.
+PTP (`ptp4l`) tracking is not read yet.
+
 What stays at ordinary priority: writing the log and `runtime_violations.jsonl`,
 the statistics, the web UI and the Health page. A violation is *judged* on time;
 you can read about it later than that. `--enforce-rules strict` also ends the

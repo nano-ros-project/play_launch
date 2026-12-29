@@ -54,6 +54,9 @@ pub struct Progress {
     events: u64,
     /// Judged, but dropped before the ordinary task counted them.
     uncounted: u64,
+    /// The longest a silence was held behind a take whose publish was not
+    /// yet read (#583).
+    outage_hold_max_ns: u64,
 }
 
 /// What the rest of play_launch sees of the monitor thread.
@@ -286,6 +289,10 @@ impl Shared {
             delay_p50_ms: Option<f64>,
             delay_p99_ms: Option<f64>,
             delay_max_ms: Option<f64>,
+            /// The longest a silence was held behind a take whose publish
+            /// was not yet read: with `delay_max_ms`, how late a silence
+            /// can be judged (K59's check latency, #583).
+            outage_hold_max_ms: f64,
             sweeps: u64,
             sweeps_late: u64,
             sweeps_cut_short: u64,
@@ -306,6 +313,7 @@ impl Shared {
             delay_p50_ms: p.delay.quantile_ms(0.5),
             delay_p99_ms: p.delay.quantile_ms(0.99),
             delay_max_ms: p.delay.max_ms(),
+            outage_hold_max_ms: p.outage_hold_max_ns as f64 / 1e6,
             sweeps: p.sweeps,
             sweeps_late: p.late,
             sweeps_cut_short: p.cut_short,
@@ -622,11 +630,13 @@ impl Monitor {
         });
         // Silence is judged only once every ring was read, and only up to the
         // time that began: an event later than that can still be unread.
-        if let Some(re) = self.engine.as_mut() {
+        let hold = self.engine.as_mut().map_or(0, |re| {
             re.tick(began);
-        }
+            re.outage_hold_max_ns()
+        });
         let end = monotonic_now_ns();
         let p = &mut self.progress;
+        p.outage_hold_max_ns = p.outage_hold_max_ns.max(hold);
         // Something that happened just after the last sweep began waited until
         // now, and nothing waited longer.
         let delay = end.saturating_sub(p.judged_to_ns);
