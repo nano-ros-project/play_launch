@@ -443,6 +443,12 @@ pub struct ModeWatch {
     /// it (`LevelRoute.route_ms`). `None` when no hazard's walk reached it,
     /// and then the invariant is not judged.
     pub bound_ms: Option<f64>,
+    /// ros-contract v0.3.78 (K57): how fast this level is re-entered from
+    /// below (`recovery.within`, ms), whether it is ever left (`latched`),
+    /// and its `dwell.min`, ms, which holds it before a move up is due.
+    pub recovery_within_ms: Option<f64>,
+    pub latched: bool,
+    pub dwell_min_ms: Option<f64>,
 }
 
 /// A level's own deadline, as the observer judges it (rlm v0.3.18): the
@@ -1163,6 +1169,9 @@ impl ContractView {
                 requires,
                 fallback: m.decl.fallback.clone(),
                 requires_lost,
+                recovery_within_ms: m.decl.recovery_within.as_ref().and_then(|b| b.ms()),
+                latched: m.decl.latched,
+                dwell_min_ms: m.decl.min_dwell.as_ref().and_then(|b| b.ms()),
                 ..ModeWatch::default()
             });
         }
@@ -1743,6 +1752,9 @@ impl ContractView {
                 exit,
                 commands: mc.commands.clone(),
                 bound_ms,
+                recovery_within_ms: mc.recovery_within_ms,
+                latched: mc.latched,
+                dwell_min_ms: mc.min_dwell.as_ref().map(|d| d.duration_ms),
             });
         }
         view

@@ -44,6 +44,7 @@ and no test notices.
 | `miss` (event chain) | `miss-window-runtime`, `miss-consecutive-runtime` | `deadline-miss-runtime` (single misses only) | `Miss` |
 | feedback loop `max_latency` | `loop-latency-runtime` (end of run only) | none | none |
 | `sub.max_publish_age` | `publish-age-runtime` (each take, by its sample's publish instant minus its stamp; a take read before its publish is held up to 1 s) | none | none |
+| `modes.<m'>.recovery.within` | `recovery-late` (an entry into m', availability of m', the `mode` events entering m', judged by `check::conformance::recovery_verdict`) | `latched` on m: nothing owed | `recovery-unverified` with no `within` or no observed `mode` event |
 | `srv.max_response` | `max-response-runtime` (server take to its response, by sequence number and writer; unanswered when the bound passes) | none | none |
 | `cli.timeout` | `call-timeout` (observation, not counted); `on_timeout` not judged yet (#139, ros-contract register pending) | none | none |
 | `source_latency` | `source-latency-runtime` | none (recorded, not judged) | `SourceLatencyExternal` (ros-contract #109, for external topics) |

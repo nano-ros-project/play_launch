@@ -150,6 +150,7 @@ pub const ROWS: &[(&str, Delay)] = &[
     ("qos-match-runtime", EVENT),
     ("rate-hierarchy-runtime", CLOCK),
     ("reaction-within-runtime", CLOCK),
+    ("recovery-late", CLOCK),
     ("safe-state-violated", CLOCK),
     ("source-latency-external-runtime", EVENT),
     ("source-latency-runtime", EVENT),

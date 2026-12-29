@@ -1740,6 +1740,9 @@ pub fn build_system_model(
                     .collect(),
                 visibility: visibility_of(index.visibility.topics.get(fqn_t)),
                 closed: closed_of(index.visibility.topics.get(fqn_t)),
+                // ros-contract v0.3.80: this wiring is the contract's; a
+                // recorded run's (`Observed`) is play_launch #575.
+                provenance: model::Provenance::Contract,
             },
         );
         let source_latency_ms = index
@@ -1848,6 +1851,9 @@ pub fn build_system_model(
                     .collect(),
                 visibility: visibility_of(index.visibility.services.get(fqn_s)),
                 closed: closed_of(index.visibility.services.get(fqn_s)),
+                // ros-contract v0.3.80: this wiring is the contract's; a
+                // recorded run's (`Observed`) is play_launch #575.
+                provenance: model::Provenance::Contract,
             },
         );
     }
@@ -1880,6 +1886,9 @@ pub fn build_system_model(
                     .collect(),
                 visibility: visibility_of(index.visibility.actions.get(fqn_a)),
                 closed: closed_of(index.visibility.actions.get(fqn_a)),
+                // ros-contract v0.3.80: this wiring is the contract's; a
+                // recorded run's (`Observed`) is play_launch #575.
+                provenance: model::Provenance::Contract,
             },
         );
     }
@@ -2265,6 +2274,10 @@ pub fn build_system_model(
                 }),
                 requires_lost: m.decl.requires_lost.iter().map(|r| key(r)).collect(),
                 within_ms: m.decl.within.ms(),
+                // ros-contract v0.3.78 (K57, #167): how fast this level is
+                // re-entered from below, and whether it is ever left.
+                recovery_within_ms: m.decl.recovery_within.as_ref().and_then(|b| b.ms()),
+                latched: m.decl.latched,
                 commands: m
                     .commands
                     .iter()
