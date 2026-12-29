@@ -607,6 +607,30 @@ fn check_predicate_field(
             owner: msg,
             constants,
         } => {
+            // rlm v0.3.77 (#170): a quoted scalar is a string, so a quoted
+            // name of a constant the type declares compares with the name's
+            // text, not the constant.
+            if let PredicateValue::Str(s) = &pred.value
+                && matches!(
+                    pred.op,
+                    ros_launch_manifest_types::CompareOp::Equals
+                        | ros_launch_manifest_types::CompareOp::NotEquals
+                )
+                && let Some((_, v)) = constants.iter().find(|(n, _)| n == s)
+            {
+                diags.push(diag(
+                    "predicate-quoted-constant-name",
+                    Severity::Warning,
+                    format!(
+                        "{where_}: {owner} compares '{}' ({ty}) with the string \"{s}\", the name \
+                         of a constant {msg} declares ({s}={v}). A quoted value is a string, so \
+                         this compares with the name's text, not the constant; write it unquoted \
+                         to mean the constant",
+                        pred.field
+                    ),
+                    at.to_string(),
+                ));
+            }
             if let PredicateValue::Constant(c) = &pred.value
                 && !constants.iter().any(|(n, _)| n == c)
             {

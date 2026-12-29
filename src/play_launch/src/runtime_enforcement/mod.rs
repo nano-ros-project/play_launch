@@ -260,6 +260,13 @@ struct HazardRuntime {
     guard_stamps: std::collections::VecDeque<u64>,
     /// #545: an unverified reported reaction was named; it is named once.
     reported_unverified: bool,
+    /// K26: until when a reported fault is covered by an earlier fault's
+    /// window, `t0 + ftti`, served or not: a fault inside it opens nothing.
+    reported_window_end: Option<u64>,
+    /// K26: a guard value the hazard's `when` cannot judge was named.
+    when_unjudged: bool,
+    /// K26: a reported fault on a hazard with no ftti was named.
+    no_ftti_named: bool,
 }
 
 /// #545: a reported fault's obligation (contract-semantics 4.3,
@@ -5395,6 +5402,24 @@ impl RuleEngine {
                         }
                     }
                     rt.last_pub.insert(fqn.clone(), event.monotonic_ns);
+                    // K26: with `reported` and no `when`, every guard
+                    // message is the fault.
+                    if self.view.hazard_reports_every.contains(&watch.key) {
+                        for v in reported_fault(
+                            rt,
+                            watch,
+                            event.monotonic_ns,
+                            stamp,
+                            &fqn,
+                            &self.recent_origins,
+                        ) {
+                            match v {
+                                Ok(p) => pending.push(p),
+                                Err(n) => self.sink.note(Note::Warn(n)),
+                            }
+                        }
+                        guard_stamp(rt, stamp);
+                    }
                     // Phase 102 M2: a stamp equal to, or earlier than, this
                     // publisher's previous one, where the hazard asks.
                     if let Some(k) = stamp
@@ -5852,46 +5877,36 @@ impl RuleEngine {
             }
             let rt = &mut self.hazards[i];
             let satisfied = levels::eval(when, kind, bits);
-            if satisfied == Some(true) && watch.ftti_ms.is_some() {
-                let stamp = (event.stamp_sec != 0 || event.stamp_nanosec != 0)
-                    .then(|| pack_stamp(event.stamp_sec, event.stamp_nanosec));
-                let older = &rt.guard_stamps;
-                let o = rt.obligation.get_or_insert_with(|| Obligation {
-                    t0: now,
-                    guard: topic.clone(),
-                    older: older.iter().copied().collect(),
-                    ..Default::default()
-                });
-                match stamp {
-                    Some(k) => {
-                        o.stamps.insert(k);
-                    }
-                    None => o.unstamped = true,
-                }
-                // The reacting node's ring can be drained before the guard's:
-                // a sink publish already seen since t0 may answer this fault.
-                let t0 = o.t0;
-                let seen: Vec<(u64, Option<u64>, String)> = rt
-                    .sink_pubs
-                    .iter()
-                    .filter(|(t, _, _)| *t >= t0)
-                    .cloned()
-                    .collect();
-                for (t, k, sink) in seen {
-                    match reported_link(rt, watch, t, k, &sink, None, &self.recent_origins) {
-                        Some(Ok(p)) => reacted.push(p),
-                        Some(Err(n)) => self.sink.note(Note::Warn(n)),
-                        None => {}
+            let stamp = (event.stamp_sec != 0 || event.stamp_nanosec != 0)
+                .then(|| pack_stamp(event.stamp_sec, event.stamp_nanosec));
+            match satisfied {
+                Some(true) => {
+                    for v in reported_fault(rt, watch, now, stamp, &topic, &self.recent_origins) {
+                        match v {
+                            Ok(p) => reacted.push(p),
+                            Err(n) => self.sink.note(Note::Warn(n)),
+                        }
                     }
                 }
-            }
-            if event.stamp_sec != 0 || event.stamp_nanosec != 0 {
-                rt.guard_stamps
-                    .push_back(pack_stamp(event.stamp_sec, event.stamp_nanosec));
-                if rt.guard_stamps.len() > 64 {
-                    rt.guard_stamps.pop_front();
+                // K26: a guard value that cannot be judged (a constant the
+                // model could not resolve, a value read from the launch tree
+                // and not evaluated) leaves the hazard unverified, never
+                // held.
+                None if !std::mem::replace(&mut rt.when_unjudged, true) => {
+                    self.sink.note(Note::Warn(format!(
+                        "[runtime] hazard '{}': a message on '{topic}' carried {path} = {}, \
+                         which its when ({path} {} {}) cannot judge: whether it reported \
+                         the fault is unverified at run time (reaction-unverified; named \
+                         once)",
+                        watch.key,
+                        levels::show(kind, bits),
+                        op_symbol(when.op),
+                        predicate_constant(&when.value),
+                    )));
                 }
+                _ => {}
             }
+            guard_stamp(rt, stamp);
             let fresh = !rt.reported_open.contains_key(&topic);
             match satisfied {
                 Some(true) if fresh => {
@@ -6188,6 +6203,7 @@ impl RuleEngine {
             return;
         }
         let mut pending: Vec<Pending> = Vec::new();
+        let mut due: Vec<(String, Severity, String, String, u64)> = Vec::new();
         // #552: origins first, so a reaction linked by one is not called
         // unanswered below.
         if let Some(rx) = self.origins.take() {
@@ -6199,10 +6215,16 @@ impl RuleEngine {
         for (i, watch) in self.view.hazards.iter().enumerate() {
             pending.extend(within_of(&mut self.hazards[i], watch, now_ns));
             match reported_due(&mut self.hazards[i], watch, now_ns, self.origins_through) {
-                Some(Ok(p)) => pending.push(p),
+                // K26: the breach is the deadline that passed.
+                Some(Ok(((rule, sev, key, msg, _), breach))) => {
+                    due.push((rule, sev, key, msg, breach))
+                }
                 Some(Err(note)) => self.sink.note(Note::Warn(note)),
                 None => {}
             }
+        }
+        for (rule, sev, key, msg, breach) in due {
+            self.emit_breach_episode(rule, sev, key, msg, now_ns, breach);
         }
         let mut unverified: Vec<(String, String)> = Vec::new();
         for (i, watch) in self.view.hazards.iter().enumerate() {
@@ -6480,6 +6502,73 @@ type Pending = (String, Severity, String, String, Option<&'static str>);
 /// #545: a sink message at `t` carrying `stamp`, against the open reported
 /// fault: the verdict when it answers the fault, else nothing (an
 /// undecided one is remembered, so the fault cannot be called unanswered).
+/// K26 (contract-semantics 4.3): a reported fault at `t` on `guard`,
+/// carrying `stamp`. It joins the open obligation, or is covered by the
+/// window of the fault that opened the last one (`t0 + ftti`), else opens
+/// one; a sink message already seen since then may answer it (the reacting
+/// node's ring can be drained before the guard's).
+fn reported_fault(
+    rt: &mut HazardRuntime,
+    watch: &crate::runtime_enforcement::view::HazardWatch,
+    t: u64,
+    stamp: Option<u64>,
+    guard: &str,
+    recent: &std::collections::VecDeque<SinkOrigin>,
+) -> Vec<Result<Pending, String>> {
+    let Some(ftti) = watch.ftti_ms else {
+        // K26: a fault with no ftti owes a reaction by no deadline.
+        if std::mem::replace(&mut rt.no_ftti_named, true) {
+            return Vec::new();
+        }
+        return vec![Err(format!(
+            "[runtime] hazard '{}': '{guard}' reported the fault, but the hazard states no \
+             ftti, so its reaction is due by no deadline: unverified at run time \
+             (reaction-unverified; named once)",
+            watch.key
+        ))];
+    };
+    if rt.obligation.is_none() {
+        if rt.reported_window_end.is_some_and(|end| t <= end) {
+            return Vec::new();
+        }
+        rt.reported_window_end = Some(t.saturating_add((ftti * 1e6) as u64));
+    }
+    let older = &rt.guard_stamps;
+    let o = rt.obligation.get_or_insert_with(|| Obligation {
+        t0: t,
+        guard: guard.to_string(),
+        older: older.iter().copied().collect(),
+        ..Default::default()
+    });
+    match stamp {
+        Some(k) => {
+            o.stamps.insert(k);
+        }
+        None => o.unstamped = true,
+    }
+    let t0 = o.t0;
+    let seen: Vec<(u64, Option<u64>, String)> = rt
+        .sink_pubs
+        .iter()
+        .filter(|(at, _, _)| *at >= t0)
+        .cloned()
+        .collect();
+    seen.into_iter()
+        .filter_map(|(at, k, sink)| reported_link(rt, watch, at, k, &sink, None, recent))
+        .collect()
+}
+
+/// #545: remember a guard message's stamp, so a sink message carrying it
+/// after a later fault is known to answer older data.
+fn guard_stamp(rt: &mut HazardRuntime, stamp: Option<u64>) {
+    if let Some(k) = stamp {
+        rt.guard_stamps.push_back(k);
+        if rt.guard_stamps.len() > 64 {
+            rt.guard_stamps.pop_front();
+        }
+    }
+}
+
 fn reported_link(
     rt: &mut HazardRuntime,
     watch: &crate::runtime_enforcement::view::HazardWatch,
@@ -6617,7 +6706,7 @@ fn reported_due(
     watch: &crate::runtime_enforcement::view::HazardWatch,
     now: u64,
     origins_through: Option<u64>,
-) -> Option<Result<Pending, String>> {
+) -> Option<Result<(Pending, u64), String>> {
     let ftti = watch.ftti_ms?;
     let settle = watch.settle_ms.unwrap_or(0.0);
     let o = rt.obligation.as_ref()?;
@@ -6645,15 +6734,18 @@ fn reported_due(
     // Silence through the window: no reaction, whatever the fault carried.
     if !o.any_sink {
         return Some(Ok((
-            "hazard-reaction".to_string(),
-            Severity::Error,
-            watch.key.clone(),
-            format!(
-                "hazard '{}': no reaction within ftti {ftti:.2}ms (settle {settle:.2}ms) after \
+            (
+                "hazard-reaction".to_string(),
+                Severity::Error,
+                watch.key.clone(),
+                format!(
+                    "hazard '{}': no reaction within ftti {ftti:.2}ms (settle {settle:.2}ms) after \
                  '{}' reported the fault: no sink published after it",
-                watch.key, o.guard
+                    watch.key, o.guard
+                ),
+                None,
             ),
-            None,
+            deadline,
         )));
     }
     let unlinked = !o.unlinked.is_empty() || o.unlinked_overflow;
@@ -6684,16 +6776,19 @@ fn reported_due(
         )));
     }
     Some(Ok((
-        "hazard-reaction".to_string(),
-        Severity::Error,
-        watch.key.clone(),
-        format!(
-            "hazard '{}': no reaction within ftti {ftti:.2}ms (settle {settle:.2}ms) after '{}' \
+        (
+            "hazard-reaction".to_string(),
+            Severity::Error,
+            watch.key.clone(),
+            format!(
+                "hazard '{}': no reaction within ftti {ftti:.2}ms (settle {settle:.2}ms) after '{}' \
              reported the fault: the sink published only answers to guard messages from \
              before it",
-            watch.key, o.guard
+                watch.key, o.guard
+            ),
+            None,
         ),
-        None,
+        deadline,
     )))
 }
 
@@ -8947,13 +9042,26 @@ mod tests {
                 Guard(10, 3, 2),
                 Sink(60, 2),
                 Guard(100, 0, 3),
-                Guard(200, 3, 4),
-                Tick(900),
+                Guard(600, 3, 4),
+                Tick(1200),
             ],
         );
         let r = reactions(&f);
         assert_eq!(r.len(), 2, "{f:?}");
         assert!(r[1].1.contains("no reaction within"), "{r:?}");
+        // K26: a fault inside the window of an earlier one (t0 + ftti) is
+        // covered by it, served or not: nothing more is owed.
+        let (f, _) = run(
+            "covered",
+            &[
+                Guard(10, 3, 2),
+                Sink(60, 2),
+                Guard(100, 0, 3),
+                Guard(200, 3, 4),
+                Tick(900),
+            ],
+        );
+        assert_eq!(reactions(&f).len(), 1, "{f:?}");
         assert!(
             f.iter()
                 .any(|(rule, _, m)| rule == "hazard-recovered" && m.contains("90.00ms after")),
@@ -9367,6 +9475,254 @@ mod tests {
             cpu_ns: 0,
             tid: 0,
             payload_bytes: 0,
+        }
+    }
+
+    /// K26's trace through this engine (`rlm_trace_conformance`): the guard
+    /// `/g` carries `guard_values` (or, with no `when`, any message) at
+    /// `guard_ms`, stamped 1, 2, ...; the reaction's output `/out` comes at
+    /// `outputs_ms`, carrying the stamp of the latest fault before it when
+    /// it is in `traced_ms` (linked back), a fresh one otherwise.
+    #[allow(clippy::too_many_arguments)]
+    fn hazard_when_played(
+        hazard: &str,
+        when: Option<&ros_launch_manifest_types::types::ValuePredicate>,
+        reported: bool,
+        ftti_ms: Option<f64>,
+        guard_ms: &[u64],
+        guard_values: &[serde_json::Value],
+        outputs_ms: &[u64],
+        traced_ms: &[u64],
+        end_ms: u64,
+        tag: &str,
+    ) -> ros_launch_manifest_check::conformance::Verdict {
+        use crate::interception::{EventKind, InterceptionEvent};
+        use ros_launch_manifest_check::conformance::Verdict;
+        use ros_launch_manifest_model::{
+            CompareOp as M, PredicateContract, PredicateValueContract as MV,
+        };
+        use ros_launch_manifest_types::types::{CompareOp as T, PredicateValue as TV};
+        let mut v = ContractView::default();
+        for t in ["/g", "/out"] {
+            v.topics.insert(
+                t.into(),
+                view::TopicView {
+                    msg_type: "x".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        v.hazards.push(view::HazardWatch {
+            key: hazard.into(),
+            guards: vec!["/g".into()],
+            sinks: vec!["/out".into()],
+            ftti_ms,
+            ..Default::default()
+        });
+        if let Some(w) = when {
+            v.fields = vec![("/g".into(), w.field.clone())];
+        }
+        match (reported, when) {
+            (false, _) => {}
+            (true, None) => {
+                v.hazard_reports_every.insert(hazard.into());
+            }
+            (true, Some(w)) => {
+                let op = match w.op {
+                    T::Equals => M::Equals,
+                    T::NotEquals => M::NotEquals,
+                    T::Lt => M::Lt,
+                    T::Le => M::Le,
+                    T::Gt => M::Gt,
+                    T::Ge => M::Ge,
+                };
+                let value = match &w.value {
+                    TV::Bool(b) => MV::Bool(*b),
+                    TV::Int(i) => MV::Int(*i),
+                    TV::Float(f) => MV::Float(*f),
+                    TV::Str(s) => MV::Str(s.clone()),
+                    TV::Constant(c) => MV::Constant {
+                        constant: c.clone(),
+                        value: None,
+                    },
+                    TV::Read(r) => MV::Read { read: r.clone() },
+                };
+                v.hazard_whens.insert(
+                    hazard.into(),
+                    PredicateContract {
+                        field: w.field.clone(),
+                        op,
+                        value,
+                    },
+                );
+            }
+        }
+        let (mut re, tmp) = trace_engine(v, tag);
+        let (notes, _writer) = re.divert().expect("divert");
+        let event = |kind: EventKind, topic: &str, ms: u64, stamp: u32, pad: [u8; 3], bits: u64| {
+            InterceptionEvent {
+                kind,
+                _pad: pad,
+                topic_hash: fnv1a(topic.as_bytes()),
+                stamp_sec: 1,
+                stamp_nanosec: stamp,
+                handle: 1,
+                monotonic_ns: ms * 1_000_000,
+                cpu_ns: bits,
+                tid: 0,
+                payload_bytes: 0,
+            }
+        };
+        // (time, order, event): a guard message before an output at the
+        // same instant, ticks after both.
+        let mut evs: Vec<(u64, u8, InterceptionEvent)> = Vec::new();
+        for (i, &g) in guard_ms.iter().enumerate() {
+            let k = i as u32 + 1;
+            evs.push((g, 0, event(EventKind::Publish, "/g", g, k, [0; 3], 0)));
+            if when.is_some() {
+                let (kind, bits) = match guard_values.get(i) {
+                    Some(serde_json::Value::Bool(b)) => (4u8, *b as u64),
+                    Some(serde_json::Value::String(s)) => (5, fnv1a(s.as_bytes())),
+                    Some(serde_json::Value::Number(n)) => match n.as_i64() {
+                        Some(i) => (2, i as u64),
+                        None => (1, n.as_f64().unwrap_or(f64::NAN).to_bits()),
+                    },
+                    _ => (0, 0),
+                };
+                evs.push((
+                    g,
+                    1,
+                    event(EventKind::FieldValue, "/g", g, k, [0, kind, 0], bits),
+                ));
+            }
+        }
+        for (n, &o) in outputs_ms.iter().enumerate() {
+            // Linked back: it carries the stamp of the latest fault before it.
+            let k = if traced_ms.contains(&o) {
+                (0..guard_ms.len())
+                    .rev()
+                    .find(|&i| {
+                        guard_ms[i] <= o
+                            && when.is_none_or(|w| {
+                                guard_values.get(i).and_then(|v| {
+                                    ros_launch_manifest_check::conformance::predicate_holds(w, v)
+                                }) == Some(true)
+                            })
+                    })
+                    .map_or(0, |i| i as u32 + 1)
+            } else {
+                10_000 + n as u32
+            };
+            evs.push((o, 2, event(EventKind::Publish, "/out", o, k, [0; 3], 0)));
+        }
+        evs.sort_by_key(|(t, order, _)| (*t, *order));
+        let mut next = evs.iter().peekable();
+        for ms in (0..=end_ms).step_by(10) {
+            while let Some((t, _, e)) = next.next_if(|(t, _, _)| *t <= ms) {
+                let _ = t;
+                re.observe(e);
+            }
+            re.tick(ms * 1_000_000);
+        }
+        let open = re.hazards[0].obligation.is_some();
+        drop(re);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (mut out, mut unverified) = (String::new(), open);
+        for n in notes.try_iter() {
+            match n {
+                sink::Note::Violation(x) => {
+                    out.push_str(&serde_json::to_string(&x).unwrap_or_default());
+                    out.push('\n');
+                }
+                sink::Note::Warn(w) => unverified |= w.contains("reaction-unverified"),
+                _ => {}
+            }
+        }
+        LAST_VIOLATIONS.with(|l| l.borrow_mut().clone_from(&out));
+        let violated = out
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .any(|x| x["rule_id"] == "hazard-reaction" && x["severity"] == "error");
+        if violated {
+            Verdict::Violated
+        } else if unverified {
+            Verdict::Unverified
+        } else {
+            Verdict::Holds
+        }
+    }
+
+    /// K26 beyond rlm's cases: this engine against rlm's own definition
+    /// (`hazard_when_verdict`) on traces the cases do not hold: a fault
+    /// covered by an earlier window, a second window with no reaction, an
+    /// output linked to a message that is no fault, the trace ending before
+    /// the reaction is due, and no ftti.
+    #[test]
+    fn k26_hazard_when_agrees_with_rlms_definition_beyond_its_cases() {
+        use ros_launch_manifest_check::conformance::hazard_when_verdict;
+        use ros_launch_manifest_types::types::{CompareOp, PredicateValue, ValuePredicate};
+        let ge2 = ValuePredicate {
+            field: "level".into(),
+            op: CompareOp::Ge,
+            value: PredicateValue::Int(2),
+        };
+        let j = |v: &[i64]| v.iter().map(|x| serde_json::json!(x)).collect::<Vec<_>>();
+        #[allow(clippy::type_complexity)]
+        let traces: &[(
+            &str,
+            Option<f64>,
+            &[u64],
+            Vec<serde_json::Value>,
+            &[u64],
+            &[u64],
+            u64,
+        )] = &[
+            (
+                "covered",
+                Some(100.0),
+                &[0, 50, 90],
+                j(&[3, 0, 3]),
+                &[40],
+                &[40],
+                400,
+            ),
+            (
+                "second-window",
+                Some(100.0),
+                &[0, 150],
+                j(&[3, 3]),
+                &[40],
+                &[40],
+                400,
+            ),
+            (
+                "linked-to-no-fault",
+                Some(100.0),
+                &[0, 10],
+                j(&[3, 0]),
+                &[60],
+                &[60],
+                400,
+            ),
+            ("ends-early", Some(100.0), &[0], j(&[3]), &[], &[], 50),
+            ("no-ftti", None, &[0], j(&[3]), &[], &[], 400),
+            ("late", Some(100.0), &[0], j(&[3]), &[150], &[150], 400),
+        ];
+        for (i, (name, ftti, g, vals, o, t, end)) in traces.iter().enumerate() {
+            let (want, _) = hazard_when_verdict(Some(&ge2), true, *ftti, g, vals, o, t, *end);
+            let got = hazard_when_played(
+                "h",
+                Some(&ge2),
+                true,
+                *ftti,
+                g,
+                vals,
+                o,
+                t,
+                *end,
+                &format!("k26x{i}"),
+            );
+            assert_eq!(got, want, "{name}");
         }
     }
 
@@ -12207,13 +12563,30 @@ mod tests {
                 // timeout is computed at send + timeout, so a trace that
                 // records it elsewhere cannot arise here.
                 // rlm v0.3.77 (#169, K26): a guard message satisfying a
-                // hazard's `when` is a reported fault. The monitor arm is
-                // contract 142's follow-up to the pin; until then each case
-                // is listed as not realized here, never passed.
-                TraceCheck::HazardWhen { .. } => {
-                    not_realized.push(case.dir.display().to_string());
-                    continue;
-                }
+                // hazard's `when` (any, with none) is a reported fault; the
+                // reaction is due within its ftti, linked back to it.
+                TraceCheck::HazardWhen {
+                    hazard,
+                    when,
+                    reported,
+                    ftti_ms,
+                    guard_ms,
+                    guard_values,
+                    outputs_ms,
+                    traced_ms,
+                    end_ms,
+                } => hazard_when_played(
+                    hazard,
+                    when.as_ref(),
+                    *reported,
+                    *ftti_ms,
+                    guard_ms,
+                    guard_values,
+                    outputs_ms,
+                    traced_ms,
+                    *end_ms,
+                    &tag,
+                ),
                 TraceCheck::CallTimeout {
                     timeout_ms,
                     attempts,
@@ -12427,6 +12800,7 @@ mod tests {
                 TraceCheck::SubMinRate { .. } => "sub-rate-runtime",
                 TraceCheck::Miss { .. } => "miss-",
                 TraceCheck::Creations { .. } => "endpoint-count-runtime",
+                TraceCheck::HazardWhen { .. } => "hazard-reaction",
                 _ => continue,
             };
             if let Some(want) = case.breach_ms {

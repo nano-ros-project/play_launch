@@ -2825,6 +2825,9 @@ fn takeover_structure_rules_fire_on_their_fixture() {
         "has no such field (it has stamp, stop, autonomous, comfortable_stop)",
         "with 'MANUALL', which demo_msgs/msg/ControlMode does not declare as a constant (it declares NO_COMMAND=0, AUTONOMOUS=1, MANUAL=4)",
         "which is `builtin_interfaces/Time` -- not a scalar",
+        // rlm v0.3.77 (#170): a quoted constant name is the name's text.
+        "warning[predicate-quoted-constant-name]",
+        "compares 'mode' (uint8) with the string \"MANUAL\", the name of a constant demo_msgs/msg/ControlMode declares (MANUAL=4)",
         "warning[when-field-unknown]",
         "other_msgs/msg/Opaque, but its definition is not on the ament index",
         "error[dwell-at-mrc]",
