@@ -2461,13 +2461,11 @@ impl<'a> Builder<'a> {
                 .flat_map(|t| &t.callbacks)
                 .map(|c| c.name.clone())
                 .collect();
-            let n = pool.callbacks.len();
             case.claims.retain(|c| {
-                c.task < n
-                    && matches!(
-                        (&verdicts.get(c.task).map(|v| &v.outcome), &found.verdicts[0][c.task].outcome),
-                        (Some(Outcome::Bounded(a)), Outcome::Bounded(b)) if a == b
-                    )
+                matches!(
+                    (&verdicts.get(c.task).map(|v| &v.outcome), &found.verdicts[0][c.task].outcome),
+                    (Some(Outcome::Bounded(a)), Outcome::Bounded(b)) if a == b
+                )
             });
             if !case.claims.is_empty() {
                 self.pool_twins.borrow_mut().push((case, names));
@@ -7201,6 +7199,9 @@ overrides:
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         assert!(r.paths.iter().find(|p| p.node == "/lidar").unwrap().lean);
         eprintln!("lean-plan: {}", r.lean.as_deref().unwrap_or_default());
+        // No pool: the note names none.
+        let note = r.lean.as_deref().unwrap_or_default();
+        assert!(!note.contains("multi-threaded executor"), "{note}");
     }
 
     /// Two timer composables in one container beside lidar.
@@ -8370,6 +8371,16 @@ overrides:
         host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
         let pinned = run_in(launch, contract, plan, &host, false, false);
         let stock = run_in(launch, contract, plan, &host, false, true);
+        // The serialised core's certificate claims a bound it gives: the
+        // stock container's, not the pinned one's lower bound (#35).
+        assert!(pinned.pool_twins.is_empty(), "{}", pinned.certificates());
+        let claims = |r: &Responses| {
+            r.pool_twins
+                .iter()
+                .map(|(c, _)| c.claims.len())
+                .sum::<usize>()
+        };
+        assert_eq!(claims(&stock), 2, "{}", stock.certificates());
         for n in ["/a", "/b"] {
             assert_eq!(ms(&stock, n), Some(16.2), "{n}: serialised");
             assert_eq!(ms(&pinned, n), Some(12.2), "{n}: the other's 8 ms counts 4");
