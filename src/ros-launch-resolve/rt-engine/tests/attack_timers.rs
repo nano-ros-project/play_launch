@@ -6,7 +6,7 @@
 
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Thread, Verdict, analyse,
-    analyse_timers,
+    analyse_timers, analyse_timers_taking,
     cluster::{Task, global_fp},
     simulate::Random,
 };
@@ -20,6 +20,8 @@ struct Node {
     /// Instead of timers: each run of that node's first callback releases this
     /// one's, `(node, time on the way, cost)`.
     after: Option<(usize, Ns, Ns)>,
+    /// Its CPU, where the system is partitioned.
+    cpu: usize,
 }
 
 struct System {
@@ -28,6 +30,19 @@ struct System {
     /// Work above the threads up to a priority: `(cost, period, priority)`.
     loads: Vec<(Ns, Ns, i32)>,
     section: Ns,
+    /// Each node on its own CPU (`Node::cpu`), as the CPUs' analysis takes
+    /// them; else every node free on every CPU.
+    partitioned: bool,
+}
+
+/// What a run of [`simulate`] saw.
+struct Seen {
+    /// The longest from each timer's time, or each message's arrival, to the
+    /// end of its run.
+    longest: Vec<Vec<Ns>>,
+    /// The latest a message each node sent arrived, from the time of the run
+    /// that sent it (#549).
+    sent: Vec<Ns>,
 }
 
 #[derive(Clone, Copy)]
@@ -49,7 +64,7 @@ enum Doing {
 }
 
 /// The longest from each timer's time to the end of its run.
-fn simulate(s: &System, length: Ns, r: &mut Random) -> Vec<Vec<Ns>> {
+fn simulate(s: &System, length: Ns, r: &mut Random) -> Seen {
     let n = s.nodes.len();
     // The next time of each timer. Most start together or nearly so.
     let near = r.below(2) == 0;
@@ -75,6 +90,7 @@ fn simulate(s: &System, length: Ns, r: &mut Random) -> Vec<Vec<Ns>> {
     // The time of the run each thread is in.
     let mut of = vec![0; n];
     let mut longest: Vec<Vec<Ns>> = due.iter().map(|d| vec![0; d.len()]).collect();
+    let mut sent = vec![0; n];
     // When each thread became ready, and whether it had the CPU last.
     let mut since = vec![0; n];
     let mut had = vec![false; n];
@@ -140,7 +156,17 @@ fn simulate(s: &System, length: Ns, r: &mut Random) -> Vec<Vec<Ns>> {
             }
         }
         ready.sort_unstable_by(|a, b| b.cmp(a));
-        ready.truncate(s.cpus);
+        if s.partitioned {
+            // The most urgent of each CPU's.
+            let mut taken = vec![false; s.cpus];
+            ready.retain(|&(.., i)| {
+                assert!(i < n, "a partitioned system has no loads");
+                let c = s.nodes[i].cpu;
+                !std::mem::replace(&mut taken[c], true)
+            });
+        } else {
+            ready.truncate(s.cpus);
+        }
         had.fill(false);
         for (.., i) in ready {
             if i >= n {
@@ -166,7 +192,9 @@ fn simulate(s: &System, length: Ns, r: &mut Random) -> Vec<Vec<Ns>> {
                                 r.below(way + 1)
                             };
                             let at = messages[to].back().map_or(0, |&at| at);
-                            messages[to].push_back(at.max(now + 1 + way));
+                            let at = at.max(now + 1 + way);
+                            sent[i] = sent[i].max(at - of[i]);
+                            messages[to].push_back(at);
                         }
                     }
                     Doing::Looking
@@ -193,7 +221,7 @@ fn simulate(s: &System, length: Ns, r: &mut Random) -> Vec<Vec<Ns>> {
             };
         }
     }
-    longest
+    Seen { longest, sent }
 }
 
 fn random_system(r: &mut Random, cpus: usize) -> System {
@@ -201,6 +229,7 @@ fn random_system(r: &mut Random, cpus: usize) -> System {
     let mut nodes: Vec<Node> = (0..2 + r.below(3) + cpus as u64 - 1)
         .map(|_| Node {
             after: None,
+            cpu: 0,
             priority: 1 + r.below(5) as i32,
             timers: (0..1 + if cpus == 1 { r.below(2) } else { 0 })
                 .map(|_| {
@@ -217,6 +246,7 @@ fn random_system(r: &mut Random, cpus: usize) -> System {
         nodes.truncate(2);
         nodes.push(Node {
             after: None,
+            cpu: 0,
             priority: 3 + r.below(4) as i32,
             timers: vec![(section + 40 + r.below(90), 500 + r.below(400))],
         });
@@ -226,6 +256,7 @@ fn random_system(r: &mut Random, cpus: usize) -> System {
         nodes.push(Node {
             priority: 1 + r.below(6) as i32,
             timers: vec![],
+            cpu: 0,
             after: Some((
                 r.below(nodes.len() as u64) as usize,
                 r.below(12),
@@ -240,6 +271,7 @@ fn random_system(r: &mut Random, cpus: usize) -> System {
             .map(|_| (1 + r.below(4), 30 + r.below(60), 1 + r.below(6) as i32))
             .collect(),
         section,
+        partitioned: false,
     }
 }
 
@@ -392,7 +424,7 @@ fn attack(seeds: std::ops::Range<u64>, cpus: usize, told: Told) -> (usize, Ns, u
             continue;
         }
         for _ in 0..3 {
-            let seen = simulate(&s, 6_000, &mut r);
+            let seen = simulate(&s, 6_000, &mut r).longest;
             for (b, seen) in bounds.iter().flatten().zip(seen.iter().flatten()) {
                 let b = b.unwrap();
                 checked += 1;
@@ -623,7 +655,10 @@ fn a_chain_below_a_rare_node_that_outlasts_its_period() {
         let v = &t.analysis.verdicts[0][i];
         t.analysis.shorter(v).expect("below its window").end / US
     };
-    assert_eq!((of(2), of(3)), (167_300, 267_700));
+    // `sample`'s messages leave by its end from its tick (#549), which holds
+    // how late it is set and its window together: 167.3 and 267.7 ms when the
+    // two were counted apart.
+    assert_eq!((of(2), of(3)), (153_000, 224_700));
 }
 
 /// A thread alone on its timer, more urgent work beside it.
@@ -745,4 +780,214 @@ fn a_timer_is_given_up_only_while_it_still_moves() {
     assert_eq!(lost(0), (false, true, None));
     assert_eq!(lost(1), (false, false, Some(65)));
     assert_eq!(lost(200), lost(1));
+}
+
+/// Two CPUs, each node on its own (#549): on CPU 0 a timer `a` whose executor
+/// sets it late, below a more urgent timer; on CPU 1 a node `b` that `a`'s
+/// messages release, beside a timer of its own; and half the time a node `c`
+/// back on CPU 0 that `b`'s messages release, so that the two CPUs' messages
+/// form a loop through `a`'s CPU.
+fn across(r: &mut Random) -> System {
+    let section = 1 + r.below(3);
+    let timer = |r: &mut Random, cpu, priority| {
+        let period = [40, 50, 70, 77, 90, 130][r.below(6) as usize];
+        Node {
+            priority,
+            timers: vec![((section + 1 + r.below(period / 3)).min(period), period)],
+            after: None,
+            cpu,
+        }
+    };
+    let mut nodes = vec![
+        {
+            let p = 2 + r.below(3) as i32;
+            timer(r, 0, p)
+        },
+        {
+            let p = 5 + r.below(2) as i32;
+            timer(r, 0, p)
+        },
+    ];
+    nodes.push(Node {
+        priority: 1 + r.below(6) as i32,
+        timers: vec![],
+        after: Some((0, r.below(12), 1 + r.below(15))),
+        cpu: 1,
+    });
+    let p = 1 + r.below(6) as i32;
+    nodes.push(timer(r, 1, p));
+    if r.below(2) == 0 {
+        nodes.push(Node {
+            priority: 1 + r.below(6) as i32,
+            timers: vec![],
+            after: Some((2, r.below(12), 1 + r.below(10))),
+            cpu: 0,
+        });
+    }
+    System {
+        cpus: 2,
+        nodes,
+        loads: vec![],
+        section,
+        partitioned: true,
+    }
+}
+
+/// The CPUs' analysis of a partitioned system: each node's bound, from its
+/// timer's time or its message's arrival, and each timer's end from its
+/// nominal tick. `take` is what the analysis does with each such end.
+fn across_bounds(s: &System, take: impl Fn(Ns) -> Ns) -> (Vec<Option<Ns>>, BTreeMap<String, Ns>) {
+    let callback = |name: String, cost, release| Callback {
+        tail: 0,
+        name,
+        cost: Fact::Known(cost),
+        best: None,
+        rank: 0,
+        releases: vec![release],
+    };
+    let cores: Vec<Core> = (0..s.cpus)
+        .map(|c| Core {
+            threads: s
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.cpu == c)
+                .map(|(i, t)| Thread {
+                    name: format!("t{i}"),
+                    priority: t.priority,
+                    dispatch: Dispatch::AnyOrder,
+                    callbacks: vec![match t.after {
+                        Some((from, way, cost)) => callback(
+                            format!("t{i}/0"),
+                            cost,
+                            Release::After {
+                                callback: format!("t{from}/0"),
+                                transit: Fact::Known(way),
+                            },
+                        ),
+                        None => callback(
+                            format!("t{i}/0"),
+                            t.timers[0].0,
+                            Release::Every(Fact::Known(Arrival {
+                                period: t.timers[0].1,
+                                jitter: 0,
+                            })),
+                        ),
+                    }],
+                    missing: vec![],
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    let names: BTreeSet<String> = (0..s.nodes.len())
+        .filter(|&i| s.nodes[i].after.is_none())
+        .map(|i| format!("t{i}/0"))
+        .collect();
+    let t = analyse_timers_taking(64, &cores, &all(&names, Fact::Known(s.section)), take);
+    let verdicts: Vec<&Verdict> = t.analysis.verdicts.iter().flatten().collect();
+    let bounds = (0..s.nodes.len())
+        .map(|i| {
+            let v = verdicts.iter().find(|v| v.callback == format!("t{i}/0"))?;
+            let Outcome::Bounded(x) = v.outcome else {
+                return None;
+            };
+            Some(match s.nodes[i].after {
+                None => t.from_timer(v, x).end,
+                Some(_) => t.analysis.shorter(v).map_or(x, |run| run.end),
+            })
+        })
+        .collect();
+    let ticks = verdicts
+        .iter()
+        .filter_map(|v| Some((v.callback.clone(), t.analysis.bounded_from_tick(v)?)))
+        .collect();
+    (bounds, ticks)
+}
+
+/// Bounds checked, the largest overshoot of a bound or of a message's
+/// arrival past its sender's end from the tick plus the transit, the
+/// messages checked, and the latest message's share of its bound, per mille.
+fn attack_across(
+    seeds: std::ops::Range<u64>,
+    take: impl Fn(Ns) -> Ns + Copy,
+) -> (usize, Ns, usize, u64) {
+    let (mut checked, mut over, mut sends, mut closest) = (0, 0, 0, 0);
+    for seed in seeds {
+        let mut r = Random::new(seed);
+        let s = across(&mut r);
+        let (bounds, ticks) = across_bounds(&s, take);
+        for _ in 0..3 {
+            let seen = simulate(&s, 6_000, &mut r);
+            for (b, got) in bounds.iter().zip(seen.longest.iter().map(|l| l[0])) {
+                let Some(b) = *b else { continue };
+                checked += 1;
+                over = over.max(got.saturating_sub(b));
+            }
+            for (i, &sent) in seen.sent.iter().enumerate() {
+                let Some(&end) = ticks.get(&format!("t{i}/0")) else {
+                    continue;
+                };
+                let ways = s.nodes.iter().filter_map(|n| n.after).filter(|a| a.0 == i);
+                let Some(way) = ways.map(|a| a.1).max() else {
+                    continue;
+                };
+                if sent == 0 {
+                    continue;
+                }
+                sends += 1;
+                over = over.max(sent.saturating_sub(end + way));
+                closest = closest.max(sent * 1000 / (end + way).max(1));
+            }
+        }
+    }
+    (checked, over, sends, closest)
+}
+
+/// A late timer's message to another CPU leaves by its end from its nominal
+/// tick plus the transit (#549), what the CPU it reaches is analysed on, and
+/// so through a loop of messages back to the timer's CPU; a bound that takes
+/// the end half as long is noticed.
+#[test]
+fn a_late_timer_s_message_across_cpus_leaves_by_its_end_from_the_tick() {
+    let (checked, over, sends, closest) = attack_across(1..3_000, |e| e);
+    eprintln!(
+        "{checked} bounds and {sends} late timers' messages across CPUs checked; the latest \
+         message reached {closest} per mille of its end from the tick plus the transit"
+    );
+    assert_eq!(
+        over, 0,
+        "a response or a message passed its bound by {over}"
+    );
+    assert!(checked > 3_000, "only {checked} bounds were checked");
+    assert!(sends > 1_000, "only {sends} messages were checked");
+    let (_, over, ..) = attack_across(1..3_000, |e| e / 2);
+    assert!(over > 0, "an end from the tick half as long went unnoticed");
+}
+
+/// The ends from the tick lower bounds across CPUs, and never raise one: the
+/// same systems, analysed with each end taken as having no bound (as before
+/// #549).
+#[test]
+fn ends_from_the_tick_across_cpus_only_lower_a_bound() {
+    let (mut lower, mut gained, mut both) = (0, 0, 0);
+    for seed in 1..3_000 {
+        let s = across(&mut Random::new(seed));
+        let (with, _) = across_bounds(&s, |e| e);
+        let (without, _) = across_bounds(&s, |_| Ns::MAX);
+        for (a, b) in with.iter().zip(&without) {
+            match (a, b) {
+                (Some(a), Some(b)) => {
+                    assert!(a <= b, "seed {seed}: {a} above {b}");
+                    both += 1;
+                    lower += usize::from(a < b);
+                }
+                (Some(_), None) => gained += 1,
+                (None, Some(b)) => panic!("seed {seed}: lost a bound of {b}"),
+                (None, None) => {}
+            }
+        }
+    }
+    eprintln!("{both} bounded both ways, {lower} of them lower; {gained} bounded only with");
+    assert!(lower > 100, "only {lower} bounds were lower");
 }

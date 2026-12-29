@@ -630,6 +630,9 @@ struct System<'a> {
     cores: &'a [Core],
     /// Core, thread and callback of a name.
     at: HashMap<&'a str, (usize, usize, usize)>,
+    /// The latest a late timer's run ends from its nominal tick, where a
+    /// settled analysis found one (#549): a bound on when its messages leave.
+    ticks: BTreeMap<String, Ns>,
 }
 
 /// Core, thread and callback of each name.
@@ -718,11 +721,18 @@ impl<'a> System<'a> {
                     continue;
                 };
                 seen.missing.extend(p.missing.iter().cloned());
+                // A late timer's message leaves by its end from its nominal
+                // tick, which holds its lateness and its window together
+                // (#549): the lesser of the two bounds.
+                let tick = self.ticks.get(producer.as_str()).copied();
                 seen.arrivals.extend(p.arrivals.iter().map(|a| match a {
-                    Fact::Known(a) => Fact::Known(Arrival {
-                        period: a.period,
-                        jitter: a.jitter.saturating_add(k.window).saturating_add(transit),
-                    }),
+                    Fact::Known(a) => {
+                        let apart = a.jitter.saturating_add(k.window);
+                        Fact::Known(Arrival {
+                            period: a.period,
+                            jitter: tick.map_or(apart, |t| apart.min(t)).saturating_add(transit),
+                        })
+                    }
                     m => m.clone(),
                 }));
             }
@@ -1417,6 +1427,10 @@ pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Ti
     analyse_timers_within(ROUNDS, cores, timers)
 }
 
+/// How many times [`analyse_timers`] takes the timers' ends from their
+/// nominal tick again (#549). Each time is safe to stop at.
+const TICK_ROUNDS: usize = 8;
+
 /// [`analyse_timers`], giving a timer up after `rounds` rounds in which how
 /// late it is set still moves: its thread has no bound then, and what it
 /// delays is told so. Rounds start again from 0 for the rest each time one is
@@ -1425,6 +1439,18 @@ pub fn analyse_timers_within(
     rounds: usize,
     cores: &[Core],
     timers: &BTreeMap<String, Fact<Ns>>,
+) -> Timed {
+    analyse_timers_taking(rounds, cores, timers, |e| e)
+}
+
+/// [`analyse_timers_within`], each end from the nominal tick passed through
+/// `take` before the analysis takes it: for an attack's control only.
+#[doc(hidden)]
+pub fn analyse_timers_taking(
+    rounds: usize,
+    cores: &[Core],
+    timers: &BTreeMap<String, Fact<Ns>>,
+    take: impl Fn(Ns) -> Ns,
 ) -> Timed {
     let mut stated = cores.to_vec();
     let mut threads = Vec::new();
@@ -1475,6 +1501,15 @@ pub fn analyse_timers_within(
     let mut late = vec![0; threads.len()];
     let mut settling = vec![true; threads.len()];
     let mut round = 0;
+    // The ends from the nominal tick the analysis takes, and how many times
+    // they were taken again (#549). Each set comes from an analysis whose
+    // lateness had settled, itself on the set before: from none, as before
+    // #549, each is a bound, by induction, so the analysis on it is sound,
+    // and so are the ends it gives. Each end only falls (the lesser of the
+    // old and the new is kept), and to stop after `TICK_ROUNDS` sets is
+    // safe at any of them.
+    let mut ticks: BTreeMap<String, Ns> = BTreeMap::new();
+    let mut tick_rounds = 0;
     loop {
         let mut timed = stated.clone();
         for (&(c, t), late) in threads.iter().zip(&late) {
@@ -1493,10 +1528,11 @@ pub fn analyse_timers_within(
                 }
             }
         }
-        let analysis = analyse(&timed);
+        let analysis = analyse_ticked(&timed, &ticks);
         let system = System {
             cores: &timed,
             at: places(&timed),
+            ticks: ticks.clone(),
         };
         let outside: HashMap<&str, Seen> = analysis
             .outside
@@ -1554,7 +1590,7 @@ pub fn analyse_timers_within(
                     Some((name.clone(), end))
                 })
                 .collect();
-            let late: BTreeMap<String, Ns> = threads
+            let late_by: BTreeMap<String, Ns> = threads
                 .iter()
                 .zip(&late)
                 .filter(|(_, late)| **late > 0)
@@ -1585,18 +1621,38 @@ pub fn analyse_timers_within(
                     .into_iter()
                     .max()
             };
-            let mut analysis = analysis;
-            analysis.from_tick = ends
+            let bounded: BTreeSet<&str> = analysis
+                .verdicts
                 .iter()
-                .filter(|(n, _)| late.contains_key(n.as_str()))
+                .flatten()
+                .filter(|v| matches!(v.outcome, Outcome::Bounded(_)))
+                .map(|v| v.callback.as_str())
+                .collect();
+            let found: BTreeMap<String, Ns> = ends
+                .iter()
+                .filter(|(n, _)| late_by.contains_key(n.as_str()) && bounded.contains(n.as_str()))
                 .filter_map(|(n, e): (&String, &End)| {
-                    Some((n.clone(), own_jitter(n)?.saturating_add(e.end)))
+                    Some((n.clone(), take(own_jitter(n)?.saturating_add(e.end))))
+                })
+                .map(|(n, e)| {
+                    let e = ticks.get(&n).map_or(e, |&t| t.min(e));
+                    (n, e)
                 })
                 .collect();
+            if found != ticks && tick_rounds < TICK_ROUNDS {
+                // Again, with these ends, the lateness from 0.
+                ticks = found;
+                tick_rounds += 1;
+                late.fill(0);
+                round = 0;
+                continue;
+            }
+            let mut analysis = analysis;
+            analysis.from_tick = found;
             return Timed {
                 cores: timed,
                 analysis,
-                late,
+                late: late_by,
                 ends,
             };
         }
@@ -1710,6 +1766,12 @@ impl Analysis {
 /// How late the message of a callback alone on its thread is comes from its runs
 /// one by one, where that is less than its window.
 pub fn analyse(cores: &[Core]) -> Analysis {
+    analyse_ticked(cores, &BTreeMap::new())
+}
+
+/// [`analyse`], with the latest each late timer's run ends from its nominal
+/// tick (#549), which bounds when its messages leave.
+fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
     // #234: every run is charged its tail; see `Callback::tail`.
     let tailed = |c: &Callback| c.tail > 0;
     if cores
@@ -1729,10 +1791,14 @@ pub fn analyse(cores: &[Core]) -> Analysis {
             }
             cb.tail = 0;
         }
-        return analyse(&charged);
+        return analyse_ticked(&charged, ticks);
     }
     let at = places(cores);
-    let system = System { cores, at };
+    let system = System {
+        cores,
+        at,
+        ticks: ticks.clone(),
+    };
     let senders: BTreeSet<&str> = cores
         .iter()
         .flat_map(|c| &c.threads)
