@@ -378,7 +378,7 @@ pub struct Monitor {
     quota: Option<usize>,
     /// Per ring, the losses already told to the engine and when they were
     /// last read (P22).
-    losses: Vec<(u64, u64)>,
+    losses: Vec<RingLoss>,
     progress: Progress,
 }
 
@@ -618,7 +618,7 @@ impl Monitor {
 /// counts is in the count read here, and the engine knows of it before it
 /// judges that event.
 fn note_losses(
-    seen: &mut Vec<(u64, u64)>,
+    seen: &mut Vec<RingLoss>,
     engine: Option<&mut RuleEngine>,
     ring: usize,
     name: &str,
@@ -628,17 +628,61 @@ fn note_losses(
     let now = monotonic_now_ns();
     let (lost, at) = (consumer.lost(), consumer.last_lost_ns());
     if seen.len() <= ring {
-        seen.resize(ring + 1, (0, 0));
+        seen.resize(ring + 1, RingLoss::default());
     }
-    let (told, read) = &mut seen[ring];
-    if lost > *told {
+    let s = &mut seen[ring];
+    if lost > s.told {
+        // The losses since the last look happened between it and now. The
+        // latest's time narrows that only where it lies in between: an
+        // interceptor older than the time field leaves it 0 (the ring is
+        // made zeroed, and the field was padding), and a 0 must never
+        // shorten the span.
+        let to = loss_end(s.read, at, now);
+        let (from, count) = s.episode.get_or_insert((s.read, 0));
+        *count += lost - s.told;
+        let from = *from;
         if let Some(re) = engine {
-            // The losses since the last look: between it and the latest.
-            re.note_loss(name, lost - *told, *read, at.max(*read));
+            re.note_loss(s.read, to);
+            if !s.episode_said {
+                re.say_loss(name, None, from, to);
+                s.episode_said = true;
+            }
         }
-        *told = lost;
+        s.last_to = to;
+        s.told = lost;
+    } else if let Some((from, count)) = s.episode.take() {
+        // A sweep with no new loss ends the episode: one line for it.
+        if let Some(re) = engine {
+            re.say_loss(name, Some(count), from, s.last_to);
+        }
+        s.episode_said = false;
     }
-    *read = now;
+    s.read = now;
+}
+
+/// When a ring's losses since `read` ended, its latest loss recorded at
+/// `at`: `at` where it lies between `read` and `now`, else `now`. An
+/// interceptor older than the time field leaves it 0, which must never
+/// shorten the span (P22).
+fn loss_end(read: u64, at: u64, now: u64) -> u64 {
+    if (read..=now).contains(&at) { at } else { now }
+}
+
+/// What the monitor knows of one ring's losses (P22).
+#[derive(Debug, Clone, Default)]
+struct RingLoss {
+    /// Losses told to the engine.
+    told: u64,
+    /// When the ring's loss count was last read.
+    read: u64,
+    /// The loss episode going on: when it began and how many it lost. One
+    /// that loses on every sweep is one episode, said when it begins and
+    /// when it ends, so a sustained loss cannot flood the log.
+    episode: Option<(u64, u64)>,
+    /// Whether the episode going on was said to begin.
+    episode_said: bool,
+    /// The end of the latest span told.
+    last_to: u64,
 }
 
 #[cfg(test)]
@@ -829,6 +873,67 @@ mod tests {
         re.tick(monotonic_now_ns());
         re.flush();
         assert!(outage(ignored.path()), "the control reports the outage");
+    }
+
+    /// P22: a loss time outside the interval read, such as the 0 an older
+    /// interceptor leaves, never shortens the span: it ends now.
+    #[test]
+    fn a_loss_time_the_ring_did_not_record_ends_the_span_now() {
+        assert_eq!(loss_end(100, 150, 200), 150);
+        assert_eq!(loss_end(100, 0, 200), 200);
+        assert_eq!(loss_end(100, 99, 200), 200);
+        assert_eq!(loss_end(100, 250, 200), 200);
+    }
+
+    /// P22: a ring that loses on every sweep is one episode, said when it
+    /// begins and when it ends, so a sustained loss cannot flood the log.
+    #[test]
+    fn a_sustained_loss_is_said_twice() {
+        use crate::{
+            cli::options::EnforceMode,
+            runtime_enforcement::{sink::Note, view::ContractView},
+        };
+        let (shm_fd, event_fd) = spsc_shm::create::<InterceptionEvent>(3).unwrap();
+        // SAFETY: one producer and one consumer of a ring just made.
+        let (consumer, mut producer) = unsafe {
+            (
+                spsc_shm::Consumer::from_raw_fd(shm_fd).unwrap(),
+                spsc_shm::Producer::<InterceptionEvent>::from_raw_fd(shm_fd).unwrap(),
+            )
+        };
+        let child = ChildConsumer {
+            node_name: "/s".into(),
+            consumer,
+            event_fd,
+            shm_fd,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = RuleEngine::new(
+            std::sync::Arc::new(ContractView::default()),
+            EnforceMode::Warn,
+            dir.path(),
+        );
+        let (notes, _writer) = engine.divert().unwrap();
+        let shared = Shared::new(false, Duration::from_millis(50));
+        let (mut m, _events) = Monitor::new(vec![child], Some(engine), None, shared);
+        // Twenty sweeps, each finding one more lost, then one finding none.
+        for _ in 0..20 {
+            for _ in 0..4 {
+                let _ = producer.push(&event());
+            }
+            assert!(m.sweep(|| false));
+        }
+        assert!(m.sweep(|| false));
+        let said: Vec<String> = notes
+            .try_iter()
+            .filter_map(|n| match n {
+                Note::Warn(t) if t.contains("full ring") => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains("is losing events"), "{said:?}");
+        assert!(said[1].contains("lost 20 event(s)"), "{said:?}");
     }
 
     /// The thread judges the end of the run after its last drain (#81).

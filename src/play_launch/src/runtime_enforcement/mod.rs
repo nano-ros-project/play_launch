@@ -5331,10 +5331,10 @@ impl RuleEngine {
         self.note_violation(rule_id, severity, fqn, message, judged_ns, breach_ns);
     }
 
-    /// Events were lost from ring `ring` (`name`, its process): `count` of
-    /// them, from `from_ns` to `to_ns` (P22). The monitor thread calls this
-    /// before it reads anything the ring held after them.
-    pub fn note_loss(&mut self, name: &str, count: u64, from_ns: u64, to_ns: u64) {
+    /// Events were lost from a ring between `from_ns` and `to_ns` (P22).
+    /// The monitor thread calls this before it reads anything the ring held
+    /// after them.
+    pub fn note_loss(&mut self, from_ns: u64, to_ns: u64) {
         if self.losses.len() == LOSSES_KEPT {
             // The oldest is folded into the next, so no span is forgotten.
             let (from, _) = self.losses.pop_front().unwrap_or_default();
@@ -5343,12 +5343,25 @@ impl RuleEngine {
             }
         }
         self.losses.push_back((from_ns, to_ns.max(from_ns)));
-        self.sink.note(Note::Warn(format!(
-            "interception: {name} lost {count} event(s) from a full ring between {:.3} s and \
-             {:.3} s (CLOCK_MONOTONIC); verdicts drawn from that time are unverified",
-            from_ns as f64 / 1e9,
-            to_ns as f64 / 1e9
-        )));
+    }
+
+    /// One line for a ring's loss episode (P22): when it begins (`count`
+    /// none) and when it ends, with how many it lost and its span.
+    pub fn say_loss(&mut self, name: &str, count: Option<u64>, from_ns: u64, to_ns: u64) {
+        let s = |ns: u64| ns as f64 / 1e9;
+        self.sink.note(Note::Warn(match count {
+            None => format!(
+                "interception: {name} is losing events from a full ring since {:.3} s \
+                 (CLOCK_MONOTONIC); verdicts drawn from that time are unverified",
+                s(from_ns)
+            ),
+            Some(n) => format!(
+                "interception: {name} lost {n} event(s) from a full ring between {:.3} s and \
+                 {:.3} s (CLOCK_MONOTONIC); verdicts drawn from that time are unverified",
+                s(from_ns),
+                s(to_ns)
+            ),
+        }));
     }
 
     /// Whether events were lost between `since_ns` and `judged_ns` (P22).
@@ -11512,7 +11525,7 @@ pub(crate) mod tests {
             let v = sub_view(transmission(None, Some(50.0)), false);
             let (mut re, tmp) = trace_engine(v, tag);
             if let Some((from, to)) = loss {
-                re.note_loss("/s", 1, from * 1_000_000, to * 1_000_000);
+                re.note_loss(from * 1_000_000, to * 1_000_000);
             }
             use crate::interception::EventKind::{Publish, SubscriptionInit, Take};
             re.observe(&ev(SubscriptionInit, "/t", 9, 0, 0));
