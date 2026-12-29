@@ -308,6 +308,22 @@ impl JobBook {
         releasing: &dyn Fn(u64) -> Option<String>,
     ) -> Vec<CallbackUse> {
         let us = |ns: u64| ns as f64 / 1e3;
+        // A topic also releases a real-time callback where this run saw a
+        // message on it start one (#575: the model no longer guesses a
+        // subscriber from a launch remap, and the run shows it as a fact).
+        let observed: HashMap<u64, String> = self
+            .by_callback
+            .keys()
+            .filter_map(|&(ring, id, trigger)| {
+                if Trigger::from_byte(trigger)? != Trigger::Message {
+                    return None;
+                }
+                let e = entity(ring, id);
+                node_of(expected, &e.member, e.node.as_ref())?;
+                let name = e.name?;
+                Some((crate::runtime_enforcement::fnv1a(name.as_bytes()), name))
+            })
+            .collect();
         let mut out: Vec<CallbackUse> = self
             .by_callback
             .iter()
@@ -350,7 +366,8 @@ impl JobBook {
                         .several
                         .iter()
                         .filter_map(|(&topic, &(runs, most))| {
-                            let topic = releasing(topic)?;
+                            let topic =
+                                releasing(topic).or_else(|| observed.get(&topic).cloned())?;
                             Some(SentSeveral { topic, runs, most })
                         })
                         .collect(),
@@ -496,6 +513,73 @@ mod tests {
         let tick_ns = Some(40);
         assert_eq!(row(Some(CpuGap { tick_ns })), (4, 1, 1));
         assert_eq!(row(None), (4, 1, 0));
+    }
+
+    /// #575: a topic on which this run saw a message start a real-time
+    /// callback releases one, though the model names no reader (it no
+    /// longer guesses one from a launch remap). Without that callback, the
+    /// same two messages are counted against nothing.
+    #[test]
+    fn a_topic_the_run_saw_release_a_callback_counts() {
+        let expected = HashMap::from([("/n".to_string(), Figures::default())]);
+        let entity = |_: usize, id: u64| Entity {
+            member: "/n".into(),
+            name: (id == 8).then(|| "/obs".to_string()),
+            ..Default::default()
+        };
+        let obs = crate::runtime_enforcement::fnv1a(b"/obs");
+        let run = |read: bool| {
+            let mut b = JobBook::default();
+            for at in [110, 120] {
+                b.published(
+                    0,
+                    &InterceptionEvent {
+                        kind: EventKind::Publish,
+                        topic_hash: obs,
+                        tid: 1,
+                        monotonic_ns: at,
+                        ..job(0, 0, 0, 0, 0, 0)
+                    },
+                );
+            }
+            // The timer's run, 100 to 200, sent both.
+            b.add(
+                0,
+                &InterceptionEvent {
+                    monotonic_ns: 200,
+                    ..job(7, 2, 1, 100, 0, 0)
+                },
+                &[],
+                None,
+            );
+            if read {
+                // A message on /obs starts the node's other callback.
+                b.add(
+                    1,
+                    &InterceptionEvent {
+                        monotonic_ns: 300,
+                        tid: 2,
+                        ..job(8, 1, 1, 10, 0, 0)
+                    },
+                    &[],
+                    None,
+                );
+            }
+            let rows = b.rows(&expected, &entity, &|_| None);
+            rows.into_iter()
+                .find(|r| r.callback == "timer")
+                .unwrap()
+                .sent_several
+        };
+        assert_eq!(
+            run(true),
+            [SentSeveral {
+                topic: "/obs".into(),
+                runs: 1,
+                most: 2
+            }]
+        );
+        assert_eq!(run(false), []);
     }
 
     /// #393: messages count for the run they were published in, by thread and

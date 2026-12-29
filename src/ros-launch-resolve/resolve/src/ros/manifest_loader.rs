@@ -1209,9 +1209,9 @@ pub fn load_manifests(
         }
     }
 
-    // Phase 76 — the wiring the launch file already states. Runs after every
-    // contract is merged, so a declared topic always wins.
-    derive_topics_from_remaps(launch_dump, &mut index);
+    // #575: what the launch tree names and no contract describes is
+    // counted, never guessed. Runs after every contract is merged.
+    report_unknown_wiring(launch_dump, &mut index);
 
     // Cross-scope post-merge checks
     run_cross_scope_checks(&mut index);
@@ -1470,9 +1470,8 @@ fn run_cross_scope_checks(index: &mut ManifestIndex) {
 
     // Dangling topic: 0 publishers across the merged tree
     for (fqn, topic) in &index.topics {
-        // Phase 76 — a derived topic's missing side is a gap in the
-        // inference (a remap whose direction could not be read), not a
-        // system with nothing on that end.
+        // A derived topic (none since #575, when the remap derivation was
+        // removed) is not judged on a missing side.
         if topic.derived_from_remaps {
             continue;
         }
@@ -8734,144 +8733,64 @@ fn resolve_topics(manifest: &Manifest, scope: &ScopeEntry, index: &mut ManifestI
 
 /// Merge a new topic declaration into an existing ResolvedTopic entry.
 /// Validates contract fields agree, unions endpoint lists, emits diagnostics.
-/// Which side of a remap this is, when the launch file says so.
+/// What the launch tree names and no contract describes (#575).
 ///
-/// A remap is a NAME MAPPING and carries no direction: `~/input/scan ->
-/// /sensing/scan` names the topic, not whether the node reads or writes it.
-/// What it does carry is a convention every ROS package in reach follows —
-/// `~/input/…`, `~/output/…` — read here and NOWHERE else, so there is one
-/// place to correct when it is wrong.
+/// A remap renames a name of any kind, topic, service or action, and says
+/// nothing of direction. Until #575 the `~/input/`-`~/output/` convention was
+/// read as "a topic, subscribed" or "a topic, published" (phase 76), and
+/// that guess put phantom endpoints in the model: Autoware's MRM `operate`
+/// services became topics, and nano-ros built a subscription for one with
+/// no bound (nano-ros #8081). The project's rule since: graph facts come
+/// from contracts, or from a recorded run, and nothing is guessed from a
+/// name. So this only counts what is unknown, in a note that reaches the
+/// model's `meta.diagnostics`:
 ///
-/// Anything outside the convention is left UNDECIDED rather than guessed. A
-/// wrong direction invents a causal edge that never existed and every graph
-/// rule downstream inherits it; a missing one only leaves the graph as
-/// sparse as it already was. Measured on Autoware: the convention decides
-/// 296 of 371 remaps.
-fn remap_direction(from: &str) -> Option<bool> {
-    let s = from.trim_start_matches('~').trim_start_matches('/');
-    let head = s.split('/').next().unwrap_or("");
-    match head {
-        "input" | "in" => Some(false),
-        "output" | "out" => Some(true),
-        // Every node that remaps `/diagnostics` publishes it; the one kind
-        // that reads it — an aggregator — names it something else.
-        "diagnostics" if s == "diagnostics" => Some(true),
-        _ => None,
-    }
-}
-
-/// Derive topic wiring from the launch file's remaps (phase 76).
-///
-/// Measured before writing: the Autoware model resolves to 119 nodes and
-/// **0 topics**, because `structure.topics` comes from contracts and four
-/// scopes of eighty-three have one — while 62 nodes carry 371 remaps that
-/// describe the wiring and nothing read them. Every graph rule we have
-/// (criticality propagation, `chain-latency`, the fault-reaction walk) was
-/// therefore working on almost nothing.
-///
-/// Three rules keep this honest:
-///
-/// - **A contract always wins.** A topic a contract declares is never
-///   touched: that is a fact an author wrote, this is an inference from a
-///   naming convention.
-/// - **Undecidable remaps are counted, not guessed** (see
-///   [`remap_direction`]).
-/// - **Derived topics carry provenance** and `dangling-entity` skips them: a
-///   derived topic with no publisher usually means the publisher's remap was
-///   one of the undecidable ones — a gap in the inference, not a defect in
-///   the system.
-fn derive_topics_from_remaps(dump: &LaunchDump, index: &mut ManifestIndex) {
-    // A contract topic that states no endpoint at all states only its type
-    // (phase 102 E3): its wiring is still the launch tree's.
-    let type_only: std::collections::BTreeSet<String> = index
-        .topics
-        .values()
-        .filter(|t| !t.derived_from_remaps && t.publishers.is_empty() && t.subscribers.is_empty())
-        .map(|t| t.fqn.clone())
-        .collect();
-    let mut ambiguous = 0usize;
-    let mut derived_topics = 0usize;
-    let mut derived_ends = 0usize;
-
+/// - the remapped names no contract declares as a topic, service or action;
+/// - the contract topics that state only a type, whose endpoints no one
+///   states (phase 102 E3 used to wire them from the remaps).
+fn report_unknown_wiring(dump: &LaunchDump, index: &mut ManifestIndex) {
+    let declared = |name: &str| {
+        index.topics.contains_key(name)
+            || index.services.contains_key(name)
+            || index.actions.contains_key(name)
+    };
+    let mut unknown: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for record in scheduled_records_from_dump(dump) {
-        for (from, to) in &record.remaps {
-            // A remap whose target is not a topic path cannot be wired.
-            if !to.starts_with('/') {
-                continue;
-            }
-            let Some(is_pub) = remap_direction(from) else {
-                ambiguous += 1;
-                continue;
-            };
-            // The endpoint name is the remap's own key: what the node calls
-            // this stream, and the closest thing to an endpoint identity a
-            // launch file has.
-            let ep = from
-                .trim_start_matches('~')
-                .trim_start_matches('/')
-                .replace('/', "_");
-            let ep_ref = format!("{}/{ep}", record.fqn);
-            if let Some(scope_id) = record.scope_id {
-                index
-                    .derived_nodes
-                    .entry(record.fqn.clone())
-                    .or_insert(scope_id);
-            }
-            let fqn = to.clone();
-            let is_new = !index.topics.contains_key(&fqn);
-            let entry = index
-                .topics
-                .entry(fqn.clone())
-                .or_insert_with(|| ResolvedTopic {
-                    fqn,
-                    derived_from_remaps: true,
-                    msg_type: String::new(),
-                    qos: None,
-                    publishers: Vec::new(),
-                    subscribers: Vec::new(),
-                    rate_hz: None,
-                    derived_rate_hz: None,
-                    lossless: false,
-                    e2e: None,
-                    depends_on: None,
-                    scope_ids: record.scope_id.into_iter().collect(),
-                    on_silence_after_ms: None,
-                });
-            if is_new {
-                derived_topics += 1;
-            }
-            // A contract declared this topic: its wiring is authored, and an
-            // inference must not add to it.
-            if !entry.derived_from_remaps && !type_only.contains(&entry.fqn) {
-                continue;
-            }
-            let side = if is_pub {
-                &mut entry.publishers
-            } else {
-                &mut entry.subscribers
-            };
-            if !side.contains(&ep_ref) {
-                side.push(ep_ref);
-                derived_ends += 1;
+        for (_, to) in &record.remaps {
+            if to.starts_with('/') && !declared(to) {
+                unknown.insert(to.clone());
             }
         }
     }
-
-    if derived_topics > 0 || ambiguous > 0 {
-        index.merge_diagnostics.push(Diagnostic {
-            rule_id: "graph-from-remaps".to_string(),
-            severity: Severity::Info,
-            message: format!(
-                "{derived_topics} topic(s) and {derived_ends} endpoint(s) derived from launch \
-                 remaps that no contract declares; {ambiguous} remap(s) name a topic but not a \
-                 direction and were left out. A derived edge is an inference from the \
-                 `~/input/`–`~/output/` convention, not a declaration: it fills the graph the \
-                 causal rules walk, and a contract always overrides it"
-            ),
-            path: "topics".to_string(),
-            span: None,
-        });
+    let type_only: Vec<&str> = index
+        .topics
+        .values()
+        .filter(|t| t.publishers.is_empty() && t.subscribers.is_empty())
+        .map(|t| t.fqn.as_str())
+        .collect();
+    if unknown.is_empty() && type_only.is_empty() {
+        return;
     }
+    let mut message = format!(
+        "{} remapped name(s) that no contract declares: whether each is a topic, a service or \
+         an action, and who publishes, subscribes, serves or calls it, is not known, and no \
+         graph rule sees it. A contract states it, or a recorded run shows it (#575)",
+        unknown.len()
+    );
+    if !type_only.is_empty() {
+        message.push_str(&format!(
+            "; {} contract topic(s) state only a type, so their endpoints are not known: {}",
+            type_only.len(),
+            type_only.join(", ")
+        ));
+    }
+    index.merge_diagnostics.push(Diagnostic {
+        rule_id: "graph-unknown".to_string(),
+        severity: Severity::Info,
+        message,
+        path: "topics".to_string(),
+        span: None,
+    });
 }
 
 fn merge_topic(
@@ -13671,6 +13590,90 @@ mod chain_route_tests {
             b.checked_by.iter().any(|c| c == "chain-latency"),
             "{:?}",
             b.checked_by
+        );
+    }
+}
+
+#[cfg(test)]
+mod unknown_wiring_tests {
+    use super::*;
+
+    /// One node, `/n`, with each remap given.
+    fn dump(remaps: &[(&str, &str)]) -> LaunchDump {
+        let remaps: Vec<[&str; 2]> = remaps.iter().map(|(a, b)| [*a, *b]).collect();
+        serde_json::from_value(serde_json::json!({
+            "node": [{
+                "executable": "n", "name": "n", "exec_name": "n",
+                "params_files": [], "cmd": [], "scope": 0, "remaps": remaps,
+            }],
+            "load_node": [], "container": [], "lifecycle_node": [], "file_data": {},
+            "scopes": [{
+                "id": 0, "ns": "/", "parent": null,
+                "origin": {"file": "a.launch.xml", "path": "/nowhere/a.launch.xml"}
+            }]
+        }))
+        .expect("valid LaunchDump")
+    }
+
+    /// #575: a remap is a rename, not a fact about kind or direction.
+    /// Remaps that no contract describes put no topic, endpoint or vertex in
+    /// the index, whatever their `~/input/`-`~/output/` key says; they are
+    /// counted in a note, with the type-only contract topics whose wiring is
+    /// thereby unknown. A name a contract declares is not counted.
+    #[test]
+    fn a_remap_no_contract_describes_is_counted_never_wired() {
+        let mut index = ManifestIndex::default();
+        index.topics.insert(
+            "/x/declared".into(),
+            ResolvedTopic {
+                fqn: "/x/declared".into(),
+                derived_from_remaps: false,
+                msg_type: "std_msgs/msg/Header".into(),
+                qos: None,
+                publishers: vec!["/m/out".into()],
+                subscribers: vec![],
+                rate_hz: None,
+                derived_rate_hz: None,
+                lossless: false,
+                e2e: None,
+                depends_on: None,
+                scope_ids: vec![0],
+                on_silence_after_ms: None,
+            },
+        );
+        let mut type_only = index.topics["/x/declared"].clone();
+        type_only.fqn = "/x/typed".into();
+        type_only.publishers.clear();
+        index.topics.insert("/x/typed".into(), type_only);
+        let remaps = [
+            ("~/input/scan", "/x/scan"),
+            ("~/output/cmd", "/x/cmd"),
+            ("~/input/mrm/operate", "/x/operate"),
+            ("~/input/declared", "/x/declared"),
+            ("~/input/typed", "/x/typed"),
+        ];
+        report_unknown_wiring(&dump(&remaps), &mut index);
+        assert_eq!(
+            index.topics.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["/x/declared", "/x/typed"],
+            "nothing is derived"
+        );
+        assert!(
+            index.topics["/x/typed"].subscribers.is_empty(),
+            "not wired from the remap"
+        );
+        assert!(index.topics["/x/declared"].subscribers.is_empty());
+        assert!(index.derived_nodes.is_empty());
+        let note = index
+            .merge_diagnostics
+            .iter()
+            .find(|d| d.rule_id == "graph-unknown")
+            .map(|d| d.message.clone())
+            .expect("a note");
+        assert!(note.starts_with("3 remapped name(s)"), "{note}");
+        assert!(
+            note.contains("1 contract topic(s) state only a type") && note.contains("/x/typed"),
+            "{note}"
         );
     }
 }
