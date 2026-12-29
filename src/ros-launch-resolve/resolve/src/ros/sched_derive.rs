@@ -1051,7 +1051,8 @@ mod tests {
     /// launch, exactly as `check` and `resolve` do without `--contracts`.
     fn index_of(dump: &LaunchDump, name: &str) -> ManifestIndex {
         let sources = crate::ros::manifest_loader::ContractSources {
-            target: Default::default(),
+            // Not K59's subject: a monitor that adds nothing.
+            target: crate::ros::manifest_loader::exact_monitor_target(),
             overlays: Vec::new(),
             provider: true,
             lock: Default::default(),
