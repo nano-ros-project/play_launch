@@ -524,39 +524,70 @@ const FROM_EVENTS: &[&str] = &[
     SINGLE_LEVEL_LOCKS,
 ];
 
-/// With `lost` events lost from the interceptor's rings (P22), a premise
-/// read from them that held may have held only because what broke it was
-/// lost: it is unknown, saying so. A failed one stays failed, since what
-/// failed it was seen.
-pub fn after_loss(premises: &mut [Premise], lost: u64) {
+/// Events lost from the interceptor (P22): each ring's count by its node's
+/// name, as `interception::monitor` names it, and those no ring is known
+/// for (#236).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Losses {
+    pub by_ring: BTreeMap<String, u64>,
+    pub unattributed: u64,
+}
+
+impl Losses {
+    pub fn total(&self) -> u64 {
+        self.by_ring.values().sum::<u64>() + self.unattributed
+    }
+
+    /// The losses that can touch what `member`'s own process reported: its
+    /// ring's and the unattributed. A member no ring is named for (a node in
+    /// a container, whose ring is the container's) is touched by all.
+    pub fn of(&self, member: &str) -> u64 {
+        match self.by_ring.get(member) {
+            Some(n) => n + self.unattributed,
+            None => self.total(),
+        }
+    }
+}
+
+/// With events lost from the interceptor's rings (P22), a premise read from
+/// them that held may have held only because what broke it was lost: it is
+/// unknown, saying so. A failed one stays failed, since what failed it was
+/// seen. A premise judged node by node (`callback_costs`) reads each node's
+/// own process alone, so a node is touched only by its own ring's losses and
+/// the unattributed ones (#236); the premise as a whole by all of them.
+pub fn after_loss(premises: &mut [Premise], losses: &Losses) {
+    let lost = losses.total();
     if lost == 0 {
         return;
     }
-    let why = format!(
-        "; {lost} event(s) were lost from the interceptor, so this is not shown (unverified)"
-    );
+    let why = |n: u64| {
+        format!("; {n} event(s) were lost from the interceptor, so this is not shown (unverified)")
+    };
     for p in premises
         .iter_mut()
         .filter(|p| FROM_EVENTS.contains(&p.premise))
     {
         if p.status == Status::Held {
             p.status = Status::Unknown;
-            p.detail.push_str(&why);
+            p.detail.push_str(&why(lost));
         }
-        for n in p.nodes.iter_mut().flat_map(|n| n.values_mut()) {
-            if n.status == Status::Held {
+        for (node, n) in p.nodes.iter_mut().flat_map(|n| n.iter_mut()) {
+            let mine = losses.of(node);
+            if n.status == Status::Held && mine > 0 {
                 n.status = Status::Unknown;
-                n.detail.push_str(&why);
+                n.detail.push_str(&why(mine));
             }
         }
-        for part in p
-            .processes
-            .iter_mut()
-            .flat_map(|ps| ps.values_mut().flatten())
-        {
-            if part.status == Status::Held {
-                part.status = Status::Unknown;
-                part.detail.push_str(&why);
+        // `single_level_locks`: each process's parts are read from its own
+        // lock holds, so only its ring's losses and the unattributed ones
+        // touch them (#236).
+        for (member, parts) in p.processes.iter_mut().flat_map(|ps| ps.iter_mut()) {
+            let mine = losses.of(member);
+            for part in parts.iter_mut() {
+                if part.status == Status::Held && mine > 0 {
+                    part.status = Status::Unknown;
+                    part.detail.push_str(&why(mine));
+                }
             }
         }
     }
@@ -1159,6 +1190,155 @@ pub fn write(log_dir: &Path, start_unix_ms: u64, end_unix_ms: u64, premises: &[P
 #[cfg(test)]
 mod tests {
 
+    /// #236: `callback_costs` is judged node by node on each node's own
+    /// process, so a loss in one ring leaves the other nodes held. A node no
+    /// ring is named for (one in a container) is touched by every loss, and
+    /// a loss no ring is known for touches every node. The premise as a
+    /// whole is touched by any loss.
+    /// #236, seeded: over random losses by ring, every premise read from
+    /// events and spanning processes (suspension, single_publish,
+    /// message_order, middleware_locks) turns unknown after any loss; a
+    /// node's or process's part stays held only where neither its own ring
+    /// nor an unattributed loss lost anything (the oracle), and one whose
+    /// ring is unknown is touched by every loss. The engine leaves more held
+    /// than a global rule, over the seeds (it narrows).
+    #[test]
+    fn a_loss_touches_only_what_reads_its_ring_over_seeds() {
+        let names = ["/a", "/b", "/c", "/in_container"];
+        let rings = ["/a", "/b", "/c", "/container"];
+        let mut narrowed = 0;
+        for seed in 0u64..200 {
+            let mut x = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut next = || {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) % 4
+            };
+            let losses = Losses {
+                by_ring: rings.iter().map(|r| (r.to_string(), next() / 2)).collect(),
+                unattributed: u64::from(next() == 0),
+            };
+            let held = |n: &str| NodePremise {
+                status: Status::Held,
+                detail: n.into(),
+            };
+            let part = || Part {
+                part: "one_level",
+                status: Status::Held,
+                detail: String::new(),
+            };
+            let mut ps: Vec<Premise> = [
+                "suspension",
+                "single_publish",
+                "message_order",
+                "middleware_locks",
+            ]
+            .into_iter()
+            .map(|n| premise(n, Status::Held, "ok".into()))
+            .collect();
+            ps.push(Premise {
+                nodes: Some(names.iter().map(|n| (n.to_string(), held(n))).collect()),
+                ..premise(CALLBACK_COSTS, Status::Held, "ok".into())
+            });
+            ps.push(Premise {
+                processes: Some(
+                    names
+                        .iter()
+                        .map(|n| (n.to_string(), vec![part()]))
+                        .collect(),
+                ),
+                ..premise(SINGLE_LEVEL_LOCKS, Status::Held, "ok".into())
+            });
+            after_loss(&mut ps, &losses);
+            let total = losses.total();
+            for p in &ps {
+                assert_eq!(
+                    p.status == Status::Held,
+                    total == 0,
+                    "{seed}: {}",
+                    p.premise
+                );
+            }
+            let mine = |n: &str| match losses.by_ring.get(n) {
+                Some(k) => k + losses.unattributed,
+                None => total,
+            };
+            let nodes = ps[4].nodes.as_ref().unwrap();
+            let procs = ps[5].processes.as_ref().unwrap();
+            for n in names {
+                let oracle = mine(n) == 0;
+                assert_eq!(nodes[n].status == Status::Held, oracle, "{seed}: node {n}");
+                assert_eq!(
+                    procs[n][0].status == Status::Held,
+                    oracle,
+                    "{seed}: process {n}"
+                );
+                if oracle && total > 0 {
+                    narrowed += 1;
+                }
+            }
+        }
+        assert!(narrowed > 50, "narrowed {narrowed}");
+    }
+
+    #[test]
+    fn a_loss_in_one_ring_leaves_the_other_nodes_costs() {
+        let costs = || {
+            vec![Premise {
+                nodes: Some(
+                    ["/a", "/b", "/in_container"]
+                        .into_iter()
+                        .map(|n| {
+                            (
+                                n.to_string(),
+                                NodePremise {
+                                    status: Status::Held,
+                                    detail: "ok".into(),
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
+                ..premise(CALLBACK_COSTS, Status::Held, "ok".into())
+            }]
+        };
+        let status = |p: &[Premise], n: &str| p[0].nodes.as_ref().unwrap()[n].status;
+        let by_ring = |r: &[(&str, u64)], un: u64| Losses {
+            by_ring: r.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            unattributed: un,
+        };
+        // /a's ring lost 2; /b's and the container's lost none.
+        let mut p = costs();
+        after_loss(
+            &mut p,
+            &by_ring(&[("/a", 2), ("/b", 0), ("/container", 0)], 0),
+        );
+        assert_eq!(p[0].status, Status::Unknown);
+        assert_eq!(status(&p, "/a"), Status::Unknown);
+        assert!(
+            p[0].nodes.as_ref().unwrap()["/a"]
+                .detail
+                .contains("2 event(s)")
+        );
+        assert_eq!(status(&p, "/b"), Status::Held, "the negative control");
+        assert_eq!(
+            status(&p, "/in_container"),
+            Status::Unknown,
+            "no ring of its own"
+        );
+        // A loss no ring is known for touches every node.
+        let mut p = costs();
+        after_loss(&mut p, &by_ring(&[("/a", 0), ("/b", 0)], 1));
+        assert_eq!(status(&p, "/b"), Status::Unknown);
+        // No loss: nothing changes.
+        let mut p = costs();
+        after_loss(&mut p, &by_ring(&[("/a", 0)], 0));
+        assert_eq!(p, costs());
+    }
+
     /// P22: with events lost, a premise read from the interceptor that held
     /// is unknown, naming the loss, a failed one stays failed, and one not
     /// read from events is untouched. With none lost nothing changes.
@@ -1182,10 +1362,22 @@ mod tests {
             ]
         };
         let mut none = all();
-        after_loss(&mut none, 0);
+        after_loss(
+            &mut none,
+            &Losses {
+                unattributed: 0,
+                ..Default::default()
+            },
+        );
         assert_eq!(none, all());
         let mut lost = all();
-        after_loss(&mut lost, 3);
+        after_loss(
+            &mut lost,
+            &Losses {
+                unattributed: 3,
+                ..Default::default()
+            },
+        );
         let status: Vec<Status> = lost.iter().map(|p| p.status).collect();
         assert_eq!(
             status,
@@ -1315,12 +1507,30 @@ mod tests {
         assert!(conditions(std::slice::from_ref(&ok)).is_empty());
         // P22: with events lost it is read from events, so held parts turn
         // unknown, naming the loss.
+        let ring = |r: &[(&str, u64)], un: u64| Losses {
+            by_ring: r.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            unattributed: un,
+        };
         let mut lost = vec![ok.clone()];
-        after_loss(&mut lost, 2);
+        after_loss(&mut lost, &ring(&[("/lidar", 2)], 0));
         assert_eq!(lost[0].status, Status::Unknown);
         let (s, d) = part_of(&lost[0], "/lidar", "one_level");
         assert_eq!(s, Status::Unknown);
         assert!(d.contains("2 event(s) were lost"), "{d}");
+        // #236: a process's parts read its own lock holds, so a loss in
+        // another process's ring leaves them held (the negative control);
+        // the premise as a whole is still unknown. A loss no ring is known
+        // for touches them.
+        let mut other = vec![ok.clone()];
+        after_loss(&mut other, &ring(&[("/lidar", 0), ("/planner", 3)], 0));
+        assert_eq!(other[0].status, Status::Unknown);
+        assert_eq!(part_of(&other[0], "/lidar", "one_level").0, Status::Held);
+        let mut unknown = vec![ok.clone()];
+        after_loss(&mut unknown, &ring(&[("/lidar", 0)], 1));
+        assert_eq!(
+            part_of(&unknown[0], "/lidar", "one_level").0,
+            Status::Unknown
+        );
 
         let with = |f: &dyn Fn(&mut LockInputs)| {
             let mut i = single_inputs(single_level("/lidar"));

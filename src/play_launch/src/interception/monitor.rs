@@ -161,6 +161,17 @@ pub fn events_lost() -> u64 {
     LOST.load(Ordering::Relaxed)
 }
 
+/// The run's losses by ring, as of the latest sweep (#236): each ring's
+/// count by its node's name, and those no ring is known for (a full queue
+/// to the ordinary task).
+static LOST_BY_RING: std::sync::Mutex<Option<crate::health::premises::Losses>> =
+    std::sync::Mutex::new(None);
+
+/// The run's losses by ring so far (#236).
+pub fn losses() -> crate::health::premises::Losses {
+    LOST_BY_RING.lock().unwrap().clone().unwrap_or_default()
+}
+
 pub fn findings() -> Vec<Finding> {
     CURRENT
         .get()
@@ -592,6 +603,18 @@ impl Monitor {
         // One monitor per run: the largest is its count, and a test's
         // other monitors cannot lower it.
         LOST.fetch_max(lost, Ordering::Relaxed);
+        let mut by_ring = crate::health::premises::Losses {
+            unattributed: self.progress.uncounted,
+            ..Default::default()
+        };
+        for c in &self.consumers {
+            *by_ring.by_ring.entry(c.node_name.clone()).or_default() += c.consumer.lost();
+        }
+        // By ring likewise: the monitor with the most lost keeps its rings.
+        let mut kept = LOST_BY_RING.lock().unwrap();
+        if kept.as_ref().is_none_or(|k| k.total() <= by_ring.total()) {
+            *kept = Some(by_ring);
+        }
         // Where this does not fit, the next sweep's says as much.
         let _ = self.to.try_send(Forwarded::Swept {
             began_ns: began,
