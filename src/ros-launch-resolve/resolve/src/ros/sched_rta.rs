@@ -4266,6 +4266,7 @@ overrides:
         let index = crate::ros::manifest_loader::load_manifests(
             &dump,
             &crate::ros::manifest_loader::ContractSources {
+                observed: None,
                 target: Default::default(),
                 overlays: Vec::new(),
                 provider: true,
@@ -4365,6 +4366,7 @@ overrides:
         let index = crate::ros::manifest_loader::load_manifests(
             &dump,
             &crate::ros::manifest_loader::ContractSources {
+                observed: None,
                 target: Default::default(),
                 overlays: Vec::new(),
                 provider: true,
@@ -5837,6 +5839,7 @@ topics:
         let index = crate::ros::manifest_loader::load_manifests(
             &dump,
             &crate::ros::manifest_loader::ContractSources {
+                observed: None,
                 target: Default::default(),
                 overlays: Vec::new(),
                 provider: true,

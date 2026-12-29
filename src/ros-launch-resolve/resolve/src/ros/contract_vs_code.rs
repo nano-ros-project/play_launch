@@ -98,7 +98,7 @@ pub(crate) fn declared_endpoints(index: &ManifestIndex) -> (Vec<Declared>, BTree
     }
     let mut declared = Vec::new();
     for (topic, t) in &index.topics {
-        if t.derived_from_remaps {
+        if t.observed {
             continue;
         }
         let sides = [

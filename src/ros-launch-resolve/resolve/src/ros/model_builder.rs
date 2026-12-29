@@ -1740,9 +1740,13 @@ pub fn build_system_model(
                     .collect(),
                 visibility: visibility_of(index.visibility.topics.get(fqn_t)),
                 closed: closed_of(index.visibility.topics.get(fqn_t)),
-                // ros-contract v0.3.80: this wiring is the contract's; a
-                // recorded run's (`Observed`) is play_launch #575.
-                provenance: model::Provenance::Contract,
+                // ros-contract v0.3.80: a contract's wiring, or a recorded
+                // run's (`--observed`, #576).
+                provenance: if t.observed {
+                    model::Provenance::Observed
+                } else {
+                    model::Provenance::Contract
+                },
             },
         );
         let source_latency_ms = index
@@ -1851,9 +1855,13 @@ pub fn build_system_model(
                     .collect(),
                 visibility: visibility_of(index.visibility.services.get(fqn_s)),
                 closed: closed_of(index.visibility.services.get(fqn_s)),
-                // ros-contract v0.3.80: this wiring is the contract's; a
-                // recorded run's (`Observed`) is play_launch #575.
-                provenance: model::Provenance::Contract,
+                // ros-contract v0.3.80: a contract's wiring, or a recorded
+                // run's (`--observed`, #576).
+                provenance: if s.observed {
+                    model::Provenance::Observed
+                } else {
+                    model::Provenance::Contract
+                },
             },
         );
     }
@@ -1886,9 +1894,13 @@ pub fn build_system_model(
                     .collect(),
                 visibility: visibility_of(index.visibility.actions.get(fqn_a)),
                 closed: closed_of(index.visibility.actions.get(fqn_a)),
-                // ros-contract v0.3.80: this wiring is the contract's; a
-                // recorded run's (`Observed`) is play_launch #575.
-                provenance: model::Provenance::Contract,
+                // ros-contract v0.3.80: a contract's wiring, or a recorded
+                // run's (`--observed`, #576).
+                provenance: if a.observed {
+                    model::Provenance::Observed
+                } else {
+                    model::Provenance::Contract
+                },
             },
         );
     }
@@ -2821,6 +2833,7 @@ mod tests {
         index.actions.insert(
             "/s/go".to_string(),
             crate::ros::manifest_loader::ResolvedService {
+                observed: false,
                 fqn: "/s/go".to_string(),
                 srv_type: "x/action/Go".to_string(),
                 servers: vec![],

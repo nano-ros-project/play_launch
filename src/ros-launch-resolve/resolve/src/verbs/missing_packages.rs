@@ -193,6 +193,7 @@ mod tests {
 
     fn inputs(launch: &str, out: &Path, missing: MissingPackages) -> ResolveInputs {
         ResolveInputs {
+            observed: None,
             package_or_path: fixtures().join(launch).display().to_string(),
             launch_file: None,
             launch_arguments: Vec::new(),

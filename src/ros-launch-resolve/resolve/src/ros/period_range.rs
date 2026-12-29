@@ -772,6 +772,7 @@ mod tests {
         crate::ros::manifest_loader::load_manifests(
             &dump,
             &ContractSources {
+                observed: None,
                 target: Default::default(),
                 overlays: Vec::new(),
                 provider: true,

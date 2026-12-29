@@ -3386,7 +3386,7 @@ mod tests {
             index.topics.insert(
                 topic.to_string(),
                 ResolvedTopic {
-                    derived_from_remaps: false,
+                    observed: false,
                     fqn: topic.to_string(),
                     msg_type: "std_msgs/msg/String".to_string(),
                     qos: None,
@@ -3484,7 +3484,7 @@ mod tests {
         index.topics.insert(
             "/link_topic".to_string(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: "/link_topic".to_string(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 qos: None,
@@ -3503,7 +3503,7 @@ mod tests {
         index.topics.insert(
             "/sink_topic".to_string(),
             ResolvedTopic {
-                derived_from_remaps: false,
+                observed: false,
                 fqn: "/sink_topic".to_string(),
                 msg_type: "std_msgs/msg/String".to_string(),
                 qos: None,
@@ -3704,6 +3704,7 @@ resources:
         let index = crate::ros::manifest_loader::load_manifests(
             &dump,
             &crate::ros::manifest_loader::ContractSources {
+                observed: None,
                 target: Default::default(),
                 overlays: Vec::new(),
                 provider: true,
@@ -4748,7 +4749,7 @@ overrides:
             index.topics.insert(
                 input_topic.clone(),
                 ResolvedTopic {
-                    derived_from_remaps: false,
+                    observed: false,
                     fqn: input_topic.clone(),
                     msg_type: "std_msgs/msg/String".to_string(),
                     qos: None,
@@ -4766,7 +4767,7 @@ overrides:
             index.topics.insert(
                 topic.to_string(),
                 ResolvedTopic {
-                    derived_from_remaps: false,
+                    observed: false,
                     fqn: topic.to_string(),
                     msg_type: "std_msgs/msg/String".to_string(),
                     qos: None,
@@ -5089,7 +5090,7 @@ overrides:
             index.topics.insert(
                 topic.to_string(),
                 ResolvedTopic {
-                    derived_from_remaps: false,
+                    observed: false,
                     fqn: topic.to_string(),
                     msg_type: "std_msgs/msg/String".to_string(),
                     qos: None,
