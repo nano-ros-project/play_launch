@@ -3,7 +3,9 @@
 
 nodes:
   mrm_emergency_stop_operator:
-    sub:
+    # A service in Autoware (tier4_system_msgs/srv/OperateMrm): the
+    # handler calls it (#575; this file read it as a topic before).
+    srv:
       operate: {}
     pub:
       control_cmd: {}
@@ -15,11 +17,13 @@ nodes:
         safe_state: { emits: control_cmd, settle: 1200ms }
 
 topics:
-  /system/mrm/emergency_stop/operate:
-    type: tier4_system_msgs/msg/OperateMrm
-    external: pub
-    sub: [mrm_emergency_stop_operator/operate]
   /system/emergency/control_cmd:
     type: autoware_control_msgs/msg/Control
     pub: [mrm_emergency_stop_operator/control_cmd]
     sub: [/control/vehicle_cmd_gate/emergency_cmd]
+
+services:
+  /system/mrm/emergency_stop/operate:
+    type: tier4_system_msgs/srv/OperateMrm
+    external: client
+    server: [mrm_emergency_stop_operator/operate]

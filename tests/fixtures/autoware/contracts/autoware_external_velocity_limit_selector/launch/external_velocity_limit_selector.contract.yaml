@@ -1,0 +1,29 @@
+# #575: the comfortable stop's final element. The selector takes the least
+# of the velocity limits proposed on `max_velocity_candidates` and publishes
+# it on `max_velocity`, which `modes.comfortable_stop.commands` names
+# (tier4_system_launch). This wiring was read from the launch file's remaps
+# until #575; a remap says neither kind nor direction, so it is stated here.
+
+nodes:
+  external_velocity_limit_selector:
+    sub:
+      velocity_limit_from_internal: {}
+    pub:
+      external_velocity_limit: {}
+    paths:
+      select:
+        trigger: { input: [velocity_limit_from_internal] }
+        output: [external_velocity_limit]
+        max_latency: 5ms        # illustrative
+
+topics:
+  /planning/scenario_planning/max_velocity_candidates:
+    type: autoware_internal_planning_msgs/msg/VelocityLimit
+    # Proposed by several planners and by the comfortable stop operator,
+    # none of which has a contract here.
+    external: pub
+    sub: [external_velocity_limit_selector/velocity_limit_from_internal]
+  /planning/scenario_planning/max_velocity:
+    type: autoware_internal_planning_msgs/msg/VelocityLimit
+    external: sub
+    pub: [external_velocity_limit_selector/external_velocity_limit]

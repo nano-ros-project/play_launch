@@ -651,13 +651,10 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
     // Only the first is a clean exit; conflating them let a contract file that
     // failed to parse report as if the user had shipped no contracts at all.
     //
-    // Phase 76 added a third case: no manifest, and a topic graph anyway,
-    // derived from the launch file's own remaps. Most rules have nothing to
-    // say without a declared requirement, but `causal-dag-global` does -- a
-    // cycle is a defect whether or not anyone wrote a budget -- and
-    // `graph-from-remaps` reports the graph a later verdict would be computed
-    // over. Returning here dropped both, so a tree with no contracts got the
-    // same silent exit 0 it got when the graph was empty.
+    // With no manifest, the merged diagnostics can still say something: the
+    // `graph-unknown` note counts the remapped names no contract describes
+    // (#575; phase 76 used to derive a graph from them). Returning here
+    // dropped that, so it is printed first.
     if index.manifests.is_empty() && index.load_diagnostics.is_empty() {
         crate::say!(
             "No manifests found (overlays={:?}, provider={})",
