@@ -700,16 +700,25 @@ fn a_message_across_a_pool_carries_the_propagated_jitter() {
             let Some(b) = window(&format!("o{o}")) else {
                 continue;
             };
-            let want = Arrival {
-                period: s.others[o].arrival.period,
-                jitter: s.others[o].arrival.jitter + b + t,
-            };
             let load = ran[0]
                 .loads
                 .iter()
                 .find(|l| l.name.starts_with(&format!("w{w},")))
                 .unwrap();
-            if let Fact::Known((_, a)) = load.work {
+            // And a run of it can wait while the set is busy and run on
+            // this CPU later: late by its window less its work (#594).
+            let Some(Outcome::Bounded(own)) = found.pools[0]
+                .iter()
+                .find(|v| v.callback == format!("w{w}"))
+                .map(|v| v.outcome.clone())
+            else {
+                continue;
+            };
+            if let Fact::Known((cost, a)) = load.work {
+                let want = Arrival {
+                    period: s.others[o].arrival.period,
+                    jitter: s.others[o].arrival.jitter + b + t + own.saturating_sub(cost),
+                };
                 assert_eq!(a, want, "seed {seed}");
                 into += 1;
             }
@@ -865,7 +874,7 @@ fn a_thread_below_a_pool_it_releases_settles() {
             _ => None,
         }
     };
-    for (tick, want) in [(50, 18_440), (500, 29_360)] {
+    for (tick, want) in [(50, 18_800), (500, 63_200)] {
         let s = lidar_like(tick);
         assert_eq!(bound(&s), Some(want), "tick {tick}");
         let mut r = Random::new(1);
@@ -944,8 +953,11 @@ fn counting_by_the_producer_s_runs_only_lowers_a_bound() {
         "bounded {with} with, {without} without; {lower} lower, {late_lower} of them \
          among the {timed} whose timer an executor sets late"
     );
+    // A pool's work on a CPU carries its own window since #594, which
+    // leaves fewer systems where the two counts differ (85 and 37 of 1499
+    // when it came in, 100 and 50 before).
     assert!(
-        with > without && lower > 100 && late_lower > 50,
+        with > without && lower > 60 && late_lower > 25,
         "{with} {without} {lower} {late_lower}"
     );
 }

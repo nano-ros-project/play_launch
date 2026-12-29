@@ -390,6 +390,7 @@ pub fn settle_within<T>(
         BTreeMap<String, Fact<Arrival>>,
         BTreeMap<String, Vec<Release>>,
         BTreeMap<String, u64>,
+        BTreeMap<String, Fact<Ns>>,
     );
     let mut last: Option<Round> = None;
     // The CPUs' own releases, before any pool's message is stated: what a
@@ -456,9 +457,15 @@ pub fn settle_within<T>(
             }
         }
         // Settled once the releases repeat.
-        let this = (arrivals, several, left);
+        // The pools' windows, which their work's carry-in turns on.
+        let carried: BTreeMap<String, Fact<Ns>> = windows
+            .iter()
+            .filter(|(n, _)| in_pool.contains_key(n.as_str()))
+            .map(|(n, w)| (n.clone(), w.clone()))
+            .collect();
+        let this = (arrivals, several, left, carried);
         let repeated = last.as_ref() == Some(&this);
-        let (arrivals, several, left) = this;
+        let (arrivals, several, left, carried) = this;
         if repeated || round > rounds {
             let unsettled = !repeated;
             let mut cpus = analyse_cpus(&patched);
@@ -528,7 +535,7 @@ pub fn settle_within<T>(
             }))
             .collect();
         stated = own;
-        last = Some((arrivals, several, left));
+        last = Some((arrivals, several, left, carried));
     }
 }
 
@@ -680,7 +687,23 @@ pub fn work_of(
                 (None, Fact::Missing(m), _) => Fact::Missing(m.clone()),
                 (None, _, Some(Fact::Missing(m))) => Fact::Missing(m.clone()),
                 (None, Fact::Known(c), Some(Fact::Known(a))) => {
-                    Fact::Known((c.saturating_add(cb.tail), *a))
+                    // A run released before a window of this CPU can wait
+                    // while the other CPUs of the set are busy, then run
+                    // here inside it: Bertogna and Cirinei's carry-in, the
+                    // run's window less its work. The first round counts
+                    // none, as the propagation starts (#594).
+                    let work = c.saturating_add(cb.tail);
+                    match windows.get(&cb.name) {
+                        None => Fact::Known((work, *a)),
+                        Some(Fact::Known(w)) => Fact::Known((
+                            work,
+                            Arrival {
+                                period: a.period,
+                                jitter: a.jitter.saturating_add(w.saturating_sub(work)),
+                            },
+                        )),
+                        Some(Fact::Missing(m)) => Fact::Missing(m.clone()),
+                    }
                 }
                 (None, Fact::Known(_), None) => {
                     Fact::Missing(format!("how often {} is released", cb.name))
@@ -698,6 +721,119 @@ pub fn work_name(label: &str) -> String {
 
 /// What every name of a pool's work on a CPU holds.
 pub const WORK: &str = ", a multi-threaded executor free on ";
+
+/// Raises the releases of the work of `k`, a CPU of `pool`'s set, that can
+/// delay the pool by what of it can run into the pool's window from before
+/// it (#594). The window starts at a release of the pool's work, which need
+/// not be a quiet instant of the CPU, so a run of the CPU's work released
+/// earlier can still be pending: each is late by its response `R` less its
+/// cost `C`, Bertogna and Cirinei's carry-in, as ros-contract's pool case
+/// charges it. `R` is the callback's bound on its CPU (`verdicts`). A load,
+/// and a callback with none, takes the longest busy period of the pool's
+/// priority on the CPU (`whole`, the CPU's core as analysed, with a probe
+/// of the least cost there), which every such run lies in. A pool's work on
+/// the CPU carries its own ([`work_of`]). Returns what is missing.
+fn carry_in(k: &mut Core, verdicts: &[Verdict], whole: &Core, pool: &Thread) -> Vec<String> {
+    let delays = |p: i32| p >= pool.priority;
+    let busy = busy_period(whole, pool.priority);
+    let mut missing = Vec::new();
+    let need = |what: &str, missing: &mut Vec<String>| -> Option<Ns> {
+        match &busy {
+            Fact::Known(b) => Some(*b),
+            Fact::Missing(m) => {
+                missing.push(format!(
+                    "how long {what} can run into {}'s window from before it: {m}",
+                    pool.name
+                ));
+                None
+            }
+        }
+    };
+    for t in k
+        .threads
+        .iter_mut()
+        .filter(|t| t.name != pool.name && delays(t.priority))
+    {
+        for cb in &mut t.callbacks {
+            let Fact::Known(cost) = cb.cost else {
+                continue;
+            };
+            let bound = verdicts
+                .iter()
+                .find(|v| v.callback == cb.name)
+                .and_then(|v| match v.outcome {
+                    Outcome::Bounded(b) => Some(b),
+                    _ => None,
+                });
+            let Some(r) = bound.or_else(|| need(&cb.name, &mut missing)) else {
+                continue;
+            };
+            let carry = r.saturating_sub(cost);
+            for rel in &mut cb.releases {
+                match rel {
+                    Release::Every(Fact::Known(a)) => a.jitter = a.jitter.saturating_add(carry),
+                    Release::After {
+                        transit: Fact::Known(w),
+                        ..
+                    } => *w = w.saturating_add(carry),
+                    _ => {}
+                }
+            }
+        }
+    }
+    for l in k
+        .loads
+        .iter_mut()
+        .filter(|l| l.above.is_none_or(delays) && !l.name.contains(WORK))
+    {
+        let Fact::Known((cost, _)) = l.work else {
+            continue;
+        };
+        let Some(r) = need(&l.name, &mut missing) else {
+            continue;
+        };
+        if let Fact::Known((_, a)) = &mut l.work {
+            a.jitter = a.jitter.saturating_add(r.saturating_sub(cost));
+        }
+        for (c, a) in &mut l.also {
+            a.jitter = a.jitter.saturating_add(r.saturating_sub(*c));
+        }
+    }
+    missing
+}
+
+/// The longest busy period of `priority` on `core`: the response of a run
+/// of one nanosecond there, released with everything at that priority or
+/// above. A run at that priority or above pending at an instant lies in one.
+fn busy_period(core: &Core, priority: i32) -> Fact<Ns> {
+    const PROBE: &str = "the busy period of a multi-threaded executor's priority";
+    let mut probe = core.clone();
+    probe.threads.push(Thread {
+        name: PROBE.into(),
+        priority,
+        dispatch: Dispatch::AnyOrder,
+        callbacks: vec![Callback {
+            name: PROBE.into(),
+            cost: Fact::Known(1),
+            best: None,
+            releases: vec![Release::Every(Fact::Known(Arrival {
+                period: Ns::MAX / 4,
+                jitter: 0,
+            }))],
+            rank: 0,
+            tail: 0,
+        }],
+        missing: vec![],
+    });
+    let analysis = crate::analyse(std::slice::from_ref(&probe));
+    match analysis.verdicts[0].last().map(|v| &v.outcome) {
+        Some(Outcome::Bounded(b)) => Fact::Known(*b),
+        Some(Outcome::Unbounded { missing, .. }) if !missing.is_empty() => {
+            Fact::Missing(missing.join("; "))
+        }
+        _ => Fact::Missing("a busy period that ends: the CPU is overloaded there".into()),
+    }
+}
 
 /// Each pool serialised onto one CPU, its releases stated, over the CPUs of
 /// its set as the analysis states them less its own work.
@@ -727,7 +863,7 @@ fn pool_verdicts<T>(
                 }
             }
             let own = work_name(&pool.label);
-            let set: Vec<Core> = pool
+            let mut set: Vec<Core> = pool
                 .set
                 .iter()
                 .map(|&c| {
@@ -760,6 +896,14 @@ fn pool_verdicts<T>(
                     k
                 })
                 .collect();
+            for (&c, k) in pool.set.iter().zip(&mut set) {
+                t.missing.extend(carry_in(
+                    k,
+                    &analysis.verdicts[c],
+                    &analysis.stated(&ran[c]),
+                    &t,
+                ));
+            }
             let n = t.callbacks.len();
             let core = serialized(&t, &set, pool.wake.clone());
             let mut v = crate::analyse(std::slice::from_ref(&core))
@@ -1182,5 +1326,113 @@ mod tests {
         assert_eq!(again(&carry), found);
         assert_eq!(found, [5, 5, 9]);
         assert_eq!(again(&[Some(1), Some(1), Some(5)]), [5, 5, 7]);
+    }
+
+    /// The serialised core charges the work of the set's CPUs that can delay
+    /// the pool late by its response less its cost (#594): the pool's window
+    /// starts at a release of its work, not at a quiet instant of the CPU,
+    /// so a run of that work released earlier can still be pending. A thread
+    /// at the pool's own priority, which the pool can delay, and one above
+    /// it both are; one below is not charged at all. A load takes the CPU's
+    /// busy period of the pool's priority.
+    #[test]
+    fn the_set_s_work_is_charged_late_by_its_response_less_its_cost() {
+        let mut cpu1 = Core::default();
+        cpu1.threads
+            .push(thread("equal", 10, Fact::Known(3), every(100, 0)));
+        cpu1.threads
+            .push(thread("above", 20, Fact::Known(2), every(50, 1)));
+        cpu1.threads
+            .push(thread("below", 5, Fact::Known(4), every(100, 0)));
+        cpu1.loads.push(Load {
+            name: "an interrupt".into(),
+            above: None,
+            work: Fact::Known((
+                1,
+                Arrival {
+                    period: 40,
+                    jitter: 0,
+                },
+            )),
+            also: vec![(
+                2,
+                Arrival {
+                    period: 200,
+                    jitter: 0,
+                },
+            )],
+            after: None,
+        });
+        let p = pool(vec![0, 1], vec![("p", 4, every(100, 0))]);
+        let found = run(&[Core::default(), cpu1], &[p], 64);
+        let (a, _) = &found.cpus;
+        let bound = |name: &str| {
+            let v = a.verdicts[1].iter().find(|v| v.callback == name).unwrap();
+            bounded(v).unwrap()
+        };
+        let core = &found.serialised[0];
+        let jitter = |name: &str| {
+            let t = core.threads.iter().find(|t| t.name == name).unwrap();
+            match t.callbacks[0].releases[0] {
+                Release::Every(Fact::Known(a)) => a.jitter,
+                _ => panic!("{name} has no arrival"),
+            }
+        };
+        assert_eq!(jitter("equal"), bound("equal") - 3);
+        assert_eq!(jitter("above"), 1 + bound("above") - 2);
+        assert!(
+            bound("equal") > 3,
+            "the equal thread waits for the pool's work"
+        );
+        assert!(core.threads.iter().all(|t| t.name != "below"));
+        // The interrupt: the longest busy period of the pool's priority on
+        // the CPU, each pair by its own cost.
+        let load = core
+            .loads
+            .iter()
+            .find(|l| l.name == "an interrupt")
+            .unwrap();
+        let Fact::Known((1, Arrival { jitter: j, .. })) = load.work else {
+            panic!("{:?}", load.work)
+        };
+        assert!(j > 0);
+        assert_eq!(load.also[0].1.jitter, j - 1);
+        // And the pool's bound counts them: above what it was with no carry.
+        assert!(bounded(&found.pools[0][0]).is_some());
+    }
+
+    /// Where the CPU's busy period at the pool's priority has no bound, a
+    /// load there cannot be charged late by it, and the pool names that.
+    #[test]
+    fn a_load_with_no_busy_period_to_carry_in_is_named() {
+        let mut cpu1 = Core::default();
+        cpu1.threads.push(thread(
+            "unknown",
+            20,
+            Fact::Missing("its cost".into()),
+            every(100, 0),
+        ));
+        cpu1.loads.push(Load {
+            name: "an interrupt".into(),
+            above: None,
+            work: Fact::Known((
+                1,
+                Arrival {
+                    period: 40,
+                    jitter: 0,
+                },
+            )),
+            also: vec![],
+            after: None,
+        });
+        let p = pool(vec![0, 1], vec![("p", 4, every(100, 0))]);
+        let found = run(&[Core::default(), cpu1], &[p], 64);
+        let named = missing(&found.pools[0][0]);
+        assert!(
+            named
+                .iter()
+                .any(|m| m.contains("how long an interrupt can run into pool's window")),
+            "{named:?}"
+        );
     }
 }
