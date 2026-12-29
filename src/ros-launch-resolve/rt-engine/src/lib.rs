@@ -947,7 +947,9 @@ impl<'a> System<'a> {
                 match &l.after {
                     // Released by this callback's runs: once for each before
                     // the one counted, and what was left over as it began.
-                    Some((by, left)) if by_runs && by == name => {
+                    // Its messages are this thread's: in a window of it that holds
+                    // `sent` of its runs, those and what was left over.
+                    Some((by, left)) if by_runs && me.callbacks.iter().any(|c| c.name == *by) => {
                         out.push(l.name.clone(), *cost, false, *left)
                     }
                     _ => out
@@ -1249,6 +1251,25 @@ impl<'a> System<'a> {
         other: Ns,
         outside: &HashMap<&'a str, Seen>,
     ) -> Option<(Ns, Vec<Share>)> {
+        // Each way of counting a load its messages release, the lesser kept.
+        let by = |by_runs| {
+            self.since_the_reading_counted(core, thread, section, other, outside, by_runs)
+        };
+        match (by(true), by(false)) {
+            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn since_the_reading_counted(
+        &self,
+        core: usize,
+        thread: usize,
+        section: Ns,
+        other: Ns,
+        outside: &HashMap<&'a str, Seen>,
+        by_runs: bool,
+    ) -> Option<(Ns, Vec<Share>)> {
         let [c] = self.cores[core].threads[thread].callbacks.as_slice() else {
             return None;
         };
@@ -1265,7 +1286,7 @@ impl<'a> System<'a> {
         }
         // The timer it sleeps for is at most a period away as it reads the clock.
         let before = a.period.checked_add(other)?;
-        let mut runs = self.runs(core, thread, (&c.name, *cost), before, outside, false)?;
+        let mut runs = self.runs(core, thread, (&c.name, *cost), before, outside, by_runs)?;
         runs.sources.push(Source {
             name: c.name.clone(),
             once: section,
@@ -1387,6 +1408,18 @@ impl Timed {
 /// takes from reading the clock to the start of its wait, or 0 where it waits
 /// until a point in time. Without it no thread at or below that one has a bound.
 pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Timed {
+    analyse_timers_within(ROUNDS, cores, timers)
+}
+
+/// [`analyse_timers`], giving a timer up after `rounds` rounds in which how
+/// late it is set still moves: its thread has no bound then, and what it
+/// delays is told so. Rounds start again from 0 for the rest each time one is
+/// given up.
+pub fn analyse_timers_within(
+    rounds: usize,
+    cores: &[Core],
+    timers: &BTreeMap<String, Fact<Ns>>,
+) -> Timed {
     let mut stated = cores.to_vec();
     let mut threads = Vec::new();
     // The longest section of each: one executor serves all of a thread's timers.
@@ -1475,9 +1508,17 @@ pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Ti
                 if s == 0 || !settling[i] {
                     return 0;
                 }
-                let w = system
-                    .runs(c, t, ("", s), 0, &outside, false)
-                    .and_then(|mut r| r.window(1, 0, 1));
+                // The thread ends no run of its own from the reading to its
+                // sleep: a load its messages release is counted for what was
+                // left over then, or by its arrival, the lesser kept (P15).
+                let w = [true, false]
+                    .into_iter()
+                    .filter_map(|by_runs| {
+                        system
+                            .runs(c, t, ("", s), 0, &outside, by_runs)
+                            .and_then(|mut r| r.window(1, 0, 1))
+                    })
+                    .min();
                 w.map_or(*before, |w| w.max(*before))
             })
             .collect();
@@ -1529,7 +1570,7 @@ pub fn analyse_timers(cores: &[Core], timers: &BTreeMap<String, Fact<Ns>>) -> Ti
         let lost: Vec<usize> = (0..threads.len())
             .filter(|&i| {
                 next[i] > shortest[i].saturating_mul(LATEST)
-                    || (round > ROUNDS && next[i] != late[i])
+                    || (round > rounds && next[i] != late[i])
             })
             .collect();
         round += 1;

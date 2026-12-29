@@ -51,6 +51,7 @@ fn random_system(r: &mut Random) -> System {
                 arrival: a,
                 after: None,
                 also: Vec::new(),
+                setup: 0,
             });
         }
     }
@@ -72,6 +73,7 @@ fn random_system(r: &mut Random) -> System {
             },
             after: None,
             also: Vec::new(),
+            setup: 0,
         });
     }
     let work = (0..2 + r.below(5))
@@ -118,6 +120,7 @@ fn relay(r: &mut Random) -> System {
             },
             after: None,
             also: Vec::new(),
+            setup: 0,
         }
     };
     let others = vec![hog(0, r), hog(1, r)];

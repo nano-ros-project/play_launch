@@ -625,3 +625,124 @@ fn a_chain_below_a_rare_node_that_outlasts_its_period() {
     };
     assert_eq!((of(2), of(3)), (167_300, 267_700));
 }
+
+/// A thread alone on its timer, more urgent work beside it.
+fn timer_thread(name: &str, priority: i32, cost: Ns, period: Ns) -> Thread {
+    Thread {
+        name: name.into(),
+        priority,
+        dispatch: Dispatch::AnyOrder,
+        callbacks: vec![Callback {
+            tail: 0,
+            name: name.into(),
+            cost: Fact::Known(cost),
+            best: None,
+            rank: 0,
+            releases: vec![Release::Every(Fact::Known(Arrival { period, jitter: 0 }))],
+        }],
+        missing: vec![],
+    }
+}
+
+fn sections(of: &[(&str, Ns)]) -> BTreeMap<String, Fact<Ns>> {
+    of.iter()
+        .map(|&(n, s)| (n.to_string(), Fact::Known(s)))
+        .collect()
+}
+
+/// Counted from the reading of the clock, a more urgent run counts once where
+/// apart it counts twice (#34's mutants in `since_the_reading`). `a`: 10 every
+/// 100, 5 of setup; `b`, more urgent: 30 every 1000.
+/// - Apart: `b` sets `a`'s timer 35 late (5 + 30), and delays its run again
+///   (10 + 30): 75.
+/// - From the reading: the setup, the run and `b` once, since in that window
+///   `b` comes once (its next is 1000 away): 45.
+#[test]
+fn from_the_reading_a_more_urgent_run_counts_once() {
+    let core = Core {
+        threads: vec![
+            timer_thread("b", 2, 30, 1000),
+            timer_thread("a", 1, 10, 100),
+        ],
+        ..Default::default()
+    };
+    let t = analyse_timers(std::slice::from_ref(&core), &sections(&[("a", 5)]));
+    assert_eq!(t.late["a"], 35);
+    let v = &t.analysis.verdicts[0][1];
+    let Outcome::Bounded(x) = v.outcome else {
+        panic!("{v:?}")
+    };
+    assert_eq!(x, 40);
+    let end = t.from_timer(v, x);
+    assert_eq!(end.end, 45);
+    assert!(end.holds_late);
+    let shares: Vec<_> = end
+        .shares
+        .iter()
+        .map(|s| (&*s.name, s.times, s.total))
+        .collect();
+    // `b` once, and `a`'s run with its setup.
+    assert_eq!(shares, [("b", 1, 30), ("a", 1, 15)]);
+}
+
+/// A timer set exactly four of its periods late still has a bound; one past
+/// that has none (`LATEST`). `a`: 10 every 100 with 5 of setup, below `b`'s
+/// 395 every 10000: set 400 late.
+#[test]
+fn a_timer_four_periods_late_is_bounded_and_one_past_is_not() {
+    let late = |cost| {
+        let core = Core {
+            threads: vec![
+                timer_thread("b", 2, cost, 10_000),
+                timer_thread("a", 1, 10, 100),
+            ],
+            ..Default::default()
+        };
+        let t = analyse_timers(std::slice::from_ref(&core), &sections(&[("a", 5)]));
+        (
+            t.late.get("a").copied(),
+            t.analysis.verdicts[0][1].outcome.clone(),
+        )
+    };
+    let (at, outcome) = late(395);
+    assert_eq!(at, Some(400));
+    assert!(matches!(outcome, Outcome::Bounded(_)), "{outcome:?}");
+    let (at, outcome) = late(396);
+    assert_eq!(at, None);
+    let Outcome::Unbounded { missing, .. } = &outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(
+        missing[0].starts_with("how late a's timer can be set"),
+        "{missing:?}"
+    );
+}
+
+/// A timer is given up only after the rounds in which how late it is set
+/// still moves. `h`'s timer is set 20 late from the first round and stays
+/// so; `l`'s moves once, from 35 to 65, as the second round counts `h` late
+/// too, and then stays. With no round to spare `l` is given up and `h` is
+/// not; with one, both are bounded.
+#[test]
+fn a_timer_is_given_up_only_while_it_still_moves() {
+    let core = Core {
+        threads: vec![timer_thread("h", 2, 30, 50), timer_thread("l", 1, 5, 1000)],
+        ..Default::default()
+    };
+    let timers = sections(&[("h", 20), ("l", 5)]);
+    let lost = |rounds| {
+        let t = ros_launch_rt_engine::analyse_timers_within(
+            rounds,
+            std::slice::from_ref(&core),
+            &timers,
+        );
+        let gone = |i: usize| {
+            matches!(&t.analysis.verdicts[0][i].outcome,
+                Outcome::Unbounded { missing, .. } if missing.iter().any(|m| m.contains("timer can be set")))
+        };
+        (gone(0), gone(1), t.late.get("l").copied())
+    };
+    assert_eq!(lost(0), (false, true, None));
+    assert_eq!(lost(1), (false, false, Some(65)));
+    assert_eq!(lost(200), lost(1));
+}

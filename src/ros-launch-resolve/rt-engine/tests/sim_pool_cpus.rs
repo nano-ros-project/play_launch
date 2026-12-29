@@ -89,6 +89,7 @@ fn a_callback_waits_for_the_cpu_of_the_worker_that_holds_the_lock() {
         arrival: every(1_000),
         after: None,
         also: Vec::new(),
+        setup: 0,
     };
     let mut s = pool(2, 2, Placement::Pinned(vec![0, 1]), work.clone());
     s.others = vec![hog.clone()];
@@ -125,6 +126,7 @@ fn a_free_worker_moves_to_an_idle_cpu_only_after_the_lag() {
         },
         after: None,
         also: Vec::new(),
+        setup: 0,
     };
     let response = |lag| {
         let mut s = pool(2, 1, Placement::Free { lag }, work.clone());
@@ -171,6 +173,7 @@ fn on_one_cpu_every_response_is_within_case_one_s_bound() {
                 arrival: arrival(&mut r),
                 after: None,
                 also: Vec::new(),
+                setup: 0,
             })
             .collect();
         let s = System {
@@ -270,6 +273,7 @@ fn a_started_section_holds_back_a_worker_that_wakes_beside_it() {
         arrival: every(1_000),
         after: None,
         also: Vec::new(),
+        setup: 0,
     };
     let response = |section| {
         let mut s = pool(1, 1, Placement::Pinned(vec![0]), work.clone());
@@ -279,4 +283,65 @@ fn a_started_section_holds_back_a_worker_that_wakes_beside_it() {
     // Released at 5 while the section, started at 0, runs to 40.
     assert_eq!(response(true), 40 - 5 + 1 + 10);
     assert_eq!(response(false), 1 + 10);
+}
+
+/// A timer whose executor reads the clock and works `setup` before its wait
+/// (#336) wakes late by what runs in between. `a` (10 every 100, setup 5)
+/// ends its tick 0 at 10 and reads the clock; its setup runs 10 to 12, `b`
+/// (40, once at 12, more urgent) runs 12 to 52, and the setup ends at 55. It
+/// then waits for the 90 left when it read the clock, to 145, so its tick of
+/// 100 runs 145 to 155: 55 from its time. Waiting until a point in time
+/// (setup 0) it runs 100 to 110.
+#[test]
+fn an_executor_that_reads_the_clock_wakes_late_by_what_runs_before_its_wait() {
+    let system = |setup: Ns| {
+        let mut s = pool(1, 1, Placement::Pinned(vec![0]), vec![]);
+        s.priority = 1;
+        s.others = vec![
+            Other {
+                cpu: 0,
+                priority: 5,
+                cost: 10,
+                arrival: every(100),
+                section: false,
+                after: None,
+                also: vec![],
+                setup,
+            },
+            Other {
+                cpu: 0,
+                priority: 20,
+                cost: 40,
+                arrival: Arrival {
+                    period: 1_000,
+                    jitter: 12,
+                },
+                section: false,
+                after: None,
+                also: vec![],
+                setup: 0,
+            },
+        ];
+        s
+    };
+    let seen = |setup| simulate(&system(setup), true, 1_000, &mut Random::new(1)).others;
+    assert_eq!(seen(5)[0], 55);
+    assert_eq!(seen(0)[0], 10);
+    // `b` itself is not delayed by either.
+    assert_eq!(seen(5)[1], 40);
+    // Late by more than a period: tick 0 ends at 10, its setup runs 10 to 12
+    // and, after `b` (12 to 242), to 245. It waits the 90 left, to 335, and
+    // runs tick 100 there, to 345: 245 from its time. Ticks 200 and 300 are
+    // skipped, as `rcl_timer_call` moves the next past now, so none of them
+    // runs later still.
+    let mut s = system(5);
+    s.others[1].cost = 230;
+    let got = simulate(&s, true, 1_000, &mut Random::new(1));
+    assert_eq!(got.others[0], 245);
+    // Ticks 0, 100, then 400 to 900: eight runs, where ten would be queued.
+    assert_eq!(got.runs[0], 8);
+    assert_eq!(
+        simulate(&system(5), true, 1_000, &mut Random::new(1)).runs[0],
+        10
+    );
 }

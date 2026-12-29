@@ -65,11 +65,15 @@
 //! scenario selector's trajectory read 0 ms of age with 283 ms of planning
 //! behind it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::mpsc::{SyncSender, TrySendError},
+};
 
 use serde::Serialize;
 
 use super::latency::Latency;
+use crate::runtime_enforcement::{OriginNote, SinkOrigin};
 
 /// Stamps remembered per node, latest take of each.
 const STAMPS_PER_NODE: usize = 1024;
@@ -113,6 +117,9 @@ struct Origin {
     source: u64,
     /// A sampled hop, or an input whose publish was not seen, on the way.
     estimated: bool,
+    /// The stamp of the oldest publish, if it had one: which message on
+    /// `source` the data began as (#552).
+    source_stamp: Option<u64>,
     /// The last topics passed through, newest last.
     path: [u64; ORIGIN_PATH],
     /// When the data was published on each of `path`'s topics.
@@ -121,7 +128,7 @@ struct Origin {
 }
 
 impl Origin {
-    fn born(topic: u64, ns: u64, estimated: bool) -> Self {
+    fn born(topic: u64, ns: u64, estimated: bool, stamp: Option<u64>) -> Self {
         let mut path = [0; ORIGIN_PATH];
         path[0] = topic;
         let mut path_ns = [0; ORIGIN_PATH];
@@ -130,6 +137,7 @@ impl Origin {
             ns,
             source: topic,
             estimated,
+            source_stamp: stamp,
             path,
             path_ns,
             len: 1,
@@ -225,6 +233,35 @@ pub(crate) struct ChainBook {
     sampled: HashMap<(u64, NodeKey, u64), Edge>,
     /// (node, output topic) -> publishes, for a sampled edge's share.
     outputs: HashMap<(NodeKey, u64), u64>,
+    /// Where the origins of watched topics go (#552).
+    origin_watch: Option<OriginWatch>,
+    /// The latest monitor sweep read.
+    swept_ns: u64,
+}
+
+/// The rule engine's watched topics and the queue to it (#552). The engine
+/// runs on the monitor thread, which waits for nobody: a full queue drops
+/// the record and counts it, and a lost record only leaves a reaction
+/// unlinked, never makes a violation.
+#[derive(Debug)]
+struct OriginWatch {
+    topics: HashSet<u64>,
+    to: SyncSender<OriginNote>,
+    lost: u64,
+}
+
+impl OriginWatch {
+    fn send(&mut self, note: OriginNote) {
+        if let Err(TrySendError::Full(_)) = self.to.try_send(note) {
+            if self.lost == 0 {
+                tracing::warn!(
+                    "Interception: the rule engine's origin queue is full; a reported \
+                     fault's reaction may stay unlinked (reaction-unverified)"
+                );
+            }
+            self.lost += 1;
+        }
+    }
 }
 
 impl Edge {
@@ -336,6 +373,23 @@ impl ChainBook {
     /// next; one waiting past [`PENDING_EXPIRY_NS`] (its input published
     /// outside the run, or forgotten) falls back to its take time.
     pub(crate) fn settle(&mut self, now_ns: u64) {
+        self.settle_pending(now_ns);
+        if self.origin_watch.is_some() {
+            // Every watched publish before this has had its origin sent:
+            // those read so far, less any still waiting for its input.
+            let through_ns = self
+                .pending
+                .iter()
+                .map(|p| p.at_ns)
+                .min()
+                .map_or(self.swept_ns, |m| m.min(self.swept_ns));
+            if let Some(w) = self.origin_watch.as_mut() {
+                w.send(OriginNote::Settled { through_ns });
+            }
+        }
+    }
+
+    fn settle_pending(&mut self, now_ns: u64) {
         if self.pending.is_empty() {
             return;
         }
@@ -366,7 +420,7 @@ impl ChainBook {
     fn finish(&mut self, p: &Pending, fallback: bool) {
         let from = p.from.map(|(input, s, take_ns, sampled)| {
             let mut o = if fallback {
-                Origin::born(input, take_ns, true)
+                Origin::born(input, take_ns, true, s)
             } else {
                 self.resolve(input, s, take_ns)
             };
@@ -394,8 +448,22 @@ impl ChainBook {
                 *age.sources.entry(o.source).or_default() += 1;
                 o.through(topic, at_ns)
             }
-            _ => Origin::born(topic, at_ns, false),
+            _ => Origin::born(topic, at_ns, false, p.stamp),
         };
+        if let Some(w) = self.origin_watch.as_mut()
+            && w.topics.contains(&topic)
+        {
+            w.send(OriginNote::Sink(SinkOrigin {
+                topic,
+                at_ns,
+                source: origin.source,
+                // The engine keys a stamp its own way: send it whole.
+                source_stamp: origin
+                    .source_stamp
+                    .map(|k| ((k >> 32) as u32 as i32, k as u32)),
+                estimated: origin.estimated,
+            }));
+        }
         if let Some(stamp) = p.stamp {
             let r = self.origins.entry(topic).or_default();
             if r.at.insert(stamp, origin).is_none() {
@@ -415,7 +483,22 @@ impl ChainBook {
     fn resolve(&self, input: u64, stamp: Option<u64>, take_ns: u64) -> Origin {
         stamp
             .and_then(|s| self.origins.get(&input)?.at.get(&s).copied())
-            .unwrap_or_else(|| Origin::born(input, take_ns, true))
+            .unwrap_or_else(|| Origin::born(input, take_ns, true, stamp))
+    }
+
+    /// Send the origins of publishes on `topics` to the rule engine (#552).
+    pub(crate) fn watch_origins(&mut self, topics: HashSet<u64>, to: SyncSender<OriginNote>) {
+        self.origin_watch = Some(OriginWatch {
+            topics,
+            to,
+            lost: 0,
+        });
+    }
+
+    /// A monitor sweep that began at `began_ns` has been read: every event
+    /// published before it is in.
+    pub(crate) fn swept(&mut self, began_ns: u64) {
+        self.swept_ns = self.swept_ns.max(began_ns);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -945,6 +1028,82 @@ mod tests {
 
     fn label(n: NodeKey) -> String {
         format!("n{}", n.1)
+    }
+
+    /// #552: a watched topic's publish sends its origin, with the stamp of
+    /// the message the data began as, through a carried hop (exact) and a
+    /// re-stamping relay's sampled hop (estimated); and the watermark is
+    /// the oldest publish still waiting for its input, else the sweep.
+    #[test]
+    fn a_watched_topics_origin_goes_to_the_engine_with_its_source_stamp() {
+        use crate::runtime_enforcement::{OriginNote, SinkOrigin};
+        let (guard, mid, cmd) = (1u64, 2u64, 3u64);
+        let mut b = ChainBook::default();
+        let (to, rx) = std::sync::mpsc::sync_channel(16);
+        b.watch_origins([mid, cmd].into_iter().collect(), to);
+        // The guard publishes stamp 7; a reactor takes it and publishes it
+        // on, carried; a relay takes that on thread 5 and re-stamps (9).
+        b.publish((0, 1), 0, guard, Some(7), 100 * MS);
+        b.take((1, 2), 4, guard, Some(7), 101 * MS);
+        b.publish((1, 2), 4, mid, Some(7), 102 * MS);
+        b.take((2, 3), 5, mid, Some(7), 103 * MS);
+        b.publish((2, 3), 5, cmd, Some(9), 104 * MS);
+        b.swept(105 * MS);
+        b.settle(106 * MS);
+        let notes: Vec<OriginNote> = rx.try_iter().collect();
+        assert_eq!(
+            notes,
+            [
+                OriginNote::Sink(SinkOrigin {
+                    topic: mid,
+                    at_ns: 102 * MS,
+                    source: guard,
+                    source_stamp: Some((0, 7)),
+                    estimated: false,
+                }),
+                OriginNote::Sink(SinkOrigin {
+                    topic: cmd,
+                    at_ns: 104 * MS,
+                    source: guard,
+                    source_stamp: Some((0, 7)),
+                    estimated: true,
+                }),
+                OriginNote::Settled {
+                    through_ns: 105 * MS
+                },
+            ]
+        );
+        // A publish waiting for its input's publish holds the watermark
+        // back, and its origin comes once the input is read.
+        b.take((1, 2), 4, guard, Some(8), 110 * MS);
+        b.publish((1, 2), 4, mid, Some(8), 111 * MS);
+        b.swept(120 * MS);
+        b.settle(121 * MS);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [OriginNote::Settled {
+                through_ns: 111 * MS
+            }]
+        );
+        b.publish((0, 1), 0, guard, Some(8), 109 * MS);
+        b.settle(122 * MS);
+        let notes: Vec<OriginNote> = rx.try_iter().collect();
+        assert!(
+            notes.contains(&OriginNote::Sink(SinkOrigin {
+                topic: mid,
+                at_ns: 111 * MS,
+                source: guard,
+                source_stamp: Some((0, 8)),
+                estimated: false,
+            })),
+            "{notes:?}"
+        );
+        assert_eq!(
+            notes.last(),
+            Some(&OriginNote::Settled {
+                through_ns: 120 * MS
+            })
+        );
     }
 
     #[test]
