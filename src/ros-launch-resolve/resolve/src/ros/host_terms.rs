@@ -785,6 +785,27 @@ impl Host {
         (cost, name("the executor's hand-off", t))
     }
 
+    /// The CPUs the kernel isolates at boot (`isolcpus`), from the host
+    /// model's `cpus_isolated` (`/sys/devices/system/cpu/isolated`): `None`
+    /// where the model does not say.
+    pub fn isolated_cpus(&self) -> Option<Vec<u32>> {
+        let list = self.value("cpus_isolated")?.trim().to_string();
+        let mut out = Vec::new();
+        for part in list.split(',').filter(|p| !p.is_empty()) {
+            match part.split_once('-') {
+                Some((a, b)) => out.extend(a.parse::<u32>().ok()?..=b.parse::<u32>().ok()?),
+                None => out.push(part.parse().ok()?),
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether real-time throttling is off (`sched_rt_runtime_us` = -1), as
+    /// the host model read it: `None` where it does not say.
+    pub fn rt_throttling_off(&self) -> Option<bool> {
+        Some(self.value("rt_runtime_us")?.trim() == "-1")
+    }
+
     /// The share of time the kernel allows real-time work, `(runtime, period)`,
     /// where it stops them at that share: before 6.12.
     pub fn throttle(&self) -> Option<(Ns, Ns)> {

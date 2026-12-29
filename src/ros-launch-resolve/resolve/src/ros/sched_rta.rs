@@ -34,7 +34,7 @@ use ros_launch_manifest_types::{CallMode, EffectiveTrigger};
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
-    certificate::{self, Case, Premises, Producer, Stream, SystemCase},
+    certificate::{self, Case, ClusterCase, Premises, Producer, Stream, SystemCase},
     chains, cluster, pool, route, search,
 };
 use std::{
@@ -43,6 +43,19 @@ use std::{
 };
 
 const MS: f64 = 1e6;
+
+/// A cluster's format 12 case with the thread of each task, or why none is
+/// written.
+type ClusterResult = Result<(ClusterCase, Vec<String>), String>;
+
+/// A cluster's CPUs and its [`ClusterResult`].
+type ClusterEntry = (Vec<u32>, ClusterResult);
+
+#[cfg(test)]
+thread_local! {
+    /// A dispatch lag for the tests, until the platform file states one.
+    static DISPATCH_LAG: std::cell::Cell<Option<Ns>> = const { std::cell::Cell::new(None) };
+}
 
 /// What "proved" rests on beyond the plan, at the end of the table.
 const PROVED_NOTE: &str = "  Proved: the row names ros-contract's theorem answer_sound (and \
@@ -364,6 +377,13 @@ pub struct Responses {
     /// their arithmetic only, since the reduction to that core is not proved
     /// yet, so each stays bounded.
     pub pool_twins: Vec<(Case, Vec<String>)>,
+    /// Each cluster under global fixed priority (#407, ros-contract format 12):
+    /// its CPUs, and its case with the thread of each task, or why none is
+    /// written.
+    pub clusters: Vec<ClusterEntry>,
+    /// Each cluster's answers once checked, by its CPUs: the claims answered
+    /// `bounded`, and those claimed.
+    pub cluster_answers: BTreeMap<Vec<u32>, (usize, usize)>,
     /// Of the claims of [`Self::pool_twins`]: accepted, and claimed.
     pub pool_arithmetic: (usize, usize),
     /// What [`Self::check_with_lean`] found, for the closing note.
@@ -560,6 +580,8 @@ struct Builder<'a> {
     systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
     /// As [`Responses::pool_twins`].
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
+    /// As [`Responses::clusters`].
+    clusters: std::cell::RefCell<Vec<ClusterEntry>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
     in_order: std::cell::Cell<bool>,
     /// The callbacks of a multi-threaded executor that it can starve (#572),
@@ -651,6 +673,155 @@ impl<'a> Builder<'a> {
         self.systems
             .borrow_mut()
             .push((SystemCase::new("system", producer, cases, streams), names));
+    }
+
+    /// The dispatch lag Δ of this target's clusters: `measured.<target>.
+    /// dispatch_lag` from ros-contract v0.3.87, read once that is pinned.
+    /// Until then none is stated, so no cluster's case is written.
+    fn dispatch_lag(&self) -> Option<Ns> {
+        #[cfg(test)]
+        if let Some(lag) = DISPATCH_LAG.with(|l| l.get()) {
+            return Some(lag);
+        }
+        None
+    }
+
+    /// The format 12 case of the cluster on `set` (ros-contract #151): the
+    /// threads as tasks by level, the dispatch lag, and every interrupt
+    /// source, each claimed at the bound `cluster::global_fp_lag_irq`
+    /// finds, which is the test the checker runs. Or why none is written:
+    /// - no dispatch lag stated; an isolated CPU in the cluster (the
+    ///   balancer never reaches it); real-time throttling not shown off;
+    /// - what format 12 does not carry: sections no thread preempts, a
+    ///   lock, work above the threads other than interrupts, a thread
+    ///   released by another's message, a timer set up late, a missing fact.
+    ///
+    /// Every interrupt source is counted against the cluster, since no
+    /// affinity is stated, each with its response at its handler's cost:
+    /// hard interrupts do not nest.
+    fn cluster_case(
+        &self,
+        set: &[u32],
+        shared: &[String],
+        sections: Ns,
+        tasks: &[cluster::Task],
+        origins: &[cluster::Origin],
+    ) -> ClusterResult {
+        let mut why = Vec::new();
+        let lag = self.dispatch_lag();
+        if lag.is_none() {
+            why.push(
+                "no dispatch lag is stated (`measured.<target>.dispatch_lag`, ros-contract \
+                 v0.3.87)"
+                    .to_string(),
+            );
+        }
+        match self.host.isolated_cpus() {
+            None => why.push(
+                "the host model does not say which CPUs the kernel isolates (`cpus_isolated`)"
+                    .into(),
+            ),
+            Some(iso) => {
+                if let Some(c) = set.iter().find(|c| iso.contains(c)) {
+                    why.push(format!(
+                        "CPU {c} is isolated (`isolcpus`): the balancer never pushes to or pulls \
+                         from it, so no dispatch lag covers it"
+                    ));
+                }
+            }
+        }
+        if self.host.rt_throttling_off() != Some(true) {
+            why.push(
+                "real-time throttling is not shown off (`sched_rt_runtime_us` = -1): it idles a \
+                 CPU while ready real-time work waits, which no dispatch lag covers"
+                    .into(),
+            );
+        }
+        if sections > 0 {
+            why.push("sections no thread preempts, which format 12 does not carry".into());
+        }
+        let irq_loads = self.host.interrupt_loads();
+        let mut irq = Vec::new();
+        for l in &irq_loads {
+            if let Fact::Known((c, a)) = l.work
+                && c > 0
+            {
+                irq.push(cluster::IrqSource {
+                    name: l.name.clone(),
+                    cost: c,
+                    period: a.period,
+                    jitter: a.jitter,
+                    response: c,
+                });
+            }
+        }
+        // What the analysis named, but for the placement (format 12's lag
+        // covers it) and the interrupts (its sources). Named once, with the
+        // threads' bounds, not again here.
+        if shared.iter().any(|s| {
+            s != cluster::NOT_PLACED
+                && !irq_loads
+                    .iter()
+                    .any(|l| s.starts_with(&format!("{} under global scheduling", l.name)))
+        }) {
+            why.push("what the cluster's bounds above name as missing".into());
+        }
+        let top = tasks.iter().map(|t| t.priority).max().unwrap_or(0);
+        let mut levels = Vec::new();
+        for (t, o) in tasks.iter().zip(origins) {
+            let (Fact::Known(cost), Fact::Known(a)) = (&t.cost, &t.arrival) else {
+                if matches!(o, cluster::Origin::Own) {
+                    why.push(format!("a cost and an arrival for {}", t.name));
+                }
+                if !matches!(o, cluster::Origin::Own) {
+                    why.push(format!(
+                        "{} is released by another thread's messages: its jitter would be \
+                         stated, not proved",
+                        t.name
+                    ));
+                }
+                continue;
+            };
+            if matches!(t.section, Some(Fact::Known(s)) if s > 0)
+                || matches!(t.section, Some(Fact::Missing(_)))
+            {
+                why.push(format!(
+                    "{}'s timer is set up after the clock is read (`sleep_setup`), which format \
+                     12 does not carry",
+                    t.name
+                ));
+                continue;
+            }
+            levels.push(cluster::LevelTask {
+                level: (top - t.priority) as u32,
+                cost: *cost,
+                period: a.period,
+                jitter: a.jitter,
+            });
+        }
+        if !why.is_empty() {
+            why.sort();
+            why.dedup();
+            return Err(why.join("; "));
+        }
+        let id = format!(
+            "cluster-{}",
+            set.iter().map(u32::to_string).collect::<Vec<_>>().join("-")
+        );
+        let producer = Producer {
+            name: "play_launch check".into(),
+            version: crate::producer::DEFAULT_VERSION.into(),
+        };
+        let names = tasks.iter().map(|t| t.name.clone()).collect();
+        let case = ClusterCase::new(
+            &id,
+            producer,
+            set.len() as u32,
+            levels,
+            lag.expect("checked"),
+            irq,
+        );
+        Ok((case, names))
     }
 
     /// The real-time nodes whose stated execution times a bound of `node`
@@ -752,6 +923,7 @@ impl<'a> Builder<'a> {
             cases: Default::default(),
             systems: Default::default(),
             pool_twins: Default::default(),
+            clusters: Default::default(),
             shares: Default::default(),
             in_order: Default::default(),
             starvable: Default::default(),
@@ -1311,6 +1483,8 @@ impl<'a> Builder<'a> {
                 });
             }
             let verdicts = cluster::global_fp_released(m, &tasks, &origins, &best, sections);
+            let case = self.cluster_case(set, &shared, sections, &tasks, &origins);
+            self.clusters.borrow_mut().push((set.clone(), case));
             for (k, t, mut missing) in own {
                 missing.extend(shared.iter().cloned());
                 missing.retain(|m| !m.is_empty());
@@ -3385,6 +3559,7 @@ pub(super) fn responses_of(
     out.systems = builder.systems.take();
     attach_routes(&mut out);
     out.pool_twins = builder.pool_twins.take();
+    out.clusters = builder.clusters.take();
     out.shares = builder.shares.take();
     out.in_order = builder.in_order.get();
     out.parameter_services = host.parameter_services().map(|(_, _, from)| from);
@@ -3890,7 +4065,12 @@ impl Responses {
             .pool_twins
             .iter()
             .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
-        cases.chain(systems).chain(pools).collect()
+        let clusters = self.clusters.iter().filter_map(|(_, c)| {
+            let (case, _) = c.as_ref().ok()?;
+            (!case.claims.is_empty())
+                .then(|| serde_json::to_string(case).expect("a cluster serializes") + "\n")
+        });
+        cases.chain(systems).chain(pools).chain(clusters).collect()
     }
 
     /// Every case, each with the callback of each task: those written alone,
@@ -3916,6 +4096,10 @@ impl Responses {
             .any(|p| matches!(p.kind, Kind::Proved { .. }) || p.message == Some(Message::Claimed))
             && self.pool_twins.is_empty()
             && self.routes.is_empty()
+            && !self
+                .clusters
+                .iter()
+                .any(|(_, c)| c.as_ref().is_ok_and(|(k, _)| !k.claims.is_empty()))
         {
             return;
         }
@@ -3938,6 +4122,21 @@ impl Responses {
                 return;
             }
         };
+        // Each cluster's claims (format 12): bounded only all together.
+        for (set, c) in &self.clusters {
+            let Ok((case, _)) = c else { continue };
+            let bounded = case
+                .claims
+                .iter()
+                .filter(|k| {
+                    answers
+                        .get(&(case.id.clone(), k.task))
+                        .is_some_and(|a| a == "bounded")
+                })
+                .count();
+            self.cluster_answers
+                .insert(set.clone(), (bounded, case.claims.len()));
+        }
         // (callback, answer)
         let mut by_callback: BTreeMap<&str, String> = BTreeMap::new();
         for (case, names) in &self.cases {
@@ -4758,6 +4957,35 @@ impl Responses {
             .any(|p| matches!(p.kind, Kind::Proved { .. }))
         {
             out.push_str(PROVED_NOTE);
+        }
+        // Format 12 (#407, ros-contract #151): each cluster's case, or why
+        // none is written. The bounds above stay as they are: a dispatch lag
+        // is a measured premise, never a guarantee.
+        for (set, c) in &self.clusters {
+            match c {
+                Err(why) => out.push_str(&format!(
+                    "  Cluster {set:?}: not written as ros-contract format 12: {why}.\n"
+                )),
+                Ok((case, _)) => {
+                    let cl = &case.facts.cluster;
+                    let premises = format!(
+                        "ASSUMED: a dispatch lag of {} ms (measured), {} interrupt source(s) \
+                         (affinity unstated, every source counted; hard interrupts do not nest)",
+                        cl.lag as f64 / MS,
+                        cl.irq.len()
+                    );
+                    let verdict = match self.cluster_answers.get(set) {
+                        Some((b, n)) if b == n && *n > 0 => format!(
+                            "certified by ros-contract's checker, {n} of {n} claims bounded"
+                        ),
+                        Some((b, n)) => format!("not certified: {b} of {n} claims bounded"),
+                        None => "not checked".into(),
+                    };
+                    out.push_str(&format!(
+                        "  Cluster {set:?}: ros-contract format 12, {verdict}; {premises}.\n"
+                    ));
+                }
+            }
         }
         // What a proof of a message's releases takes on trust (#234, format
         // 6): nothing checks it, so it is named.
@@ -5835,6 +6063,99 @@ topics:
             .replace("priority: 20, core: 2,", "priority: 20, core: 1,")
             .replace("priority: 25, core: 2,", "priority: 25, cpus: [2, 3],");
         says(CONTRACT, &ordinary, "/lidar is not a real-time node");
+    }
+
+    /// #407, ros-contract format 12: lidar alone on the cluster [2, 3]. Its
+    /// case is written only with a dispatch lag stated, the kernel's
+    /// isolated CPUs known and none in the cluster, and real-time throttling
+    /// off; each missing premise is named. Written, it states every
+    /// interrupt source, and ros-contract's checker certifies it, the lag
+    /// printed as a measured assumption. No reported bound changes: the
+    /// lag's key is not read yet.
+    #[test]
+    fn a_cluster_is_written_as_format_12_only_on_its_premises() {
+        let plan = PLAN
+            .replace("priority: 30, core: 2,", "priority: 30, cpus: [2, 3],")
+            .replace("priority: 20, core: 2,", "priority: 20, core: 4,")
+            .replace("priority: 25, core: 2,", "priority: 25, core: 5,");
+        let host = |iso: Option<&str>, runtime: i64| {
+            let m = hosts::model("6.8.0-rt", true, runtime);
+            let m = match iso {
+                Some(cpus) => m.replace(
+                    "\"cpus_online\"",
+                    &format!("\"cpus_isolated\":{{\"value\":\"{cpus}\"}},\"cpus_online\""),
+                ),
+                None => m,
+            };
+            // The interrupts cost something: one source.
+            let terms = QUIET.replace(
+                "interrupts: { cost: 0us, period: 10ms,",
+                "interrupts: { cost: 50us, period: 10ms,",
+            );
+            assert_ne!(terms, QUIET);
+            vec![m, terms]
+        };
+        let with = |lag: Option<Ns>, h: Vec<String>| {
+            DISPATCH_LAG.with(|l| l.set(lag));
+            let h: Vec<&str> = h.iter().map(String::as_str).collect();
+            let r = run(LAUNCH, CONTRACT, &plan, &h, false);
+            DISPATCH_LAG.with(|l| l.set(None));
+            r
+        };
+        let why = |r: &Responses| match &r.clusters[..] {
+            [(set, Err(w))] if set == &[2, 3] => w.clone(),
+            c => panic!("{c:?}"),
+        };
+        let unstated = with(None, host(None, -1));
+        let w = why(&unstated);
+        assert!(w.contains("no dispatch lag is stated"), "{w}");
+        assert!(w.contains("`cpus_isolated`"), "{w}");
+        assert!(
+            unstated
+                .render()
+                .contains("Cluster [2, 3]: not written as ros-contract format 12")
+        );
+        assert!(!unstated.certificates().contains("\"format\":12"));
+        let w = why(&with(Some(20_000), host(Some("3"), -1)));
+        assert!(
+            w.contains("CPU 3 is isolated (`isolcpus`)")
+                && !w.contains("no dispatch lag is stated"),
+            "{w}"
+        );
+        let w = why(&with(Some(20_000), host(Some(""), 950_000)));
+        assert!(w.contains("real-time throttling is not shown off"), "{w}");
+
+        let mut r = with(Some(20_000), host(Some(""), -1));
+        let [(_, Ok((case, names)))] = &r.clusters[..] else {
+            panic!("{:?}", r.clusters)
+        };
+        assert_eq!(case.facts.cluster.cpus, 2);
+        assert_eq!(case.facts.cluster.lag, 20_000);
+        assert!(
+            !case.facts.cluster.irq.is_empty(),
+            "the host's interrupts are sources"
+        );
+        assert_eq!(case.claims.len(), names.len(), "{case:?}");
+        let n = case.claims.len();
+        assert!(r.certificates().contains("\"format\":12"));
+        // No reported bound changes.
+        assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
+        let Some(exe) = real_checker("a_cluster_is_written_as_format_12_only_on_its_premises")
+        else {
+            return;
+        };
+        r.check_with_lean(&Checker::Found(exe));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        assert_eq!(r.cluster_answers.get(&vec![2, 3]), Some(&(n, n)));
+        let text = r.render();
+        assert!(
+            text.contains(&format!(
+                "certified by ros-contract's checker, {n} of {n} claims bounded"
+            )) && text.contains("ASSUMED: a dispatch lag of 0.02 ms (measured)")
+                && text.contains("affinity unstated, every source counted"),
+            "{text}"
+        );
+        assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
     }
 
     /// #429: a reserved node's timer alarm costs its run and the threads below
