@@ -1973,7 +1973,33 @@ time the analysis gave (#407). The table still prints that time as `over ... ms`
 `priority_assignment: response_time` choose the CPUs: it places every node on one.
 (Until 2026-12-28 `check` gave a bound here, which was not safe.)
 
-**Executors with several threads.** rclcpp's `MultiThreadedExecutor` runs a
+**A callback group of two or more callbacks: no bound (#572).** rclcpp's
+`MultiThreadedExecutor` does not run a callback that a busy member of its own
+mutually exclusive callback group blocks: it drops it at the next wait, and
+can then pass it over for ever in favour of the group's other callbacks, even
+at low load (Teper et al., "Thread Carefully", IEEE TCAD 2024, which refutes
+two published analyses of that executor on this ground). So `check --explain`
+gives no bound to a callback of such an executor whose own group holds two or
+more callbacks, nor to any callback its messages release, directly or through
+others. It prints each as NOT BOUNDED, naming the group, with the figure it
+would have *if the executor were work-conserving*; that figure is not a bound
+and is never compared with a `max_latency`. A starved callback's work, when it
+runs, still counts against the others, so they keep their bounds.
+
+Which groups hold two or more: a node that states no `concurrency:` has its
+callbacks and its parameter services (every rclcpp node has them) in rclcpp's
+default group, so none of its callbacks has a bound, however few paths it has.
+That is most composables of a `component_container_mt` today: state
+`concurrency:` for a node to give its callbacks a bound. With `concurrency:`,
+its `exclusive:` sets decide, a server's handler and a client's response
+included; the parameter services stay in the default group, which holds
+several of them, and so have no bound of their own. A bound kept for a
+callback of such an executor says what it assumes: that the stock executor is
+work-conserving where no mutually exclusive group holds two or more callbacks.
+That is an argument from the paper, not a proof, so such a bound is never
+proved. (Until 2026-12-29 `check` printed every such figure as a bound.)
+
+rclcpp's `MultiThreadedExecutor` runs a
 `component_container_mt` (or a container given `--use_multi_threaded_executor`),
 each of its composables that has a process of its own under
 `--container-mode isolated`, and, as `check` takes it, any node that states
@@ -2042,7 +2068,9 @@ whole window. That jitter counted it once too often.
 In `examples/rt_av_demo`, with `obstacle_detector` free on CPUs 2 and 3,
 `lidar_driver` on CPU 2, `brake_controller` on CPU 4 and the detector's
 `budgets: { detect: 8ms, declare_lost: 50us }`, `brake` is bounded at 9.05 ms
-and the `lidar_to_brake` chain at 33.85 ms, against 60 ms. `just pool` in
+and the `lidar_to_brake` chain at 33.85 ms, against 60 ms. `just pool` states
+`concurrency: { exclusive: [] }` for the detector, so no group can starve one of
+its callbacks (#572). `just pool` in
 `examples/rt_av_demo` reproduces it. `detect` runs in the detector's `scan`
 callback and `declare_lost` in its 200 Hz watchdog timer. `just pool` states
 an `arrival_curve` of 50 Hz with a burst of 2 on the brake's `obstacles`,
