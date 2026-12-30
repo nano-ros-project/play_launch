@@ -1,0 +1,7 @@
+{"host":{"facts":{
+  "kernel_release":{"value":"6.8.1-1069-realtime","from":"docs/research/linux-rt-study.md section 2"},
+  "kernel_version":{"value":"#1 SMP PREEMPT_RT","from":"docs/research/linux-rt-study.md section 2"},
+  "rt_runtime_us":{"value":"-1","from":"CONFIGURED: sysctl kernel.sched_rt_runtime_us=-1 (the study left it at 950000)"},
+  "rt_period_us":{"value":"1000000","from":"docs/research/linux-rt-study.md section 2"},
+  "cpus_online":{"value":"0,2,4,6,8,10,12-19","from":"SMT off: docs/research/linux-rt-study.md section 2"}}},
+ "weaknesses":[]}
