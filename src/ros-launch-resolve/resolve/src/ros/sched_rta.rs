@@ -231,6 +231,76 @@ impl Kind {
     }
 }
 
+/// Whether ros-contract's checker judged a plan's certificates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckerRun {
+    /// This executable answered.
+    Ran(PathBuf),
+    /// None ran, and why: not found, could not be run, or a certificate
+    /// could not be written.
+    NotRun(String),
+    /// No bound of the plan has a certificate to check.
+    NothingToCheck,
+}
+
+impl CheckerRun {
+    /// The line `check` prints for it, `--explain` or not.
+    pub fn line(&self) -> String {
+        match self {
+            CheckerRun::Ran(exe) => format!(
+                "Checker: ros-contract's rta-check ({}, cases for ros-contract {}) judged the \
+                 certificates",
+                exe.display(),
+                crate::producer::RLM_TAG
+            ),
+            CheckerRun::NotRun(why) => {
+                format!("Checker: none ran ({why}), so no bound is Certified")
+            }
+            CheckerRun::NothingToCheck => {
+                "Checker: no bound of this plan has a certificate to check, so none is Certified"
+                    .into()
+            }
+        }
+    }
+}
+
+/// The word a reported bound reads (nano-ros RFC-0154 D8a): one of three,
+/// whatever backs it, and never a number of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Word {
+    /// ros-contract's checker accepted the bound's certificate, and every
+    /// premise is stated or proved. `assuming` names each figure it rests on
+    /// that a run measured or a person declared; empty only where none, and
+    /// then it is guaranteed.
+    Certified { assuming: Vec<String> },
+    /// Computed, not certified, and why. A refusal reads `REFUSED: ...`.
+    Analysed(String),
+    /// No bound.
+    Unbounded,
+}
+
+impl Word {
+    /// The word and its qualifier, as a report leads with it.
+    pub fn headline(&self) -> String {
+        match self {
+            Word::Certified { assuming } if assuming.is_empty() => "Certified, guaranteed".into(),
+            Word::Certified { assuming } => format!("Certified, assuming {}", assuming.join("; ")),
+            Word::Analysed(_) => "Analysed".into(),
+            Word::Unbounded => "Unbounded".into(),
+        }
+    }
+
+    pub fn is_certified(&self) -> bool {
+        matches!(self, Word::Certified { .. })
+    }
+}
+
+/// What every bound's costs are: a declared high-percentile observed cost,
+/// never a proven worst case (`overrides.<node>.budget`, ros-contract's
+/// platform file). A bound on them is certified assuming them.
+pub(crate) const STATED_COSTS: &str = "the stated costs of its callbacks (`budget`, `budgets`: \
+     declared observed costs, not a proven worst case)";
+
 /// One path of a real-time node.
 #[derive(Debug, Clone)]
 pub struct PathResponse {
@@ -267,6 +337,9 @@ pub struct PathResponse {
     /// (#437, `Builder::depends_on`): those that can run on its CPUs and,
     /// transitively, the producers whose responses are release jitters there.
     pub depends_on: BTreeSet<String>,
+    /// The host's terms the bound rests on, each with the source its file
+    /// states ([`Host::stated_terms`]): what it is Certified assuming (#372).
+    pub terms: Vec<String>,
 }
 
 /// What the certificate says of a bound on a CPU where a message releases a
@@ -281,8 +354,43 @@ pub enum Message {
 }
 
 impl PathResponse {
-    /// How `check --explain` names what backs it.
+    /// The word this bound reads (RFC-0154 D8a). Certified only where the
+    /// checker accepted its certificate as a proof; the arithmetic of a claim
+    /// beside a message is not one.
+    pub fn word(&self) -> Word {
+        match (&self.kind, &self.outcome) {
+            (_, o) if !matches!(o, Outcome::Bounded(_)) => Word::Unbounded,
+            (Kind::NotBounded, _) => Word::Unbounded,
+            (Kind::Proved { .. }, _) if self.lean => Word::Certified {
+                assuming: self.assuming(),
+            },
+            (Kind::Proved { .. }, _) => {
+                Word::Analysed("its certificate was not accepted by a checker".into())
+            }
+            (Kind::Bounded { why, .. }, _) => Word::Analysed(why.clone()),
+        }
+    }
+
+    /// The measured or declared figures the bound rests on: the stated costs,
+    /// and each charged term whose source is a run's measure.
+    fn assuming(&self) -> Vec<String> {
+        let mut out = vec![STATED_COSTS.to_string()];
+        for t in &self.terms {
+            if !out.contains(t) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    /// How `check --explain` names what backs it, led by its [`Word`].
     pub fn describe(&self) -> String {
+        format!("{}: {}", self.word().headline(), self.backing())
+    }
+
+    /// What backs it, in the words `check --explain` used before the
+    /// [`Word`]s.
+    fn backing(&self) -> String {
         match &self.kind {
             Kind::Proved { row } if self.lean => format!(
                 "proved ({row}), {GIVEN}: ros-contract's Lean checker accepted its certificate{}; \
@@ -387,6 +495,74 @@ pub enum RouteVerdict {
     Unknown(String),
 }
 
+impl ChainResponse {
+    /// The word this chain reads (RFC-0154 D8a): certified only where the
+    /// checker certified its route and every hop's bound is certified; then
+    /// assuming what each hop assumes, what the route takes on trust, and
+    /// each stated leg.
+    pub fn word(&self, paths: &[PathResponse]) -> Word {
+        if !self.missing.is_empty() {
+            return Word::Unbounded;
+        }
+        match &self.lean {
+            None => Word::Analysed("its route was not checked".into()),
+            Some(RouteVerdict::Certified { lossless, legs, .. }) => {
+                let hops: Vec<&PathResponse> = self
+                    .hops
+                    .iter()
+                    .filter_map(|(n, h)| paths.iter().find(|p| &p.node == n && &p.path == h))
+                    .collect();
+                // A hop with no path of its own has no word: never
+                // Certified by its absence.
+                if hops.len() != self.hops.len() || hops.is_empty() {
+                    let lost: Vec<String> = self
+                        .hops
+                        .iter()
+                        .filter(|(n, h)| !paths.iter().any(|p| &p.node == n && &p.path == h))
+                        .map(|(n, h)| format!("{n}/{h}"))
+                        .collect();
+                    return Word::Analysed(format!(
+                        "its route is certified, but no bound is reported for {}",
+                        if lost.is_empty() {
+                            "any hop".to_string()
+                        } else {
+                            lost.join(", ")
+                        }
+                    ));
+                }
+                let mut assuming = Vec::new();
+                for p in &hops {
+                    match p.word() {
+                        Word::Certified { assuming: a } => {
+                            for x in a {
+                                if !assuming.contains(&x) {
+                                    assuming.push(x);
+                                }
+                            }
+                        }
+                        _ => {
+                            return Word::Analysed(format!(
+                                "its route is certified, but the bound of {}/{} is not",
+                                p.node, p.path
+                            ));
+                        }
+                    }
+                }
+                assuming.push(if lossless.is_empty() {
+                    "no message on it is lost".to_string()
+                } else {
+                    format!("no message on it is lost ({})", lossless.join(", "))
+                });
+                if !legs.is_empty() {
+                    assuming.push(format!("each stated leg holds ({})", legs.join(", ")));
+                }
+                Word::Certified { assuming }
+            }
+            Some(v) => Word::Analysed(route_words(v)),
+        }
+    }
+}
+
 /// A chain's route as written: its system, its index there, and the total
 /// the checker is to find (the claimed `R`s and stated `dmax`es).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,6 +634,10 @@ pub struct Responses {
     /// Each cluster's answers once checked, by its CPUs: the claims answered
     /// `bounded`, and those claimed.
     pub cluster_answers: BTreeMap<Vec<u32>, (usize, usize)>,
+    /// The callbacks a cluster's analysis bounds (format 12). Their bounds
+    /// carry no word of their own yet (#648): `--require certified` fails
+    /// closed on them.
+    pub cluster_callbacks: BTreeSet<String>,
     /// Of the claims of [`Self::pool_twins`]: accepted, and claimed.
     pub pool_arithmetic: (usize, usize),
     /// Each node that states `concurrency:` in a container that runs its
@@ -480,6 +660,10 @@ pub struct Responses {
     pub below_certified: BTreeMap<String, Ns>,
     /// What [`Self::check_with_lean`] found, for the closing note.
     pub lean: Option<String>,
+    /// Which checker judged the certificates, or why none did: a line
+    /// `check` always prints, so that a plan nothing certified never looks
+    /// like one that was. `None` until [`Self::check_with_lean`] runs.
+    pub checker: Option<CheckerRun>,
     /// Claims ros-contract's checker did not accept, and checker failures: errors.
     pub lean_rejected: Vec<(String, String)>,
     /// What real-time work leaves of each CPU for best-effort work (P13).
@@ -718,6 +902,8 @@ struct Builder<'a> {
     loose_concurrency: std::cell::RefCell<BTreeSet<(String, String)>>,
     /// As [`Responses::clusters`].
     clusters: std::cell::RefCell<Vec<ClusterEntry>>,
+    /// As [`Responses::cluster_callbacks`].
+    cluster_callbacks: std::cell::RefCell<BTreeSet<String>>,
     /// A case states a thread that runs by rank beside threads of its
     /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
     ranked_ties: std::cell::Cell<bool>,
@@ -1187,6 +1373,7 @@ impl<'a> Builder<'a> {
             pool_twins: Default::default(),
             loose_concurrency: Default::default(),
             clusters: Default::default(),
+            cluster_callbacks: Default::default(),
             ranked_ties: Default::default(),
             base_jitter: Default::default(),
             set_late: Default::default(),
@@ -1809,6 +1996,7 @@ impl<'a> Builder<'a> {
                     },
                 };
                 for cb in &t.callbacks {
+                    self.cluster_callbacks.borrow_mut().insert(cb.name.clone());
                     out.push((
                         cb.name.clone(),
                         Verdict {
@@ -4575,6 +4763,7 @@ pub(super) fn responses_of(
             };
             let depends_on = builder.depends_on(node);
             out.paths.push(PathResponse {
+                terms: host.stated_terms(),
                 depends_on,
                 callbacks: names,
                 lean: false,
@@ -4625,6 +4814,7 @@ pub(super) fn responses_of(
     out.pool_twins = builder.pool_twins.take();
     out.loose_concurrency = builder.loose_concurrency.take();
     out.clusters = builder.clusters.take();
+    out.cluster_callbacks = builder.cluster_callbacks.take();
     if builder.ranked_ties.get() {
         out.premises.insert(RANKED_TIE_PREMISE.to_string());
     }
@@ -5373,10 +5563,12 @@ impl Responses {
                 .iter()
                 .any(|(_, c)| c.as_ref().is_ok_and(|(k, _, _)| !k.claims.is_empty()))
         {
+            self.checker = Some(CheckerRun::NothingToCheck);
             return;
         }
         let exe = match checker {
             Checker::Absent(why) => {
+                self.checker = Some(CheckerRun::NotRun(why.clone()));
                 self.lean = Some(format!(
                     "Lean: the certificates of this plan were not checked ({why}), so no bound \
                      is reported as accepted"
@@ -5388,6 +5580,7 @@ impl Responses {
         let input = match self.certificates() {
             Ok(input) => input,
             Err(e) => {
+                self.checker = Some(CheckerRun::NotRun(e.to_string()));
                 self.lean_rejected.push(("rta-check".into(), e.to_string()));
                 self.lower_proved("a certificate could not be written");
                 return;
@@ -5404,12 +5597,17 @@ impl Responses {
         } = match run_checker_by(exe, &input, limit_of) {
             Ok(a) => a,
             Err(e) => {
+                self.checker = Some(CheckerRun::NotRun(format!(
+                    "{} could not be run: {e}",
+                    exe.display()
+                )));
                 self.lean_rejected
                     .push(("rta-check".into(), format!("{}: {e}", exe.display())));
                 self.lower_proved("ros-contract's Lean checker could not be run");
                 return;
             }
         };
+        self.checker = Some(CheckerRun::Ran(exe.clone()));
         // A case the checker refused gives its claims no answer, so they are
         // not accepted; the others are judged as usual (#609). A checker
         // built from another ros-contract revision may not know the format:
@@ -5801,7 +5999,10 @@ impl Responses {
             ));
             p.kind = Kind::Bounded {
                 row,
-                why: "ros-contract's Lean checker did not accept its certificate".into(),
+                why: format!(
+                    "REFUSED: ros-contract's Lean checker did not accept its certificate ({})",
+                    refused.join(", ")
+                ),
             };
         }
         let mut note = format!(
@@ -6534,6 +6735,8 @@ impl Responses {
             ));
             if p.kind != Kind::NotBounded {
                 out.push_str(&format!("             {}\n", p.describe()));
+            } else {
+                out.push_str(&format!("             {}\n", p.word().headline()));
             }
             out.push_str(&assumed(&p.assumes));
             let shares: Vec<String> = p.shares.iter().map(share).collect();
@@ -6562,6 +6765,13 @@ impl Responses {
             ));
             if let Some(v) = &c.lean {
                 out.push_str(&format!("             route: {}\n", route_words(v)));
+            }
+            let word = c.word(&self.paths);
+            match &word {
+                Word::Analysed(why) => {
+                    out.push_str(&format!("             {}: {why}\n", word.headline()))
+                }
+                _ => out.push_str(&format!("             {}\n", word.headline())),
             }
         }
         if !notes.is_empty() {
@@ -8079,11 +8289,45 @@ topics:
         assert!(r.certificates().unwrap().contains("\"format\":12"));
         // No reported bound changes.
         assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
+        // #372, #648: a bound from the cluster carries no word yet, so
+        // `--require certified` fails closed on it, never passes by absence.
+        let from_cluster = |r: &Responses| -> Vec<String> {
+            r.paths
+                .iter()
+                .filter(|p| p.callbacks.iter().any(|c| r.cluster_callbacks.contains(c)))
+                .map(|p| format!("nodes.{}.paths.{}", p.node, p.path))
+                .collect()
+        };
+        let held = |r: &Responses| {
+            crate::ros::require::require_certified(
+                r,
+                &crate::ros::manifest_loader::ManifestIndex::default(),
+                &crate::ros::require::Selector::All,
+            )
+            .unwrap()
+        };
+        let clustered = from_cluster(&r);
+        assert!(!clustered.is_empty(), "the cluster bounds a path");
+        for at in &clustered {
+            let d = held(&r).into_iter().find(|d| &d.path == at).expect(at);
+            assert_eq!(d.rule_id, "bound-not-certified");
+            assert!(
+                d.message
+                    .contains("cluster verdicts carry no word yet (#648)"),
+                "{}",
+                d.message
+            );
+        }
         let Some(exe) = real_checker("a_cluster_is_written_as_format_12_only_on_its_premises")
         else {
             return;
         };
         r.check_with_lean(&Checker::Found(exe));
+        // Even with every claim of the cluster certified.
+        for at in &clustered {
+            let d = held(&r).into_iter().find(|d| &d.path == at).expect(at);
+            assert!(d.message.contains("(#648)"), "{}", d.message);
+        }
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         assert_eq!(r.cluster_answers.get(&vec![2, 3]), Some(&(n, n)));
         let text = r.render();
@@ -10566,7 +10810,7 @@ overrides:
             if matches!(was.kind, Kind::Proved { .. }) || was.message == Some(Message::Claimed) {
                 let said = p.describe();
                 assert!(
-                    said.starts_with("bounded, not proved") && said.contains(words),
+                    said.starts_with("Analysed: bounded, not proved") && said.contains(words),
                     "{said}"
                 );
             }
@@ -10827,6 +11071,216 @@ overrides:
         } else {
             assert!(got.unchecked.contains_key("c") && got.answers.is_empty());
         }
+    }
+
+    /// #372, RFC-0154 D8a: each bound reads Certified, Analysed or
+    /// Unbounded, and the word changes no number. The same plan with an
+    /// accepting checker, a refusing one and none: the same outcomes; lidar
+    /// Certified only where the checker accepted it, assuming its stated
+    /// costs; a refusal reads REFUSED; the checker line says which ran.
+    #[test]
+    fn each_bound_reads_one_word_and_the_word_changes_no_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let lidar = |r: &Responses| r.paths.iter().find(|p| p.node == "/lidar").unwrap().clone();
+        let outcomes =
+            |r: &Responses| -> Vec<Outcome> { r.paths.iter().map(|p| p.outcome.clone()).collect() };
+        let before = outcomes(&proved_plan());
+
+        let mut ok = proved_plan();
+        ok.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
+        assert_eq!(outcomes(&ok), before, "the checker changes no number");
+        // Certified assuming the stated costs and every term the host states,
+        // each with its file's source.
+        let Word::Certified { assuming } = lidar(&ok).word() else {
+            panic!("{:?}", lidar(&ok).word())
+        };
+        assert_eq!(assuming[0], STATED_COSTS);
+        for t in [
+            "how late the kernel wakes a real-time thread (test)",
+            "interrupts (test)",
+            "the middleware's own threads (test)",
+            "the middleware's locks (test)",
+            "the timer's alarm (test)",
+        ] {
+            assert!(assuming.iter().any(|a| a == t), "{t}: {assuming:?}");
+        }
+        assert!(
+            lidar(&ok)
+                .describe()
+                .starts_with("Certified, assuming the stated costs")
+        );
+        assert!(matches!(ok.checker, Some(CheckerRun::Ran(_))));
+        assert!(ok.render().contains("Certified, assuming"));
+
+        let mut no = proved_plan();
+        no.check_with_lean(&Checker::Absent("not built".into()));
+        assert_eq!(outcomes(&no), before);
+        assert!(matches!(lidar(&no).word(), Word::Analysed(_)));
+        assert_eq!(
+            no.checker.as_ref().unwrap().line(),
+            "Checker: none ran (not built), so no bound is Certified"
+        );
+
+        let mut bad = proved_plan();
+        bad.check_with_lean(&Checker::Found(stub_checker(dir.path(), "reject")));
+        assert_eq!(outcomes(&bad), before);
+        match lidar(&bad).word() {
+            Word::Analysed(why) => assert!(why.starts_with("REFUSED: "), "{why}"),
+            w => panic!("{w:?}"),
+        }
+
+        // A bound with no response time reads Unbounded, whatever backs it.
+        let mut none = lidar(&ok);
+        none.outcome = Outcome::Overloaded;
+        assert_eq!(none.word(), Word::Unbounded);
+
+        // A term is named by its source field, whatever its name or its
+        // source says: an ASSUMED source with no "measured" in it is named,
+        // and a share whose name says "measured" is not a term.
+        let assumed = QUIET.replace(
+            "interrupts: { cost: 0us, period: 10ms, source: test }",
+            "interrupts: { cost: 0us, period: 10ms, source: \"ASSUMED: osnoise on another host\" }",
+        );
+        let host = [hosts::model("6.8.0-rt", true, -1), assumed];
+        let host: Vec<&str> = host.iter().map(String::as_str).collect();
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 3,",
+            );
+        let mut other = run(LAUNCH, CONTRACT, &apart, &host, false);
+        other.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
+        let mut named = lidar(&other);
+        named.shares.push(Share {
+            name: "a measured share that no term states".into(),
+            times: 1,
+            total: 1,
+        });
+        let Word::Certified { assuming } = named.word() else {
+            panic!("{:?}", named.word())
+        };
+        assert!(
+            assuming
+                .iter()
+                .any(|a| a == "interrupts (ASSUMED: osnoise on another host)"),
+            "{assuming:?}"
+        );
+        assert!(
+            !assuming.iter().any(|a| a.contains("no term states")),
+            "{assuming:?}"
+        );
+        assert!(!named.word().headline().contains("guaranteed"));
+
+        // A chain whose route is certified is Certified only with a bound
+        // for each hop: one with no path reported fails closed.
+        let chain = |hops: &[(&str, &str)]| ChainResponse {
+            scope_id: 0,
+            name: "c".into(),
+            max_latency_ms: 100.0,
+            route: vec![],
+            hops: hops
+                .iter()
+                .map(|(n, h)| (n.to_string(), h.to_string()))
+                .collect(),
+            total_ms: 1.0,
+            missing: vec![],
+            best_ms: None,
+            max_jitter_ms: None,
+            assumes: vec![],
+            shape: Ok(()),
+            walk: vec![],
+            lean: Some(RouteVerdict::Certified {
+                total: 0,
+                proved: true,
+                lossless: vec![],
+                legs: vec![],
+            }),
+        };
+        assert!(
+            chain(&[("/lidar", "sample")])
+                .word(&ok.paths)
+                .is_certified()
+        );
+        match chain(&[("/lidar", "sample"), ("/gone", "x")]).word(&ok.paths) {
+            Word::Analysed(why) => assert!(why.contains("/gone/x"), "{why}"),
+            w => panic!("{w:?}"),
+        }
+        assert!(!chain(&[]).word(&ok.paths).is_certified());
+        assert_eq!(
+            Word::Certified { assuming: vec![] }.headline(),
+            "Certified, guaranteed"
+        );
+    }
+
+    /// #372: `check --require certified`, with a checker that accepts every
+    /// claim, one that refuses, and none; `--for` by hazard and criticality.
+    #[test]
+    fn require_certified_fails_each_bound_that_is_not_and_a_plan_no_checker_judged() {
+        use crate::ros::require::{Selector, require_certified};
+        let dir = tempfile::tempdir().unwrap();
+        let rules =
+            |r: &Responses, index: &crate::ros::manifest_loader::ManifestIndex, s: &Selector| {
+                require_certified(r, index, s)
+                    .unwrap()
+                    .into_iter()
+                    .map(|d| (d.rule_id, d.path))
+                    .collect::<Vec<_>>()
+            };
+        let mut index = crate::ros::manifest_loader::ManifestIndex::default();
+        index
+            .hazard_reach
+            .insert("collide".into(), ["/lidar".to_string()].into());
+
+        let mut ok = proved_plan();
+        ok.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
+        let lidar_ok = Selector::Hazard("collide".into());
+        assert_eq!(rules(&ok, &index, &lidar_ok), []);
+        // Every path: those the checker did not certify fail, each by name.
+        let all = rules(&ok, &index, &Selector::All);
+        let uncertified = ok.paths.iter().filter(|p| !p.word().is_certified()).count();
+        assert_eq!(all.len(), uncertified);
+        assert!(all.iter().all(|(r, _)| r == "bound-not-certified"));
+
+        let mut bad = proved_plan();
+        bad.check_with_lean(&Checker::Found(stub_checker(dir.path(), "reject")));
+        assert_eq!(
+            rules(&bad, &index, &lidar_ok),
+            [(
+                "bound-not-certified".to_string(),
+                "nodes./lidar.paths.sample".to_string()
+            )]
+        );
+
+        let mut no = proved_plan();
+        no.check_with_lean(&Checker::Absent("not built".into()));
+        let got = rules(&no, &index, &lidar_ok);
+        assert!(
+            got.iter().any(|(r, _)| r == "require-no-checker"),
+            "{got:?}"
+        );
+
+        // A hazard nobody declared is a usage error, not a pass.
+        assert!(require_certified(&ok, &index, &Selector::Hazard("nope".into())).is_err());
+        // Criticality: a label where no hazard reaches.
+        assert_eq!(
+            Selector::parse(Some("criticality:high")),
+            Ok(Selector::Criticality(
+                ros_launch_manifest_sched::Criticality::High
+            ))
+        );
+        assert!(Selector::parse(Some("severity:high")).is_err());
+        assert_eq!(
+            rules(
+                &bad,
+                &index,
+                &Selector::Criticality(ros_launch_manifest_sched::Criticality::High)
+            ),
+            []
+        );
     }
 
     /// #34 (mutants): what the checker answers decides what reads as proved,
@@ -11428,7 +11882,10 @@ overrides:
                 continue;
             }
             assert_eq!(p.lean, p.message == Some(Message::Claimed), "{p:?}");
-            assert!(p.describe().starts_with("bounded, not proved"), "{p:?}");
+            assert!(
+                p.describe().starts_with("Analysed: bounded, not proved"),
+                "{p:?}"
+            );
         }
         assert!(r.render().contains("accepted the arithmetic"));
         // Restated (#206) the streams hold together, at more than the bounds

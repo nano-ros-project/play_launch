@@ -40,6 +40,10 @@ pub struct Host {
     /// The platform file's interrupt rows, each its own sporadic load. A
     /// `--host` `terms.interrupts` replaces them all.
     platform_interrupts: Vec<Load>,
+    /// Each of [`Self::platform_interrupts`]: what it is, and its source.
+    platform_sources: Vec<(String, String)>,
+    /// Each of [`Self::platform_blocking`]: what it is, and its source.
+    platform_blocking_sources: Vec<(String, String)>,
     sources: Sources,
     /// The stated release latency holds although no run has shown the kernel
     /// to be PREEMPT_RT. Only for comparing plans ([`Host::for_search`]).
@@ -662,12 +666,14 @@ impl Host {
                 }
             });
         let mut interrupts = Vec::new();
+        let mut platform_sources = Vec::new();
         self.irq_rows.clear();
         for row in &p.interrupts {
             let key = format!("interrupts.{}", row.name);
             let cost = row.handler.bound(Role::Cost);
             let gap = row.min_interarrival.bound(Role::Spacing);
             let name = format!("interrupt {} ({})", row.name, src(&key, &row.handler));
+            platform_sources.push((format!("interrupt {}", row.name), src(&key, &row.handler)));
             self.irq_rows.insert(
                 name.clone(),
                 IrqRow {
@@ -703,6 +709,7 @@ impl Host {
             });
         }
         let mut blocking = Vec::new();
+        let mut blocking_sources = Vec::new();
         for (key, term, what) in [
             (
                 "kernel_blocking",
@@ -716,6 +723,7 @@ impl Host {
             ),
         ] {
             let Some(t) = term else { continue };
+            blocking_sources.push((what.to_string(), src(key, t)));
             blocking.push(Blocking {
                 name: format!("{what} ({})", src(key, t)),
                 longest: match t.bound(Role::Cost) {
@@ -726,6 +734,7 @@ impl Host {
             self.sources.from.insert(key_name(key), here(key));
         }
         self.platform_blocking = blocking;
+        self.platform_blocking_sources = blocking_sources;
         for (key, stated) in p.overheads.iter().flat_map(|o| o.entries()) {
             let key = format!("overheads.{key}");
             match stated {
@@ -850,6 +859,7 @@ impl Host {
         );
         if mine.interrupts.is_none() {
             self.platform_interrupts = interrupts;
+            self.platform_sources = platform_sources;
         }
         self.terms = Terms {
             kernel_release_latency: mine.kernel_release_latency.or(
@@ -1156,6 +1166,52 @@ impl Host {
                  and state `terms.kernel_release_latency` (`--host`)",
             ),
         }
+    }
+
+    /// Every term the host states that a bound can rest on, each named with
+    /// the `source` its file gives it (#372): what a Certified bound assumes,
+    /// whether the source says measured, stated or assumed. Read from each
+    /// term's source field, never from its name.
+    pub fn stated_terms(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut put = |what: &str, source: &str| {
+            let t = format!("{what} ({source})");
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        };
+        if let Some(t) = self.latency_term() {
+            put("how late the kernel wakes a real-time thread", &t.source);
+        }
+        if let Some(w) = &self.terms.interrupts {
+            put("interrupts", &w.source);
+        } else {
+            for (what, source) in &self.platform_sources {
+                put(what, source);
+            }
+        }
+        for (what, source) in &self.platform_blocking_sources {
+            put(what, source);
+        }
+        if let Some(m) = &self.terms.middleware_threads {
+            put("the middleware's own threads", &m.source);
+        }
+        if let Some(l) = &self.terms.middleware_locks {
+            put("the middleware's locks", &l.source);
+        }
+        if let Some(t) = &self.terms.release_overhead {
+            put("the timer's alarm", &t.source);
+        }
+        if let Some(t) = &self.terms.executor_handoff {
+            put("the executor's hand-off", &t.source);
+        }
+        if let Some(w) = &self.terms.parameter_services {
+            put("each node's parameter services", &w.source);
+        }
+        if let Some(p) = &self.terms.reservation_partition {
+            put("the reservation partition", &p.source);
+        }
+        out
     }
 
     /// Where the release latency was stated, for the reader.
@@ -2332,6 +2388,26 @@ overheads:
                     jitter: 1_000_000
                 }
             ))
+        );
+    }
+
+    /// #372: the terms a Certified bound assumes are read from each term's
+    /// `source`, whatever it says, and a term the host does not state is not
+    /// named.
+    #[test]
+    fn stated_terms_name_each_term_by_its_source() {
+        let terms = "terms:\n  \
+             kernel_release_latency: { longest: 34us, source: \"cyclictest, four hours\" }\n  \
+             interrupts: { cost: 428us, period: 10ms, source: \"rtla osnoise\" }\n  \
+             middleware_threads: { cost: 1us, period: 20ms, source: \"ASSUMED per thread\" }\n";
+        let h = host(&[&model("6.8.0-rt", true, -1), terms]).unwrap();
+        assert_eq!(
+            h.stated_terms(),
+            [
+                "how late the kernel wakes a real-time thread (cyclictest, four hours)",
+                "interrupts (rtla osnoise)",
+                "the middleware's own threads (ASSUMED per thread)",
+            ]
         );
     }
 }

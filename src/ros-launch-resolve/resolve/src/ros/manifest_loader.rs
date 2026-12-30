@@ -681,6 +681,10 @@ pub struct ManifestIndex {
     /// Node FQN → criticality derived from hazards (phase 72). Absent means
     /// no hazard reaches the node, and its declared label — if any — stands.
     pub derived_criticality: BTreeMap<String, DerivedCriticality>,
+    /// Each hazard with an integrity level, and every node it reaches by the
+    /// derivation's roles, not only those it decides (`check --require
+    /// certified --for hazard:<name>`, #372).
+    pub hazard_reach: BTreeMap<String, BTreeSet<String>>,
     /// Manifests by scope ID.
     pub manifests: HashMap<usize, ResolvedManifest>,
     /// All resolved topics (FQN → topic info, merged across scopes).
@@ -6783,8 +6787,13 @@ fn derive_criticality_from_hazards(
     let modes = index.modes.clone();
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut derived: BTreeMap<String, DerivedCriticality> = BTreeMap::new();
+    let mut reach: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     let mut assign = |node: &str, cand: DerivedCriticality| {
+        reach
+            .entry(cand.hazard.clone())
+            .or_default()
+            .insert(node.to_string());
         let replace = derived.get(node).is_none_or(|cur| cand.rank > cur.rank);
         if replace {
             derived.insert(node.to_string(), cand);
@@ -6985,6 +6994,7 @@ fn derive_criticality_from_hazards(
     diags.sort_by(|a, b| a.path.cmp(&b.path));
     index.merge_diagnostics.extend(diags);
     index.derived_criticality = derived;
+    index.hazard_reach = reach;
 }
 
 /// The second derivable copy (phase 70 W3): a publisher's `min_rate_hz`.

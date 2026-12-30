@@ -7250,6 +7250,134 @@ fn check_ends_a_lean_checker_that_never_answers() {
     assert!(began.elapsed().as_secs() < 60, "{:?}", began.elapsed());
 }
 
+/// #372: `check` always says which checker judged the bounds, and with
+/// `--require certified` a bound that does not read Certified, or a plan no
+/// checker judged, fails the check, each by name.
+#[test]
+fn check_requires_certified_bounds_and_a_checker() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    let launch = write(
+        "bringup.launch.xml",
+        r#"<launch><node pkg="p" exec="talk" name="talk"/><node pkg="p" exec="hear" name="hear"/></launch>"#,
+    );
+    write(
+        "bringup.contract.yaml",
+        "nodes:\n  talk:\n    pub: { scan: {} }\n    paths:\n      \
+         sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }\n  \
+         hear:\n    sub: { scan: { link: local } }\n    paths:\n      \
+         hear: { trigger: { input: [scan] }, output: [], max_latency: 12ms }\n\
+         links:\n  local: { max_transport: 1ms }\n\
+         topics:\n  /scan: { type: std_msgs/msg/Header, pub: [talk/scan], sub: [hear/scan] }\n",
+    );
+    write(
+        "bringup.system.posix.yaml",
+        "target: posix\npriority_assignment: manual\n\
+         resources: { rt_priority_band: { min: 10, max: 40 } }\noverrides:\n  \
+         talk: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 2ms, sleep_setup: 0us }\n  \
+         hear: { sched_class: SCHED_FIFO, priority: 20, core: 1, budget: 3ms }\n",
+    );
+    let host = write(
+        "host_model.json",
+        r##"{"host":{"facts":{"kernel_release":{"value":"6.8.0-rt","from":"x"},
+            "kernel_version":{"value":"#1 SMP PREEMPT_RT"},"rt_runtime_us":{"value":"-1"},
+            "rt_period_us":{"value":"1000000"},"cpus_online":{"value":"0-3"}}},"weaknesses":[]}"##,
+    );
+    let terms = write(
+        "terms.yaml",
+        "terms:\n  kernel_blocking: { longest: 0us, source: test }\n  \
+         interrupts: { cost: 0us, period: 10ms, source: test }\n  \
+         middleware_threads: { cost: 0us, period: 10ms, source: test }\n  \
+         middleware_locks: { longest: 0us, source: test, protocol: ceiling }\n  \
+         release_overhead: { longest: 0us, source: test }\n",
+    );
+    // A checker that accepts every claim it is given.
+    let accept = write(
+        "rta-check",
+        "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+         json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
+         c.get('claims', []):\n            print(json.dumps({'id': c['id'], 'task': k['task'], \
+         'answer': 'bounded'}))\n",
+    );
+    std::fs::set_permissions(&accept, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // One that shows none of them.
+    let refuse = write(
+        "rta-check-refuse",
+        "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+         json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
+         c.get('claims', []):\n            print(json.dumps({'id': c['id'], 'task': k['task'], \
+         'answer': 'not_shown'}))\n",
+    );
+    std::fs::set_permissions(&refuse, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // One that cannot run.
+    let broken = write("rta-check-broken", "not a program\n");
+    std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let run = |lean: &std::path::Path, require: &[&str]| {
+        let out = play_launch_cmd()
+            .arg("check")
+            .arg(&launch)
+            .arg("--explain")
+            .arg("--host")
+            .arg(&host)
+            .arg("--host")
+            .arg(&terms)
+            .arg("--lean")
+            .arg(lean)
+            .args(require)
+            .output()
+            .expect("play_launch check runs");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+
+    // Without --require: the words and the checker line, and no error.
+    let (ok, text) = run(&accept, &[]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("Checker: ros-contract's rta-check ("),
+        "{text}"
+    );
+    assert!(
+        text.contains("Certified, assuming the stated costs"),
+        "{text}"
+    );
+    assert!(!text.contains("bound-not-certified"), "{text}");
+
+    // With it: every bound is certified, so it passes.
+    let (ok, text) = run(&accept, &["--require", "certified"]);
+    assert!(ok, "{text}");
+    assert!(!text.contains("bound-not-certified"), "{text}");
+
+    // A checker that shows no claim: each bound reads Analysed, REFUSED,
+    // and fails by name.
+    let (ok, text) = run(&refuse, &["--require", "certified"]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("bound-not-certified"), "{text}");
+    assert!(
+        text.contains("/hear/hear reads Analysed: REFUSED: "),
+        "{text}"
+    );
+    assert!(
+        text.contains("/talk/sample reads Analysed: REFUSED: "),
+        "{text}"
+    );
+
+    // A checker that cannot run: the line says so, and --require fails.
+    let (ok, text) = run(&broken, &["--require", "certified"]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("Checker: none ran ("), "{text}");
+    assert!(text.contains("require-no-checker"), "{text}");
+}
+
 /// #235: `check` compares the premises the platform file's `requires.posix`
 /// states with the host a run recorded (`--host host_model.json`) and names
 /// each one not met, the real-time throttle first. The negative control is a

@@ -2476,6 +2476,50 @@ held, and then says it is backed for that run's window only. Otherwise it
 lowers the bound to bounded, naming the premise. The design is in
 [`docs/design/linux-realization-map.md`](../design/linux-realization-map.md).
 
+### 2.10.1 One word per bound, and `--require certified`
+
+Every bound `check --explain` reports leads with one of three words (nano-ros
+RFC-0154 D8a, #372). The words change no number.
+
+- **Certified**: ros-contract's checker accepted its certificate, and every
+  premise is stated or proved. The word names what the bound assumes, each
+  figure a run measured or a person declared: always the stated costs (a
+  `budget` is a declared observed cost, never a proven worst case), and each
+  term the host states (`--host` terms, the platform file's interrupt and
+  blocking rows), named with the `source` its file gives it, whether that
+  says measured, stated or ASSUMED: for example `interrupts (rtla osnoise,
+  ...)`. The source field is read, never the term's name.
+  `Certified, guaranteed` appears only where a bound assumes no such figure.
+- **Analysed**: computed, not certified, with the reason. A bound the checker
+  refused reads `Analysed: REFUSED: ...`, with the checker's answers.
+- **Unbounded**: no response time.
+
+A chain is Certified only where the checker certified its route and every hop
+is Certified; a hop with no bound reported reads Analysed, never Certified by
+its absence. It then assumes what its hops assume, that no message on it is
+lost, and each stated leg.
+
+`check` always prints which checker judged the bounds, with `--explain` or
+without it: `Checker: ros-contract's rta-check (<path>, cases for ros-contract
+<tag>) judged the certificates`, or `Checker: none ran (<why>), so no bound is
+Certified`.
+
+`check --require certified` fails the check:
+- for each bound it holds that does not read Certified (`bound-not-certified`,
+  naming the path, its word and why);
+- once where no checker judged the plan (`require-no-checker`), and where no
+  scheduling plan was resolved.
+- for each bound from a format 12 cluster, whatever the cluster's answer:
+  those carry no word of their own yet (#648), so `--require` fails closed on
+  them.
+
+`--for` narrows which bounds it holds:
+- `--for hazard:<name>`: the nodes the hazard reaches, by the criticality
+  derivation's roles;
+- `--for criticality:<low|medium|high>`: the nodes of that criticality or
+  above, derived from the hazards first, and from the node's label only where
+  no hazard reaches it. Each error says which it was.
+
 ### 2.11 The most urgent callback first
 
 rclcpp's executor collects the callbacks that are ready and runs them all, in an
