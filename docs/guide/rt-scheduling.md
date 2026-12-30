@@ -2494,6 +2494,17 @@ RFC-0154 D8a, #372). The words change no number.
   refused reads `Analysed: REFUSED: ...`, with the checker's answers.
 - **Unbounded**: no response time.
 
+A bound from a format 12 cluster (global fixed priority over several CPUs)
+reads its cluster's word (#648): Certified only where the checker bounded
+every claim of the cluster's case and the path reports no less than its
+task's claim, assuming the case's premises as well (its dispatch lag, measured
+or stated, and each interrupt source); Analysed where the case was not
+written, not checked or not certified, or where a message releases it (its
+jitter would be stated, not proved). Today the analysis reports no bound for
+a thread on a cluster (#407's premise that Linux moves a waiting thread at
+once, and interrupts under global scheduling, are missing), so those paths
+read Unbounded whatever the checker answers.
+
 A chain is Certified only where the checker certified its route and every hop
 is Certified; a hop with no bound reported reads Analysed, never Certified by
 its absence. It then assumes what its hops assume, that no message on it is
@@ -2509,9 +2520,6 @@ Certified`.
   naming the path, its word and why);
 - once where no checker judged the plan (`require-no-checker`), and where no
   scheduling plan was resolved.
-- for each bound from a format 12 cluster, whatever the cluster's answer:
-  those carry no word of their own yet (#648), so `--require` fails closed on
-  them.
 
 `--for` narrows which bounds it holds:
 - `--for hazard:<name>`: the nodes the hazard reaches, by the criticality
