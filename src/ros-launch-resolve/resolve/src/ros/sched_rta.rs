@@ -342,7 +342,18 @@ pub struct PathResponse {
     pub terms: Vec<String>,
     /// Where a cluster's analysis bounds it (format 12): the cluster's CPUs,
     /// and what backs the bound there (#648).
-    pub cluster: Option<(Vec<u32>, ClusterState)>,
+    pub cluster: Vec<ClusterBacking>,
+}
+
+/// One callback of a path that a cluster's analysis bounds (#648): the
+/// callback, its cluster's CPUs, its task's index in the cluster's case, and
+/// what backs it there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterBacking {
+    pub callback: String,
+    pub set: Vec<u32>,
+    pub task: usize,
+    pub state: ClusterState,
 }
 
 /// What backs a bound from a cluster's analysis (format 12, #648).
@@ -376,6 +387,46 @@ pub enum Message {
     Unstated,
 }
 
+impl ClusterBacking {
+    /// The premise of a certified cluster bound, or why this callback's
+    /// cluster does not back `outcome`.
+    fn word(&self, outcome: &Outcome) -> Result<String, String> {
+        let set = &self.set;
+        match &self.state {
+            ClusterState::Answered {
+                bounded,
+                claims,
+                claim,
+                assumed,
+            } if bounded == claims && *claims > 0 => match outcome {
+                // The reported bound is no less than what was certified.
+                Outcome::Bounded(x) if x >= claim => {
+                    Ok(format!("its cluster's premises: {assumed}"))
+                }
+                _ => Err(format!(
+                    "its cluster on CPUs {set:?} is certified, but the path's reported bound is \
+                     under its claim of {:.3} ms",
+                    *claim as f64 / MS
+                )),
+            },
+            ClusterState::Answered {
+                bounded, claims, ..
+            } => Err(format!(
+                "its cluster on CPUs {set:?} is not certified: ros-contract's checker bounded \
+                 {bounded} of its {claims} claims"
+            )),
+            ClusterState::Unchecked(why) => Err(format!("its cluster on CPUs {set:?} was {why}")),
+            ClusterState::Unwritten(why) => Err(format!(
+                "its cluster on CPUs {set:?} is not written as ros-contract format 12: {why}"
+            )),
+            ClusterState::ByMessage => Err(format!(
+                "a message releases it on the cluster on CPUs {set:?}, and its jitter would be \
+                 stated, not proved"
+            )),
+        }
+    }
+}
+
 impl PathResponse {
     /// The word this bound reads (RFC-0154 D8a). Certified only where the
     /// checker accepted its certificate as a proof; the arithmetic of a claim
@@ -385,44 +436,32 @@ impl PathResponse {
             return Word::Unbounded;
         }
         // A bound from a cluster is backed by the cluster's case, all its
-        // claims together (#648).
-        if let Some((set, state)) = &self.cluster {
-            return match state {
-                ClusterState::Answered {
-                    bounded,
-                    claims,
-                    claim,
-                    assumed,
-                } if bounded == claims && *claims > 0 => match self.outcome {
-                    // The reported bound is no less than what was certified.
-                    Outcome::Bounded(x) if x >= *claim => {
-                        let mut assuming = self.assuming();
-                        assuming.push(format!("its cluster's premises: {assumed}"));
-                        Word::Certified { assuming }
+        // claims together (#648); every callback of the path must be backed,
+        // each by its own cluster or by the path's own certificate.
+        if !self.cluster.is_empty() {
+            let mut assuming = self.assuming();
+            for b in &self.cluster {
+                match b.word(&self.outcome) {
+                    Ok(premise) => {
+                        if !assuming.contains(&premise) {
+                            assuming.push(premise);
+                        }
                     }
-                    _ => Word::Analysed(format!(
-                        "its cluster on CPUs {set:?} is certified, but its reported bound is \
-                         under its claim of {:.3} ms",
-                        *claim as f64 / MS
-                    )),
-                },
-                ClusterState::Answered {
-                    bounded, claims, ..
-                } => Word::Analysed(format!(
-                    "its cluster on CPUs {set:?} is not certified: ros-contract's checker \
-                     bounded {bounded} of its {claims} claims"
-                )),
-                ClusterState::Unchecked(why) => {
-                    Word::Analysed(format!("its cluster on CPUs {set:?} was {why}"))
+                    Err(why) => return Word::Analysed(format!("{}: {why}", b.callback)),
                 }
-                ClusterState::Unwritten(why) => Word::Analysed(format!(
-                    "its cluster on CPUs {set:?} is not written as ros-contract format 12: {why}"
-                )),
-                ClusterState::ByMessage => Word::Analysed(format!(
-                    "a message releases it on the cluster on CPUs {set:?}, and its jitter would \
-                     be stated, not proved"
-                )),
-            };
+            }
+            if let Some(other) = self
+                .callbacks
+                .iter()
+                .find(|c| !self.cluster.iter().any(|b| &b.callback == *c))
+                && !(matches!(self.kind, Kind::Proved { .. }) && self.lean)
+            {
+                return Word::Analysed(format!(
+                    "{other} is not bounded through a cluster, and the path's own certificate \
+                     was not accepted"
+                ));
+            }
+            return Word::Certified { assuming };
         }
         match (&self.kind, &self.outcome) {
             (Kind::NotBounded, _) => Word::Unbounded,
@@ -4832,7 +4871,7 @@ pub(super) fn responses_of(
             let depends_on = builder.depends_on(node);
             out.paths.push(PathResponse {
                 terms: host.stated_terms(),
-                cluster: None,
+                cluster: Vec::new(),
                 depends_on,
                 callbacks: names,
                 lean: false,
@@ -4884,30 +4923,38 @@ pub(super) fn responses_of(
     out.loose_concurrency = builder.loose_concurrency.take();
     out.clusters = builder.clusters.take();
     out.cluster_callbacks = builder.cluster_callbacks.take();
-    // What backs each bound from a cluster (#648), until a checker answers.
+    // What backs each callback a cluster bounds (#648), until a checker
+    // answers.
     for p in &mut out.paths {
-        let Some((set, by_message, task)) = p
+        p.cluster = p
             .callbacks
             .iter()
-            .find_map(|c| out.cluster_callbacks.get(c))
-        else {
-            continue;
-        };
-        let state = if *by_message {
-            ClusterState::ByMessage
-        } else {
-            match out.clusters.iter().find(|(s, _)| s == set) {
-                Some((_, Err(why))) => ClusterState::Unwritten(why.clone()),
-                Some((_, Ok((case, _, _)))) => {
-                    match case.claims.iter().find(|c| ix(c.task) == *task) {
-                        Some(_) => ClusterState::Unchecked("not checked".into()),
-                        None => ClusterState::Unwritten("its case claims no bound for it".into()),
+            .filter_map(|c| {
+                let (set, by_message, task) = out.cluster_callbacks.get(c)?;
+                let state = if *by_message {
+                    ClusterState::ByMessage
+                } else {
+                    match out.clusters.iter().find(|(s, _)| s == set) {
+                        Some((_, Err(why))) => ClusterState::Unwritten(why.clone()),
+                        Some((_, Ok((case, _, _)))) => {
+                            match case.claims.iter().find(|k| ix(k.task) == *task) {
+                                Some(_) => ClusterState::Unchecked("not checked".into()),
+                                None => ClusterState::Unwritten(
+                                    "its case claims no bound for it".into(),
+                                ),
+                            }
+                        }
+                        None => ClusterState::Unwritten("no case was built for it".into()),
                     }
-                }
-                None => ClusterState::Unwritten("no case was built for it".into()),
-            }
-        };
-        p.cluster = Some((set.clone(), state));
+                };
+                Some(ClusterBacking {
+                    callback: c.clone(),
+                    set: set.clone(),
+                    task: *task,
+                    state,
+                })
+            })
+            .collect();
     }
     if builder.ranked_ties.get() {
         out.premises.insert(RANKED_TIE_PREMISE.to_string());
@@ -5759,29 +5806,21 @@ impl Responses {
             self.cluster_answers
                 .insert(set.clone(), (bounded, case.claims.len()));
         }
-        for p in &mut self.paths {
-            let Some((set, state)) = &mut p.cluster else {
-                continue;
-            };
-            let task = p
-                .callbacks
-                .iter()
-                .find_map(|c| self.cluster_callbacks.get(c))
-                .map(|(_, _, k)| *k);
-            if !matches!(state, ClusterState::Unchecked(_)) {
+        for b in self.paths.iter_mut().flat_map(|p| p.cluster.iter_mut()) {
+            if !matches!(b.state, ClusterState::Unchecked(_)) {
                 continue;
             }
-            let Some((_, Ok((case, _, assumed)))) = self.clusters.iter().find(|(s, _)| s == set)
+            let Some((_, Ok((case, _, assumed)))) = self.clusters.iter().find(|(s, _)| s == &b.set)
             else {
                 continue;
             };
             if let Some(words) = unchecked.get(&case.id) {
-                *state = ClusterState::Unchecked(words.clone());
+                b.state = ClusterState::Unchecked(words.clone());
             } else if let (Some(&(bounded, claims)), Some(claim)) = (
-                self.cluster_answers.get(set),
-                case.claims.iter().find(|c| Some(ix(c.task)) == task),
+                self.cluster_answers.get(&b.set),
+                case.claims.iter().find(|k| ix(k.task) == b.task),
             ) {
-                *state = ClusterState::Answered {
+                b.state = ClusterState::Answered {
                     bounded,
                     claims,
                     claim: claim.r,
@@ -8542,6 +8581,43 @@ topics:
             low.outcome = Outcome::Bounded(x - 1);
             assert!(matches!(low.word(), Word::Analysed(_)), "{:?}", low.word());
         }
+        // Every callback of a path must be backed: one certified callback
+        // never certifies the path alone.
+        let one = bounded_at(&r).remove(0);
+        assert!(one.word().is_certified());
+        let first = one.cluster[0].clone();
+        // A second callback on another cluster, not checked.
+        let mut split = one.clone();
+        split.callbacks.push("/lidar/second".into());
+        split.cluster.push(ClusterBacking {
+            callback: "/lidar/second".into(),
+            set: vec![6, 7],
+            task: 0,
+            state: ClusterState::Unchecked("not checked".into()),
+        });
+        match split.word() {
+            Word::Analysed(why) => assert!(
+                why.starts_with("/lidar/second: its cluster on CPUs [6, 7] was not checked"),
+                "{why}"
+            ),
+            w => panic!("{w:?}"),
+        }
+        // Both certified: Certified.
+        let mut both = split.clone();
+        both.cluster[1].state = first.state.clone();
+        assert!(both.word().is_certified(), "{:?}", both.word());
+        // A second callback no cluster bounds, whose path certificate was
+        // not accepted.
+        let mut mixed = one.clone();
+        mixed.callbacks.push("/lidar/own".into());
+        mixed.lean = false;
+        match mixed.word() {
+            Word::Analysed(why) => assert!(why.starts_with("/lidar/own is not bounded"), "{why}"),
+            w => panic!("{w:?}"),
+        }
+        mixed.kind = Kind::Proved { row: "R1" };
+        mixed.lean = true;
+        assert!(mixed.word().is_certified(), "{:?}", mixed.word());
         // --require passes a certified cluster bound.
         let mut passing = r.clone();
         let certified = bounded_at(&r);
