@@ -5246,6 +5246,12 @@ impl Responses {
         checker: &Checker,
         limit: Option<std::time::Duration>,
     ) {
+        self.check_with_lean_by(checker, &|_| limit);
+    }
+
+    /// [`Self::check_with_lean`] with the limit `limit_of` gives each
+    /// certificate's line.
+    fn check_with_lean_by(&mut self, checker: &Checker, limit_of: &LimitOf) {
         if !self
             .paths
             .iter()
@@ -5287,7 +5293,7 @@ impl Responses {
             unchecked,
             unreadable,
             refused,
-        } = match run_checker(exe, &input, limit) {
+        } = match run_checker_by(exe, &input, limit_of) {
             Ok(a) => a,
             Err(e) => {
                 self.lean_rejected
@@ -6499,20 +6505,19 @@ fn not_checked(limit: Option<std::time::Duration>) -> String {
     )
 }
 
+/// The time limit of a certificate, by its line; `None` for none.
+type LimitOf<'a> = dyn Fn(&str) -> Option<std::time::Duration> + Sync + 'a;
+
 /// Run `rta-check` on `input`: each claim's answer by (case id, task), an
 /// `unanalysable` reason as `unanalysable: <why>`.
 ///
-/// Each line, one certificate, runs in a process of its own with `limit` of
-/// its own (#612), as many at once as there are CPUs: one the checker cannot
-/// finish takes nothing from the others. Every line it wrote is read, whatever
+/// Each line, one certificate, runs in a process of its own with a limit of
+/// its own, `limit_of` the line (#612), as many at once as there are CPUs: one
+/// the checker cannot finish takes nothing from the others. Every line it wrote is read, whatever
 /// its exit status: it exits 1 when it refused a certificate, naming it in an
 /// `error` line. Only a crash, a signal or an exit with no such line is "not
 /// checked" for everything.
-fn run_checker(
-    exe: &Path,
-    input: &str,
-    limit: Option<std::time::Duration>,
-) -> eyre::Result<Checked> {
+fn run_checker_by(exe: &Path, input: &str, limit_of: &LimitOf) -> eyre::Result<Checked> {
     let lines: Vec<&str> = input.lines().collect();
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -6525,7 +6530,7 @@ fn run_checker(
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(line) = lines.get(i) else { break };
-                    let got = check_line(exe, line, limit);
+                    let got = check_line(exe, line, limit_of(line));
                     found.lock().expect("no worker panics").insert(i, got);
                 }
             });
@@ -6543,6 +6548,16 @@ fn run_checker(
         all.refused.extend(one.refused);
     }
     Ok(all)
+}
+
+/// [`run_checker_by`] with one limit for every certificate.
+#[cfg(test)]
+fn run_checker(
+    exe: &Path,
+    input: &str,
+    limit: Option<std::time::Duration>,
+) -> eyre::Result<Checked> {
+    run_checker_by(exe, input, &|_| limit)
 }
 
 /// The id of a certificate and of each case in it.
@@ -6724,7 +6739,7 @@ fn read_answers_by_hand(text: &str) -> eyre::Result<CheckerRead> {
     })
 }
 
-/// [`run_checker`] on one certificate.
+/// [`run_checker_by`] on one certificate.
 fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyre::Result<Checked> {
     use std::io::{Read, Write};
     let mut child = std::process::Command::new(exe)
@@ -10348,7 +10363,7 @@ overrides:
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         executable(&exe);
         let line = |id: &str| format!("{{\"id\":\"{id}\",\"claims\":[{{\"task\":0}}]}}\n");
-        let got = run_checker(&exe, &(line("good") + &line("odd")), Some(SHORT)).unwrap();
+        let got = run_checker(&exe, &(line("good") + &line("odd")), Some(AMPLE)).unwrap();
         assert_eq!(got.answers[&("good".into(), 0)], "bounded");
         assert!(!got.answers.contains_key(&("odd".into(), 0)));
         let words = &got.unchecked["odd"];
@@ -10359,8 +10374,26 @@ overrides:
         assert_eq!(got.unreadable[0].0, "odd");
     }
 
-    /// Long enough for a stub to start on a busy host.
+    /// The limit of a certificate that is to run out of it, long enough for a
+    /// stub to start on a busy host.
     const SHORT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// The limit of a certificate that is to be answered (#627): it only ends
+    /// a test that hangs, so an answer never depends on the host's speed.
+    const AMPLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+    /// [`SHORT`] for the certificate `slow`, [`AMPLE`] for every other.
+    fn short_only_for(slow: &str) -> impl Fn(&str) -> Option<std::time::Duration> + Sync {
+        let slow = slow.to_string();
+        move |line| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            Some(if v["id"] == slow.as_str() {
+                SHORT
+            } else {
+                AMPLE
+            })
+        }
+    }
 
     /// #612: a certificate the checker cannot finish ends at the limit. Its
     /// bounds read "not checked", never proved, and are no error; the
@@ -10410,7 +10443,7 @@ overrides:
         let slow = "{\"id\":\"slow\",\"cases\":[{\"id\":\"inner\",\"claims\":[{\"task\":0}]}]}\n";
         let input = line("first") + slow + &line("last");
         let exe = slow_checker(dir.path(), "slow");
-        let got = run_checker(&exe, &input, Some(SHORT)).unwrap();
+        let got = run_checker_by(&exe, &input, &short_only_for("slow")).unwrap();
         let answered: Vec<&str> = got.answers.keys().map(|(id, _)| id.as_str()).collect();
         assert_eq!(answered, ["first", "last"]);
         assert_eq!(
@@ -10497,7 +10530,7 @@ overrides:
                 r.certificates().unwrap()
             );
             let exe = mixed_checker(dir.path(), &slow, &bad, real.as_deref());
-            r.check_with_lean_within(&Checker::Found(exe), Some(SHORT));
+            r.check_with_lean_by(&Checker::Found(exe), &short_only_for(&slow));
 
             let path = |node: &str| r.paths.iter().find(|p| p.node == node).unwrap();
             let words = "not checked (checker timed out after 5 s)";
