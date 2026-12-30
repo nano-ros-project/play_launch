@@ -126,6 +126,8 @@ pub struct ReportInputs<'a> {
     pub open: &'a [Issue],
     /// Wall time, ms since the epoch.
     pub now_ms: u64,
+    /// What each real-time process has open, read back (#628 P2).
+    pub transports: &'a [super::transport::ProcessTransport],
 }
 
 pub fn render(r: &ReportInputs) -> String {
@@ -231,6 +233,42 @@ pub fn render(r: &ReportInputs) -> String {
         }
     }
     let _ = writeln!(o);
+
+    // #628 P2: what each real-time process really uses, read back from its
+    // mappings, and what the platform file states.
+    if !r.transports.is_empty() {
+        let _ = writeln!(o, "## Real-time processes' transport");
+        if let Some(s) = super::transport::stated() {
+            let _ = writeln!(
+                o,
+                "stated: {}{}",
+                match s.transport {
+                    Some(super::transport::Transport::Udpv4) => "udpv4",
+                    Some(super::transport::Transport::Shm) => "shm",
+                    Some(super::transport::Transport::Default) => "default",
+                    None => "(none)",
+                },
+                s.measured_for.map_or(String::new(), |m| format!(
+                    ", measured for messages up to {} B at up to {} Hz ({})",
+                    m.max_message_bytes, m.max_rate_hz, m.run
+                ))
+            );
+        }
+        for t in r.transports {
+            let _ = writeln!(
+                o,
+                "{} (pid {}): {}",
+                t.member,
+                t.pid,
+                if t.shm_files == 0 {
+                    "UDP only (no Fast DDS shared-memory file mapped)".to_string()
+                } else {
+                    format!("shared memory ({} Fast DDS files mapped)", t.shm_files)
+                }
+            );
+        }
+        let _ = writeln!(o);
+    }
 
     let _ = writeln!(o, "## Participants and discovery");
     match r.discovery {
@@ -352,6 +390,7 @@ mod tests {
             startup_drops: &Default::default(),
             open: &[],
             now_ms: 0,
+            transports: &[],
         });
         for want in [
             "CYCLONEDDS_URI=file:///a.xml  <- NOT READ",

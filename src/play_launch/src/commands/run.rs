@@ -598,6 +598,39 @@ async fn run_direct(
             (None, None)
         };
 
+        // #628 P2: the transport the platform file states for the
+        // real-time processes, as `up` applies it.
+        match ros_launch_resolve::ros::host_terms::stated_transport_in(
+            path,
+            &common.sched_opts.target,
+        ) {
+            Ok((transport, range, source)) => {
+                let stated = crate::execution::middleware_transport::stated(transport, range);
+                crate::execution::middleware_transport::apply_named(
+                    &stated,
+                    &source,
+                    &plan,
+                    pure_node_contexts.iter_mut().map(|ctx| {
+                        let fqn = ros_launch_resolve::ros::sched_loader::fqn_for(
+                            launch_dump,
+                            ctx.record.namespace.as_deref(),
+                            ctx.record
+                                .name
+                                .as_deref()
+                                .or(ctx.record.exec_name.as_deref())
+                                .unwrap_or("unknown"),
+                            ctx.record.scope,
+                        );
+                        (fqn, &mut ctx.cmdline.env)
+                    }),
+                );
+                crate::health::transport::set_stated(stated);
+            }
+            Err(why) => tracing::warn!(
+                "The real-time processes' middleware transport is not applied: {why}"
+            ),
+        }
+
         (
             Some(std::sync::Arc::new(plan)),
             sched_helper,

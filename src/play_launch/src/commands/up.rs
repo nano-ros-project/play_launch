@@ -1527,6 +1527,38 @@ pub(crate) async fn play(
                 }
                 Err(why) => warn!("Real-time nodes run without locked memory: {why}"),
             }
+            // #628 P2: the transport the platform file states for the
+            // real-time processes, applied to them, and the range it was
+            // measured for, which Health judges the real-time topics against.
+            {
+                let bases =
+                    crate::health::premises::input_bases(common.sched_opts.sched.as_deref());
+                let bases: Vec<&std::path::Path> = bases.iter().map(|b| b.as_path()).collect();
+                match ros_launch_resolve::ros::host_terms::stated_transport(
+                    &system_model,
+                    &common.sched_opts.target,
+                    &bases,
+                ) {
+                    Ok(Some((transport, range, source))) => {
+                        let stated =
+                            crate::execution::middleware_transport::stated(transport, range);
+                        crate::execution::middleware_transport::apply(
+                            &stated,
+                            &source,
+                            &plan,
+                            &mut pure_node_contexts,
+                            &mut container_contexts,
+                            &load_node_contexts,
+                        );
+                        crate::health::transport::set_stated(stated);
+                    }
+                    Ok(None) => {}
+                    Err(why) => warn!(
+                        "The real-time processes' middleware transport is not applied: the \
+                         platform file was not read: {why}"
+                    ),
+                }
+            }
             {
                 use crate::execution::callback_order;
                 // Each target container decided once.

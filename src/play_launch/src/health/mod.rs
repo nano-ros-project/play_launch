@@ -44,6 +44,10 @@ pub mod sched;
 pub mod startup;
 pub mod starvation;
 pub mod tf;
+pub mod transport;
+
+/// How often the real-time processes' transport is read back (#628 P2).
+const TRANSPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// FNV-1a, for stable issue keys built from free text.
 pub(crate) fn fnv(s: &str) -> u64 {
@@ -949,6 +953,8 @@ pub const CONDITION_KINDS: &[&str] = &[
     "rt_host",
     "rt_host_changed",
     "rt_partition_lost",
+    "rt_transport_shm",
+    "rt_transport_unmeasured",
     "sched_changed",
     "sched_not_applied",
     "self_cost",
@@ -1152,6 +1158,10 @@ pub async fn run_health_task(inputs: HealthInputs) {
     // Best-effort threads kept from running (#257), read each audit.
     let mut starvation = starvation::Watch::default();
     let mut starve_conds: Vec<Condition> = Vec::new();
+    // What each real-time process has open, from /proc/<pid>/maps (#628 P2),
+    // read every TRANSPORT_EVERY.
+    let mut transports: Vec<transport::ProcessTransport> = Vec::new();
+    let mut transports_at: Option<std::time::Instant> = None;
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -1165,6 +1175,10 @@ pub async fn run_health_task(inputs: HealthInputs) {
             }
         }
         let now = SystemTime::now();
+        if transports_at.is_none_or(|t| t.elapsed() >= TRANSPORT_EVERY) {
+            transports_at = Some(std::time::Instant::now());
+            transports = transport::read_back(&crate::execution::sched_audit::planned_processes());
+        }
         readings.push_back(self_cost::read());
         while readings.len() > SELF_COST_WINDOW.as_secs() as usize + 1 {
             readings.pop_front();
@@ -1438,6 +1452,10 @@ pub async fn run_health_task(inputs: HealthInputs) {
                 conditions.extend(params::clock_conditions(r.clock.as_ref(), sim_users));
             }
         }
+        // Read back without interception too.
+        if let Some(stated) = transport::stated() {
+            conditions.extend(transport::shm_conditions(&stated, &transports));
+        }
         let mut tf_view = None;
         if let Some(rx) = entities.as_ref() {
             let snap = rx.borrow().clone();
@@ -1445,10 +1463,20 @@ pub async fn run_health_task(inputs: HealthInputs) {
             if let Some(off) = intra_process_off.get() {
                 conditions.extend(intra_process::still_on_conditions(off, &snap.rows));
             }
+            let stated_transport = transport::stated();
             conditions.extend(host::large_message_conditions(
                 &snap.rows,
                 host_facts.as_ref(),
+                stated_transport.as_ref().and_then(|t| t.transport)
+                    == Some(transport::Transport::Udpv4),
             ));
+            if let Some(stated) = &stated_transport {
+                conditions.extend(transport::unmeasured_conditions(
+                    stated,
+                    &transports,
+                    &snap.rows,
+                ));
+            }
             if let Some(t) = snap.tf.as_ref() {
                 conditions.extend(tf::tf_conditions(t));
                 tf_view = Some(t.clone());
@@ -1541,6 +1569,7 @@ pub async fn run_health_task(inputs: HealthInputs) {
             startup_drops: &startup_drops,
             open: &snap.open,
             now_ms: unix_ms(now),
+            transports: &transports,
         });
         // In the bundle too: each time the host is read, and at the end.
         if host_read {
