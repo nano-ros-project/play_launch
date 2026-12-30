@@ -7162,6 +7162,82 @@ fn check_takes_host_terms_from_the_platform_file_and_shows_a_different_one() {
     assert!(!out.contains("Host terms, where each was read"), "{out}");
 }
 
+/// #612: `check --lean-timeout` ends a checker that never answers: the bounds
+/// it was asked about read "not checked", and nothing is an error.
+#[test]
+fn check_ends_a_lean_checker_that_never_answers() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, text).unwrap();
+        file
+    };
+    let launch = write(
+        "bringup.launch.xml",
+        r#"<launch><node pkg="p" exec="talk" name="talk"/><node pkg="p" exec="hear" name="hear"/></launch>"#,
+    );
+    write(
+        "bringup.contract.yaml",
+        "nodes:\n  talk:\n    pub: { scan: {} }\n    paths:\n      \
+         sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }\n  \
+         hear:\n    sub: { scan: { link: local } }\n    paths:\n      \
+         hear: { trigger: { input: [scan] }, output: [], max_latency: 12ms }\n\
+         links:\n  local: { max_transport: 1ms }\n\
+         topics:\n  /scan: { type: std_msgs/msg/Header, pub: [talk/scan], sub: [hear/scan] }\n",
+    );
+    write(
+        "bringup.system.posix.yaml",
+        "target: posix\npriority_assignment: manual\n\
+         resources: { rt_priority_band: { min: 10, max: 40 } }\noverrides:\n  \
+         talk: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 2ms, sleep_setup: 0us }\n  \
+         hear: { sched_class: SCHED_FIFO, priority: 20, core: 1, budget: 3ms }\n",
+    );
+    let host = write(
+        "host_model.json",
+        r##"{"host":{"facts":{"kernel_release":{"value":"6.8.0-rt","from":"x"},
+            "kernel_version":{"value":"#1 SMP PREEMPT_RT"},"rt_runtime_us":{"value":"-1"},
+            "rt_period_us":{"value":"1000000"},"cpus_online":{"value":"0-3"}}},"weaknesses":[]}"##,
+    );
+    let terms = write(
+        "terms.yaml",
+        "terms:\n  kernel_blocking: { longest: 0us, source: test }\n  \
+         interrupts: { cost: 0us, period: 10ms, source: test }\n  \
+         middleware_threads: { cost: 0us, period: 10ms, source: test }\n  \
+         middleware_locks: { longest: 0us, source: test, protocol: ceiling }\n  \
+         release_overhead: { longest: 0us, source: test }\n",
+    );
+    let stuck = write("rta-check", "#!/bin/sh\nexec sleep 600\n");
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let began = std::time::Instant::now();
+    let out = play_launch_cmd()
+        .arg("check")
+        .arg(&launch)
+        .arg("--explain")
+        .arg("--host")
+        .arg(&host)
+        .arg("--host")
+        .arg(&terms)
+        .arg("--lean")
+        .arg(&stuck)
+        .args(["--lean-timeout", "1"])
+        .output()
+        .expect("play_launch check runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("not checked (checker timed out after 1 s)"),
+        "{text}"
+    );
+    assert!(!text.contains("response-certificate-rejected"), "{text}");
+    assert!(out.status.success(), "{text}");
+    assert!(began.elapsed().as_secs() < 60, "{:?}", began.elapsed());
+}
+
 /// #235: `check` compares the premises the platform file's `requires.posix`
 /// states with the host a run recorded (`--host host_model.json`) and names
 /// each one not met, the real-time throttle first. The negative control is a
