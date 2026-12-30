@@ -3220,7 +3220,7 @@ impl<'a> Builder<'a> {
                         (Some(Fact::Known(s)), Some(&j0), [Release::Every(Fact::Known(a))]) => (l
                             < a.period
                             && a.jitter >= j0.saturating_add(l))
-                        .then(|| certificate::SetLate {
+                        .then_some(certificate::SetLate {
                             section: *s,
                             base_jitter: j0,
                         }),
@@ -9438,7 +9438,7 @@ topics:
         let total: usize = counts.values().sum();
         eprintln!("survey: {systems} systems, {total} composable paths");
         let mut sorted: Vec<_> = counts.into_iter().collect();
-        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        sorted.sort_by_key(|e| std::cmp::Reverse(e.1));
         for (k, v) in sorted {
             eprintln!("{v:>5}  {k}");
         }
