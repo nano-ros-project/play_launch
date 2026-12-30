@@ -316,7 +316,12 @@ design, not a step in it.)
   nano-ros has the same question about RTOS mutexes.
 - A ceiling (R10a) stays step 3. It costs two `sched_setscheduler`
   calls per lock and unlock pair, which needs part B's lock rates before
-  anyone judges it.
+  anyone judges it. (2026-12-30: ros-contract's checker takes a ceiling's
+  facts already, so a lock STATED under one, with `nested: false`, is in the
+  certificate and the bound is proved under that assumption. Realizing the
+  ceiling is #628. Most locks need none: play_launch puts every thread of a
+  real-time process on one level, and a plain lock all of whose takers are
+  on one level is proved as it is, listed with `protocol: plain`.)
 
 ## 5. Premises a run checks
 

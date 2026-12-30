@@ -12,10 +12,10 @@
 //! sixth, `callback_costs`, is judged node by node: no callback ran longer
 //! than the execution time the analysis charges it (#437); `check
 //! --against` asks it of the nodes a bound rests on. A seventh,
-//! `single_level_locks`, is evidence only (#124 B): whether each real-time
-//! process kept the monitored premise of ros-contract's single-level plain
-//! lock (#138). No bound rests on it yet, so `check --against` does not ask
-//! for it and no condition is raised for it.
+//! `single_level_locks`, is whether each real-time process kept the monitored
+//! premise of ros-contract's single-level plain lock (#124 B, #138). `check
+//! --against` asks for it only of a bound proved with plain middleware locks
+//! (#620). No condition is raised for it.
 //! Each is held, failed or unknown, and unknown is not held: a premise
 //! nothing read lowers a proved bound just as a failed one does.
 //!

@@ -4,7 +4,8 @@
 # the study could not measure is the middleware's locking protocol: both DDS
 # implementations use plain mutexes (section 6), so the lock term states
 # `protocol: none`, and with it no bound holds. `terms-assumed-ceiling.yaml`
-# replaces just that line, to show what the rest of the plan proves.
+# replaces just that line, a counterfactual that shows what the rest of the
+# plan proves.
 terms:
   # cyclictest, four hours in four runs (section 4).
   kernel_release_latency: { longest: 34us, source: "cyclictest, docs/research/linux-rt-study.md section 4" }

@@ -134,7 +134,7 @@ struct Terms {
     /// release jitter: what those files recorded is timerlat's maximum.
     kernel_blocking: Option<Longest>,
     interrupts: Option<Work>,
-    middleware_threads: Option<Work>,
+    middleware_threads: Option<MiddlewareThreads>,
     middleware_locks: Option<Lock>,
     /// The CPUs of the partition `SCHED_DEADLINE` threads run in, where the
     /// host model does not say (#0129).
@@ -180,6 +180,36 @@ struct Lock {
     longest: Duration,
     source: String,
     protocol: Option<Protocol>,
+    /// Whether a thread can take one of these locks while it holds another.
+    /// Absent is unknown, which the certificate does not state. Where true,
+    /// a section includes the sections taken inside it.
+    nested: Option<bool>,
+    /// Every lock of the middleware's that a real-time thread takes, one by
+    /// one. Absent: the assumed form, one lock on each CPU that every thread
+    /// there takes for `longest`.
+    locks: Option<Vec<LockRow>>,
+}
+
+/// One lock of the middleware's.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockRow {
+    /// `<library>+<site>`, as a run's `locks.json` names it.
+    key: String,
+    /// The priority a holder runs at, under `protocol: ceiling`. Absent: its
+    /// most urgent taker's.
+    ceiling: Option<i32>,
+    takers: Vec<TakerRow>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TakerRow {
+    /// `<member FQN>` for its executor, `<member FQN>#<thread>` for one of
+    /// `terms.middleware_threads.threads`.
+    thread: String,
+    /// The longest it holds the lock.
+    section: Duration,
 }
 
 /// A locking protocol. Only a ceiling or a stack resource policy bounds a
@@ -193,6 +223,10 @@ struct Lock {
 enum Protocol {
     Ceiling,
     Stack,
+    /// Plain mutexes, no protocol, whose takers all have one priority on one
+    /// CPU under `SCHED_FIFO`: no taker can preempt a holder, so none waits.
+    /// Judged from `locks:`, and refused where a taker is elsewhere.
+    Plain,
     Inherit,
     None,
 }
@@ -213,6 +247,183 @@ struct Work {
     #[serde(skip)]
     jitter: Option<Duration>,
 }
+
+/// The middleware's own threads: together, as [`Work`] on each CPU, or one by
+/// one in `threads:`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MiddlewareThreads {
+    cost: Option<Duration>,
+    period: Option<Duration>,
+    windows: Option<Vec<Pair>>,
+    source: String,
+    #[serde(skip)]
+    jitter: Option<Duration>,
+    threads: Option<Vec<ThreadRow>>,
+}
+
+/// One thread of the middleware's, under `SCHED_FIFO` at its process's
+/// priority.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadRow {
+    /// `<member FQN>#<thread>`.
+    pub name: String,
+    pub cpu: u32,
+    pub priority: i32,
+    cost: Duration,
+    period: Duration,
+    jitter: Duration,
+}
+
+impl ThreadRow {
+    /// The member whose process it is in.
+    pub fn member(&self) -> &str {
+        member_of(&self.name)
+    }
+
+    pub fn cost(&self) -> Ns {
+        nanos(&self.cost)
+    }
+
+    pub fn arrival(&self) -> Arrival {
+        Arrival {
+            period: nanos(&self.period),
+            jitter: nanos(&self.jitter),
+        }
+    }
+}
+
+/// The member a thread's name says it is of.
+fn member_of(thread: &str) -> &str {
+    thread.split_once('#').map_or(thread, |(m, _)| m)
+}
+
+impl MiddlewareThreads {
+    /// Stated together; `None` where each thread is stated.
+    fn work(&self) -> Option<Work> {
+        self.threads.is_none().then(|| Work {
+            cost: self.cost,
+            period: self.period,
+            windows: self.windows.clone(),
+            source: self.source.clone(),
+            jitter: self.jitter,
+        })
+    }
+
+    /// Why what it states cannot be read.
+    fn refused(&self) -> Option<String> {
+        let Some(rows) = &self.threads else {
+            return None;
+        };
+        if self.cost.is_some() || self.period.is_some() || self.windows.is_some() {
+            return Some("states both `threads:` and `cost`/`period`/`windows:`".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        rows.iter().find_map(|t| {
+            let n = &t.name;
+            if n.split_once('#')
+                .is_none_or(|(m, th)| m.is_empty() || th.is_empty())
+            {
+                return Some(format!("`threads:` names `{n}`, not `<member>#<thread>`"));
+            }
+            if !seen.insert(n.as_str()) {
+                return Some(format!("`threads:` lists {n} twice"));
+            }
+            if t.period.as_nanos() <= 0 {
+                return Some(format!("{n}: `period` is not positive"));
+            }
+            (t.cost.as_nanos() < 0 || t.jitter.as_nanos() < 0)
+                .then(|| format!("{n}: `cost` or `jitter` is negative"))
+        })
+    }
+}
+
+impl From<Work> for MiddlewareThreads {
+    fn from(w: Work) -> Self {
+        Self {
+            cost: w.cost,
+            period: w.period,
+            windows: w.windows,
+            source: w.source,
+            jitter: w.jitter,
+            threads: None,
+        }
+    }
+}
+
+impl Lock {
+    /// Why what it states cannot be read.
+    fn refused(&self) -> Option<String> {
+        let rows = self.locks.as_ref()?;
+        if !matches!(self.protocol, Some(Protocol::Ceiling | Protocol::Plain)) {
+            return Some("states `locks:`, which need `protocol: plain` or `ceiling`".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        rows.iter().find_map(|l| {
+            let key = &l.key;
+            if !seen.insert(key.as_str()) {
+                return Some(format!("`locks:` lists {key} twice"));
+            }
+            if l.takers.is_empty() {
+                return Some(format!("{key} lists no taker"));
+            }
+            if l.ceiling.is_some() && self.protocol != Some(Protocol::Ceiling) {
+                return Some(format!(
+                    "{key} states a `ceiling` without `protocol: ceiling`"
+                ));
+            }
+            let mut takers = std::collections::BTreeSet::new();
+            l.takers.iter().find_map(|t| {
+                if !takers.insert(t.thread.as_str()) {
+                    return Some(format!("{key} lists {} twice", t.thread));
+                }
+                if t.section.as_nanos() < 0 {
+                    return Some(format!("{key}: the section of {} is negative", t.thread));
+                }
+                (t.section.as_nanos() > self.longest.as_nanos()).then(|| {
+                    format!(
+                        "{key}: {} holds it for {}, past the `longest` of {}",
+                        t.thread, t.section, self.longest
+                    )
+                })
+            })
+        })
+    }
+}
+
+/// A real-time thread on one CPU, as [`Host::locks_on`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct OnCpu<'a> {
+    pub name: &'a str,
+    pub priority: i32,
+}
+
+/// The locks `terms.middleware_locks.locks` states, on one CPU, in a form a
+/// certificate states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatedLocks {
+    pub plain: bool,
+    /// Whether one can be taken inside another, as the terms state it.
+    pub nested: bool,
+    /// What the wait for one adds to a job, once: 0 where all its takers have
+    /// one priority.
+    pub blocking: Ns,
+    pub locks: Vec<StatedLock>,
+    /// What keeps it from being proved, with the charge still a bound.
+    pub unproved: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatedLock {
+    /// Each taker's thread, and the longest it holds the lock.
+    pub takers: Vec<(String, Ns)>,
+}
+
+const NESTED_UNSTATED: &str = "the certificate states whether a lock is taken inside another, \
+     and `terms.middleware_locks.nested` is not stated";
+const NESTED_TRUE: &str = "`terms.middleware_locks.nested` is true, and under a ceiling the proof \
+     covers no lock taken inside another";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -276,10 +487,27 @@ impl Host {
                 out.model = file.host;
             }
             if let Some(t) = file.terms {
+                for (key, why) in [
+                    (
+                        "middleware_threads",
+                        t.middleware_threads.as_ref().and_then(|m| m.refused()),
+                    ),
+                    (
+                        "middleware_locks",
+                        t.middleware_locks.as_ref().and_then(|l| l.refused()),
+                    ),
+                ] {
+                    if let Some(why) = why {
+                        eyre::bail!("--host {}: terms.{key} {why}", path.display());
+                    }
+                }
                 for (key, d) in [
-                    ("interrupts", &t.interrupts),
-                    ("middleware_threads", &t.middleware_threads),
-                    ("parameter_services", &t.parameter_services),
+                    ("interrupts", t.interrupts.clone()),
+                    (
+                        "middleware_threads",
+                        t.middleware_threads.as_ref().and_then(|m| m.work()),
+                    ),
+                    ("parameter_services", t.parameter_services.clone()),
                 ] {
                     let Some(w) = d else { continue };
                     let pairs = w.pairs().map_err(|why| {
@@ -378,17 +606,16 @@ impl Host {
                         longest,
                         source: src("middleware_locks", t),
                         protocol: None,
+                        nested: None,
+                        locks: None,
                     })
                 }
                 None => notes.push(format!("{} states no `max`", here("middleware_locks"))),
             }
         }
+        let mut together: Option<Work> = None;
         for (key, work, slot) in [
-            (
-                "middleware_threads",
-                &p.middleware_threads,
-                &mut theirs.middleware_threads,
-            ),
+            ("middleware_threads", &p.middleware_threads, &mut together),
             (
                 "parameter_services",
                 &p.parameter_services,
@@ -401,6 +628,7 @@ impl Host {
                 Err(why) => notes.push(format!("{} {why}", here(key))),
             }
         }
+        theirs.middleware_threads = together.map(MiddlewareThreads::from);
         if let Some(part) = &p.reservation_partition {
             theirs.reservation_partition = Some(Partition {
                 cpus: part.cores,
@@ -575,8 +803,8 @@ impl Host {
         );
         fold(
             "middleware_threads",
-            mine.middleware_threads.as_ref().map(show_work),
-            theirs.middleware_threads.as_ref().map(show_work),
+            mine.middleware_threads.as_ref().map(show_threads),
+            theirs.middleware_threads.as_ref().map(show_threads),
         );
         fold(
             "parameter_services",
@@ -988,6 +1216,12 @@ impl Host {
                  its longest hold bounds a thread's wait only under a ceiling or stack protocol"
                     .into(),
             ),
+            Some(Protocol::Plain) => Fact::Missing(
+                "a bound on waiting for the middleware's plain locks: only where \
+                 `terms.middleware_locks.locks` lists the takers of each, all on one CPU at one \
+                 priority, is there none"
+                    .into(),
+            ),
             Some(Protocol::Inherit) => Fact::Missing(
                 "a bound on waiting for the middleware's locks: under priority inheritance a \
                  job can wait once per lock and per lower-priority thread, which the terms do \
@@ -1001,6 +1235,159 @@ impl Host {
             ),
         };
         Blocking { name, longest }
+    }
+
+    /// The middleware's locks as a certificate states them: how long one is
+    /// held, where they follow a priority ceiling and none is taken inside
+    /// another. `Err` with what keeps a lock that [`Self::lock_blocking`]
+    /// charges from being stated; `None` where it charges nothing.
+    pub fn ceiling_lock(&self) -> Option<Result<Ns, &'static str>> {
+        let lock = self.terms.middleware_locks.as_ref()?;
+        let longest = nanos(&lock.longest);
+        if longest == 0 {
+            return None;
+        }
+        match (lock.protocol?, lock.nested) {
+            (Protocol::Ceiling, Some(false)) => Some(Ok(longest)),
+            (Protocol::Ceiling, Some(true)) => Some(Err(NESTED_TRUE)),
+            (Protocol::Ceiling, None) => Some(Err(NESTED_UNSTATED)),
+            (Protocol::Stack, _) => Some(Err(
+                "the certificate states it only under `protocol: ceiling`, not `stack`",
+            )),
+            (Protocol::Plain | Protocol::Inherit | Protocol::None, _) => None,
+        }
+    }
+
+    /// Whether each lock is stated (`terms.middleware_locks.locks`), or all
+    /// of them as one of [`Self::ceiling_lock`].
+    pub fn locks_stated(&self) -> bool {
+        self.terms
+            .middleware_locks
+            .as_ref()
+            .is_some_and(|l| l.locks.is_some())
+    }
+
+    /// The stated locks on `cpu`, whose real-time threads are `here`. `Err`
+    /// names what keeps a wait for one from having a bound. `None` where the
+    /// locks are not stated one by one.
+    pub fn locks_on(&self, cpu: u32, here: &[OnCpu]) -> Option<Result<StatedLocks, String>> {
+        let lock = self.terms.middleware_locks.as_ref()?;
+        let rows = lock.locks.as_ref()?;
+        Some(self.judge_locks(lock, rows, cpu, here))
+    }
+
+    fn judge_locks(
+        &self,
+        lock: &Lock,
+        rows: &[LockRow],
+        cpu: u32,
+        here: &[OnCpu],
+    ) -> Result<StatedLocks, String> {
+        let plain = lock.protocol == Some(Protocol::Plain);
+        let of = |name: &str| here.iter().find(|t| t.name == name);
+        let mut out = StatedLocks {
+            plain,
+            nested: lock.nested == Some(true),
+            blocking: 0,
+            locks: Vec::new(),
+            unproved: match lock.nested {
+                Some(false) => None,
+                // No taker ever waits for a plain lock taken on one level,
+                // whatever it holds already.
+                Some(true) if plain => None,
+                Some(true) => Some(NESTED_TRUE),
+                None => Some(NESTED_UNSTATED),
+            },
+        };
+        for l in rows {
+            let key = &l.key;
+            // A lock no process of this CPU takes delays nothing here.
+            if !l.takers.iter().any(|t| {
+                here.iter()
+                    .any(|h| member_of(h.name) == member_of(&t.thread))
+            }) {
+                continue;
+            }
+            let mut takers: Vec<(&OnCpu, Ns)> = Vec::new();
+            for t in &l.takers {
+                let Some(thread) = of(&t.thread) else {
+                    return Err(format!(
+                        "a bound on waiting for {key}: {} takes it, and is not a real-time \
+                         thread the plan or `terms.middleware_threads.threads` puts on CPU {cpu}",
+                        t.thread
+                    ));
+                };
+                takers.push((thread, nanos(&t.section)));
+            }
+            let most = takers.iter().map(|(t, _)| t.priority).max().unwrap_or(0);
+            if plain {
+                if let Some((t, _)) = takers.iter().find(|(t, _)| t.priority != most) {
+                    return Err(format!(
+                        "a bound on waiting for {key}: it is a plain lock, and {} at priority {} \
+                         takes it beside a thread at priority {most}, so a thread between them \
+                         can preempt its holder",
+                        t.name, t.priority
+                    ));
+                }
+            } else {
+                match l.ceiling {
+                    Some(c) if c < most => {
+                        return Err(format!(
+                            "a bound on waiting for {key}: its ceiling, {c}, is below priority \
+                             {most} of a thread that takes it"
+                        ));
+                    }
+                    Some(c) if c > most => {
+                        return Err(format!(
+                            "a bound on waiting for {key}: its ceiling, {c}, is above its most \
+                             urgent taker's priority {most}, which would delay threads that \
+                             never take it; that delay is not analysed"
+                        ));
+                    }
+                    _ => {}
+                }
+                // A thread above the ceiling waits for none; one at or below
+                // it, at most once for a holder less urgent than the ceiling.
+                let longest = takers
+                    .iter()
+                    .filter(|(t, _)| t.priority < most)
+                    .map(|(_, s)| *s)
+                    .max()
+                    .unwrap_or(0);
+                out.blocking = out.blocking.max(longest);
+            }
+            out.locks.push(StatedLock {
+                takers: takers
+                    .into_iter()
+                    .map(|(t, s)| (t.name.to_string(), s))
+                    .collect(),
+            });
+        }
+        // A process whose middleware takes no lock is not one anything
+        // measured: what it takes is not known.
+        if let Some(t) = here.iter().find(|t| {
+            !rows
+                .iter()
+                .any(|l| l.takers.iter().any(|k| k.thread == t.name))
+        }) {
+            return Err(format!(
+                "which of the middleware's locks {} takes: `terms.middleware_locks.locks` lists \
+                 it for none (a thread that takes none is a taker with `section: 0us`)",
+                t.name
+            ));
+        }
+        // A plain lock inside another can wait where one alone does not.
+        if let (true, Some(why)) = (plain, out.unproved) {
+            return Err(format!(
+                "a bound on waiting for the middleware's plain locks: {why}"
+            ));
+        }
+        Ok(out)
+    }
+
+    /// The middleware's threads, where the terms state each.
+    pub fn middleware_rows(&self) -> Option<&[ThreadRow]> {
+        self.terms.middleware_threads.as_ref()?.threads.as_deref()
     }
 
     /// The interrupts on one real-time CPU, above everything: the platform
@@ -1017,11 +1404,32 @@ impl Host {
         )]
     }
 
-    /// The CPU time of the middleware's own threads on one real-time CPU.
+    /// The CPU time of the middleware's own threads on one real-time CPU,
+    /// where the terms state it for all of them together. Where they state
+    /// each thread ([`Self::middleware_rows`]) it is missing here: an analysis
+    /// that takes the sum has none.
     pub fn middleware_load(&self) -> Load {
+        if self.middleware_rows().is_some() {
+            return Load {
+                name: MIDDLEWARE_NAME.into(),
+                above: None,
+                also: Vec::new(),
+                work: Fact::Missing(
+                    "CPU time of the middleware's own threads together: \
+                     `terms.middleware_threads.threads` states each one, which only the analysis \
+                     of a CPU whose threads are all pinned to it counts"
+                        .into(),
+                ),
+                after: None,
+            };
+        }
         load(
-            "the middleware's threads",
-            &self.terms.middleware_threads,
+            MIDDLEWARE_NAME,
+            &self
+                .terms
+                .middleware_threads
+                .as_ref()
+                .and_then(|m| m.work()),
             "CPU time of the middleware's own threads, which have their node's priority: \
              `terms.middleware_threads`",
         )
@@ -1058,6 +1466,9 @@ impl Host {
     }
 }
 
+/// [`Host::middleware_load`]'s name.
+pub const MIDDLEWARE_NAME: &str = "the middleware's threads";
+
 fn nanos(d: &Duration) -> Ns {
     d.as_nanos().max(0) as Ns
 }
@@ -1076,6 +1487,13 @@ fn show_longest(l: &Longest) -> String {
 
 fn show_longest_of(d: &Duration) -> String {
     d.to_string()
+}
+
+fn show_threads(m: &MiddlewareThreads) -> String {
+    match (m.work(), &m.threads) {
+        (Some(w), _) => show_work(&w),
+        (None, rows) => format!("{} threads one by one", rows.iter().flatten().count()),
+    }
 }
 
 fn show_work(w: &Work) -> String {
@@ -1394,6 +1812,67 @@ pub(crate) mod tests {
         assert!(host(&["terms: { kernel_blocking_us: 3 }"]).is_err());
         let zero = "terms: { interrupts: { cost: 1us, period: 0us, source: x } }";
         assert!(host(&[zero]).is_err());
+    }
+
+    /// The middleware's threads and locks listed one by one (#620): what a
+    /// row leaves out, states twice or states against another key is refused.
+    #[test]
+    fn a_listed_thread_or_lock_that_cannot_be_read_is_refused() {
+        let good = "terms: { middleware_threads: { source: x, threads: [\
+             { name: \"/a#rx\", cpu: 2, priority: 30, cost: 1us, period: 1ms, jitter: 0us }, \
+             { name: \"/a#tx\", cpu: 2, priority: 30, cost: 1us, period: 1ms, jitter: 0us }] }, \
+             middleware_locks: { longest: 40us, source: x, protocol: ceiling, nested: false, \
+             locks: [{ key: shm, ceiling: 30, takers: [{ thread: \"/a\", section: 40us }, \
+             { thread: \"/a#rx\", section: 1us }] }] } }";
+        let h = host(&[good]).unwrap();
+        assert_eq!(h.middleware_rows().unwrap()[1].member(), "/a");
+        assert!(h.locks_stated());
+        // Together they have no one load: only an analysis of each counts them.
+        assert!(matches!(h.middleware_load().work, Fact::Missing(_)));
+        for (from, to, says) in [
+            (
+                "threads: [",
+                "cost: 1us, period: 1ms, threads: [",
+                "states both `threads:` and",
+            ),
+            ("/a#tx", "/a#rx", "lists /a#rx twice"),
+            ("/a#tx", "/a", "names `/a`, not `<member>#<thread>`"),
+            ("period: 1ms", "period: 0ms", "`period` is not positive"),
+            (", jitter: 0us", "", "missing field `jitter`"),
+            (", priority: 30", "", "missing field `priority`"),
+            ("section: 40us", "section: 41us", "past the `longest`"),
+            (", section: 40us", "", "missing field `section`"),
+            (
+                "\"/a#rx\", section",
+                "\"/a\", section",
+                "shm lists /a twice",
+            ),
+            (
+                "protocol: ceiling",
+                "protocol: plain",
+                "states a `ceiling` without `protocol: ceiling`",
+            ),
+            (
+                "protocol: ceiling",
+                "protocol: inherit",
+                "need `protocol: plain` or `ceiling`",
+            ),
+            (
+                "locks: [",
+                "locks: [{ key: shm, takers: [{ thread: \"/a\", section: 1us }] }, ",
+                "lists shm twice",
+            ),
+            (
+                "locks: [",
+                "locks: [{ key: other, takers: [] }, ",
+                "other lists no taker",
+            ),
+        ] {
+            let bad = good.replace(from, to);
+            assert_ne!(bad, good, "{says}");
+            let e = host(&[&bad]).unwrap_err().to_string();
+            assert!(e.contains(says), "{says}: {e}");
+        }
     }
 
     /// #161: a term may list several windows; the first is the load's pair,

@@ -1,0 +1,64 @@
+# terms-rt-laptop.yaml with the middleware's threads and locks listed one by
+# one, as play_launch's census found them (#630): every thread that takes a
+# lock is at its container's one priority on its container's one CPU. Then a
+# thread waits for a lock only as it waits for an equal thread anyway, a plain
+# mutex adds nothing, and ros-contract's checker takes it.
+#
+# NO ONE HOST MEASURED ALL OF THIS. A bound proved with this file is
+# "certified, assuming" the lines marked so:
+#
+#   host, interrupts, release latency   the PREEMPT_RT laptop
+#   who takes which lock, on what level  host118 (kernel 6.8.0-generic, not
+#       PREEMPT_RT), Fast DDS 2.6.12 with FASTDDS_BUILTIN_TRANSPORTS=UDPv4,
+#       90 s of `composed:=true`, play_log/2026-12-30_18-49-20, where the
+#       premise `single_level_locks` held for the three containers. UDPv4
+#       matters: Fast DDS's shared memory has mutexes that two processes, on
+#       two levels, take, and the checker refuses those.
+#   `section`   host118's longest hold after startup, a measurement and not a
+#       bound. On one level no claim depends on it.
+#       Timed from lock to unlock, so it includes the locks taken inside.
+#   `nested: true`   the same host, setup and launch, a later run,
+#       play_log/2026-12-30_20-50-18: Fast DDS takes 79 to 86 locks of each
+#       container while it holds another.
+#   a holder never sleeps   held in both runs above, on a quiet host. On a
+#       loaded one each container had one hold in 90 s that blocked, 15 to
+#       72 us off the CPU, at Fast DDS's `WaitSetImpl::wait` (#635). The proof
+#       says nothing of such a window; the premise `single_level_locks` of a
+#       run is broken by it, and `check --against` then lowers the bound.
+#   `cost`, `period`, `jitter` of a `#dds` thread   ASSUMED: the laptop's
+#       window of 20 ms for ALL of a CPU's other threads, measured under
+#       Cyclone DDS, given to one thread that stands for them.
+terms:
+  # cyclictest, four hours in four runs (section 4).
+  kernel_release_latency: { longest: 34us, source: "cyclictest, docs/research/linux-rt-study.md section 4" }
+  # rtla osnoise, 15 minutes: the most of any 10 ms, on CPU 6 (section 3).
+  interrupts: { cost: 428us, period: 10ms, source: "rtla osnoise, docs/research/linux-rt-study.md section 3" }
+  middleware_threads:
+    source: "ASSUMED per thread: docs/research/linux-rt-study.md section 6, the 20 ms window of a CPU"
+    threads:
+      - { name: "/safety/lidar_box#dds", cpu: 4, priority: 38, cost: 441us, period: 20ms, jitter: 0us }
+      - { name: "/safety/detector_box#dds", cpu: 6, priority: 39, cost: 441us, period: 20ms, jitter: 0us }
+      - { name: "/safety/brake_box#dds", cpu: 8, priority: 40, cost: 441us, period: 20ms, jitter: 0us }
+  # One row stands for the locks of a library: each is taken on the same
+  # level by the same threads, and `section` is the longest hold of any.
+  middleware_locks:
+    longest: 449us
+    source: "host118, play_log/2026-12-30_18-49-20, nesting 2026-12-30_20-50-18, Fast DDS 2.6.12 over UDPv4"
+    protocol: plain
+    nested: true
+    locks:
+      - key: "lidar_box: Fast DDS (257 locks)"
+        takers: [{ thread: /safety/lidar_box, section: 449us }, { thread: "/safety/lidar_box#dds", section: 449us }]
+      - key: "lidar_box: rcl and rmw (40 locks)"
+        takers: [{ thread: /safety/lidar_box, section: 23us }, { thread: "/safety/lidar_box#dds", section: 23us }]
+      - key: "detector_box: Fast DDS (264 locks)"
+        takers: [{ thread: /safety/detector_box, section: 338us }, { thread: "/safety/detector_box#dds", section: 338us }]
+      - key: "detector_box: rcl and rmw (42 locks)"
+        takers: [{ thread: /safety/detector_box, section: 26us }, { thread: "/safety/detector_box#dds", section: 26us }]
+      - key: "brake_box: Fast DDS (245 locks)"
+        takers: [{ thread: /safety/brake_box, section: 384us }, { thread: "/safety/brake_box#dds", section: 384us }]
+      - key: "brake_box: rcl and rmw (36 locks)"
+        takers: [{ thread: /safety/brake_box, section: 22us }, { thread: "/safety/brake_box#dds", section: 22us }]
+  # Waking play_launch's executor for a timer, `play_launch measure` on the
+  # laptop (docs/reports/rt-laptop/data/timer-alarm.txt).
+  release_overhead: { longest: 46us, source: "play_launch measure, docs/reports/rt-laptop/data/timer-alarm.txt" }

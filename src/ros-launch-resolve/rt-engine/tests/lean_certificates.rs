@@ -118,6 +118,72 @@ fn every_bounded_verdict_is_a_case_the_lean_checker_accepts() {
     );
 }
 
+/// A lock under a priority ceiling, held as long as the section the core
+/// charges as blocking, leaves every claim accepted. Control: held one
+/// nanosecond longer, each claim whose blocking is that section alone is
+/// refused.
+#[test]
+fn a_ceiling_lock_charged_as_blocking_is_a_case_the_lean_checker_accepts() {
+    use ros_launch_rt_engine::Fact;
+    let mut cases = Vec::new();
+    for (n, core) in domain().iter().enumerate() {
+        let Some(&Fact::Known(section)) = core.blocking.first().map(|b| &b.longest) else {
+            continue;
+        };
+        let verdicts = analyse(std::slice::from_ref(core)).verdicts.remove(0);
+        let producer = Producer {
+            name: "ros-launch-rt-engine".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let premises = Premises {
+            budgeted: false,
+            suspends: false,
+        };
+        let c = case(core, &verdicts, &format!("lock-{n:04}"), producer, premises).unwrap();
+        let takers: Vec<usize> = (0..c.facts.tasks.len()).collect();
+        cases.push((
+            section,
+            c.clone().with_ceiling_lock(section, &takers),
+            c.with_ceiling_lock(section + 1, &takers),
+        ));
+    }
+    let claims: usize = cases.iter().map(|(_, c, _)| c.claims.len()).sum();
+    assert!(claims > 0);
+    let input = |longer: bool| {
+        cases
+            .iter()
+            .map(|(_, c, l)| line(if longer { l } else { c }).unwrap() + "\n")
+            .collect::<String>()
+    };
+    let (exact, longer) = (input(false), input(true));
+    let Ok(exe) = std::env::var("RTA_CHECK") else {
+        eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable (ceiling lock)");
+        return;
+    };
+    let answers = ask(&exe, exact);
+    assert_eq!(answers.len(), claims, "one answer per claim");
+    let rejected: Vec<_> = answers
+        .iter()
+        .filter(|a| a["answer"] != "bounded")
+        .collect();
+    assert!(rejected.is_empty(), "{rejected:#?}");
+
+    let answers = ask(&exe, longer);
+    assert_eq!(answers.len(), claims, "one answer per claim");
+    let mut refused = 0;
+    let of = cases
+        .iter()
+        .flat_map(|(s, c, _)| c.claims.iter().map(move |k| (s, k)));
+    for ((section, claim), answer) in of.zip(&answers) {
+        if claim.found.blocking == *section {
+            assert_ne!(answer["answer"], "bounded", "{claim:?}: {answer}");
+            refused += 1;
+        }
+    }
+    assert!(refused > 0);
+    eprintln!("lean-rta: ceiling lock: {claims} claims bounded; {refused} refused 1 ns longer");
+}
+
 /// #161: a load of several windows, stated by the one window that gives the
 /// same bound, is a case rlm's Lean checker accepts.
 #[test]

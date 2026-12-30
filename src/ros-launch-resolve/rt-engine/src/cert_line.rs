@@ -134,8 +134,29 @@ impl Case {
                             .collect(),
                     )
                 }),
-                lock_facts: None,
-                nested: None,
+                lock_facts: self.facts.lock_facts.as_ref().map(|v| {
+                    v.iter()
+                        .map(|l| f::LockFacts {
+                            protocol: match l.protocol {
+                                "ceiling" => f::LockProtocol::Ceiling,
+                                "plain" => f::LockProtocol::Plain,
+                                other => {
+                                    unreachable!("a protocol the mapping never writes: {other}")
+                                }
+                            },
+                            ceiling: u64::from(l.ceiling),
+                            takers: l
+                                .takers
+                                .iter()
+                                .map(|t| f::Taker {
+                                    task: u(t.task),
+                                    section: Some(t.section),
+                                })
+                                .collect(),
+                        })
+                        .collect()
+                }),
+                nested: self.facts.nested,
                 tail_lock: None,
             },
             origin: match self.origin {
