@@ -617,7 +617,10 @@ impl LockBook {
                    the term is max(steady, graph_change). A second whose longest hold is \
                    where the middleware records a graph change is counted as one, however \
                    late the process saw it. With `steady_suspects` above 0, `steady` itself \
-                   may include a graph change. A site's symbol is the nearest exported one.",
+                   may include a graph change. `graph_changes` counts the changes after \
+                   startup; the one startup ended on is startup's, yet holds in the second \
+                   after it are filed under `graph_change`, so that phase can have holds with \
+                   `graph_changes` at 0. A site's symbol is the nearest exported one.",
             cpu_time,
             startup_completed: self.phases.startup_is_done(),
             graph_changes: self.phases.graph_changes(),

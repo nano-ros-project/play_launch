@@ -86,7 +86,11 @@ impl Phases {
     }
 
     pub fn startup_completed(&self, at_ns: u64) {
-        self.marks().startup_done.get_or_insert(at_ns);
+        let mut m = self.marks();
+        if m.startup_done.is_none() {
+            m.startup_done = Some(at_ns);
+            tracing::debug!("lock holds: startup ended, steady state from {at_ns} ns");
+        }
     }
 
     pub fn shutdown_began(&self, at_ns: u64) {
@@ -142,7 +146,10 @@ impl Phases {
         }
     }
 
-    /// Graph changes after startup, near ones counted as one.
+    /// Graph changes after startup, near ones counted as one. The change
+    /// startup ended on is startup's and not counted, though a span within
+    /// [`MARGIN`] after it is [`Phase::GraphChange`] (the disturbed phase):
+    /// so holds can be filed under a graph change with this at 0 (#627).
     pub fn graph_changes(&self) -> usize {
         let m = self.marks();
         let Some(done) = m.startup_done else { return 0 };
@@ -177,7 +184,11 @@ pub async fn watch(
     // calls it with no event, so it is made longer than a run. The listener
     // ends when this promise is dropped, so it is held until shutdown.
     let listening = node.notify_on_graph_change_with_period(NEVER, move || {
-        heard.graph_changed(now());
+        let at = now();
+        heard.graph_changed(at);
+        if heard.startup_is_done() {
+            tracing::debug!("lock holds: a graph change after startup at {at} ns");
+        }
         crate::util::teardown::shutting_down()
     });
     drop(node);
