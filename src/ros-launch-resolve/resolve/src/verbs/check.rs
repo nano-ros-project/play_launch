@@ -115,6 +115,11 @@ pub struct CheckInputs {
     /// How many seconds it may take on each certificate (`--lean-timeout`);
     /// 0 is no limit (#612).
     pub lean_timeout: u64,
+    /// `--require certified` (#372): every selected bound must read
+    /// Certified, and a checker must have run.
+    pub require: Option<String>,
+    /// `--for`: which bounds `--require` holds to it.
+    pub require_for: Option<String>,
     /// Where to write the response-time certificates (`--certificates`).
     pub certificates: Option<PathBuf>,
 }
@@ -346,6 +351,8 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
         sources.provider,
         &inputs.target,
     );
+    // Whether `--require` judged the plan (#372).
+    let mut required = false;
     if let Some(resolved) = &resolved_platform {
         crate::say!(
             "Scheduling platform file [{}]: {}",
@@ -538,6 +545,20 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             &crate::ros::sched_rta::find_checker(inputs.lean.as_deref())?,
             (inputs.lean_timeout > 0).then(|| std::time::Duration::from_secs(inputs.lean_timeout)),
         );
+        // Which checker judged the bounds, or why none did, whether or not
+        // `--explain` prints them (#372).
+        if let Some(run) = &responses.checker {
+            crate::say!("{}", run.line());
+        }
+        if inputs.require.is_some() {
+            required = true;
+            let selector = crate::ros::require::Selector::parse(inputs.require_for.as_deref())
+                .map_err(|e| eyre::eyre!(e))?;
+            index.merge_diagnostics.extend(
+                crate::ros::require::require_certified(&responses, &index, &selector)
+                    .map_err(|e| eyre::eyre!(e))?,
+            );
+        }
         if inputs.explain {
             let table = responses.render();
             if !table.is_empty() {
@@ -572,6 +593,18 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             "note: --explain prints no scheduling plan without a resolved scheduling platform file \
              (pass --sched <path>, or ship one via the overlay/provider channels)"
         );
+    }
+    // No plan, so no bound to certify and no checker asked (#372).
+    if inputs.require.is_some() && !required {
+        index.merge_diagnostics.push(Diagnostic {
+            rule_id: "require-no-checker".into(),
+            severity: Severity::Error,
+            message: "--require certified: no scheduling plan was resolved (no platform file), \
+                      so no bound was analysed or certified"
+                .into(),
+            path: "sched".into(),
+            span: None,
+        });
     }
 
     // rlm v0.3.13: the CPU half of `independence`, which needs the plan.

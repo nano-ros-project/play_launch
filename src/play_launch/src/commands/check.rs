@@ -40,6 +40,8 @@ pub fn handle_check(args: &CheckArgs) -> Result<()> {
         host: args.host.clone(),
         lean: args.lean.clone(),
         lean_timeout: args.lean_timeout,
+        require: args.require.clone(),
+        require_for: args.require_for.clone(),
         certificates: args.certificates.clone(),
         rule: args.rule.clone(),
         explain: args.explain,

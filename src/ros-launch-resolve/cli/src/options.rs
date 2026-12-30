@@ -825,6 +825,21 @@ pub struct CheckArgs {
     #[arg(long, value_name = "SECONDS", default_value_t = 30)]
     pub lean_timeout: u64,
 
+    /// Fail when a bound is not Certified: `certified` is the one level. Every
+    /// real-time path's bound, or those `--for` selects, must read Certified
+    /// (ros-contract's checker accepted its certificate), and a checker must
+    /// have run. Each one that does not is an error (`bound-not-certified`);
+    /// no checker is one (`require-no-checker`).
+    #[arg(long, value_name = "LEVEL", value_parser = ["certified"])]
+    pub require: Option<String>,
+
+    /// Which bounds `--require` holds to it: `hazard:<name>` (the nodes the
+    /// hazard reaches) or `criticality:<level>` (`low`, `medium` or `high`:
+    /// that level or above, the hazards' derivation first and the label
+    /// where no hazard reaches). Every real-time path without it.
+    #[arg(long = "for", value_name = "SELECTOR", requires = "require")]
+    pub require_for: Option<String>,
+
     /// Write the plan's response-time certificates (rlm's `rta-check`
     /// format, JSON Lines) to this file.
     #[arg(long, value_name = "FILE")]
