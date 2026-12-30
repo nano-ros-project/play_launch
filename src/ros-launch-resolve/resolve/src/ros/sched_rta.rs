@@ -1216,7 +1216,9 @@ impl<'a> Builder<'a> {
         let by_timer = late.map(|name| {
             format!(
                 "the timer of {name} can be set late (`sleep_setup`) by its period or more, \
-                 so a tick can be skipped, which no proof covers (ros-contract #220)"
+                 so a tick can be skipped, or by more than the certificate's arithmetic shows \
+                 from the stated jitters, where the engine counts a message's load by its \
+                 sender's runs; no proof covers either (ros-contract #220)"
             )
         });
         let server = core.loads.iter().any(|l| l.name == FAIR_SERVER_NAME);
@@ -3239,13 +3241,20 @@ impl<'a> Builder<'a> {
                         base_jitter.get(&cb.name),
                         cb.releases.as_slice(),
                     ) {
-                        (Some(Fact::Known(s)), Some(&j0), [Release::Every(Fact::Known(a))]) => (l
-                            < a.period
-                            && a.jitter >= j0.saturating_add(l))
-                        .then_some(certificate::SetLate {
-                            section: *s,
-                            base_jitter: j0,
-                        }),
+                        // The checker computes the lateness again from the
+                        // stated jitters of the more urgent work, where the
+                        // engine may count a message's load by its sender's
+                        // runs (P15) and find less: state it only where the
+                        // checker's count fits too.
+                        (Some(Fact::Known(s)), Some(&j0), [Release::Every(Fact::Known(a))]) => {
+                            let checker = lateness_as_stated(&stated, &cb.name, *s, a.period);
+                            (l < a.period
+                                && checker.is_some_and(|c| a.jitter >= j0.saturating_add(c)))
+                            .then_some(certificate::SetLate {
+                                section: *s,
+                                base_jitter: j0,
+                            })
+                        }
                         _ => None,
                     };
                     match fits {
@@ -3740,6 +3749,54 @@ pub(crate) const RANKED_TIE_PREMISE: &str = "a thread that runs its callbacks by
      ready thread of that priority on its CPU then runs before its next callback (pinned by \
      play_launch_container test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; \
      a SCHED_RR tie is not stated, and none under SCHED_DEADLINE, where it does not yield)";
+
+/// How late `timer`'s executor can set it as ros-contract's checker computes
+/// it (#220): its read-to-sleep `section`, plus every more urgent callback
+/// and load on its CPU counted by its stated period and jitter, to a fixed
+/// point. `None` where a fact is not known or it reaches `period`.
+fn lateness_as_stated(core: &Core, timer: &str, section: Ns, period: Ns) -> Option<Ns> {
+    let mine = core
+        .threads
+        .iter()
+        .find(|t| t.callbacks.iter().any(|c| c.name == timer))?
+        .priority;
+    let mut urgent: Vec<(Ns, Ns, Ns)> = Vec::new();
+    for t in core.threads.iter().filter(|t| t.priority > mine) {
+        for cb in &t.callbacks {
+            let Fact::Known(cost) = cb.cost else {
+                return None;
+            };
+            for r in &cb.releases {
+                let Release::Every(Fact::Known(a)) = r else {
+                    return None;
+                };
+                urgent.push((cost.saturating_add(cb.tail), a.period, a.jitter));
+            }
+        }
+    }
+    for l in &core.loads {
+        if l.above.is_some_and(|p| p < mine) {
+            continue;
+        }
+        let Fact::Known((cost, a)) = &l.work else {
+            return None;
+        };
+        urgent.push((*cost, a.period, a.jitter));
+    }
+    let mut x = section;
+    loop {
+        let next = urgent.iter().fold(section, |sum, &(c, t, j)| {
+            sum.saturating_add(x.saturating_add(j).div_ceil(t.max(1)).saturating_mul(c))
+        });
+        if next >= period {
+            return None;
+        }
+        if next == x {
+            return Some(x);
+        }
+        x = next;
+    }
+}
 
 /// What a timer set late rests on, where its case states it (ros-contract
 /// #220, `set_late`): the checker computes the lateness again from the
@@ -4785,16 +4842,31 @@ impl Responses {
             }
             Checker::Found(exe) => exe,
         };
-        let (answers, assumed, route_answers, joint) = match run_checker(exe, &self.certificates())
-        {
-            Ok(a) => a,
-            Err(e) => {
-                self.lean_rejected
-                    .push(("rta-check".into(), format!("{}: {e}", exe.display())));
-                self.lower_proved("ros-contract's Lean checker could not be run");
-                return;
-            }
-        };
+        let (answers, assumed, route_answers, joint, refused) =
+            match run_checker(exe, &self.certificates()) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.lean_rejected
+                        .push(("rta-check".into(), format!("{}: {e}", exe.display())));
+                    self.lower_proved("ros-contract's Lean checker could not be run");
+                    return;
+                }
+            };
+        // A case the checker refused gives its claims no answer, so they are
+        // not accepted; the others are judged as usual (#609). A checker
+        // built from another ros-contract revision may not know the format:
+        // the message names the tag the cases are for.
+        for (id, why) in refused {
+            let id = id.unwrap_or_else(|| "rta-check".into());
+            self.lean_rejected.push((
+                id.clone(),
+                format!(
+                    "ros-contract's Lean checker refused case {id}: {why} (the cases are written \
+                     for ros-contract {}; a checker of another tag may not read them)",
+                    crate::producer::RLM_TAG
+                ),
+            ));
+        }
         self.joint = joint;
         // Each cluster's claims (format 12): bounded only all together.
         for (set, c) in &self.clusters {
@@ -5893,7 +5965,19 @@ type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 /// Each system's joint verdict by system id, format 13.
 type Joint = Vec<(String, String)>;
 
-fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, RouteAnswers, Joint)> {
+/// Each case the checker refused to decode, by id (`None` where the line
+/// was unreadable), with its reason. The checker answers every other line.
+type Refused = Vec<(Option<String>, String)>;
+
+/// What [`run_checker`] read: each claim's answer, what streams assume, each
+/// route's line, each system's joint verdict, and the cases refused.
+type CheckerOut = (Answers, Assumed, RouteAnswers, Joint, Refused);
+
+/// Every line the checker wrote is read, whatever its exit status: it
+/// decodes each case alone, answers every case it can, and exits 1 when it
+/// refused any, naming each in an `error` line. Only a crash, a signal or an
+/// exit with no such line is "not checked" for everything.
+fn run_checker(exe: &Path, input: &str) -> eyre::Result<CheckerOut> {
     use std::io::Write;
     let mut child = std::process::Command::new(exe)
         .stdin(std::process::Stdio::piped())
@@ -5912,6 +5996,7 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
     let mut assumed = Assumed::new();
     let mut routes = RouteAnswers::new();
     let mut joint = Joint::new();
+    let mut refused = Refused::new();
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
         // Format 13: a system's joint verdict, before its cases' answers.
@@ -5947,13 +6032,12 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
             continue;
         }
         if let Some(e) = v.get("error") {
-            // A checker built from another ros-contract revision may not know
-            // the format: say which checker, and which tag the cases are for.
-            eyre::bail!(
-                "it refused a case: {e}; the cases are written for ros-contract {}, so build \
-                 rta-check at that tag (`lake build rta-check` in its proofs/ directory)",
-                crate::producer::RLM_TAG
-            );
+            // That case alone (#609): the next line is still answered.
+            refused.push((
+                v["id"].as_str().map(String::from),
+                e.as_str().unwrap_or_default().to_string(),
+            ));
+            continue;
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
         // Format 11: one line per job, keyed by the job's index.
@@ -5971,10 +6055,11 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
         };
         answers.insert((id, task), answer);
     }
-    if !out.status.success() {
+    // Exit 1 with refusals named is an answer; anything else is not.
+    if !out.status.success() && (out.status.code() != Some(1) || refused.is_empty()) {
         eyre::bail!("it exited with {}", out.status);
     }
-    Ok((answers, assumed, routes, joint))
+    Ok((answers, assumed, routes, joint, refused))
 }
 
 /// A chain's route verdict as `check --explain` prints it.
@@ -7723,6 +7808,119 @@ overrides:
             "{:?}",
             missing(&r, "/brake")
         );
+    }
+
+    /// A system the generated-systems differential found (#34, seed 431): n0's
+    /// timer is set late by a 2 ms section on a CPU where two callbacks a
+    /// message releases are more urgent. The engine counts their load by their
+    /// senders' runs (P15) and finds n0 4.411 ms late; ros-contract's checker
+    /// counts the same work by its stated jitters and finds about 6.8 ms, and
+    /// refused the case at decode, which failed the checker's whole input.
+    /// The CPU writes no case now, and n0's bound names why.
+    #[test]
+    fn a_late_timer_is_stated_only_where_the_checker_s_count_fits() {
+        let launch = r#"<launch>
+  <node pkg="p" exec="n0" name="n0"/>
+  <node pkg="p" exec="n1" name="n1"/>
+  <node pkg="p" exec="n2" name="n2"/>
+  <node pkg="p" exec="n3" name="n3"/>
+</launch>"#;
+        let contract = r#"
+nodes:
+  n0:
+    pub: { t0: {} }
+    paths:
+      work: { trigger: { timer: { rate: 100Hz } }, output: [t0], max_latency: 10ms }
+  n1:
+    pub: { t1: {} }
+    paths:
+      work: { trigger: { timer: { rate: 50Hz } }, output: [t1], max_latency: 20ms }
+  n2:
+    sub: { t0: { link: local } }
+    pub: { t2: {} }
+    paths:
+      work: { trigger: { input: [t0] }, output: [t2], max_latency: 100ms }
+  n3:
+    sub: { t2: { link: local } }
+    pub: { t3: {} }
+    paths:
+      work: { trigger: { input: [t2] }, output: [t3], max_latency: 100ms }
+links:
+  local: { max_transport: 1ms }
+topics:
+  /t0: { type: std_msgs/msg/Header, sub: [n2/t0], pub: [n0/t0] }
+  /t1: { type: std_msgs/msg/Header, pub: [n1/t1] }
+  /t2: { type: std_msgs/msg/Header, sub: [n3/t2], pub: [n2/t2] }
+  /t3: { type: std_msgs/msg/Header, pub: [n3/t3] }
+"#;
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 1, max: 40 } }
+overrides:
+  n0: { sched_class: SCHED_FIFO, priority: 18, core: 3, budget: 1156us, sleep_setup: 2000us }
+  n1: { sched_class: SCHED_FIFO, priority: 23, core: 2, budget: 4445us, sleep_setup: 200us }
+  n2: { sched_class: SCHED_FIFO, priority: 22, core: 3, budget: 972us, sleep_setup: 0us }
+  n3: { sched_class: SCHED_FIFO, priority: 34, core: 3, budget: 1439us, sleep_setup: 0us }
+";
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let r = run_in(launch, contract, plan, &q, false, false);
+        let n0 = r.paths.iter().find(|p| p.node == "/n0").unwrap();
+        assert!(
+            matches!(&n0.kind, Kind::Bounded { why, .. } if why.contains("certificate's arithmetic")),
+            "{:?}",
+            n0.kind
+        );
+        let stated = |r: &Responses| {
+            r.cases
+                .iter()
+                .chain(
+                    r.systems
+                        .iter()
+                        .flat_map(|(s, n)| s.cases.iter().zip(n.iter()))
+                        .map(|(c, n)| (c.clone(), n.clone()))
+                        .collect::<Vec<_>>()
+                        .iter(),
+                )
+                .any(|(case, names)| {
+                    names
+                        .iter()
+                        .position(|n| n == "/n0/work")
+                        .is_some_and(|i| case.facts.tasks[i].set_late.is_some())
+                })
+        };
+        assert!(!stated(&r), "{}", r.certificates());
+        // n1, alone on its CPU, is still stated late and certified.
+        assert!(
+            r.certificates()
+                .contains("\"set_late\":{\"section\":200000")
+        );
+        let Some(exe) = real_checker("a_late_timer_is_stated_only_where_the_checker_s_count_fits")
+        else {
+            return;
+        };
+        let (answers, .., refused) =
+            run_checker(&exe, &r.certificates()).expect("the checker reads every case");
+        assert!(refused.is_empty(), "{refused:?}");
+        // A case the checker refuses sinks only itself: one with a section
+        // far past what its jitter covers, before the rest.
+        let bad = r
+            .certificates()
+            .lines()
+            .find(|l| l.contains("\"set_late\":{\"section\":200000"))
+            .expect("n1's case")
+            .replacen("\"section\":200000", "\"section\":9000000", 1)
+            .replacen("\"id\":\"", "\"id\":\"bad-", 1);
+        let input = format!("{bad}\n{}", r.certificates());
+        let (again, .., refused) = run_checker(&exe, &input).expect("the rest is answered");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0]
+                .0
+                .as_deref()
+                .is_some_and(|id| id.starts_with("bad-"))
+        );
+        assert_eq!(again, answers);
     }
 
     /// #336: `brake` and `steer` as measured in #294, where `steer` can run
