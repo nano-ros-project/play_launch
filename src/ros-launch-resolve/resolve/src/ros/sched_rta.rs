@@ -12707,8 +12707,8 @@ overrides:
             )
         };
         let held_costs = costs("held", "held", "held");
-        // play_launch #124 B: `single_level_locks` is evidence only, so a
-        // failed one lowers nothing.
+        // No bound here rests on plain middleware locks, so a failed
+        // `single_level_locks` lowers none of them (#124 B, #620).
         let held_locks = format!(
             r#",{{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}}{held_costs},
             {{"premise":"single_level_locks","status":"failed","detail":"not held by /lidar","processes":{{"/lidar":[{{"part":"no_yield","status":"failed","detail":"2"}}]}}}}"#

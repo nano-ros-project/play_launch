@@ -20,6 +20,11 @@
 #   `nested: true`   the same host, setup and launch, a later run,
 #       play_log/2026-12-30_20-50-18: Fast DDS takes 79 to 86 locks of each
 #       container while it holds another.
+#   a holder never sleeps   held in both runs above, on a quiet host. On a
+#       loaded one each container had one hold in 90 s that blocked, 15 to
+#       72 us off the CPU, at Fast DDS's `WaitSetImpl::wait` (#635). The proof
+#       says nothing of such a window; the premise `single_level_locks` of a
+#       run is broken by it, and `check --against` then lowers the bound.
 #   `cost`, `period`, `jitter` of a `#dds` thread   ASSUMED: the laptop's
 #       window of 20 ms for ALL of a CPU's other threads, measured under
 #       Cyclone DDS, given to one thread that stands for them.
