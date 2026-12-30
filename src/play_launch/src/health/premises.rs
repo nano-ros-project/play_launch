@@ -58,7 +58,7 @@ impl HostReads {
     pub fn worse_than(&self, other: &HostReads) -> bool {
         let rank = |r: &HostReads| match throttling(Some(r)).status {
             Status::Held => 0,
-            Status::Unknown => 1,
+            Status::Unknown | Status::NotJudged => 1,
             Status::Failed => 2,
         };
         rank(self) > rank(other)
@@ -71,6 +71,12 @@ pub enum Status {
     Held,
     Failed,
     Unknown,
+    /// A part that rests on a stated fact the run does not read (#628 P3:
+    /// `--host terms.middleware_{locks,threads}`): the run records what it
+    /// saw, `check --explain --against <run> --host <terms>` judges it.
+    /// Never read as held.
+    #[serde(rename = "not_judged")]
+    NotJudged,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -98,6 +104,44 @@ pub struct Premise {
     /// `single_level_locks` only: each real-time process's parts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub processes: Option<BTreeMap<String, Vec<Part>>>,
+    /// `single_level_locks` only: the parts of the run as a whole, which
+    /// rest on stated facts (#628 P3): the participants in the domain and
+    /// the graph changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_parts: Option<Vec<Part>>,
+    /// `single_level_locks` only: when each graph change after startup was
+    /// seen, ms since the epoch, to the Health task's reading (every
+    /// `AUDIT_PERIOD`), for `check --against` to judge the stated curve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph_changes_unix_ms: Option<Vec<u64>>,
+    /// `single_level_locks` only: the run window by window (#628 P3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Vec<PremiseWindow>>,
+}
+
+/// A span of the run over which `single_level_locks` read the same:
+/// consecutive readings with the same phase, the same live status and the
+/// same parts broken are one window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PremiseWindow {
+    pub start_unix_ms: u64,
+    pub end_unix_ms: u64,
+    /// `startup` (before the plan's first release: no bound covers it),
+    /// `steady` or `graph_change`.
+    pub phase: &'static str,
+    /// The parts the run judges itself: `held`, `failed`, `unknown`, or
+    /// `excluded` in startup.
+    pub live: &'static str,
+    /// What broke a failed window, or left an unknown one unshown.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub broken: Vec<String>,
+    /// The parts that rest on a stated fact are never judged here.
+    pub stated: &'static str,
+    /// What those parts saw in the window.
+    pub nested: u64,
+    pub graph_changes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participants_max: Option<u32>,
 }
 
 /// One part of `single_level_locks` for one process: held, failed (not
@@ -107,6 +151,10 @@ pub struct Part {
     pub part: &'static str,
     pub status: Status,
     pub detail: String,
+    /// A `not_judged` part's figure, for `check --against` (#628 P3): the
+    /// nested takes, the most participants seen, the graph changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
 }
 
 /// One node's part of the `callback_costs` premise.
@@ -132,6 +180,12 @@ pub struct LockInputs {
     /// The CPUs the plan pins each real-time process to, as the audit has
     /// entered them (`sched_audit::planned_cpus`).
     pub cpus: Vec<crate::execution::sched_audit::PlannedCpus>,
+    /// What each real-time process has open, read back from its mappings
+    /// (#628 P2); empty before the first reading.
+    pub transports: Vec<super::transport::ProcessTransport>,
+    /// The participants in the domain, as Health's discovery source counts
+    /// them; `None` before it was read.
+    pub participants: Option<u32>,
 }
 
 /// The stated longest hold this run judges against, read once at the start
@@ -171,6 +225,8 @@ impl LockInputs {
             stated: STATED.get().cloned(),
             cpu_time: crate::interception::locks::is_measuring_cpu(),
             cpus: crate::execution::sched_audit::planned_cpus(),
+            transports: Vec::new(),
+            participants: None,
         }
     }
 }
@@ -224,6 +280,9 @@ fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
         stated_ns: None,
         nodes: None,
         processes: None,
+        run_parts: None,
+        graph_changes_unix_ms: None,
+        windows: None,
     }
 }
 
@@ -239,17 +298,28 @@ pub const SINGLE_LEVEL_LOCKS: &str = "single_level_locks";
 ///   thread off it (sampled every `AUDIT_PERIOD`);
 /// - `not_shared`: no middleware lock it held lies in memory shared with
 ///   another process;
-/// - `no_suspension`: no such hold spent more than 20 us off the CPU, which
-///   is only measured with `interception.locks: cpu`. A hold off the CPU
-///   was preempted or suspended, which are not told apart, so one is
-///   unknown, never failed;
+/// - `no_suspension`: no holder blocked off the CPU holding the lock, which
+///   is only measured with `interception.locks: cpu`. A hold only preempted
+///   on its own CPU keeps it held, since the analysis charges that time as
+///   interference; one not told apart leaves it unknown;
+/// - `no_cond_wait`: no condition wait while holding another middleware
+///   lock (#628 P3);
+/// - `transport`: the process maps no Fast DDS shared memory (#628 P2's
+///   read-back);
+/// - `nesting`: not judged here. The nested takes are recorded for `check
+///   --against`, which reads `terms.middleware_locks.nested`;
 /// - `no_yield`: no `sched_yield` while holding one;
 /// - `waits_on_level`: every wait for one was on a thread of the process at
 ///   the waiter's level (#420's holder);
 /// - `complete`: no hold was lost, since a lost hold hides from each part.
 ///
-/// Each part is held, failed or unknown; a process holds the premise only
-/// where every part is held, and the premise only where every process does.
+/// Each part is held, failed or unknown, or `not_judged` where it rests on
+/// a stated fact the run does not read; so are the run's own parts, the
+/// participants and the graph changes (`run_parts`). A process holds the
+/// premise only where every part is held. The premise is held only where
+/// every process does and nothing is left unjudged, and `not_judged` where
+/// only stated facts are left: never held on facts it did not compare.
+/// [`Windows`] records it window by window.
 fn single_level_locks(findings: &[Finding], locks: &LockInputs) -> Premise {
     let unknown = |detail: String| premise(SINGLE_LEVEL_LOCKS, Status::Unknown, detail);
     if !locks.measuring {
@@ -275,6 +345,8 @@ fn single_level_locks(findings: &[Finding], locks: &LockInputs) -> Premise {
             Status::Failed
         } else if ps.iter().any(|p| p.status == Status::Unknown) {
             Status::Unknown
+        } else if ps.iter().any(|p| p.status == Status::NotJudged) {
+            Status::NotJudged
         } else {
             Status::Held
         }
@@ -289,9 +361,19 @@ fn single_level_locks(findings: &[Finding], locks: &LockInputs) -> Premise {
                 part: "",
                 status: *s,
                 detail: String::new(),
+                count: None,
             })
             .collect::<Vec<_>>(),
     );
+    let run_parts = run_parts(locks);
+    // The run's own parts rest on stated facts only: they never make the
+    // premise held, and never better than the processes'.
+    let status = match status {
+        Status::Held if run_parts.iter().any(|p| p.status == Status::NotJudged) => {
+            Status::NotJudged
+        }
+        s => s,
+    };
     let named = |s: Status| -> Vec<String> {
         by.iter()
             .filter(|(_, st, _)| *st == s)
@@ -311,13 +393,58 @@ fn single_level_locks(findings: &[Finding], locks: &LockInputs) -> Premise {
              no hold off the CPU, no yield while holding, every wait on their own level",
             by.len()
         ),
+        Status::NotJudged => format!(
+            "all {} real-time process(es) kept every part the run judges: one level, one CPU, \
+             no shared lock, UDP only, no holder that slept, no condition wait in a section, no \
+             yield while holding, every wait on their own level. Nesting, the participants and \
+             the graph changes are not judged: needs --host (`check --explain --against <run> \
+             --host <terms>`)",
+            by.len()
+        ),
         Status::Failed => format!("not held by {}", named(Status::Failed).join(", ")),
         Status::Unknown => format!("not shown for {}", named(Status::Unknown).join(", ")),
     };
     Premise {
         processes: Some(processes),
+        run_parts: Some(run_parts),
         ..premise(SINGLE_LEVEL_LOCKS, status, detail)
     }
+}
+
+/// What a part that rests on a stated fact says it was not judged against.
+const NEEDS_HOST: &str = "not judged: needs --host";
+
+/// The parts of the run as a whole (#628 P3), each resting on a fact the
+/// `--host` terms state: `terms.middleware_threads.participants.max` and
+/// `.graph_changes: { max, in }`.
+fn run_parts(locks: &LockInputs) -> Vec<Part> {
+    let graph_changes = locks.now.as_ref().map(|n| n.graph_changes as u64);
+    vec![
+        Part {
+            part: "participants",
+            status: Status::NotJudged,
+            detail: match locks.participants {
+                Some(n) => format!(
+                    "at most {n} participant(s) in the domain were seen; {NEEDS_HOST} \
+                     (terms.middleware_threads.participants)"
+                ),
+                None => format!("the domain's participants were not read; {NEEDS_HOST}"),
+            },
+            count: locks.participants.map(u64::from),
+        },
+        Part {
+            part: "graph_changes",
+            status: Status::NotJudged,
+            detail: match graph_changes {
+                Some(n) => format!(
+                    "{n} graph change(s) after startup; {NEEDS_HOST} \
+                     (terms.middleware_threads.graph_changes)"
+                ),
+                None => format!("no lock reading yet; {NEEDS_HOST}"),
+            },
+            count: graph_changes,
+        },
+    ]
 }
 
 /// The parts of `single_level_locks` for one process, as `p` reports it.
@@ -330,6 +457,7 @@ fn parts(
         part,
         status,
         detail,
+        count: None,
     };
     use Status::{Failed, Held, Unknown};
     let Some(p) = p else {
@@ -450,20 +578,44 @@ fn parts(
             ),
         )
     });
+    // #635 tells a hold its holder blocked in from one it was preempted in.
+    // Preempted on its own CPU, the holder waited for more urgent work the
+    // analysis charges anyway; blocked, it suspended holding the lock.
     out.push(if !locks.cpu_time {
         part(
             "no_suspension",
             Unknown,
             "a hold's time off the CPU is measured only with `interception.locks: cpu`".into(),
         )
-    } else if p.off_cpu > 0 {
+    } else if p.off_cpu_blocked > 0 {
+        part(
+            "no_suspension",
+            Failed,
+            format!(
+                "{} hold(s) in which the holder blocked, off the CPU holding the lock \
+                 (`locks.json` names each lock and what its holder slept for)",
+                p.off_cpu_blocked
+            ),
+        )
+    } else if p.off_cpu > p.off_cpu_preempted {
         part(
             "no_suspension",
             Unknown,
             format!(
-                "{} hold(s) spent more than 20 us off the CPU: preempted or suspended, which \
-                 are not told apart",
-                p.off_cpu
+                "{} hold(s) spent more than 20 us off the CPU, and {} of them were not told \
+                 apart as blocked or preempted",
+                p.off_cpu,
+                p.off_cpu - p.off_cpu_preempted
+            ),
+        )
+    } else if p.off_cpu_preempted > 0 {
+        part(
+            "no_suspension",
+            Held,
+            format!(
+                "no holder blocked; {} hold(s) were preempted on their own CPU, which the \
+                 analysis charges as interference",
+                p.off_cpu_preempted
             ),
         )
     } else {
@@ -472,6 +624,57 @@ fn parts(
             Held,
             "no hold spent more than 20 us off the CPU".into(),
         )
+    });
+    out.push(if p.cond_waits_holding > 0 {
+        part(
+            "no_cond_wait",
+            Failed,
+            format!(
+                "{} condition wait(s) made while holding another middleware lock: the section \
+                 suspended",
+                p.cond_waits_holding
+            ),
+        )
+    } else {
+        part(
+            "no_cond_wait",
+            Held,
+            "no condition wait while holding a middleware lock".into(),
+        )
+    });
+    // The transport the process uses, read back from its mappings (#628
+    // P2), matched by its pid among the audit's threads.
+    let transport = planned.and_then(|c| locks.transports.iter().find(|t| c.tids.contains(&t.pid)));
+    out.push(match transport {
+        None => part(
+            "transport",
+            Unknown,
+            "its mappings were not read back yet".into(),
+        ),
+        Some(t) if t.shm_files > 0 => part(
+            "transport",
+            Failed,
+            format!(
+                "it maps {} Fast DDS shared-memory file(s): a lock there is taken by other \
+                 processes, at other levels",
+                t.shm_files
+            ),
+        ),
+        Some(_) => part(
+            "transport",
+            Held,
+            "it maps no Fast DDS shared memory: UDP only".into(),
+        ),
+    });
+    out.push(Part {
+        part: "nesting",
+        status: Status::NotJudged,
+        detail: format!(
+            "{} middleware lock take(s) while holding another; {NEEDS_HOST} \
+             (terms.middleware_locks.nested)",
+            p.nested
+        ),
+        count: Some(p.nested),
     });
     out.push(match p.yields_holding {
         None => part(
@@ -567,7 +770,7 @@ pub fn after_loss(premises: &mut [Premise], losses: &Losses) {
         .iter_mut()
         .filter(|p| FROM_EVENTS.contains(&p.premise))
     {
-        if p.status == Status::Held {
+        if matches!(p.status, Status::Held | Status::NotJudged) {
             p.status = Status::Unknown;
             p.detail.push_str(&why(lost));
         }
@@ -590,6 +793,148 @@ pub fn after_loss(premises: &mut [Premise], losses: &Losses) {
                 }
             }
         }
+    }
+}
+
+/// The windows of `single_level_locks`, kept across readings (#628 P3).
+#[derive(Debug, Default)]
+pub struct Windows {
+    /// Per process, the counts at the last reading: holds blocked in,
+    /// condition waits in a section, yields while holding, nested takes.
+    last: BTreeMap<String, [u64; 4]>,
+    last_graph_changes: u64,
+    last_end_ms: Option<u64>,
+    windows: Vec<PremiseWindow>,
+    graph_changes_unix_ms: Vec<u64>,
+}
+
+/// Windows kept in the file; past this the oldest are merged into one.
+const WINDOWS_KEPT: usize = 1000;
+
+impl Windows {
+    /// Add the reading that ends at `end_ms` to `single_level_locks` in
+    /// `premises`, and write the windows so far into it.
+    pub fn track(&mut self, premises: &mut [Premise], end_ms: u64, locks: &LockInputs) {
+        let Some(p) = premises
+            .iter_mut()
+            .find(|p| p.premise == SINGLE_LEVEL_LOCKS)
+        else {
+            return;
+        };
+        let start_ms = self.last_end_ms.unwrap_or(end_ms);
+        self.last_end_ms = Some(end_ms);
+        let now = locks.now.as_ref();
+        let started = now.is_some_and(|n| n.startup_completed);
+        let graph_changes = now.map_or(0, |n| n.graph_changes as u64);
+        let new_changes = graph_changes.saturating_sub(self.last_graph_changes);
+        self.last_graph_changes = graph_changes;
+        let mut broken = Vec::new();
+        let mut nested = 0;
+        for h in now.map(|n| n.processes.as_slice()).unwrap_or_default() {
+            if !locks.expected.contains(&h.member) {
+                continue;
+            }
+            let counts = [
+                h.off_cpu_blocked,
+                h.cond_waits_holding,
+                h.yields_holding.unwrap_or(0),
+                h.nested,
+            ];
+            let last = self.last.insert(h.member.clone(), counts).unwrap_or([0; 4]);
+            let d = |i: usize| counts[i].saturating_sub(last[i]);
+            for (i, what) in [
+                (0, "hold(s) in which the holder blocked"),
+                (1, "condition wait(s) in a section"),
+                (2, "yield(s) while holding"),
+            ] {
+                if d(i) > 0 {
+                    broken.push(format!("{}: {} {what}", h.member, d(i)));
+                }
+            }
+            nested += d(3);
+        }
+        // The parts that are not counts read as they stand.
+        for (member, parts) in p.processes.iter().flat_map(|ps| ps.iter()) {
+            for q in parts.iter().filter(|q| {
+                q.status == Status::Failed
+                    && !matches!(q.part, "no_suspension" | "no_cond_wait" | "no_yield")
+            }) {
+                broken.push(format!("{member}: {}: {}", q.part, q.detail));
+            }
+        }
+        let unknown = matches!(p.status, Status::Unknown);
+        let (phase, live) = if !started {
+            ("startup", "excluded")
+        } else if broken.is_empty() {
+            (
+                if new_changes > 0 {
+                    "graph_change"
+                } else {
+                    "steady"
+                },
+                if unknown { "unknown" } else { "held" },
+            )
+        } else {
+            (
+                if new_changes > 0 {
+                    "graph_change"
+                } else {
+                    "steady"
+                },
+                "failed",
+            )
+        };
+        if unknown && live == "held" {
+            broken.push(p.detail.clone());
+        }
+        if started && new_changes > 0 {
+            self.graph_changes_unix_ms
+                .extend(std::iter::repeat_n(end_ms, new_changes as usize));
+        }
+        let w = PremiseWindow {
+            start_unix_ms: start_ms,
+            end_unix_ms: end_ms,
+            phase,
+            live,
+            broken,
+            stated: NEEDS_HOST,
+            nested,
+            graph_changes: if started { new_changes } else { 0 },
+            participants_max: locks.participants,
+        };
+        match self.windows.last_mut() {
+            Some(l)
+                if l.phase == w.phase
+                    && l.live == w.live
+                    && l.broken == w.broken
+                    && l.end_unix_ms == w.start_unix_ms =>
+            {
+                l.end_unix_ms = w.end_unix_ms;
+                l.nested += w.nested;
+                l.graph_changes += w.graph_changes;
+                l.participants_max = l.participants_max.max(w.participants_max);
+            }
+            _ => self.windows.push(w),
+        }
+        if self.windows.len() > WINDOWS_KEPT {
+            let b = self.windows.remove(1);
+            let a = &mut self.windows[0];
+            a.end_unix_ms = b.end_unix_ms;
+            a.nested += b.nested;
+            a.graph_changes += b.graph_changes;
+            a.participants_max = a.participants_max.max(b.participants_max);
+            if a.phase != b.phase || a.live != b.live {
+                a.phase = "merged";
+                a.live = if a.live == "failed" || b.live == "failed" {
+                    "failed"
+                } else {
+                    "unknown"
+                };
+                a.broken = vec!["older windows merged to keep the file bounded".into()];
+            }
+        }
+        p.windows = Some(self.windows.clone());
+        p.graph_changes_unix_ms = Some(self.graph_changes_unix_ms.clone());
     }
 }
 
@@ -1229,6 +1574,7 @@ mod tests {
                 part: "one_level",
                 status: Status::Held,
                 detail: String::new(),
+                count: None,
             };
             let mut ps: Vec<Premise> = [
                 "suspension",
@@ -1481,6 +1827,13 @@ mod tests {
         LockInputs {
             cpu_time: true,
             cpus: vec![pinned(Some(vec![4]))],
+            // Read back by its pid, the process's first thread.
+            transports: vec![super::super::transport::ProcessTransport {
+                member: "lidar".into(),
+                pid: 40,
+                shm_files: 0,
+            }],
+            participants: Some(11),
             ..locks_with(vec![p], None)
         }
     }
@@ -1502,8 +1855,34 @@ mod tests {
     #[test]
     fn single_level_locks_is_held_only_where_every_part_is() {
         let ok = single_level_locks(&[], &single_inputs(single_level("/lidar")));
-        assert_eq!(ok.status, Status::Held, "{}", ok.detail);
-        assert_eq!(ok.processes.as_ref().unwrap()["/lidar"].len(), 7);
+        // #628 P3: every part the run judges held, and the parts that rest
+        // on a stated fact are not judged, so the premise is not held.
+        assert_eq!(ok.status, Status::NotJudged, "{}", ok.detail);
+        assert!(ok.detail.contains("needs --host"), "{}", ok.detail);
+        let ps = &ok.processes.as_ref().unwrap()["/lidar"];
+        assert_eq!(ps.len(), 10);
+        for q in ps {
+            let stated = q.part == "nesting";
+            assert_eq!(
+                q.status,
+                if stated {
+                    Status::NotJudged
+                } else {
+                    Status::Held
+                },
+                "{}: {}",
+                q.part,
+                q.detail
+            );
+        }
+        let run = ok.run_parts.as_ref().unwrap();
+        assert!(
+            run.iter()
+                .all(|q| q.status == Status::NotJudged && q.detail.contains("needs --host"))
+        );
+        assert_eq!(run[0].count, Some(11), "participants");
+        let json = serde_json::to_string(&ok).unwrap();
+        assert!(json.contains(r#""status":"not_judged""#), "{json}");
         assert!(conditions(std::slice::from_ref(&ok)).is_empty());
         // P22: with events lost it is read from events, so held parts turn
         // unknown, naming the loss.
@@ -1596,10 +1975,39 @@ mod tests {
             proc_of(i).levels.shared = vec!["00:1a:77+0x40 /dev/shm/fastrtps_port7411".into()];
         });
         assert_eq!(part_of(&p, "/lidar", "not_shared").0, Status::Failed);
-        // Holds off the CPU: preempted or suspended, so unknown; and
-        // unknown without the CPU time at all.
+        // Holds off the CPU not told apart: unknown. Blocked: failed.
+        // Preempted only: held, charged as interference. Unknown without
+        // the CPU time at all.
         let p = with(&|i| proc_of(i).off_cpu = 3);
         assert_eq!(part_of(&p, "/lidar", "no_suspension").0, Status::Unknown);
+        let p = with(&|i| {
+            proc_of(i).off_cpu = 3;
+            proc_of(i).off_cpu_blocked = 1;
+            proc_of(i).off_cpu_preempted = 2;
+        });
+        assert_eq!(part_of(&p, "/lidar", "no_suspension").0, Status::Failed);
+        assert_eq!(p.status, Status::Failed);
+        let p = with(&|i| {
+            proc_of(i).off_cpu = 2;
+            proc_of(i).off_cpu_preempted = 2;
+        });
+        let (s, d) = part_of(&p, "/lidar", "no_suspension");
+        assert_eq!(s, Status::Held, "{d}");
+        assert!(d.contains("2 hold(s) were preempted"), "{d}");
+        // A condition wait in a section.
+        let p = with(&|i| proc_of(i).cond_waits_holding = 1);
+        assert_eq!(part_of(&p, "/lidar", "no_cond_wait").0, Status::Failed);
+        // Shared memory mapped, and not read back yet.
+        let p = with(&|i| i.transports[0].shm_files = 3);
+        assert_eq!(part_of(&p, "/lidar", "transport").0, Status::Failed);
+        let p = with(&|i| i.transports.clear());
+        assert_eq!(part_of(&p, "/lidar", "transport").0, Status::Unknown);
+        // Nesting is recorded, never judged here.
+        let p = with(&|i| proc_of(i).nested = 7);
+        let q = &p.processes.as_ref().unwrap()["/lidar"];
+        let n = q.iter().find(|q| q.part == "nesting").unwrap();
+        assert_eq!((n.status, n.count), (Status::NotJudged, Some(7)));
+        assert_eq!(p.status, Status::NotJudged);
         let p = with(&|i| i.cpu_time = false);
         let (s, d) = part_of(&p, "/lidar", "no_suspension");
         assert_eq!(s, Status::Unknown);
@@ -1633,6 +2041,61 @@ mod tests {
             "{}",
             p.detail
         );
+    }
+
+    /// #628 P3: the run window by window. A count that grew in a reading
+    /// breaks that window only; startup is excluded; equal readings merge;
+    /// the stated parts are never judged in any window.
+    #[test]
+    fn single_level_locks_is_recorded_window_by_window() {
+        let mut w = Windows::default();
+        let read = |w: &mut Windows, end: u64, f: &dyn Fn(&mut LockInputs)| {
+            let mut i = single_inputs(single_level("/lidar"));
+            f(&mut i);
+            let mut ps = vec![single_level_locks(&[], &i)];
+            w.track(&mut ps, end, &i);
+            ps.remove(0)
+        };
+        let early = |i: &mut LockInputs| i.now.as_mut().unwrap().startup_completed = false;
+        read(&mut w, 1_000, &early);
+        read(&mut w, 6_000, &early);
+        read(&mut w, 11_000, &|_| {});
+        read(&mut w, 16_000, &|_| {});
+        // A holder blocked once between 16 s and 21 s, and a graph change.
+        let blocked = |i: &mut LockInputs| {
+            proc_of(i).off_cpu = 1;
+            proc_of(i).off_cpu_blocked = 1;
+            proc_of(i).nested = 4;
+            i.now.as_mut().unwrap().graph_changes = 1;
+        };
+        read(&mut w, 21_000, &blocked);
+        let p = read(&mut w, 26_000, &blocked);
+        let ws = p.windows.as_ref().unwrap();
+        let shape: Vec<_> = ws
+            .iter()
+            .map(|w| (w.start_unix_ms, w.end_unix_ms, w.phase, w.live))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (1_000, 6_000, "startup", "excluded"),
+                (6_000, 16_000, "steady", "held"),
+                (16_000, 21_000, "graph_change", "failed"),
+                (21_000, 26_000, "steady", "held"),
+            ],
+            "{ws:#?}"
+        );
+        assert!(
+            ws[2].broken[0].contains("/lidar: 1 hold(s) in which the holder blocked"),
+            "{:?}",
+            ws[2].broken
+        );
+        assert_eq!((ws[2].nested, ws[2].graph_changes), (4, 1));
+        assert!(ws.iter().all(|w| w.stated == NEEDS_HOST));
+        assert_eq!(ws[1].participants_max, Some(11));
+        assert_eq!(p.graph_changes_unix_ms, Some(vec![21_000]));
+        // The premise over the run stays failed: a window broke it.
+        assert_eq!(p.status, Status::Failed);
     }
 
     /// #124: held only where every real-time process was measured
@@ -1745,7 +2208,17 @@ mod tests {
                 ..single_inputs(single_level("/lidar"))
             },
         );
-        assert!(ok.iter().all(|p| p.status == Status::Held), "{ok:?}");
+        // Every premise held but `single_level_locks`, whose stated parts
+        // the run does not judge (#628 P3).
+        assert!(
+            ok.iter().all(|p| p.status
+                == if p.premise == SINGLE_LEVEL_LOCKS {
+                    Status::NotJudged
+                } else {
+                    Status::Held
+                }),
+            "{ok:?}"
+        );
         assert!(conditions(&ok).is_empty());
 
         // Nothing read: every premise unknown, none held.

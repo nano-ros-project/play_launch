@@ -1162,6 +1162,8 @@ pub async fn run_health_task(inputs: HealthInputs) {
     // read every TRANSPORT_EVERY.
     let mut transports: Vec<transport::ProcessTransport> = Vec::new();
     let mut transports_at: Option<std::time::Instant> = None;
+    // `single_level_locks` window by window (#628 P3).
+    let mut premise_windows = premises::Windows::default();
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -1175,9 +1177,20 @@ pub async fn run_health_task(inputs: HealthInputs) {
             }
         }
         let now = SystemTime::now();
-        if transports_at.is_none_or(|t| t.elapsed() >= TRANSPORT_EVERY) {
+        // Every TRANSPORT_EVERY, and at once when a real-time process
+        // starts or ends, so a premise judged soon after it starts reads it.
+        let planned = crate::execution::sched_audit::planned_processes();
+        let pids = |ps: &mut Vec<u32>| {
+            ps.sort_unstable();
+            ps.clone()
+        };
+        let mut now_pids: Vec<u32> = planned.iter().map(|(_, pid)| *pid).collect();
+        let mut read_pids: Vec<u32> = transports.iter().map(|t| t.pid).collect();
+        if transports_at.is_none_or(|t| t.elapsed() >= TRANSPORT_EVERY)
+            || pids(&mut now_pids) != pids(&mut read_pids)
+        {
             transports_at = Some(std::time::Instant::now());
-            transports = transport::read_back(&crate::execution::sched_audit::planned_processes());
+            transports = transport::read_back(&planned);
         }
         readings.push_back(self_cost::read());
         while readings.len() > SELF_COST_WINDOW.as_secs() as usize + 1 {
@@ -1204,17 +1217,23 @@ pub async fn run_health_task(inputs: HealthInputs) {
             if let Some(host) = sched_audit::host_reads() {
                 let rows = jobs::latest();
                 let expected = jobs::expected_nodes();
+                let lock_inputs = premises::LockInputs {
+                    transports: transports.clone(),
+                    participants: discovery_view.as_ref().map(|d| d.participants),
+                    ..premises::LockInputs::of_run()
+                };
                 let read = premises::judge(
                     &findings,
                     sched_audit::real_time_processes().len(),
                     Some(&host),
                     &rows,
                     expected.as_deref(),
-                    &premises::LockInputs::of_run(),
+                    &lock_inputs,
                 );
                 let mut read = read;
                 read.push(premises::callback_costs(&rows, jobs::expected_figures()));
                 premises::after_loss(&mut read, &crate::interception::monitor::losses());
+                premise_windows.track(&mut read, unix_ms(now), &lock_inputs);
                 premises::write(&log_dir, started_ms, unix_ms(now), &read);
                 sched_conds.extend(premises::conditions(&read));
             }

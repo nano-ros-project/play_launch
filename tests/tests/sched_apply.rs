@@ -3367,13 +3367,34 @@ fn parts_of(p: &serde_json::Value) -> std::collections::BTreeMap<(String, String
                 "single_level_locks: {member} {part} {status}: {}",
                 q["detail"]
             );
-            assert!(matches!(status, "held" | "failed" | "unknown"), "{q}");
+            assert!(
+                matches!(status, "held" | "failed" | "unknown" | "not_judged"),
+                "{q}"
+            );
+            // #628 P3: only nesting rests on a stated fact the run does not
+            // read, and it is never held.
+            assert_eq!(status == "not_judged", part == "nesting", "{q}");
             out.insert((member.clone(), part.to_string()), status.to_string());
         }
     }
-    // Held only where every part is.
-    let all_held = out.values().all(|s| s == "held");
-    assert_eq!(p["status"] == "held", all_held, "{p:#}");
+    for q in p["run_parts"].as_array().expect("the run's parts") {
+        assert_eq!(q["status"], "not_judged", "{q}");
+    }
+    // Never held, since the run's parts are not judged: failed where a part
+    // failed, else unknown where one is unknown, else not judged.
+    let live = || out.values().filter(|s| *s != "not_judged");
+    let expected = if live().any(|s| s == "failed") {
+        "failed"
+    } else if live().any(|s| s == "unknown") {
+        "unknown"
+    } else {
+        "not_judged"
+    };
+    assert_eq!(p["status"], expected, "{p:#}");
+    assert!(
+        p["windows"].as_array().is_some_and(|w| !w.is_empty()),
+        "recorded window by window: {p:#}"
+    );
     out
 }
 
@@ -3386,14 +3407,16 @@ fn the_single_level_lock_premise_is_read_part_by_part() {
         return;
     };
     let parts = parts_of(&cyclone);
-    assert_eq!(parts.len(), 14, "two processes of seven parts: {cyclone:#}");
+    assert_eq!(parts.len(), 20, "two processes of ten parts: {cyclone:#}");
     for ((member, part), status) in &parts {
         match part.as_str() {
-            "complete" | "one_level" | "one_cpu" | "not_shared" => {
+            // Cyclone maps no Fast DDS shared memory.
+            "complete" | "one_level" | "one_cpu" | "not_shared" | "transport" => {
                 assert_eq!(status, "held", "{member} {part}: {cyclone:#}")
             }
             "no_yield" => assert_ne!(status, "unknown", "{member}: {cyclone:#}"),
-            "no_suspension" => assert_ne!(status, "failed", "{member}: {cyclone:#}"),
+            // A holder may block on a loaded host (#639): then it fails,
+            // naming it, and is not mistaken for a preemption.
             _ => {}
         }
     }
@@ -3411,6 +3434,13 @@ fn a_lock_in_shared_memory_fails_the_single_level_lock_premise() {
         parts
             .iter()
             .any(|((_, part), s)| part == "not_shared" && s == "failed"),
+        "{fast:#}"
+    );
+    // #628 P3: and the read-back sees the shared memory mapped.
+    assert!(
+        parts
+            .iter()
+            .any(|((_, part), s)| part == "transport" && s == "failed"),
         "{fast:#}"
     );
     assert_eq!(fast["status"], "failed", "{fast:#}");

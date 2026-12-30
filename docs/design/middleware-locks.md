@@ -523,6 +523,65 @@ Each fact stated in section 3 is a premise the run judges, as the existing
 - The transport's measured range (2.1): `rt_transport_unmeasured` and
   `large_udp_message` for a real-time topic outside `measured_for`.
 
+### 4.1 What is built (#628 P3)
+
+The premise is the existing `single_level_locks`, extended rather than a
+second one beside it. Its parts split by **who can judge them**.
+
+**The run judges these itself.** Each is held, failed or unknown:
+
+- `complete`, `one_level`, `one_cpu`, `not_shared`, `no_yield`,
+  `waits_on_level`, as before.
+- `no_suspension`: a hold in which the holder **blocked** fails it (#635
+  tells blocked from preempted; `locks.json` names what it slept for,
+  #639). A hold that was only **preempted** on its own CPU keeps it held,
+  with the count: the analysis charges that time as interference.
+- `no_cond_wait`: a condition wait made while holding another middleware
+  lock fails it, since that section suspended.
+- `transport`: the process maps a Fast DDS shared-memory file (the
+  read-back of 2.1) fails it.
+
+**These rest on a stated fact the run does not read.** Each is
+`not_judged`, never held, with what was seen:
+
+- `nesting` (per process): the nested takes, against
+  `terms.middleware_locks.nested`.
+- `participants` (the run's): the most participants in the domain, as
+  Health's discovery source counts them, against
+  `terms.middleware_threads.participants.max`.
+- `graph_changes` (the run's): when each graph change after startup was
+  seen, to the 5 s reading, against
+  `terms.middleware_threads.graph_changes: { max, in }`.
+
+The premise is `not_judged` where every part the run judges held: it is
+never written `held` on facts it did not compare.
+
+**`check --explain --against <run> --host <terms>` judges the rest.** It
+backs a bound proved with plain locks only where:
+
+- the run's own parts held;
+- nesting is absent or `nested: true` is stated;
+- the participants are within the stated `max`;
+- no `max + 1` graph changes fall within `in`.
+
+An unstated fact fails the premise and is named. A run older than this
+change, which recorded none of the three, backs nothing.
+
+**Window by window.** The premise carries `windows`: consecutive Health
+readings (every 5 s) with the same phase, live status and broken parts
+form one window, from `start_unix_ms` to `end_unix_ms`.
+- The phase is `startup` (the window's live status is `excluded`: no
+  bound covers it), `steady` or `graph_change`.
+- A count that grew within a reading (a blocked hold, a condition wait, a
+  yield) breaks only that window, named under `broken`. A part that reads
+  failed as it stands breaks every window it is failed in.
+- Each window also records its nested takes, graph changes and most
+  participants, with `stated: "not judged: needs --host"`.
+- Past 1000 windows the oldest are merged, and the merged window says so.
+
+Where these facts should live in the end is #643: under ros-contract's
+`measured.<target>`, so that the run judges every part live.
+
 ## 5. Prototype plan
 
 On host118 (no PREEMPT_RT), in this order, each its own PR:
