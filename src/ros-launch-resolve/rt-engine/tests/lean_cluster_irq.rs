@@ -265,6 +265,8 @@ fn a_cluster_with_lag_and_interrupts_is_certified_as_format_12() {
     );
     for (_, line) in &lines {
         only_format_12_fields(line);
+        // #31: as ros-contract's certificate crate writes it.
+        ros_launch_rt_engine::certificate::same_as_cert_crate(line).unwrap();
     }
     assert!(claimed > 500 && tight > 100 && irq_out > 20 && lag_out > 20);
     let Ok(exe) = std::env::var("RTA_CHECK") else {

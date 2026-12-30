@@ -19,6 +19,10 @@ use std::io::Write;
 
 /// rlm's checker's answers, one per claim, in order.
 fn ask(exe: &str, input: String) -> Vec<serde_json::Value> {
+    // #31: every case as ros-contract's certificate crate writes it.
+    for l in input.lines().filter(|l| !l.trim().is_empty()) {
+        ros_launch_rt_engine::certificate::same_as_cert_crate(l).unwrap();
+    }
     let mut child = std::process::Command::new(exe)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -79,6 +83,10 @@ fn every_bounded_verdict_is_a_case_the_lean_checker_accepts() {
     eprintln!("{} cases, {claims} claims", lines.len());
     assert_eq!(other, 0, "every other system of the domain fits the model");
     assert!(claims > 0);
+    // #31: every case as ros-contract's certificate crate writes it.
+    for l in &lines {
+        ros_launch_rt_engine::certificate::same_as_cert_crate(l).unwrap();
+    }
     let input = lines.join("\n") + "\n";
     if let Ok(path) = std::env::var("RTA_CHECK_CASES") {
         std::fs::write(&path, &input).unwrap();

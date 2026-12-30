@@ -69,6 +69,28 @@ pub const FORMAT_RELEASES: u32 = 5;
 /// streams between them.
 pub const FORMAT_SYSTEM: u32 = 6;
 
+/// Whether `line`, as this writer wrote it, is read by ros-contract's
+/// certificate crate (`ros-launch-manifest-cert`, since v0.3.90) and written back
+/// JSON-equal: the gate for moving this writer onto that crate (#31). `Err`
+/// names how it differs.
+pub fn same_as_cert_crate(line: &str) -> Result<(), String> {
+    use ros_launch_manifest_cert::Line;
+    let ours: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("not JSON: {e}"))?;
+    let read = Line::parse(line).map_err(|e| format!("the crate refuses it: {e:?}"))?;
+    let back = read
+        .to_line()
+        .map_err(|e| format!("the crate cannot write it back: {e:?}"))?;
+    let theirs: serde_json::Value = serde_json::from_str(&back).map_err(|e| e.to_string())?;
+    if ours == theirs {
+        Ok(())
+    } else {
+        Err(format!(
+            "written back differently:\n ours:   {line}\n theirs: {back}"
+        ))
+    }
+}
+
 /// The format of a system with routes (ros-contract #30, v0.3.81): format 6
 /// and chains of tasks joined by its streams, each with a bound.
 pub const FORMAT_ROUTES: u32 = 7;
@@ -1536,6 +1558,8 @@ mod tests {
         .unwrap();
         let ranks: Vec<u32> = ok.facts.tasks.iter().map(|t| t.rank).collect();
         assert_eq!(ranks, [1, 2, 0], "box's after equal's");
+        // #31: a ranked tie, as ros-contract's certificate crate writes it.
+        same_as_cert_crate(&serde_json::to_string(&ok).unwrap()).unwrap();
         assert!(
             ok.facts
                 .tasks
@@ -1557,6 +1581,7 @@ mod tests {
         )
         .unwrap();
         assert!(flat.facts.tasks.iter().all(|t| t.rank == 0));
+        same_as_cert_crate(&serde_json::to_string(&flat).unwrap()).unwrap();
     }
 
     /// Two threads at one priority are one level, each its own slot: the
@@ -1574,6 +1599,8 @@ mod tests {
         };
         let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
         let case = case(&core, &verdicts, "tie", producer(), NONE).unwrap();
+        // #31: a ranked tie, as ros-contract's certificate crate writes it.
+        same_as_cert_crate(&serde_json::to_string(&case).unwrap()).unwrap();
         let levels: Vec<u32> = case.facts.tasks.iter().map(|t| t.level).collect();
         assert_eq!(levels, [1, 1, 0]);
         assert_eq!(case.facts.slot, [0, 1, 2]);

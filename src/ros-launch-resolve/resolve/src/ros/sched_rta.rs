@@ -4853,13 +4853,22 @@ impl Responses {
             .below_cases
             .iter()
             .map(|(c, _)| serde_json::to_string(c).expect("a below-pool case serializes") + "\n");
-        cases
+        let out: String = cases
             .chain(systems)
             .chain(pools)
             .chain(pool_cases)
             .chain(below)
             .chain(clusters)
-            .collect()
+            .collect();
+        // #31: every line as ros-contract's certificate crate reads and
+        // writes it back, JSON-equal, before this writer moves onto it.
+        #[cfg(test)]
+        for line in out.lines() {
+            if let Err(e) = certificate::same_as_cert_crate(line) {
+                panic!("{e}");
+            }
+        }
+        out
     }
 
     /// Every case, each with the callback of each task: those written alone,
@@ -7254,6 +7263,13 @@ interrupts:
             panic!("{:?}", r.clusters)
         };
         let (case, assumed) = (case.clone(), assumed.clone());
+        // #31: format 12 with a lag and a stated response, through
+        // ros-contract's certificate crate (checked in `certificates`).
+        let certs = r.certificates();
+        assert!(
+            certs.contains("\"lag\":30000") && certs.contains("\"R\":40000"),
+            "{certs}"
+        );
         assert_eq!(case.facts.cluster.lag, 30_000);
         let irq: Vec<(Ns, Ns)> = case
             .facts
@@ -8108,6 +8124,13 @@ topics:
         assert!(!before.cases.is_empty());
 
         let r = with(stated, "core: 2");
+        // #31: a timer set late (format 5 `set_late`), through ros-contract's
+        // certificate crate (checked in `certificates`).
+        assert!(
+            r.certificates().contains("\"set_late\""),
+            "{}",
+            r.certificates()
+        );
         near(&r, "/steer", 4.82);
         near(&r, "/brake", 14.42);
         let text = r.render();
@@ -10375,6 +10398,13 @@ overrides:
         let (system, names) = &r.systems[rc.system];
         assert_eq!(system.format, certificate::FORMAT_CHAINS);
         let chain = &system.chains[rc.route];
+        // #31: the format 13 line and its format 10 copy, through
+        // ros-contract's certificate crate (checked in `certificates`).
+        let certs = r.certificates();
+        assert!(
+            certs.contains("\"format\":13") && certs.contains("\"format\":10"),
+            "{certs}"
+        );
         let [
             certificate::Leg::Route(a),
             certificate::Leg::External { from_out, bound },
@@ -12058,6 +12088,9 @@ overrides:
         let r = run_in(launch, contract, plan, &host, false, false);
         assert_eq!(r.pool_cases.len(), 1, "{:?}", r.pool_unwritten);
         assert!(r.pool_twins.is_empty(), "no arithmetic twin beside it");
+        // #31: through ros-contract's certificate crate (checked in
+        // `certificates`), without a checker too.
+        assert!(r.certificates().contains("\"format\":11"));
         let (case, names) = &r.pool_cases[0];
         let json = serde_json::to_value(case).unwrap();
         assert_eq!(json["format"], 11);
@@ -12199,6 +12232,9 @@ overrides:
         let r = run_in(launch, contract, plan, &host, false, false);
         assert_eq!(r.pool_cases.len(), 1, "{:?}", r.pool_unwritten);
         assert_eq!(r.below_cases.len(), 1, "{:?}", r.below_unwritten);
+        // #31: through ros-contract's certificate crate (checked in
+        // `certificates`), without a checker too.
+        assert!(r.certificates().contains("\"format\":14"));
         let (case, names) = &r.below_cases[0];
         let json = serde_json::to_value(case).unwrap();
         assert_eq!(json["format"], 14);

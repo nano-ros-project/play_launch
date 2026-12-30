@@ -8,7 +8,10 @@ repository.workspace = true
 
 [dependencies]
 ros-launch-manifest-route = { workspace = true }
+ros-launch-manifest-cert = { workspace = true }
 serde = { workspace = true }
+# For `certificate::same_as_cert_crate`; the cert crate depends on it anyway.
+serde_json = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
