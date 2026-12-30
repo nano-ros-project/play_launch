@@ -88,8 +88,11 @@ nodes:
         # The boundary's own execution cost. Without it the feasibility check
         # counts this hop as ZERO and says so ("feasible ON INCOMPLETE
         # EVIDENCE") — the verdict would be optimistic by an unknown amount.
-        # 2 ms matches the node's burn_ms in bringup.launch.xml.
-        max_latency: 2ms
+        # Its own work is 2 ms (burn_ms), so it cannot answer within 2 ms once
+        # anything else is charged: the kernel's wake-up, interrupts and the
+        # middleware's threads (proved 4.42 ms on the RT laptop, `just
+        # check-certified`; #617). 5 ms leaves those room.
+        max_latency: 5ms
 
   obstacle_detector:
     sub:
@@ -108,7 +111,9 @@ nodes:
         fault_reaction:
           on: [omission]
           reaction: declare_lost
-          within: 10ms
+          # declare_lost's tick (5 ms) plus its max_latency (12 ms): a polled
+          # reaction is charged one period on top of its path (K34; #617).
+          within: 20ms
     pub:
       obstacles:
         min_rate: $(let lidar_rate)
@@ -124,7 +129,11 @@ nodes:
         trigger: { timer: { rate: 200Hz } }
         reads: [scan]
         output: [obstacles]
-        max_latency: 2ms
+        # It shares the node's one executor thread with detect, so a tick
+        # can wait for a whole detect run (8 ms of work) before it runs: its
+        # own work is tiny, its response is detect's (proved 11.44 ms,
+        # `just check-certified`; #617).
+        max_latency: 12ms
         # It ticks always but publishes only once the scans have stopped.
         in_mode: { scan: lost }
 
@@ -156,13 +165,18 @@ nodes:
       brake:
         trigger: { input: [obstacles] }
         output: [brake_cmd]
-        max_latency: 8ms
+        # 3 ms of work (burn_ms), and it waits for a running
+        # emergency_stop tick on the node's one thread (proved 9.52 ms; #617).
+        max_latency: 10ms
       emergency_stop:
         # The watchdog tick, not the obstacles callback: once obstacles stop,
         # nothing calls back (rlm v0.3.65, K46).
         trigger: { timer: { rate: $(param watch_hz) Hz } }
         output: [brake_cmd]
-        max_latency: 5ms
+        # Its own work is small, but it shares the node's one thread with
+        # brake (3 ms of work), so a tick can wait for a whole brake run
+        # (proved 9.52 ms; #617).
+        max_latency: 10ms
         # `settle_ms` in bringup.launch.xml: the plant's time to reach the
         # safe state once commanded. A parameter here so the oracle is exact.
         safe_state: { emits: brake_cmd, settle: 200ms }
