@@ -1023,6 +1023,8 @@ test-lean-rta:
     if [ -n "$exe" ]; then
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
+        # A third oracle (#34 (a)): ros-contract's simulator on those cases.
+        python3 ../../scripts/sim_oracle.py --cases "$cases"
         # What the differential with messages certifies as proved (#34).
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
             cargo test -p ros-launch-rt-engine --test differential_messages -- --nocapture
@@ -1030,7 +1032,7 @@ test-lean-rta:
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
             cargo test -p ros-launch-rt-engine --test lean_cluster_irq -- --nocapture
         # A plan's own certificates, through `check`'s path.
-        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file a_timer_feeding_its_own_level_is_judged_jointly
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file a_timer_feeding_its_own_level_is_judged_jointly the_engine_and_the_lean_checker_agree_on_generated_systems
     else
         echo "SKIP: lean-rta: no rta-check of the pinned ros-contract (see above); cases written to $cases, not checked"
         env -u RTA_CHECK RTA_CHECK_CASES="$cases" \
@@ -1039,6 +1041,19 @@ test-lean-rta:
             cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file a_timer_feeding_its_own_level_is_judged_jointly
     fi
 
+# #34 (a): the engine against ros-contract's Lean checker on `systems`
+# generated systems from `seed` (formats 1 to 14, whichever each needs).
+# `just test-lean-rta` runs 24 of them on every PR; this is the large sweep.
+# A disagreement names its seed: `LEAN_DIFF_SEED=<n> cargo test -p
+# ros-launch-resolve --lib dump_seed -- --ignored --nocapture` prints it.
+lean-differential systems="2000" seed="1":
+    #!/usr/bin/env bash
+    set -e
+    found=$(scripts/pinned_rta_check.sh) || { echo "lean-differential: no rta-check of the pinned ros-contract"; exit 1; }
+    exe=$(sed -n 1p <<<"$found")
+    cd src/ros-launch-resolve
+    LEAN_DIFF_SYSTEMS={{systems}} LEAN_DIFF_SEED={{seed}} RTA_CHECK="$exe" \
+        cargo test --release -p ros-launch-resolve --lib the_engine_and_the_lean_checker_agree_on_generated_systems -- --nocapture
 # #34 (b): the engine's single-CPU claims against MAST, an independent
 # analyser (GPL-2.0-or-later, Universidad de Cantabria). Developer-only and
 # not gating: MAST is never linked, vendored or shipped. It reads the cases

@@ -391,8 +391,8 @@ fault:
     "{{ play_launch }}" resolve rt_av_demo bringup.launch.xml \
         --sched "$share/bringup.system.posix.yaml" -o model.yaml > resolve.log 2>&1
     "{{ play_launch }}" check rt_av_demo bringup.launch.xml 2>&1 \
-        | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E '\[fault-reaction-time\]' | head -1 > derived.txt || true
-    echo "derived: $(cut -c1-160 derived.txt)…"
+        | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E '\[(fault-reaction-time|fdti-unverified)\]' > derived.txt || true
+    echo "derived: $(head -1 derived.txt | cut -c1-160)…"
 
     echo "=== run: lidar dies at 8s, RT off, unconfined, 14s ==="
     timeout 14 "{{ play_launch }}" launch rt_av_demo bringup.launch.xml \
@@ -422,13 +422,24 @@ fault:
     print(f"observed fault->reaction {observed:.2f} ms; oracle expects {lo:.0f}..{hi:.0f} ms (the brake's outage {outage:.0f}, or lease {lease:.0f} + route {route:.0f} + noise)")
     if not (lo <= observed <= hi):
         sys.exit("ORACLE MISMATCH")
-    d = re.search(r"detection ([\d.]+)ms .*?reaction route .*? = ([\d.]+)ms \+ settle ([\d.]+)ms", derived)
-    if not d:
-        sys.exit("FAIL: check did not derive the hazard's terms")
-    fdti, route_d, settle = map(float, d.groups())
-    print(f"derived: FDTI {fdti:.0f} + route {route_d:.0f} (+ settle {settle:.0f}) — observed {observed:.2f} is within {fdti + route_d:.0f} + noise: {'yes' if observed <= fdti + route_d + 40 else 'NO'}")
-    if observed > fdti + route_d + 40:
-        sys.exit("DERIVATION MISMATCH: the run reacted slower than the contract derives")
+    # `check` judges the hazard's fault reaction time only once the platform
+    # file states the detector's monitor and clock facts (ros-contract K59):
+    # until then it says `fdti-unverified` and derives nothing (#583). The
+    # run is still checked against the oracle above and the live observer
+    # below; only the comparison with the derivation waits for those facts.
+    # The reaction is the route plus the plant's settle, which no message
+    # shows, so the run is compared with detection + route.
+    d = re.search(r"\[fault-reaction-time\].*?detection ([\d.]+)ms .*?= ([\d.]+)ms \+ settle ([\d.]+)ms", derived)
+    if d:
+        fdti, route_d, settle = map(float, d.groups())
+        print(f"derived: FDTI {fdti:.0f} + route {route_d:.0f} (+ settle {settle:.0f}) — observed {observed:.2f} is within {fdti + route_d:.0f} + noise: {'yes' if observed <= fdti + route_d + 40 else 'NO'}")
+        if observed > fdti + route_d + 40:
+            sys.exit("DERIVATION MISMATCH: the run reacted slower than the contract derives")
+    elif "[fdti-unverified]" in derived:
+        print("derived: not judged — check reports fdti-unverified: the platform file states no "
+              "monitor or clock facts for the detector (K59, #583); the derived side is skipped")
+    else:
+        sys.exit("FAIL: check printed neither a fault-reaction-time verdict nor fdti-unverified")
     v = re.search(r"= ([\d.]+)ms — (fits|EXCEEDS)", frag)
     print("measure's verdict:", v.group(0) if v else "none")
     # Phase 73 — the LIVE observer must have seen the same fault and reaction
@@ -568,12 +579,22 @@ fault-recovery:
                         and r["first_safe_ms"] <= r["derived_detect_plus_route_ms"] + 40)
         clean = r["safe_state_violated"] == 0 and r["final_element_silent"] == 0
         r.update(agree=agree, outage_within_credit=within, first_safe_within_bound=safe_in_time, invariant_held=clean)
+        # Until the platform file states the detector's monitor and clock facts
+        # (ros-contract K59, #583), `check` derives no detection time, credits
+        # no restart and writes no ladder row: the three checks that compare
+        # with the derivation are skipped, named, not failed and not passed.
+        if "[fdti-unverified]" in check:
+            for k in ("agree", "outage_within_credit", "first_safe_within_bound"):
+                r[k] = "skipped"
         out[name] = r
         print(f"{name}: static {r['static']} (credited total {r['credited_total_ms']} ms, startup {r['startup_ms']} ms); "
               f"live {r['live']} the FTTI after {r['outage_ms']} ms; first safe message {r['first_safe_ms']} ms "
               f"(derived detection + route {r['derived_detect_plus_route_ms']} ms); "
               f"safe-state-violated {r['safe_state_violated']}, final-element-silent {r['final_element_silent']}")
         for k in ("agree", "outage_within_credit", "first_safe_within_bound", "invariant_held"):
+            if r[k] == "skipped":
+                print(f"  {k}: skipped (check reports fdti-unverified, #583)")
+                continue
             print(f"  {k}: {'yes' if r[k] else 'NO'}")
             ok = ok and r[k]
     json.dump(out, open("out/recovery/summary.json", "w"), indent=2)

@@ -12981,4 +12981,6 @@ overrides:
         );
         assert_eq!(figure(&r, "/brake"), Some(15.0));
     }
+
+    mod lean_differential;
 }
