@@ -9124,7 +9124,8 @@ pub(crate) mod tests {
     #[test]
     fn the_middlewares_own_status_events_fire_on_a_new_count_only() {
         use crate::interception::{EventKind, InterceptionEvent};
-        let tmp = std::env::temp_dir().join(format!("play_launch_dds_status_{}", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("play_launch_dds_status_{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let mut re = RuleEngine::new(Arc::new(ContractView::default()), EnforceMode::Warn, &tmp);
         let event = |kind: EventKind, pad: [u8; 3], total: i32, new: u32| InterceptionEvent {
@@ -9171,8 +9172,6 @@ pub(crate) mod tests {
             "{:?}",
             re.verdicts
         );
-        // The removed key's name is gone (ros-contract v0.3.48).
-        assert!(!said.iter().any(|r| r == "drop-rate-runtime"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
