@@ -1,0 +1,58 @@
+# Scheduling platform file for `bringup.launch.xml composed:=true`, the
+# safety chain as one composable per container (`just check-certified`).
+#
+# Under `--container-mode observable` each container is play_launch_container,
+# whose RankedExecutor runs its node's callbacks most urgent first, so each
+# callback has a response time of its own and ros-contract's checker can
+# certify it. The containers are scheduled, since their composables run on
+# their thread; the composables carry the budgets.
+#
+# A CPU each: 4, 6 and 8, the PREEMPT_RT laptop's performance cores whose
+# siblings are offline (host-laptop.json). On one CPU, as `just ab` runs the
+# chain, the stated work comes to about 98% of it once the middleware's
+# threads and the interrupts are counted, and no response time settles.
+target: posix
+priority_assignment: manual
+
+resources:
+  rt_priority_band: { min: 10, max: 40 }
+
+overrides:
+  # chain_aware's order on the process launch (`just check`): the hop
+  # nearest the actuator preempts the ones feeding it.
+  /safety/brake_box: { sched_class: SCHED_FIFO, priority: 40, core: 8 }
+  /safety/detector_box: { sched_class: SCHED_FIFO, priority: 39, core: 6 }
+  /safety/lidar_box: { sched_class: SCHED_FIFO, priority: 38, core: 4 }
+
+  # Budgets: each path's own (`budgets`), since a node's `budget` alone is
+  # charged to every callback and the 200 Hz watchdog would then cost 8.8 ms
+  # a run. Which kind each is matters, since a proof rests on it ("certified,
+  # assuming the budget"):
+  #   MEASURED  `play_launch measure` on this demo (CLAUDE.md, phase 58 W2):
+  #             detect 8.08 ms max, brake 3.05 ms max, on a host without
+  #             PREEMPT_RT; the budget adds about 10%. Measure again on the
+  #             target: under PREEMPT_RT a thread's CPU clock can read less
+  #             than it ran (docs/research/linux-rt-study.md section 5).
+  #   ARGUMENT  the path burns exactly `burn_ms` (common.hpp), so its cost is
+  #             that by construction; the budget adds 30%. No run measured it.
+  #   ESTIMATE  the path burns nothing: a clock read, a comparison, and on the
+  #             one run that fires a printf and a publish. 300 us is a guess,
+  #             not measured; `callbacks.json` of a run with interception on
+  #             gives the figure to replace it.
+  /safety/lidar_driver:
+    budgets: { sample: 2.6ms }               # ARGUMENT: burn_ms 2.0
+  /safety/obstacle_detector:
+    budgets:
+      detect: 8.8ms                          # MEASURED: 8.08 ms max (burn_ms 8.0)
+      declare_lost: 300us                    # ESTIMATE
+  /safety/brake_controller:
+    budgets:
+      brake: 3.7ms                           # MEASURED: 3.05 ms max (burn_ms 3.0)
+      emergency_stop: 300us                  # ESTIMATE
+
+realization:
+  nodes:
+    obstacle_detector:
+      fault_reaction: { scan: { mechanism: application } }
+    brake_controller:
+      fault_reaction: { obstacles: { mechanism: application } }
