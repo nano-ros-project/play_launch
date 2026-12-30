@@ -52,6 +52,8 @@ pub struct Host {
     /// Each platform interrupt row's affinity and response, by its load's
     /// name (ros-contract v0.3.87).
     irq_rows: BTreeMap<String, IrqRow>,
+    /// `measured.<target>.middleware_transport` (ros-contract v0.3.94, #628).
+    platform_transport: Option<hf::MiddlewareTransportBounds>,
 }
 
 /// The dispatch lag Δ of a target's clusters, and where it was read.
@@ -158,7 +160,7 @@ struct Terms {
     executor_handoff: Option<Longest>,
     /// The message size and rate the real-time processes' transport was
     /// measured for (#628 P2; see the block below).
-    middleware_transport: Option<TransportRange>,
+    middleware_transport: Option<hf::MiddlewareTransportBounds>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -466,6 +468,7 @@ impl Host {
         let mut out = Self::read_files(files)?;
         if let Some((target, terms)) = platform {
             out.fold_platform(target, terms);
+            out.platform_transport = terms.middleware_transport.clone();
         }
         Ok(out)
     }
@@ -561,12 +564,8 @@ impl Host {
                 o.release_overhead = t.release_overhead.or(o.release_overhead.take());
                 o.executor_handoff = t.executor_handoff.or(o.executor_handoff.take());
                 if let Some(r) = &t.middleware_transport {
-                    r.check().map_err(|why| {
-                        eyre::eyre!(
-                            "--host {}: terms.middleware_transport {why}",
-                            path.display()
-                        )
-                    })?;
+                    r.check("terms.middleware_transport")
+                        .map_err(|why| eyre::eyre!("--host {}: {why}", path.display()))?;
                 }
                 o.middleware_transport = t.middleware_transport.or(o.middleware_transport.take());
             }
@@ -1684,100 +1683,137 @@ pub fn stated_lock_longest(
         .map(|(ns, source)| (ns, format!("{source} in {}", path.display()))))
 }
 
-// ---- The middleware transport's measured range (#628 P2) ----
+// ---- The middleware transport (#628 P2) ----
 //
-// `terms.middleware_transport: { max_message, max_rate, run, source, n }`:
-// the largest message and the highest per-topic rate the real-time
-// processes' transport (the platform file's `realization.middleware`) was
-// measured for. The plan's figures for that transport hold only up to these;
-// a run flags a real-time topic past either (`rt_transport_unmeasured`). The
-// same key is `measured.<target>.middleware_transport` in the platform file
-// from ros-contract v0.3.94. Kept apart from the lock and thread terms above.
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TransportRange {
-    /// A whole number with `B`, `KiB` or `MiB`, as ros-contract writes it.
-    max_message: String,
-    /// A rate with `Hz` or `kHz`.
-    max_rate: String,
-    run: String,
-    source: String,
-    n: Option<u64>,
-}
+// The platform file states the transport the real-time processes use
+// (`realization.middleware.transport`) and the message size and rate its
+// cost was measured for (`measured.<target>.middleware_transport`, also
+// `terms.middleware_transport` in a `--host` file, which wins). The plan's
+// figures for the transport hold only up to these; a run applies the
+// transport and flags a real-time topic past either bound
+// (`rt_transport_unmeasured`). Kept apart from the lock and thread terms.
 
 /// The measured range, read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MiddlewareTransport {
     pub max_message_bytes: u64,
     pub max_rate_hz: f64,
+    /// The run that measured it, and how many samples.
     pub run: String,
 }
 
-/// `38B`, `64 KiB`, `1MiB`: a whole number, an optional space, a binary unit.
-fn bytes(text: &str) -> Result<u64, String> {
-    let t = text.trim();
-    let (num, unit) = t
-        .find(|c: char| !c.is_ascii_digit())
-        .map_or((t, ""), |i| t.split_at(i));
-    let unit = unit.strip_prefix(' ').unwrap_or(unit);
-    let n: u64 = num
-        .parse()
-        .map_err(|_| format!("`{text}` is not a whole number of bytes"))?;
-    let k = match unit {
-        "B" => 1,
-        "KiB" => 1 << 10,
-        "MiB" => 1 << 20,
-        _ => return Err(format!("`{text}` needs a unit: B, KiB or MiB")),
-    };
-    n.checked_mul(k)
-        .ok_or_else(|| format!("`{text}` is too large"))
-}
-
-/// `50Hz`, `1.5 kHz`.
-fn hertz(text: &str) -> Result<f64, String> {
-    let t = text.trim();
-    let (num, k) = if let Some(n) = t.strip_suffix("kHz") {
-        (n, 1e3)
-    } else if let Some(n) = t.strip_suffix("Hz") {
-        (n, 1.0)
-    } else {
-        return Err(format!("`{text}` needs a unit: Hz or kHz"));
-    };
-    let v: f64 = num
-        .trim_end()
-        .parse()
-        .map_err(|_| format!("`{text}` is not a rate"))?;
-    if !(v > 0.0 && v.is_finite()) {
-        return Err(format!("`{text}` is not a positive rate"));
-    }
-    Ok(v * k)
-}
-
-impl TransportRange {
-    fn check(&self) -> Result<MiddlewareTransport, String> {
-        Ok(MiddlewareTransport {
-            max_message_bytes: bytes(&self.max_message).map_err(|e| format!("max_message: {e}"))?,
-            max_rate_hz: hertz(&self.max_rate).map_err(|e| format!("max_rate: {e}"))?,
-            run: if self.source == "measured" {
-                format!(
-                    "{}, n = {}",
-                    self.run,
-                    self.n.map_or("unstated".into(), |n| n.to_string())
-                )
-            } else {
-                format!("{} ({})", self.run, self.source)
-            },
-        })
+fn transport_range(b: &hf::MiddlewareTransportBounds) -> MiddlewareTransport {
+    let run = b.run.clone().unwrap_or_default();
+    MiddlewareTransport {
+        max_message_bytes: b.max_message.bytes(),
+        max_rate_hz: b.max_rate_hz,
+        run: match b.n {
+            Some(n) => format!("{run}, n = {n}"),
+            None => run,
+        },
     }
 }
 
 impl Host {
     /// The size and rate the real-time processes' transport was measured
-    /// for, where stated (#628 P2).
+    /// for: a `--host` file's, else the platform file's.
     pub fn middleware_transport(&self) -> Option<MiddlewareTransport> {
-        self.terms.middleware_transport.as_ref()?.check().ok()
+        self.terms
+            .middleware_transport
+            .as_ref()
+            .or(self.platform_transport.as_ref())
+            .map(transport_range)
     }
+}
+
+/// What the platform file states about the real-time processes' middleware.
+pub type StatedTransport = (
+    Option<ros_launch_manifest_types::realization::MiddlewareTransport>,
+    Option<MiddlewareTransport>,
+    String,
+);
+
+/// What the platform file a model was resolved with states about the
+/// real-time processes' middleware for `target`: the transport
+/// (`realization.middleware.transport`), the range it was measured for
+/// (`measured.<target>.middleware_transport`), and the file's path. The file
+/// is found as [`stated_lock_longest`] finds it.
+pub fn stated_transport(
+    model: &ros_launch_manifest_model::SystemModel,
+    target: &str,
+    bases: &[&Path],
+) -> Result<Option<StatedTransport>, String> {
+    let Some(path) = resolved_platform_file(model, target, bases)? else {
+        return Ok(None);
+    };
+    let file = ros_launch_manifest_sched::parse_platform_file(&path)
+        .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
+    let transport = file
+        .realization
+        .as_ref()
+        .and_then(|r| r.middleware)
+        .and_then(|m| m.transport);
+    let range = file
+        .measured
+        .targets
+        .get(target)
+        .and_then(|t| t.middleware_transport.as_ref())
+        .map(transport_range);
+    Ok(Some((transport, range, path.display().to_string())))
+}
+
+/// The platform file for `target` among the model's `meta.inputs`, as
+/// written or under one of `bases`, with the hash the model recorded.
+/// `stated_lock_longest` does the same lookup; the two are to be one
+/// function once both have landed.
+fn resolved_platform_file(
+    model: &ros_launch_manifest_model::SystemModel,
+    target: &str,
+    bases: &[&Path],
+) -> Result<Option<std::path::PathBuf>, String> {
+    use sha2::Digest as _;
+    let suffix = format!(".system.{target}.yaml");
+    let inputs: Vec<&ros_launch_manifest_model::InputHash> = model
+        .meta
+        .inputs
+        .iter()
+        .filter(|i| i.path.ends_with(&suffix))
+        .collect();
+    if inputs.is_empty() {
+        return Ok(None);
+    }
+    let mut changed = None;
+    for input in &inputs {
+        let written = Path::new(&input.path);
+        let candidates: Vec<std::path::PathBuf> = if written.is_absolute() {
+            vec![written.to_path_buf()]
+        } else {
+            bases.iter().map(|b| b.join(written)).collect()
+        };
+        for path in candidates {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if format!("{:x}", sha2::Sha256::digest(&bytes)) == input.sha256 {
+                return Ok(Some(path));
+            }
+            changed.get_or_insert(path);
+        }
+    }
+    Err(match changed {
+        Some(path) => format!(
+            "{} has changed since the model was resolved",
+            path.display()
+        ),
+        None => format!(
+            "the platform file the model was resolved with ({}) was not found",
+            inputs
+                .iter()
+                .map(|i| i.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -1785,18 +1821,7 @@ mod transport_tests {
     use super::*;
 
     #[test]
-    fn the_transports_measured_range_is_read_with_its_units() {
-        assert_eq!(bytes("38B"), Ok(38));
-        assert_eq!(bytes("64 KiB"), Ok(64 << 10));
-        assert_eq!(bytes("2MiB"), Ok(2 << 20));
-        assert!(bytes("38").is_err(), "a bare number");
-        assert!(bytes("1.5KiB").is_err(), "a fraction");
-        assert!(bytes("38 kB").is_err(), "a decimal unit");
-        assert_eq!(hertz("50Hz"), Ok(50.0));
-        assert_eq!(hertz("1.5 kHz"), Ok(1500.0));
-        assert!(hertz("50").is_err());
-        assert!(hertz("0Hz").is_err());
-
+    fn the_transports_measured_range_is_read_as_ros_contract_writes_it() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("t.yaml");
         std::fs::write(
@@ -1815,17 +1840,56 @@ mod transport_tests {
             })
         );
         assert!(h.render_sources().contains("middleware_transport"));
-        std::fs::write(
-            &file,
-            "terms:\n  middleware_transport: { max_message: 38, max_rate: 50Hz, run: r, \
-             source: measured }\n",
-        )
-        .unwrap();
-        let e = Host::read(&[&file]).unwrap_err().to_string();
-        assert!(
-            e.contains("max_message") && e.contains("needs a unit"),
-            "{e}"
+        for (bad, why) in [
+            (
+                "max_message: 38, max_rate: 50Hz, run: r, source: stated",
+                "a bare number",
+            ),
+            (
+                "max_message: 38B, max_rate: 50Hz, run: r, source: measured",
+                "no `n`",
+            ),
+            (
+                "max_message: 0B, max_rate: 50Hz, run: r, source: stated",
+                "0B",
+            ),
+        ] {
+            std::fs::write(
+                &file,
+                format!("terms:\n  middleware_transport: {{ {bad} }}\n"),
+            )
+            .unwrap();
+            assert!(Host::read(&[&file]).is_err(), "{why} is refused");
+        }
+    }
+
+    /// The platform file's two keys, found through the model it resolved.
+    #[test]
+    fn the_platform_files_transport_and_range_are_read_for_the_run() {
+        use sha2::Digest as _;
+        let dir = tempfile::tempdir().unwrap();
+        let text = "target: posix\npriority_assignment: manual\nrealization:\n  middleware:\n    \
+                    transport: udpv4\nmeasured:\n  posix:\n    middleware_transport: \
+                    { max_message: 1KiB, max_rate: 50Hz, run: probe, source: measured, n: 9 }\n";
+        std::fs::write(dir.path().join("b.system.posix.yaml"), text).unwrap();
+        let mut model = ros_launch_manifest_model::SystemModel::default();
+        model
+            .meta
+            .inputs
+            .push(ros_launch_manifest_model::InputHash {
+                path: "b.system.posix.yaml".into(),
+                sha256: format!("{:x}", sha2::Sha256::digest(text.as_bytes())),
+                ..Default::default()
+            });
+        let (t, range, _) = stated_transport(&model, "posix", &[dir.path()])
+            .unwrap()
+            .expect("found");
+        assert_eq!(
+            t,
+            Some(ros_launch_manifest_types::realization::MiddlewareTransport::Udpv4)
         );
+        assert_eq!(range.map(|r| r.max_message_bytes), Some(1024));
+        assert_eq!(stated_transport(&model, "nros", &[dir.path()]), Ok(None));
     }
 }
 

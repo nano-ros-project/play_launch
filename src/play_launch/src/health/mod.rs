@@ -1450,6 +1450,10 @@ pub async fn run_health_task(inputs: HealthInputs) {
                 conditions.extend(params::clock_conditions(r.clock.as_ref(), sim_users));
             }
         }
+        // Read back without interception too.
+        if let Some(stated) = transport::stated() {
+            conditions.extend(transport::shm_conditions(&stated, &transports));
+        }
         let mut tf_view = None;
         if let Some(rx) = entities.as_ref() {
             let snap = rx.borrow().clone();
@@ -1465,7 +1469,11 @@ pub async fn run_health_task(inputs: HealthInputs) {
                     == Some(transport::Transport::Udpv4),
             ));
             if let Some(stated) = &stated_transport {
-                conditions.extend(transport::conditions(stated, &transports, &snap.rows));
+                conditions.extend(transport::unmeasured_conditions(
+                    stated,
+                    &transports,
+                    &snap.rows,
+                ));
             }
             if let Some(t) = snap.tf.as_ref() {
                 conditions.extend(tf::tf_conditions(t));

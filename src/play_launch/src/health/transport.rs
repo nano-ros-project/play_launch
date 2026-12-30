@@ -113,6 +113,13 @@ pub(crate) fn conditions(
     read_back: &[ProcessTransport],
     rows: &[LiveRow],
 ) -> Vec<Condition> {
+    let mut out = shm_conditions(stated, read_back);
+    out.extend(unmeasured_conditions(stated, read_back, rows));
+    out
+}
+
+/// `rt_transport_shm`, from the read-back alone.
+pub(crate) fn shm_conditions(stated: &Stated, read_back: &[ProcessTransport]) -> Vec<Condition> {
     let mut out = Vec::new();
     if stated.transport == Some(Transport::Udpv4) {
         for p in read_back.iter().filter(|p| p.shm_files > 0) {
@@ -142,6 +149,16 @@ pub(crate) fn conditions(
             });
         }
     }
+    out
+}
+
+/// `rt_transport_unmeasured`, from the interceptor's rows.
+pub(crate) fn unmeasured_conditions(
+    stated: &Stated,
+    read_back: &[ProcessTransport],
+    rows: &[LiveRow],
+) -> Vec<Condition> {
+    let mut out = Vec::new();
     let Some(m) = &stated.measured_for else {
         return out;
     };

@@ -1,8 +1,11 @@
-//! #628 P2: real-time processes held to UDP while their peers keep Fast DDS's
-//! default transports (shared memory and UDP). Fast DDS matches the two by
-//! locator, so messages must flow both ways; and the read-back of each
-//! real-time process's mappings must tell the one held to UDP from the one
-//! that was not (`dds_report.txt`, "Real-time processes' transport").
+//! #628 P2: the platform file holds the real-time processes to UDP
+//! (`realization.middleware.transport: udpv4`) while their peers keep Fast
+//! DDS's default transports (shared memory and UDP). Fast DDS matches the
+//! two by locator, so messages must flow both ways; the read-back of each
+//! real-time process's mappings must tell the ones held to UDP from one
+//! that kept its own setting (`dds_report.txt`), which Health reports
+//! (`rt_transport_shm`); and a topic past the measured range is reported
+//! (`rt_transport_unmeasured`).
 
 use std::{process::Stdio, time::Duration};
 
@@ -25,23 +28,24 @@ fn real_time_nodes_on_udp_exchange_messages_with_peers_on_shared_memory() {
     }
     let env = fixtures::install_env();
     let work = tempfile::TempDir::new().unwrap();
-    // `rt_*` are real-time; `rt_talker` and `rt_listener` are held to UDP,
-    // `rt_default` is real-time on the default transports (the control).
-    let udp = "<env name=\"FASTDDS_BUILTIN_TRANSPORTS\" value=\"UDPv4\"/>";
+    // `rt_*` are real-time and held to UDP by the platform file;
+    // `rt_default` sets Fast DDS's switch itself, which play_launch keeps
+    // (the control).
+    let own = "<env name=\"FASTDDS_BUILTIN_TRANSPORTS\" value=\"DEFAULT\"/>";
     let launch = work.path().join("mixed.launch.xml");
     std::fs::write(
         &launch,
         format!(
             "<launch>\
-             <node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"rt_talker\">{udp}\
+             <node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"rt_talker\">\
                <remap from=\"chatter\" to=\"to_best_effort\"/></node>\
              <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"be_listener\">\
                <remap from=\"chatter\" to=\"to_best_effort\"/></node>\
              <node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"be_talker\">\
                <remap from=\"chatter\" to=\"to_real_time\"/></node>\
-             <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"rt_listener\">{udp}\
+             <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"rt_listener\">\
                <remap from=\"chatter\" to=\"to_real_time\"/></node>\
-             <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"rt_default\">\
+             <node pkg=\"demo_nodes_cpp\" exec=\"listener\" name=\"rt_default\">{own}\
                <remap from=\"chatter\" to=\"to_real_time\"/></node>\
              </launch>"
         ),
@@ -55,7 +59,10 @@ fn real_time_nodes_on_udp_exchange_messages_with_peers_on_shared_memory() {
             "target: posix\npriority_assignment: manual\noverrides:\n  \
              rt_talker: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu} }}\n  \
              rt_listener: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu} }}\n  \
-             rt_default: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu} }}\n"
+             rt_default: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu} }}\n\
+             realization:\n  middleware:\n    transport: udpv4\n\
+             measured:\n  posix:\n    middleware_transport: {{ max_message: 8B, \
+             max_rate: 50Hz, run: test, source: stated }}\n"
         ),
     )
     .unwrap();
@@ -69,6 +76,13 @@ fn real_time_nodes_on_udp_exchange_messages_with_peers_on_shared_memory() {
             "--sched",
         ])
         .arg(&sched)
+        // The rows a topic's size and rate are read from.
+        .args(["--interception", "on"])
+        .env(
+            "PLAY_LAUNCH_INTERCEPTION_SO",
+            fixtures::repo_root()
+                .join("src/play_launch_interception/target/release/libplay_launch_interception.so"),
+        )
         .arg(&launch)
         // Every process on Fast DDS's default transports, as a user has them;
         // the test environment's profile turns shared memory off.
@@ -119,5 +133,25 @@ fn real_time_nodes_on_udp_exchange_messages_with_peers_on_shared_memory() {
     assert!(
         !text.contains("be_talker (pid"),
         "only real-time processes are read back:\n{text}"
+    );
+    assert!(text.contains("stated: udpv4"), "{text}");
+    let health = std::fs::read_to_string(work.path().join("play_log/latest/health.jsonl"))
+        .unwrap_or_default();
+    let opened = |kind: &str, subject: &str| {
+        health
+            .lines()
+            .any(|l| l.contains(&format!("\"{kind}\"")) && l.contains(subject))
+    };
+    assert!(
+        opened("rt_transport_shm", "rt_default"),
+        "the control's shared memory is reported:\n{health}"
+    );
+    assert!(
+        !opened("rt_transport_shm", "rt_talker") && !opened("rt_transport_shm", "rt_listener"),
+        "the held processes are not:\n{health}"
+    );
+    assert!(
+        opened("rt_transport_unmeasured", "/to_best_effort"),
+        "a message longer than the 8 B measured is reported:\n{health}"
     );
 }
