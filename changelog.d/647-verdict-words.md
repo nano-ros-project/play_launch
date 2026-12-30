@@ -1,5 +1,5 @@
 - **Added:** every bound `check --explain` reports leads with one word (nano-ros RFC-0154 D8a, #372):
-  - **Certified**, assuming the measured or declared figures it rests on (the stated costs, and each measured host term). `Certified, guaranteed` appears only where there are none.
+  - **Certified**, assuming the measured or declared figures it rests on (the stated costs, and each term the host states, named with its `source`, measured, stated or ASSUMED). `Certified, guaranteed` appears only where there are none.
   - **Analysed**, with the reason; a refusal reads `REFUSED: ...`.
   - **Unbounded**.
 

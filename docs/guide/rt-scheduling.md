@@ -2472,14 +2472,18 @@ RFC-0154 D8a, #372). The words change no number.
   premise is stated or proved. The word names what the bound assumes, each
   figure a run measured or a person declared: always the stated costs (a
   `budget` is a declared observed cost, never a proven worst case), and each
-  charged host term whose source is `measured`. `Certified, guaranteed`
-  appears only where a bound assumes no such figure.
+  term the host states (`--host` terms, the platform file's interrupt and
+  blocking rows), named with the `source` its file gives it, whether that
+  says measured, stated or ASSUMED: for example `interrupts (rtla osnoise,
+  ...)`. The source field is read, never the term's name.
+  `Certified, guaranteed` appears only where a bound assumes no such figure.
 - **Analysed**: computed, not certified, with the reason. A bound the checker
   refused reads `Analysed: REFUSED: ...`, with the checker's answers.
 - **Unbounded**: no response time.
 
 A chain is Certified only where the checker certified its route and every hop
-is Certified. It then assumes what its hops assume, that no message on it is
+is Certified; a hop with no bound reported reads Analysed, never Certified by
+its absence. It then assumes what its hops assume, that no message on it is
 lost, and each stated leg.
 
 `check` always prints which checker judged the bounds, with `--explain` or

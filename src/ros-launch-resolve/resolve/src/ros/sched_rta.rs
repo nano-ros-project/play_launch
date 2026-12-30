@@ -332,6 +332,9 @@ pub struct PathResponse {
     /// (#437, `Builder::depends_on`): those that can run on its CPUs and,
     /// transitively, the producers whose responses are release jitters there.
     pub depends_on: BTreeSet<String>,
+    /// The host's terms the bound rests on, each with the source its file
+    /// states ([`Host::stated_terms`]): what it is Certified assuming (#372).
+    pub terms: Vec<String>,
 }
 
 /// What the certificate says of a bound on a CPU where a message releases a
@@ -367,9 +370,9 @@ impl PathResponse {
     /// and each charged term whose source is a run's measure.
     fn assuming(&self) -> Vec<String> {
         let mut out = vec![STATED_COSTS.to_string()];
-        for s in &self.shares {
-            if s.name.contains("measured") && !out.contains(&s.name) {
-                out.push(s.name.clone());
+        for t in &self.terms {
+            if !out.contains(t) {
+                out.push(t.clone());
             }
         }
         out
@@ -489,6 +492,24 @@ impl ChainResponse {
                     .iter()
                     .filter_map(|(n, h)| paths.iter().find(|p| &p.node == n && &p.path == h))
                     .collect();
+                // A hop with no path of its own has no word: never
+                // Certified by its absence.
+                if hops.len() != self.hops.len() || hops.is_empty() {
+                    let lost: Vec<String> = self
+                        .hops
+                        .iter()
+                        .filter(|(n, h)| !paths.iter().any(|p| &p.node == n && &p.path == h))
+                        .map(|(n, h)| format!("{n}/{h}"))
+                        .collect();
+                    return Word::Analysed(format!(
+                        "its route is certified, but no bound is reported for {}",
+                        if lost.is_empty() {
+                            "any hop".to_string()
+                        } else {
+                            lost.join(", ")
+                        }
+                    ));
+                }
                 let mut assuming = Vec::new();
                 for p in &hops {
                     match p.word() {
@@ -4642,6 +4663,7 @@ pub(super) fn responses_of(
             };
             let depends_on = builder.depends_on(node);
             out.paths.push(PathResponse {
+                terms: host.stated_terms(),
                 depends_on,
                 callbacks: names,
                 lean: false,
@@ -10800,13 +10822,21 @@ overrides:
         let mut ok = proved_plan();
         ok.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
         assert_eq!(outcomes(&ok), before, "the checker changes no number");
-        let w = lidar(&ok).word();
-        assert_eq!(
-            w,
-            Word::Certified {
-                assuming: vec![STATED_COSTS.to_string()]
-            }
-        );
+        // Certified assuming the stated costs and every term the host states,
+        // each with its file's source.
+        let Word::Certified { assuming } = lidar(&ok).word() else {
+            panic!("{:?}", lidar(&ok).word())
+        };
+        assert_eq!(assuming[0], STATED_COSTS);
+        for t in [
+            "how late the kernel wakes a real-time thread (test)",
+            "interrupts (test)",
+            "the middleware's own threads (test)",
+            "the middleware's locks (test)",
+            "the timer's alarm (test)",
+        ] {
+            assert!(assuming.iter().any(|a| a == t), "{t}: {assuming:?}");
+        }
         assert!(
             lidar(&ok)
                 .describe()
@@ -10837,20 +10867,82 @@ overrides:
         none.outcome = Outcome::Overloaded;
         assert_eq!(none.word(), Word::Unbounded);
 
-        // A measured figure it rests on is named: certified assuming it,
-        // never guaranteed.
-        let mut measured = lidar(&ok);
-        let term = "kernel release latency (measured.posix.kernel_release_latency, measured: r1)";
-        measured.shares.push(Share {
-            name: term.into(),
+        // A term is named by its source field, whatever its name or its
+        // source says: an ASSUMED source with no "measured" in it is named,
+        // and a share whose name says "measured" is not a term.
+        let assumed = QUIET.replace(
+            "interrupts: { cost: 0us, period: 10ms, source: test }",
+            "interrupts: { cost: 0us, period: 10ms, source: \"ASSUMED: osnoise on another host\" }",
+        );
+        let host = [hosts::model("6.8.0-rt", true, -1), assumed];
+        let host: Vec<&str> = host.iter().map(String::as_str).collect();
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 3,",
+            );
+        let mut other = run(LAUNCH, CONTRACT, &apart, &host, false);
+        other.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
+        let mut named = lidar(&other);
+        named.shares.push(Share {
+            name: "a measured share that no term states".into(),
             times: 1,
-            total: 34_000,
+            total: 1,
         });
-        match measured.word() {
-            Word::Certified { assuming } => assert!(assuming.iter().any(|a| a == term)),
+        let Word::Certified { assuming } = named.word() else {
+            panic!("{:?}", named.word())
+        };
+        assert!(
+            assuming
+                .iter()
+                .any(|a| a == "interrupts (ASSUMED: osnoise on another host)"),
+            "{assuming:?}"
+        );
+        assert!(
+            !assuming.iter().any(|a| a.contains("no term states")),
+            "{assuming:?}"
+        );
+        assert!(!named.word().headline().contains("guaranteed"));
+
+        // A chain whose route is certified is Certified only with a bound
+        // for each hop: one with no path reported fails closed.
+        let chain = |hops: &[(&str, &str)]| ChainResponse {
+            scope_id: 0,
+            name: "c".into(),
+            max_latency_ms: 100.0,
+            route: vec![],
+            hops: hops
+                .iter()
+                .map(|(n, h)| (n.to_string(), h.to_string()))
+                .collect(),
+            total_ms: 1.0,
+            missing: vec![],
+            best_ms: None,
+            max_jitter_ms: None,
+            assumes: vec![],
+            shape: Ok(()),
+            walk: vec![],
+            lean: Some(RouteVerdict::Certified {
+                total: 0,
+                proved: true,
+                lossless: vec![],
+                legs: vec![],
+            }),
+        };
+        assert!(
+            chain(&[("/lidar", "sample")])
+                .word(&ok.paths)
+                .is_certified()
+        );
+        match chain(&[("/lidar", "sample"), ("/gone", "x")]).word(&ok.paths) {
+            Word::Analysed(why) => assert!(why.contains("/gone/x"), "{why}"),
             w => panic!("{w:?}"),
         }
-        assert!(!measured.word().headline().contains("guaranteed"));
+        assert!(!chain(&[]).word(&ok.paths).is_certified());
         assert_eq!(
             Word::Certified { assuming: vec![] }.headline(),
             "Certified, guaranteed"
