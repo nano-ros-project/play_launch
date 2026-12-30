@@ -1133,6 +1133,7 @@ dependencies = [
  "play_launch_parser",
  "play_launch_parser_pyload",
  "pyo3",
+ "ros-launch-manifest-cert",
  "ros-launch-manifest-check",
  "ros-launch-manifest-derive",
  "ros-launch-manifest-model",
