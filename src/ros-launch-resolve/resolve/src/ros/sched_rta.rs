@@ -5169,6 +5169,8 @@ fn route_of(
             start: last.start,
             streams: last.streams,
             bound,
+            // Format 18's entry stream is not written yet.
+            entry: None,
         };
         let total = system
             .route_total(route.start, &route.streams)
@@ -5176,7 +5178,11 @@ fn route_of(
         return Ok((s, system.push_route(route), false, total));
     }
     legs.push(certificate::Leg::Route(last));
-    let c = certificate::Chain { legs, bound };
+    let c = certificate::Chain {
+        legs,
+        bound,
+        entry: None,
+    };
     let total = system
         .chain_total(&c)
         .ok_or_else(|| "a task on it has no claim".to_string())?;
