@@ -472,8 +472,9 @@ struct SubOutage {
     /// Takes whose on-time verdict waits on their publish being read:
     /// (stamp, take time, verdict once known: `Some(None)` undecided), in
     /// take order. The monitor is advanced no further than the oldest, so
-    /// no silence is reported that a pending take ends.
-    pending: std::collections::VecDeque<(u64, u64, Option<Option<bool>>)>,
+    /// no silence is reported that a pending take ends. The last field: a
+    /// tick left it unsettled, so it held the silence after it (#591).
+    pending: std::collections::VecDeque<(u64, u64, Option<Option<bool>>, bool)>,
     /// How many of its outage episodes were written, and the ones held back
     /// past [`OUTAGE_EPISODES_WRITTEN`] (play_launch #119).
     cap: OutageCap,
@@ -2989,7 +2990,7 @@ impl RuleEngine {
             (Some(_), Some((_, None))) => None,
         };
         let stamp = published.map_or(0, |(k, _)| k);
-        o.pending.push_back((stamp, ts, verdict));
+        o.pending.push_back((stamp, ts, verdict, false));
         self.drain_outage(topic_hash, handle, ts);
     }
 
@@ -3002,18 +3003,20 @@ impl RuleEngine {
         };
         let mut found = Vec::new();
         let mut doubtful = Vec::new();
-        while let Some(&(_, at, verdict)) = o.pending.front() {
+        while let Some(&(_, at, verdict, waited)) = o.pending.front() {
             // A publish never read in the settle window: the take counts as
             // on time, as the trace cannot say otherwise.
             let verdict = match verdict {
                 Some(v) => v,
-                None if self.all_read || now_ns.saturating_sub(at) >= drop::SETTLE_NS => {
-                    self.outage_hold_max_ns =
-                        self.outage_hold_max_ns.max(now_ns.saturating_sub(at));
-                    Some(true)
-                }
+                None if self.all_read || now_ns.saturating_sub(at) >= drop::SETTLE_NS => Some(true),
                 None => break,
             };
+            // #591: a take a tick left waiting for its publish held the
+            // silence after it, which is judged up to `now_ns - at` late. One
+            // settled before any tick delayed nothing a tick would judge.
+            if waited {
+                self.outage_hold_max_ns = self.outage_hold_max_ns.max(now_ns.saturating_sub(at));
+            }
             o.pending.pop_front();
             if verdict.is_none() {
                 o.undecided_takes += 1;
@@ -3058,6 +3061,14 @@ impl RuleEngine {
         let keys: Vec<(u64, u64)> = self.outages.keys().copied().collect();
         for (topic_hash, handle) in keys {
             self.drain_outage(topic_hash, handle, now_ns);
+            // #591: what this tick could not settle holds the silence after it.
+            if let Some(front) = self
+                .outages
+                .get_mut(&(topic_hash, handle))
+                .and_then(|o| o.pending.front_mut())
+            {
+                front.3 = true;
+            }
             self.summarise_held_outages((topic_hash, handle), now_ns);
             if self.all_read {
                 self.note_undecided_outages((topic_hash, handle), now_ns);
@@ -13651,6 +13662,32 @@ pub(crate) mod tests {
         re.tick(settled);
         let _ = std::fs::remove_dir_all(&tmp);
         assert_eq!(re.outage_hold_max_ns(), settled - 10 * 1_000_000);
+    }
+
+    /// #591: a take read before its publish is re-timed when the publish
+    /// is read. Read in the same sweep, before the tick, it held nothing the
+    /// tick would judge, so no hold is recorded. Read only after a tick left
+    /// it waiting, the silence after it was judged that much later, and the
+    /// hold is recorded from the take's time to its settling.
+    #[test]
+    fn a_take_held_over_a_tick_records_its_hold_and_no_other_does() {
+        use crate::interception::EventKind::{Publish, SubscriptionInit, Take};
+        let ms = 1_000_000;
+        let run = |publish_after_tick: bool| {
+            let v = sub_view(transmission(Some(5.0), Some(50.0)), false);
+            let (mut re, tmp) = trace_engine(v, &format!("hold_591_{publish_after_tick}"));
+            re.observe(&ev(SubscriptionInit, "/t", 9, 0, 0));
+            re.observe(&ev(Take, "/t", 9, 10, 1));
+            if publish_after_tick {
+                re.tick(20 * ms);
+            }
+            re.observe(&ev(Publish, "/t", 1, 8, 1));
+            re.tick(30 * ms);
+            let _ = std::fs::remove_dir_all(&tmp);
+            re.outage_hold_max_ns()
+        };
+        assert_eq!(run(false), 0);
+        assert_eq!(run(true), 20 * ms);
     }
 
     /// A lossless subscriber with no `max_latency` is not judged: a sample

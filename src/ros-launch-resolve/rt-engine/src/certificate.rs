@@ -113,6 +113,94 @@ pub struct ClusterClaim {
     pub r: Ns,
 }
 
+/// The format of a system with chains (ros-contract #30, v0.3.82): format 7
+/// and routes joined by external legs, each a stated bound through a node
+/// with no case.
+pub const FORMAT_CHAINS: u32 = 10;
+
+/// The format of a pool of workers on a set of CPUs (ros-contract #172,
+/// v0.3.83), bounded by its serialised core: a case of its own.
+pub const FORMAT_POOL: u32 = 11;
+
+/// A pool of an executor whose dispatch a test pins as work-conserving, as
+/// ros-contract's checker reads it (format 11): one bound `R` for every job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolCase {
+    pub format: u32,
+    pub id: String,
+    pub producer: Producer,
+    pub facts: PoolFacts,
+    pub claim: PoolClaim,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolFacts {
+    pub pool: PoolHead,
+    pub jobs: Vec<PoolJob>,
+    pub above: Vec<PoolAbove>,
+}
+
+/// The pool, its dispatch and what its run keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolHead {
+    pub thread: String,
+    pub set: Vec<u32>,
+    pub wake: Ns,
+    pub handoff: Ns,
+    pub dispatch: String,
+    pub pinned_by: PinnedBy,
+    pub fifo: bool,
+    pub set_fixed: bool,
+    pub throttling: bool,
+    pub confined: bool,
+    pub suspends: bool,
+}
+
+/// The executor and the test that pin its dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PinnedBy {
+    pub executor: String,
+    pub version: String,
+    pub distro: String,
+    pub test: String,
+}
+
+/// One callback of the pool. `releases` is `proved`, `stream` (with
+/// `from`, stated) or `unproved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolJob {
+    pub task: String,
+    pub cost: Ns,
+    pub period: Ns,
+    pub jitter: Ns,
+    pub releases: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// Work of the set at the pool's priority (`equal`, with its own bound
+/// `R`) or above (`above`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolAbove {
+    pub name: String,
+    pub cpu: u32,
+    pub cost: Ns,
+    pub period: Ns,
+    pub jitter: Ns,
+    pub priority: String,
+    #[serde(rename = "R", skip_serializing_if = "Option::is_none")]
+    pub r: Option<Ns>,
+    pub releases: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolClaim {
+    #[serde(rename = "R")]
+    pub r: Ns,
+}
+
 impl ClusterCase {
     /// The case of `tasks` on `cpus` CPUs with lag `lag` and sources `irq`,
     /// claiming each bound [`crate::cluster::global_fp_lag_irq`] finds.
@@ -164,6 +252,40 @@ pub struct SystemCase {
     /// Absent in a format 6 line, where it is a decode error.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
+    /// Format 10: routes joined by external legs, with a bound each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chains: Vec<Chain>,
+}
+
+/// One chain of a system (format 10): routes and external legs, alternating,
+/// starting and ending with a route. The checker sums each route's total and
+/// each leg's stated bound. A leg is never checked: a chain certified
+/// through one is certified on its statement (`assumed.legs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Chain {
+    pub legs: Vec<Leg>,
+    pub bound: Ns,
+}
+
+/// A leg of a [`Chain`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Leg {
+    Route(RouteLeg),
+    /// From the route before publishing on its output to the route after
+    /// taking that change from outside: transport in, the node with no case,
+    /// transport out. `from_out` is for the reader.
+    External {
+        from_out: String,
+        bound: Ns,
+    },
+}
+
+/// A route within a chain: a first task and the streams it crosses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RouteLeg {
+    pub start: End,
+    pub streams: Vec<usize>,
 }
 
 /// One route of a system (format 7): its first task, the streams it crosses
@@ -214,12 +336,38 @@ impl SystemCase {
             cases,
             streams,
             routes: Vec::new(),
+            chains: Vec::new(),
         }
+    }
+
+    /// Add `chain`, which makes this a format 10 system; its index.
+    pub fn add_chain(&mut self, chain: Chain) -> usize {
+        self.format = FORMAT_CHAINS;
+        self.chains.push(chain);
+        self.chains.len() - 1
+    }
+
+    /// What the checker sums for `chain`: each route's total and each leg's
+    /// bound. `None` where a route has none.
+    pub fn chain_total(&self, chain: &Chain) -> Option<Ns> {
+        let mut total: Ns = 0;
+        for leg in &chain.legs {
+            let n = match leg {
+                Leg::Route(r) => self.route_total(&Route {
+                    start: r.start,
+                    streams: r.streams.clone(),
+                    bound: 0,
+                })?,
+                Leg::External { bound, .. } => *bound,
+            };
+            total = total.checked_add(n)?;
+        }
+        Some(total)
     }
 
     /// Add `route`, which makes this a format 7 system; its index.
     pub fn add_route(&mut self, route: Route) -> usize {
-        self.format = FORMAT_ROUTES;
+        self.format = self.format.max(FORMAT_ROUTES);
         self.routes.push(route);
         self.routes.len() - 1
     }

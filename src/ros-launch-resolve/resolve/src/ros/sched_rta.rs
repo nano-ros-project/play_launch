@@ -34,7 +34,10 @@ use ros_launch_manifest_types::{CallMode, EffectiveTrigger};
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
-    certificate::{self, Case, ClusterCase, Premises, Producer, Stream, SystemCase},
+    certificate::{
+        self, Case, ClusterCase, PinnedBy, PoolAbove, PoolCase, PoolClaim, PoolFacts, PoolHead,
+        PoolJob, Premises, Producer, Stream, SystemCase,
+    },
     chains, cluster, pool, route, search,
 };
 use std::{
@@ -314,8 +317,22 @@ pub struct ChainResponse {
     /// Whether ros-contract's format 7 can answer the route (#372): `Err`
     /// names what it does not carry.
     pub shape: Result<(), String>,
+    /// The route's vertices in order, as format 10 needs them (#372).
+    pub walk: Vec<Step>,
     /// What ros-contract's checker said of the route, once asked.
     pub lean: Option<RouteVerdict>,
+}
+
+/// One vertex of a chain's route: what a format 10 leg through it states.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub node: String,
+    pub path: Option<String>,
+    pub stimulus: bool,
+    /// The path's declared `max_latency`, ms.
+    pub declared_ms: Option<f64>,
+    /// The link's `max_transport` from the vertex before, ms.
+    pub transport_in_ms: Option<f64>,
 }
 
 /// What became of a chain's route on its way to ros-contract's checker
@@ -325,12 +342,15 @@ pub enum RouteVerdict {
     /// Not written, and why.
     NotWritten(String),
     /// Certified at `total` ns. `lossless` names each stream the checker
-    /// lists as assumed to lose no message (`assumed.lossless`). The chain is
-    /// proved where every hop's bound is proved too.
+    /// lists as assumed to lose no message (`assumed.lossless`), `legs` each
+    /// external leg it took as stated (`assumed.legs`, format 10). The chain
+    /// is proved where every hop's bound is proved too and it has no leg: a
+    /// leg is stated, never checked.
     Certified {
         total: Ns,
         proved: bool,
         lossless: Vec<String>,
+        legs: Vec<String>,
     },
     /// The sum of the claimed bounds and stated deliveries is over the
     /// chain's bound.
@@ -345,7 +365,10 @@ pub enum RouteVerdict {
 pub struct RouteCase {
     pub chain: usize,
     pub system: usize,
+    /// Its index among the system's routes, or its chains where `legs`.
     pub route: usize,
+    /// Written as a format 10 chain, through external legs.
+    pub legs: bool,
     pub total: Ns,
 }
 
@@ -386,6 +409,13 @@ pub struct Responses {
     pub cluster_answers: BTreeMap<Vec<u32>, (usize, usize)>,
     /// Of the claims of [`Self::pool_twins`]: accepted, and claimed.
     pub pool_arithmetic: (usize, usize),
+    /// Each pinned pool of play_launch_container's executor as a format 11
+    /// case (#572, ros-contract #172), with the callback of each job.
+    pub pool_cases: Vec<(PoolCase, Vec<String>)>,
+    /// A pinned pool whose case is not written, with why.
+    pub pool_unwritten: Vec<(String, String)>,
+    /// What the checker said of each pool case, by its thread.
+    pub pool_verdicts: Vec<(String, PoolVerdict)>,
     /// What [`Self::check_with_lean`] found, for the closing note.
     pub lean: Option<String>,
     /// Claims ros-contract's checker did not accept, and checker failures: errors.
@@ -582,6 +612,9 @@ struct Builder<'a> {
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     /// As [`Responses::clusters`].
     clusters: std::cell::RefCell<Vec<ClusterEntry>>,
+    /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
+    pool_cases: std::cell::RefCell<Vec<(PoolCase, Vec<String>)>>,
+    pool_unwritten: std::cell::RefCell<Vec<(String, String)>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
     in_order: std::cell::Cell<bool>,
     /// The callbacks of a multi-threaded executor that it can starve (#572),
@@ -589,9 +622,10 @@ struct Builder<'a> {
     starvable: std::cell::RefCell<BTreeMap<String, String>>,
     /// Every callback of a multi-threaded executor.
     in_pool: std::cell::RefCell<BTreeSet<String>>,
-    /// Of [`Self::starvable`], those of a pinned pool (#572): its executor
-    /// runs them on a thread of their own below the workers.
-    below_pool: std::cell::RefCell<BTreeSet<String>>,
+    /// The callbacks of a pinned pool (#522), whose executor is
+    /// play_launch_container's: its dispatch keeps a callback of a mutually
+    /// exclusive group of two or more from starving (#572).
+    fair_pool: std::cell::RefCell<BTreeSet<String>>,
     /// The callbacks whose messages release each callback.
     released_by: std::cell::RefCell<BTreeMap<String, Vec<String>>>,
 }
@@ -924,31 +958,31 @@ impl<'a> Builder<'a> {
             systems: Default::default(),
             pool_twins: Default::default(),
             clusters: Default::default(),
+            pool_cases: Default::default(),
+            pool_unwritten: Default::default(),
             shares: Default::default(),
             in_order: Default::default(),
             starvable: Default::default(),
             in_pool: Default::default(),
-            below_pool: Default::default(),
+            fair_pool: Default::default(),
             released_by: Default::default(),
         }
     }
 
     /// The policy of the thread named `executor`.
     /// Whether `executor` is a pinned pool (#522): play_launch's container
-    /// pins its workers one per CPU, and runs each mutually exclusive group
-    /// of two or more callbacks on a thread one priority below them (#572).
-    /// play_launch refuses the pins at a fixed priority of 1, where there is
-    /// no priority below, so such a container is a pool like any other, as
-    /// is one on a single CPU or not real-time, which it does not pin.
+    /// pins its workers one per CPU and dispatches by rclcpp#2702's rule,
+    /// which keeps every mutually exclusive group in the pool from starving
+    /// (#572). One on a single CPU, or not real-time, it does not pin: a
+    /// pool like any other.
     fn pinned_pool(&self, executor: &str) -> bool {
         // play_launch pins only a real-time container on several CPUs
         // (`pinned_workers::cpus_for`).
         self.containers.pinned(executor, self.index)
             && matches!(self.class_of(executor), Some("SCHED_FIFO" | "SCHED_RR"))
-            && self.place(executor).is_some_and(|p| {
-                p.cluster.as_ref().is_some_and(|c| c.len() > 1)
-                    && p.task.priority.level().is_some_and(|l| l > 1)
-            })
+            && self
+                .place(executor)
+                .is_some_and(|p| p.cluster.as_ref().is_some_and(|c| c.len() > 1))
     }
 
     fn class_of(&self, executor: &str) -> Option<&str> {
@@ -1940,13 +1974,17 @@ impl<'a> Builder<'a> {
                 self.in_pool
                     .borrow_mut()
                     .extend(mine.iter().map(|c| c.name.clone()));
-                let starvable = self.starvable_of(node, callbacks, &mine);
                 if self.pinned_pool(&self.executor(node)) {
-                    self.below_pool
+                    // Its dispatch passes over no callback of a free group
+                    // (play_launch_container#13, pinned by its
+                    // test_fair_dispatch).
+                    self.fair_pool
                         .borrow_mut()
-                        .extend(starvable.iter().map(|(c, _)| c.clone()));
+                        .extend(mine.iter().map(|c| c.name.clone()));
+                } else {
+                    let starvable = self.starvable_of(node, callbacks, &mine);
+                    self.starvable.borrow_mut().extend(starvable);
                 }
-                self.starvable.borrow_mut().extend(starvable);
             }
             entry.1.callbacks.extend(mine);
             entry.1.missing.extend(missing);
@@ -2708,7 +2746,14 @@ impl<'a> Builder<'a> {
             |(timed, _)| &mut timed.analysis,
         );
         let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
-        self.pool_twins(&pool_verdicts, &settled.serialised);
+        self.pool_twins(&pools, &pool_verdicts, &settled.serialised);
+        self.pool_cases(
+            &pools,
+            &cpus,
+            &pool_verdicts,
+            &settled.serialised,
+            &settled.above,
+        );
         self.solve_on(&cpus, timed, limited, pool_verdicts, &settled.fed)
     }
 
@@ -2756,11 +2801,17 @@ impl<'a> Builder<'a> {
     /// them. A claim is kept only where the core, analysed so,
     /// gives exactly the pool's bound; a pinned pool's lower bound, or one
     /// that settled no bound, is not the core's.
-    fn pool_twins(&self, verdicts: &[Vec<Verdict>], serialised: &[Core]) {
-        for (verdicts, core) in verdicts.iter().zip(serialised) {
+    fn pool_twins(&self, pools: &[pool::Pool], verdicts: &[Vec<Verdict>], serialised: &[Core]) {
+        for ((p, verdicts), core) in pools.iter().zip(verdicts).zip(serialised) {
             let Some(pool) = core.threads.first() else {
                 continue;
             };
+            // A pinned pool of play_launch_container's executor is stated as
+            // a pool case of its own (format 11), which the checker answers
+            // in full rather than as arithmetic.
+            if self.pinned_pool(&p.thread.name) {
+                continue;
+            }
             // One thread per callback at the pool's priority: tasks of one
             // level in different slots, which the checker serves in any
             // order, charging each the others as ranked ahead of it.
@@ -2810,6 +2861,155 @@ impl<'a> Builder<'a> {
                 self.pool_twins.borrow_mut().push((case, names));
             }
         }
+    }
+
+    /// Each pinned pool of play_launch_container's executor as ros-contract's
+    /// pool case (format 11, #572, ros-contract #172). Its dispatch is pinned
+    /// as work-conserving by a test that replays the container's traces
+    /// against the rule's model ([`PINNED_BY_TEST`]), so the case may state
+    /// it. One bound for every job: the largest of the pool's callbacks'
+    /// serialised bounds. A pool missing a fact the case needs is not written,
+    /// and says what.
+    fn pool_cases(
+        &self,
+        pools: &[pool::Pool],
+        cpus: &[Option<u32>],
+        verdicts: &[Vec<Verdict>],
+        serialised: &[Core],
+        above: &[Vec<pool::Above>],
+    ) {
+        for (k, p) in pools.iter().enumerate() {
+            if !self.pinned_pool(&p.thread.name) {
+                continue;
+            }
+            match self.pool_case(p, cpus, &verdicts[k], &serialised[k], &above[k]) {
+                Ok(case) => self.pool_cases.borrow_mut().push(case),
+                Err(why) => self
+                    .pool_unwritten
+                    .borrow_mut()
+                    .push((p.thread.name.clone(), why)),
+            }
+        }
+    }
+
+    fn pool_case(
+        &self,
+        p: &pool::Pool,
+        cpus: &[Option<u32>],
+        verdicts: &[Verdict],
+        serialised: &Core,
+        above: &[pool::Above],
+    ) -> Result<(PoolCase, Vec<String>), String> {
+        let name = &p.thread.name;
+        if let Some(m) = p.thread.missing.first() {
+            return Err(m.clone());
+        }
+        let wake = match &p.wake {
+            Fact::Known(w) => *w,
+            Fact::Missing(m) => return Err(m.clone()),
+        };
+        for v in verdicts {
+            if !matches!(v.outcome, Outcome::Bounded(_)) {
+                return Err(format!("a bound for {}", v.callback));
+            }
+        }
+        let set: Vec<u32> = p.set.iter().filter_map(|&i| cpus[i]).collect();
+        let handoff = p.thread.callbacks.iter().map(|c| c.tail).max().unwrap_or(0);
+        let mine = serialised
+            .threads
+            .first()
+            .ok_or_else(|| "its serialised core".to_string())?;
+        let mut jobs = Vec::new();
+        let mut names = Vec::new();
+        for (cb, given) in mine.callbacks.iter().zip(&p.thread.callbacks) {
+            let Fact::Known(cost) = cb.cost else {
+                return Err(format!("the cost of {}", cb.name));
+            };
+            let (a, releases, from) = match (cb.releases.as_slice(), given.releases.as_slice()) {
+                ([Release::Every(Fact::Known(a))], [Release::Every(_)]) => (*a, "proved", None),
+                ([Release::Every(Fact::Known(a))], [Release::After { callback, .. }]) => {
+                    (*a, "stream", Some(callback.clone()))
+                }
+                _ => {
+                    return Err(format!(
+                        "how often {} is released, as one period and jitter",
+                        cb.name
+                    ));
+                }
+            };
+            jobs.push(PoolJob {
+                task: cb.name.clone(),
+                cost,
+                period: a.period,
+                jitter: a.jitter,
+                releases: releases.into(),
+                from,
+            });
+            names.push(cb.name.clone());
+        }
+        let mut entries = Vec::new();
+        for a in above {
+            let Fact::Known((cost, arrival)) = &a.work else {
+                return Err(format!("the cost and releases of {}", a.name));
+            };
+            if a.equal && a.bound.is_none() {
+                return Err(format!(
+                    "a bound for {}, at {name}'s priority, which the pool can delay",
+                    a.name
+                ));
+            }
+            entries.push(PoolAbove {
+                name: a.name.clone(),
+                cpu: cpus[p.set[a.cpu]].unwrap_or_default(),
+                cost: *cost,
+                period: arrival.period,
+                jitter: arrival.jitter,
+                priority: if a.equal { "equal" } else { "above" }.into(),
+                r: a.equal.then_some(a.bound).flatten(),
+                // A load as the CPUs' cases state it: its stated work, by
+                // its stated period (format 5's `releases` absent).
+                releases: if a.from.is_some() { "stream" } else { "proved" }.into(),
+                from: a.from.clone(),
+            });
+        }
+        let claim = pool_window(&jobs, &entries, handoff, wake).ok_or_else(|| {
+            format!("a window of its serialised core that closes within {POOL_HORIZON_NS} ns")
+        })?;
+        let id = format!("{}-pool", name.trim_start_matches('/').replace('/', "-"));
+        let case = PoolCase {
+            format: certificate::FORMAT_POOL,
+            id,
+            producer: Producer {
+                name: "play_launch check".into(),
+                version: crate::producer::DEFAULT_VERSION.into(),
+            },
+            facts: PoolFacts {
+                pool: PoolHead {
+                    thread: name.clone(),
+                    set,
+                    wake,
+                    handoff,
+                    dispatch: "work-conserving".into(),
+                    pinned_by: PinnedBy {
+                        executor: "play_launch PinnedExecutor".into(),
+                        version: crate::producer::DEFAULT_VERSION.into(),
+                        distro: std::env::var("ROS_DISTRO").unwrap_or_else(|_| "unknown".into()),
+                        test: PINNED_BY_TEST.into(),
+                    },
+                    fifo: self.class_of(name) == Some("SCHED_FIFO"),
+                    // The plan's set, which play_launch applies and audits
+                    // (`sched_changed`), and its pins (#522).
+                    set_fixed: true,
+                    throttling: self.host.throttle().is_some(),
+                    confined: true,
+                    suspends: false,
+                },
+                jobs,
+                above: entries,
+            },
+            claim: PoolClaim { r: claim },
+        };
+        Ok((case, names))
     }
 
     fn solve_on(
@@ -3149,7 +3349,7 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
         return;
     }
     let starvable = builder.starvable.borrow();
-    let below = builder.below_pool.borrow();
+    let fair = builder.fair_pool.borrow();
     let released_by = builder.released_by.borrow();
     // Each callback, with the starvable callbacks its release rests on.
     let mut roots: BTreeMap<String, BTreeSet<String>> = starvable
@@ -3182,30 +3382,23 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
             .flatten()
             .collect();
         if rests.is_empty() {
-            if p.callbacks.iter().any(|c| in_pool.contains(c))
-                && let Kind::Bounded { why, .. } = &mut p.kind
-            {
-                why.push_str(&format!("; {POOL_ASSUMPTION}"));
+            if let Kind::Bounded { why, .. } = &mut p.kind {
+                if p.callbacks.iter().any(|c| fair.contains(c)) {
+                    why.push_str(&format!("; {FAIR_POOL}"));
+                } else if p.callbacks.iter().any(|c| in_pool.contains(c)) {
+                    why.push_str(&format!("; {POOL_ASSUMPTION}"));
+                }
             }
             continue;
         }
         let why: Vec<String> = rests
             .iter()
-            .map(|r| {
-                if below.contains(*r) {
-                    below_the_pool(r, &starvable[*r])
-                } else {
-                    work_conserving(r, &starvable[*r])
-                }
-            })
+            .map(|r| work_conserving(r, &starvable[*r]))
             .collect();
-        // A callback on the thread below the pool has no figure: the pool's
-        // is not its own.
-        let figure = |x| (!rests.iter().any(|r| below.contains(*r))).then_some(x);
         p.outcome = match std::mem::replace(&mut p.outcome, Outcome::Overloaded) {
             Outcome::Bounded(x) => Outcome::Unbounded {
                 missing: why,
-                known: figure(x),
+                known: Some(x),
             },
             Outcome::Unbounded { mut missing, known } => {
                 for w in why {
@@ -3213,10 +3406,7 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
                         missing.push(w);
                     }
                 }
-                Outcome::Unbounded {
-                    missing,
-                    known: known.and_then(figure),
-                }
+                Outcome::Unbounded { missing, known }
             }
             other => other,
         };
@@ -3242,24 +3432,75 @@ pub(crate) fn work_conserving(callback: &str, why: &str) -> String {
     )
 }
 
-/// How [`below_the_pool`] begins.
-pub(crate) const BELOW_POOL: &str = "a bound for a callback below a pinned pool: ";
+/// The longest window a pool case's bound is looked for in: 10 s.
+const POOL_HORIZON_NS: Ns = 10_000_000_000;
 
-/// The remedy for a callback that leaves the pool (#572).
-pub(crate) const KEEP_IN_POOL: &str = "To keep a callback in the pool, give it a callback group \
-     of its own (reentrant, or mutually exclusive with one callback) and state that in the \
-     contract's `concurrency:`";
-
-/// Why a callback of a pinned pool's mutually exclusive group of two or
-/// more, or one it releases, has no bound (#572): the container runs that
-/// group on a thread one priority below its workers, which is not analysed.
-pub(crate) fn below_the_pool(callback: &str, why: &str) -> String {
-    format!(
-        "{BELOW_POOL}{callback} runs on a thread of its own one priority below the pinned \
-         workers, since {why} and rclcpp's MultiThreadedExecutor could starve it there (Teper \
-         et al., IEEE TCAD 2024; #572). {KEEP_IN_POOL}"
-    )
+/// The least `R > 0` with `D(R) + I(R) + (3 N(R) + 1) wake <= R`, the
+/// check a pool case asks of its claim (ros-contract's `Rta.Pool.poolCheck`):
+/// `D` the jobs' releases in the window times their cost and hand-off, `N`
+/// their count, `I` the `above` entries' charge. An `equal` entry is charged
+/// `eta(T, J + R_e - C, L) C`, which bounds the checker's `within`; a burst
+/// is one release more per unit. `None` past the horizon.
+fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> Option<Ns> {
+    let eta = |t: Ns, j: Ns, l: Ns| l.saturating_add(j).div_ceil(t.max(1));
+    let at = |l: Ns| -> Ns {
+        let n: Ns = jobs.iter().map(|j| eta(j.period, j.jitter, l)).sum();
+        let d: Ns = jobs
+            .iter()
+            .map(|j| eta(j.period, j.jitter, l).saturating_mul(j.cost + handoff))
+            .sum();
+        let i: Ns = above
+            .iter()
+            .map(|a| {
+                let j = match a.r {
+                    Some(r) => a.jitter.saturating_add(r.saturating_sub(a.cost)),
+                    None => a.jitter,
+                };
+                eta(a.period, j, l).saturating_mul(a.cost)
+            })
+            .sum();
+        d.saturating_add(i)
+            .saturating_add((3 * n + 1).saturating_mul(wake))
+    };
+    let mut r: Ns = jobs.iter().map(|j| j.cost + handoff).max()?.max(1);
+    while r <= POOL_HORIZON_NS {
+        let next = at(r);
+        if next <= r {
+            return Some(r);
+        }
+        r = next;
+    }
+    None
 }
+
+/// The test a pool case's `pinned_by` names (#572): CI replays the traces of
+/// the pinned play_launch_container's `test_fair_dispatch` against the
+/// rule's model, on each distribution it builds (`just test-cpp`).
+pub(crate) const PINNED_BY_TEST: &str =
+    "play_launch rt-engine dispatch_replay over play_launch_container test_fair_dispatch";
+
+/// What ros-contract's checker said of a pool case (format 11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolVerdict {
+    /// Every job within `r` of its release, on the stated dispatch,
+    /// premises and streams.
+    Certified { r: Ns },
+    /// The arithmetic does not show the bound.
+    NotShown,
+    /// Something the case states is not one the check analyses.
+    Unknown(String),
+}
+
+/// What a certified pool case takes on trust (format 11's `assumed`).
+pub(crate) const POOL_CASE_ASSUMES: &str = "ASSUMED: its dispatch as play_launch_container's \
+     test_fair_dispatch pins it, the plan's SCHED_FIFO, fixed and confined set and no \
+     throttling, which the run's schedule audit reads back, and the releases its messages state";
+
+/// What a pinned pool's bound rests on (#572): its executor's dispatch,
+/// pinned as work-conserving by a test, which is no proof of the bound.
+pub(crate) const FAIR_POOL: &str = "on play_launch_container's dispatch, which passes over no \
+     callback of a free mutually exclusive group (rclcpp#2702's rule, pinned as work-conserving \
+     by its test_fair_dispatch; ros-contract #172)";
 
 fn no_cpu(executor: &str) -> String {
     format!(
@@ -3560,6 +3801,8 @@ pub(super) fn responses_of(
     attach_routes(&mut out);
     out.pool_twins = builder.pool_twins.take();
     out.clusters = builder.clusters.take();
+    out.pool_cases = builder.pool_cases.take();
+    out.pool_unwritten = builder.pool_unwritten.take();
     out.shares = builder.shares.take();
     out.in_order = builder.in_order.get();
     out.parameter_services = host.parameter_services().map(|(_, _, from)| from);
@@ -3668,6 +3911,33 @@ fn chains(
         };
         let found = composed.found;
         let shape = route_shape(&g, &found, &composed.missing);
+        let walk: Vec<Step> = {
+            let mut prev: Option<usize> = None;
+            found
+                .vertices
+                .iter()
+                .filter_map(|(node, path)| {
+                    let v = g
+                        .vertices
+                        .iter()
+                        .position(|x| &x.node == node && &x.path == path)?;
+                    let transport_in_ms = prev.and_then(|p| {
+                        g.edges
+                            .iter()
+                            .find(|e| e.from == p && e.to == v)
+                            .and_then(|e| e.transport_ms)
+                    });
+                    prev = Some(v);
+                    Some(Step {
+                        node: node.clone(),
+                        path: path.clone(),
+                        stimulus: g.vertices[v].stimulus,
+                        declared_ms: g.vertices[v].exec_ms,
+                        transport_in_ms,
+                    })
+                })
+                .collect()
+        };
         let mut route: Vec<String> = Vec::new();
         for (node, _) in &found.vertices {
             if route.last() != Some(node) {
@@ -3691,6 +3961,7 @@ fn chains(
             max_jitter_ms: sp.path.max_jitter.as_ref().and_then(|b| b.ms()),
             assumes: Vec::new(),
             shape,
+            walk,
             lean: None,
         });
     }
@@ -3709,10 +3980,11 @@ fn attach_routes(out: &mut Responses) {
         }
         let written = route_of(chain, &out.paths, &mut out.systems);
         match written {
-            Ok((system, route, total)) => out.routes.push(RouteCase {
+            Ok((system, route, legs, total)) => out.routes.push(RouteCase {
                 chain: c,
                 system,
                 route,
+                legs,
                 total,
             }),
             Err(why) => chain.lean = Some(RouteVerdict::NotWritten(why)),
@@ -3720,37 +3992,88 @@ fn attach_routes(out: &mut Responses) {
     }
 }
 
-/// `chain`'s route in one of `systems`: (system, route, the total the checker
-/// is to find).
+/// `chain`'s route in one of `systems`: (system, its index, whether it is a
+/// format 10 chain, the total the checker is to find).
+///
+/// A hop the analysis bounds is a task. A run of hops it does not (a node that
+/// is not real-time) between two such tasks is an external leg (format 10),
+/// whose stated bound is the transport into it, each of its paths' declared
+/// `max_latency`, the transports between them, and the transport out. A route
+/// must start and end at a task.
 fn route_of(
     chain: &ChainResponse,
     paths: &[PathResponse],
     systems: &mut [(SystemCase, Vec<Vec<String>>)],
-) -> Result<(usize, usize, Ns), String> {
-    // Each hop's one callback.
-    let mut callbacks = Vec::new();
-    for (node, path) in &chain.hops {
-        let p = paths
-            .iter()
-            .find(|p| &p.node == node && &p.path == path)
-            .ok_or_else(|| format!("{node}/{path} has no response time"))?;
-        match p.callbacks.as_slice() {
-            [one] => callbacks.push(one.clone()),
-            _ => {
-                return Err(format!(
-                    "{node}/{path} is not one callback, so not one task"
-                ));
+) -> Result<(usize, usize, bool, Ns), String> {
+    enum Part {
+        Task(String),
+        Leg { from_out: String, bound_ms: f64 },
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    for step in chain.walk.iter().filter(|s| !s.stimulus) {
+        let path = step.path.as_deref().unwrap_or_default();
+        let analysed = paths.iter().find(|p| p.node == step.node && p.path == path);
+        match analysed {
+            Some(p) => {
+                let [one] = p.callbacks.as_slice() else {
+                    return Err(format!(
+                        "{}/{path} is not one callback, so not one task",
+                        step.node
+                    ));
+                };
+                if let Some(Part::Leg { bound_ms, .. }) = parts.last_mut() {
+                    *bound_ms += step.transport_in_ms.ok_or_else(|| {
+                        format!("the link into {} states no `max_transport`", step.node)
+                    })?;
+                }
+                parts.push(Part::Task(one.clone()));
+            }
+            None => {
+                let own = step.declared_ms.ok_or_else(|| {
+                    format!(
+                        "{}/{path} has no response time and no `max_latency`",
+                        step.node
+                    )
+                })?;
+                let into = step.transport_in_ms.ok_or_else(|| {
+                    format!("the link into {} states no `max_transport`", step.node)
+                })?;
+                match parts.last_mut() {
+                    Some(Part::Leg { from_out, bound_ms }) => {
+                        *from_out += &format!(" -> {}", step.node);
+                        *bound_ms += into + own;
+                    }
+                    Some(Part::Task(_)) => parts.push(Part::Leg {
+                        from_out: step.node.clone(),
+                        bound_ms: into + own,
+                    }),
+                    None => {
+                        return Err(format!(
+                            "it starts at {}, which is not real-time, and a route starts at a task",
+                            step.node
+                        ));
+                    }
+                }
             }
         }
     }
-    let Some(first) = callbacks.first() else {
-        return Err("it has no hop that is charged".into());
-    };
+    match parts.last() {
+        None => return Err("it has no hop that is charged".into()),
+        Some(Part::Leg { from_out, .. }) => {
+            return Err(format!(
+                "it ends at {from_out}, which is not real-time, and a route ends at a task"
+            ));
+        }
+        Some(Part::Task(_)) => {}
+    }
     let place = |names: &[Vec<String>], name: &str| {
         names.iter().enumerate().find_map(|(case, n)| {
             let task = n.iter().position(|x| x == name)?;
             Some(certificate::End { case, task })
         })
+    };
+    let Some(Part::Task(first)) = parts.first() else {
+        unreachable!("parts starts with a task")
     };
     let Some(s) = systems
         .iter()
@@ -3761,39 +4084,72 @@ fn route_of(
         ));
     };
     let (system, names) = &mut systems[s];
-    let mut ends = Vec::new();
-    for name in &callbacks {
-        let end = place(names, name)
-            .ok_or_else(|| format!("{name} is not in the system its route starts in"))?;
-        if system.claimed(end).is_none() {
-            return Err(format!("{name} has no claim to check"));
+    // Each run of tasks is a route leg; each leg between them is external.
+    let mut legs: Vec<certificate::Leg> = Vec::new();
+    let mut run: Vec<certificate::End> = Vec::new();
+    let close = |run: &mut Vec<certificate::End>,
+                 system: &SystemCase,
+                 names: &[Vec<String>]|
+     -> Result<certificate::RouteLeg, String> {
+        let mut streams = Vec::new();
+        for pair in run.windows(2) {
+            let k = system
+                .streams
+                .iter()
+                .position(|st| st.producer == pair[0] && st.consumer == pair[1])
+                .ok_or_else(|| {
+                    format!(
+                        "no stream carries {}'s messages to {}",
+                        names[pair[0].case][pair[0].task], names[pair[1].case][pair[1].task]
+                    )
+                })?;
+            streams.push(k);
         }
-        ends.push(end);
-    }
-    let mut streams = Vec::new();
-    for pair in ends.windows(2) {
-        let k = system
-            .streams
-            .iter()
-            .position(|st| st.producer == pair[0] && st.consumer == pair[1])
-            .ok_or_else(|| {
-                format!(
-                    "no stream carries {}'s messages to {}",
-                    names[pair[0].case][pair[0].task], names[pair[1].case][pair[1].task]
-                )
-            })?;
-        streams.push(k);
-    }
-    let route = certificate::Route {
-        start: ends[0],
-        streams,
-        bound: (chain.max_latency_ms * MS).round() as Ns,
+        let leg = certificate::RouteLeg {
+            start: run[0],
+            streams,
+        };
+        run.clear();
+        Ok(leg)
     };
+    for part in &parts {
+        match part {
+            Part::Task(name) => {
+                let end = place(names, name)
+                    .ok_or_else(|| format!("{name} is not in the system its route starts in"))?;
+                if system.claimed(end).is_none() {
+                    return Err(format!("{name} has no claim to check"));
+                }
+                run.push(end);
+            }
+            Part::Leg { from_out, bound_ms } => {
+                legs.push(certificate::Leg::Route(close(&mut run, system, names)?));
+                legs.push(certificate::Leg::External {
+                    from_out: from_out.clone(),
+                    bound: (bound_ms * MS).round() as Ns,
+                });
+            }
+        }
+    }
+    let last = close(&mut run, system, names)?;
+    let bound = (chain.max_latency_ms * MS).round() as Ns;
+    if legs.is_empty() {
+        let route = certificate::Route {
+            start: last.start,
+            streams: last.streams,
+            bound,
+        };
+        let total = system
+            .route_total(&route)
+            .ok_or_else(|| "a task on it has no claim".to_string())?;
+        return Ok((s, system.add_route(route), false, total));
+    }
+    legs.push(certificate::Leg::Route(last));
+    let c = certificate::Chain { legs, bound };
     let total = system
-        .route_total(&route)
+        .chain_total(&c)
         .ok_or_else(|| "a task on it has no claim".to_string())?;
-    let k = system.add_route(route);
-    Ok((s, k, total))
+    Ok((s, system.add_chain(c), true, total))
 }
 
 /// Whether ros-contract's format 7 answers `found`'s route (#372): a latest
@@ -3804,7 +4160,20 @@ fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> R
     if g.route != route::Route::Latest {
         return Err("an earliest route, which format 7 does not answer".into());
     }
-    if !missing.is_empty() {
+    // A node that is not real-time is a fact missing from the total, and
+    // an external leg of format 10 where its path states a `max_latency`:
+    // that is the leg's stated bound. Any other missing fact is not.
+    let stated: BTreeSet<String> = found
+        .vertices
+        .iter()
+        .filter(|(node, path)| {
+            g.vertices
+                .iter()
+                .any(|v| &v.node == node && &v.path == path && !v.stimulus && v.exec_ms.is_some())
+        })
+        .map(|(node, _)| chains::not_real_time(node))
+        .collect();
+    if missing.iter().any(|m| !stated.contains(m)) {
         return Err("its total is not a bound".into());
     }
     if found.sampling_cost_ms > 0.0 || !found.assumed.is_empty() || !found.unknown_reads.is_empty()
@@ -4070,7 +4439,16 @@ impl Responses {
             (!case.claims.is_empty())
                 .then(|| serde_json::to_string(case).expect("a cluster serializes") + "\n")
         });
-        cases.chain(systems).chain(pools).chain(clusters).collect()
+        let pool_cases = self
+            .pool_cases
+            .iter()
+            .map(|(c, _)| serde_json::to_string(c).expect("a pool case serializes") + "\n");
+        cases
+            .chain(systems)
+            .chain(pools)
+            .chain(pool_cases)
+            .chain(clusters)
+            .collect()
     }
 
     /// Every case, each with the callback of each task: those written alone,
@@ -4095,6 +4473,7 @@ impl Responses {
             .iter()
             .any(|p| matches!(p.kind, Kind::Proved { .. }) || p.message == Some(Message::Claimed))
             && self.pool_twins.is_empty()
+            && self.pool_cases.is_empty()
             && self.routes.is_empty()
             && !self
                 .clusters
@@ -4231,6 +4610,46 @@ impl Responses {
             }
         }
         self.pool_arithmetic = pool;
+        // Each pool case: every job answered alike (format 11).
+        let mut certified = 0;
+        for (case, names) in &self.pool_cases {
+            let said: Vec<String> = (0..names.len())
+                .map(|k| {
+                    answers
+                        .get(&(case.id.clone(), k))
+                        .cloned()
+                        .unwrap_or_else(|| "no answer".into())
+                })
+                .collect();
+            let verdict = if said.iter().all(|a| a == "bounded") {
+                certified += 1;
+                PoolVerdict::Certified { r: case.claim.r }
+            } else if said.iter().any(|a| a == "not_shown") {
+                PoolVerdict::NotShown
+            } else {
+                PoolVerdict::Unknown(
+                    said.into_iter()
+                        .find(|a| a != "bounded")
+                        .unwrap_or_default(),
+                )
+            };
+            if let PoolVerdict::Certified { r } = verdict {
+                for p in &mut self.paths {
+                    if !p.callbacks.is_empty()
+                        && p.callbacks.iter().all(|c| names.contains(c))
+                        && let Kind::Bounded { why, .. } = &mut p.kind
+                    {
+                        why.push_str(&format!(
+                            "; certified within {} ms by ros-contract's checker for its pool \
+                             (format 11), never proved: {POOL_CASE_ASSUMES}",
+                            r as f64 / MS
+                        ));
+                    }
+                }
+            }
+            self.pool_verdicts
+                .push((case.facts.pool.thread.clone(), verdict));
+        }
         // Of proved bounds, and of those with a message on their CPU.
         let (mut accepted, mut claimed) = ([0, 0], [0, 0]);
         for p in &mut self.paths {
@@ -4290,6 +4709,26 @@ impl Responses {
                 pool.0, pool.1
             );
         }
+        if !self.pool_cases.is_empty() || !self.pool_unwritten.is_empty() {
+            note += &format!(
+                ", and {certified} of {} pools of play_launch's pinned executor certified by its \
+                 pool case (format 11), never proved: {POOL_CASE_ASSUMES}",
+                self.pool_cases.len() + self.pool_unwritten.len()
+            );
+            for (thread, v) in &self.pool_verdicts {
+                match v {
+                    PoolVerdict::Certified { .. } => {}
+                    PoolVerdict::NotShown => {
+                        note +=
+                            &format!("; {thread}'s case: its arithmetic does not show the bound")
+                    }
+                    PoolVerdict::Unknown(why) => note += &format!("; {thread}'s case: {why}"),
+                }
+            }
+            for (thread, why) in &self.pool_unwritten {
+                note += &format!("; {thread}'s case is not written: it needs {why}");
+            }
+        }
         note += &self.judge_routes(&route_answers);
         self.lean = Some(note);
     }
@@ -4317,7 +4756,8 @@ impl Responses {
             let chain = &self.chains[rc.chain];
             let name = |e: &certificate::End| names[e.case][e.task].clone();
             let at = format!("event_chains.{}", chain.name);
-            let line = answers.get(&(system.id.clone(), rc.route));
+            let kind = if rc.legs { "chain" } else { "route" };
+            let line = answers.get(&(system.id.clone(), kind, rc.route));
             let total = line.and_then(|v| v["total"].as_u64());
             let verdict = match line.map(|v| &v["answer"]) {
                 None => {
@@ -4352,17 +4792,39 @@ impl Responses {
                         .filter_map(|k| system.streams.get(k.as_u64()? as usize))
                         .map(|s| format!("{} to {}", name(&s.producer), name(&s.consumer)))
                         .collect();
+                    let legs = line
+                        .and_then(|v| v["assumed"]["legs"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .map(|l| {
+                            format!(
+                                "{} within {:.3} ms",
+                                l["from_out"].as_str().unwrap_or("?"),
+                                l["bound"].as_u64().unwrap_or_default() as f64 / MS
+                            )
+                        })
+                        .collect();
                     RouteVerdict::Certified {
                         total: rc.total,
                         proved: false,
                         lossless,
+                        legs,
                     }
                 }
                 Some(serde_json::Value::String(a)) if a == "exceeds" => {
                     RouteVerdict::Exceeds { total: rc.total }
                 }
                 Some(serde_json::Value::Object(o)) if o.contains_key("unknown") => {
-                    let why = &o["unknown"];
+                    // Format 10 names the route at fault: `{segment, why}`.
+                    let segment = o["unknown"]["segment"].as_u64();
+                    let why = match segment {
+                        Some(_) => &o["unknown"]["why"],
+                        None => &o["unknown"],
+                    };
+                    let in_segment = |w: String| match segment {
+                        Some(i) => format!("{w} (in its route {i})"),
+                        None => w,
+                    };
                     let stream = |k: &serde_json::Value| {
                         k.as_u64()
                             .and_then(|k| system.streams.get(k as usize))
@@ -4374,16 +4836,19 @@ impl Responses {
                             case: e["case"].as_u64().unwrap_or_default() as usize,
                             task: e["task"].as_u64().unwrap_or_default() as usize,
                         };
-                        RouteVerdict::Unknown(format!(
+                        RouteVerdict::Unknown(in_segment(format!(
                             "the checker did not bound {}",
                             names
                                 .get(end.case)
                                 .and_then(|n| n.get(end.task))
                                 .cloned()
                                 .unwrap_or_default()
-                        ))
+                        )))
                     } else if let Some(k) = why.get("not_held") {
-                        RouteVerdict::Unknown(format!("the stream {} does not hold", stream(k)))
+                        RouteVerdict::Unknown(in_segment(format!(
+                            "the stream {} does not hold",
+                            stream(k)
+                        )))
                     } else {
                         self.lean_rejected.push((
                             at,
@@ -4410,20 +4875,28 @@ impl Responses {
             };
             let verdict = match verdict {
                 RouteVerdict::Certified {
-                    total, lossless, ..
+                    total,
+                    lossless,
+                    legs,
+                    ..
                 } => {
-                    let proved = chain.hops.iter().all(|(n, p)| {
-                        self.paths.iter().any(|x| {
-                            &x.node == n
-                                && &x.path == p
-                                && x.lean
-                                && matches!(x.kind, Kind::Proved { .. })
-                        })
-                    });
+                    // A stated leg is never checked, so a chain through one
+                    // is never proved.
+                    let proved = legs.is_empty()
+                        && !rc.legs
+                        && chain.hops.iter().all(|(n, p)| {
+                            self.paths.iter().any(|x| {
+                                &x.node == n
+                                    && &x.path == p
+                                    && x.lean
+                                    && matches!(x.kind, Kind::Proved { .. })
+                            })
+                        });
                     RouteVerdict::Certified {
                         total,
                         proved,
                         lossless,
+                        legs,
                     }
                 }
                 v => v,
@@ -4444,11 +4917,42 @@ impl Responses {
         if count.iter().all(|&n| n == 0) {
             return String::new();
         }
-        format!(
-            "; of the event chains' routes (format 7), {} certified, {} over their bound, {} \
-             not answered, and {} not written",
+        let mut note = format!(
+            "; of the event chains' routes (formats 7 and 10), {} certified, {} over their \
+             bound, {} not answered, and {} not written",
             count[0], count[1], count[2], count[3]
-        )
+        );
+        // What the certified routes take on trust, together: no message lost
+        // on a stream, and each stated leg (#372).
+        let (mut lossless, mut legs) = (BTreeSet::new(), BTreeSet::new());
+        for c in &self.chains {
+            if let Some(RouteVerdict::Certified {
+                lossless: l,
+                legs: g,
+                ..
+            }) = &c.lean
+            {
+                lossless.extend(l.iter().cloned());
+                legs.extend(g.iter().cloned());
+            }
+        }
+        if !lossless.is_empty() || !legs.is_empty() {
+            note += "; they assume";
+            if !lossless.is_empty() {
+                note += &format!(
+                    " no message lost from {}",
+                    lossless.into_iter().collect::<Vec<_>>().join(", ")
+                );
+            }
+            if !legs.is_empty() {
+                note += &format!(
+                    "{} that each stated leg holds, which is never checked: {}",
+                    if note.ends_with("assume") { "" } else { " and" },
+                    legs.into_iter().collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+        note
     }
 
     fn lower_proved(&mut self, why: &str) {
@@ -4583,30 +5087,6 @@ impl Responses {
                         reasons()
                     ),
                 )),
-                // #572: a pinned pool runs the group below its workers.
-                Outcome::Unbounded { missing, .. }
-                    if missing.iter().any(|m| m.starts_with(BELOW_POOL)) =>
-                {
-                    let names: Vec<&str> = missing
-                        .iter()
-                        .filter_map(|m| m.strip_prefix(BELOW_POOL))
-                        .filter_map(|m| m.split(" runs on").next())
-                        .collect();
-                    out.push(warning(
-                        "response-time",
-                        at,
-                        format!(
-                            "{}/{} has no response time: it rests on the callback{} {}, which \
-                             runs on a thread one priority below its container's pinned \
-                             workers, since its mutually exclusive group holds two or more \
-                             callbacks (#572), and that thread is not analysed. {KEEP_IN_POOL}",
-                            p.node,
-                            p.path,
-                            if names.len() > 1 { "s" } else { "" },
-                            names.join(", "),
-                        ),
-                    ));
-                }
                 // #572: the figure is what it would be, not a least time, so
                 // it is never compared with max_latency.
                 Outcome::Unbounded { missing, known }
@@ -5011,8 +5491,9 @@ type Assumed = Vec<(String, usize, String)>;
 /// Each claim's answer by (case id, task).
 type Answers = BTreeMap<(String, usize), String>;
 
-/// Each route's answer line by (system id, route), format 7.
-type RouteAnswers = BTreeMap<(String, usize), serde_json::Value>;
+/// Each route's or chain's answer line by (system id, `"route"` or
+/// `"chain"`, its index): formats 7 and 10.
+type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 
 fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, RouteAnswers)> {
     use std::io::Write;
@@ -5034,10 +5515,15 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
     let mut routes = RouteAnswers::new();
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
-        // Format 7: one line per route, after the streams'.
-        if let Some(k) = v["route"].as_u64() {
-            let id = v["id"].as_str().unwrap_or_default().to_string();
-            routes.insert((id, k as usize), v);
+        // Format 7: one line per route, after the streams'; format 10: one
+        // per chain, after the routes'.
+        for kind in ["route", "chain"] {
+            if let Some(k) = v[kind].as_u64() {
+                let id = v["id"].as_str().unwrap_or_default().to_string();
+                routes.insert((id, kind, k as usize), v.clone());
+            }
+        }
+        if v["route"].is_u64() || v["chain"].is_u64() {
             continue;
         }
         // Format 6: what a stream that holds takes on trust.
@@ -5065,7 +5551,11 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
             );
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
-        let task = v["task"].as_u64().unwrap_or(u64::MAX) as usize;
+        // Format 11: one line per job, keyed by the job's index.
+        let task = match v["job"].as_u64() {
+            Some(k) => k as usize,
+            None => v["task"].as_u64().unwrap_or(u64::MAX) as usize,
+        };
         let answer = match &v["answer"] {
             serde_json::Value::String(s) => s.clone(),
             serde_json::Value::Object(o) => o
@@ -5088,8 +5578,20 @@ fn route_words(v: &RouteVerdict) -> String {
         RouteVerdict::NotWritten(why) => format!("not checked by format 7: {why}"),
         RouteVerdict::Certified {
             total,
+            proved: _,
+            lossless: _,
+            legs,
+        } if !legs.is_empty() => format!(
+            "certified, with stated legs, by ros-contract's checker at {:.3} ms; never proved: \
+             ASSUMED: each stated leg holds ({}) and no message on it is lost",
+            *total as f64 / MS,
+            legs.join(", ")
+        ),
+        RouteVerdict::Certified {
+            total,
             proved,
             lossless,
+            legs: _,
         } => format!(
             "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}",
             *total as f64 / MS,
@@ -8629,8 +9131,8 @@ topics:
         // The route is certified, and proved, since every hop is.
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, lossless })
-                if *total == r.routes[0].total && lossless == &["/detect/scan to /brake/obstacles"]),
+            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, lossless, legs })
+                if legs.is_empty() && *total == r.routes[0].total && lossless == &["/detect/scan to /brake/obstacles"]),
             "{:?}",
             stop.lean
         );
@@ -8731,6 +9233,143 @@ topics:
         );
     }
 
+    /// #372, format 10: the chain `stop` passes through `relay`, which is not
+    /// real-time: detect, then a leg through relay stated as the link in,
+    /// relay's `max_latency` and the link out (1 + 5 + 1 ms), then brake.
+    #[test]
+    fn a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg() {
+        let launch = LAUNCH.replace(
+            "</launch>",
+            "  <node pkg=\"p\" exec=\"relay\" name=\"relay\"/>\n</launch>",
+        );
+        let contract = CONTRACT
+            .replace(
+                "    sub: { obstacles: { link: local } }\n",
+                "    sub: { relayed: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }\n",
+            )
+            .replace(
+                "      brake: { trigger: { input: [obstacles] }, output: [cmd], max_latency: 15ms }\n",
+                "      brake: { trigger: { input: [relayed] }, output: [cmd], max_latency: 15ms }\n  \
+                 relay:\n    sub: { obstacles: { link: local } }\n    pub: { relayed: {} }\n    paths:\n      \
+                 relay: { trigger: { input: [obstacles] }, output: [relayed], max_latency: 5ms }\n",
+            )
+            .replace(
+                "  /obstacles: { type: std_msgs/msg/Header, pub: [detect/obstacles], sub: [brake/obstacles] }\n",
+                "  /obstacles: { type: std_msgs/msg/Header, pub: [detect/obstacles], sub: [relay/obstacles] }\n  \
+                 /relayed: { type: std_msgs/msg/Header, pub: [relay/relayed], sub: [brake/relayed] }\n",
+            );
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let fresh = || run(&launch, &contract, &apart, &q, false);
+        let r = fresh();
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert_eq!(stop.lean, None, "written: {:?}", stop.lean);
+        let [rc] = r.routes[..] else {
+            panic!("{:?}", r.routes)
+        };
+        assert!(rc.legs);
+        let (system, names) = &r.systems[rc.system];
+        assert_eq!(system.format, certificate::FORMAT_CHAINS);
+        let chain = &system.chains[rc.route];
+        let [
+            certificate::Leg::Route(a),
+            certificate::Leg::External { from_out, bound },
+            certificate::Leg::Route(b),
+        ] = &chain.legs[..]
+        else {
+            panic!("{chain:?}")
+        };
+        assert_eq!(names[a.start.case][a.start.task], "/detect/scan");
+        assert_eq!(names[b.start.case][b.start.task], "/brake/relayed");
+        assert_eq!((from_out.as_str(), *bound), ("/relay", 7_000_000));
+        assert_eq!(chain.bound, 60_000_000);
+        let claimed = |e| system.claimed(e).unwrap();
+        assert_eq!(rc.total, claimed(a.start) + 7_000_000 + claimed(b.start));
+        // A chain that ends at relay has no route to end with.
+        let to_relay = contract.replace(
+            "output: [/cmd], max_latency: 60ms",
+            "output: [/relayed], max_latency: 60ms",
+        );
+        let r2 = run(&launch, &to_relay, &apart, &q, false);
+        let stop = r2.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.lean, Some(RouteVerdict::NotWritten(w)) if w.contains("ends at /relay")),
+            "{:?}",
+            stop.lean
+        );
+        let Some(exe) =
+            real_checker("a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg")
+        else {
+            return;
+        };
+        // Certified with its stated leg, and never proved.
+        let mut r = fresh();
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert_eq!(
+            stop.lean,
+            Some(RouteVerdict::Certified {
+                total: rc.total,
+                proved: false,
+                lossless: Vec::new(),
+                legs: vec!["/relay within 7.000 ms".into()],
+            })
+        );
+        let table = r.render();
+        assert!(
+            table.contains("route: certified, with stated legs"),
+            "{table}"
+        );
+        let note = r.lean.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("1 certified")
+                && note.contains("each stated leg holds")
+                && note.contains("/relay within 7.000 ms"),
+            "{note}"
+        );
+        // Even with every hop proved, a stated leg keeps it unproved.
+        let mut r = fresh();
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        for p in &mut r.paths {
+            p.lean = true;
+            p.kind = Kind::Proved { row: "R1" };
+        }
+        let mut a = RouteAnswers::new();
+        a.insert(
+            ("system".to_string(), "chain", 0),
+            serde_json::json!({"id": "system", "chain": 0, "answer": "certified",
+                "total": rc.total, "assumed": {"lossless": [], "legs": [{"from_out": "/relay", "bound": 7_000_000}]}}),
+        );
+        r.routes = vec![rc];
+        r.judge_routes(&a);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(
+                stop.lean,
+                Some(RouteVerdict::Certified { proved: false, .. })
+            ),
+            "{:?}",
+            stop.lean
+        );
+        // Its bound one nanosecond under the total: over it.
+        let mut r = fresh();
+        let k = r.routes[0].route;
+        r.systems[0].0.chains[k].bound = rc.total - 1;
+        r.check_with_lean(&Checker::Found(exe));
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert_eq!(stop.lean, Some(RouteVerdict::Exceeds { total: rc.total }));
+    }
+
     /// #572, #34: a callback whose release rests on a starvable one through
     /// two messages is withheld too: detect (starvable, with watch in its
     /// group) releases brake, which releases act. `act` is named before
@@ -8800,7 +9439,7 @@ topics:
         let fresh = || on_quiet(CONTRACT, &apart);
         let answer = |r: &mut Responses, line: serde_json::Value| {
             let mut a = RouteAnswers::new();
-            a.insert(("system".to_string(), 0), line);
+            a.insert(("system".to_string(), "route", 0), line);
             let note = r.judge_routes(&a);
             let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
             (note, stop.lean.clone())
@@ -8956,7 +9595,7 @@ topics:
         for (s, _) in &mut systems {
             s.routes.clear();
         }
-        let (_, _, total) = route_of(&chain, &r.paths, &mut systems).unwrap();
+        let (_, _, _, total) = route_of(&chain, &r.paths, &mut systems).unwrap();
         assert_eq!(total, r.routes[0].total);
         let want = systems[0].0.routes[0].clone();
         // A path of the hop's node that is not the hop, listed first.
@@ -10174,17 +10813,14 @@ overrides:
         }
     }
 
-    /// #572: play_launch's pinned container runs a mutually exclusive group
-    /// of two or more callbacks on a thread of its own, one priority below
-    /// its workers. `a` states no `concurrency:`, so its timer shares
-    /// rclcpp's default group with its parameter services: NOT BOUNDED for
-    /// that placement, with no figure (the pool's is not its own) and the
-    /// remedy named. `b` states `exclusive: []` and keeps its bound in the
-    /// pool. In rclcpp's own container `a` is withheld for starvation
-    /// instead. At priority 1 there is no priority below, so play_launch
-    /// does not pin the container and it is bounded as a stock pool.
+    /// #572: play_launch's pinned container dispatches by rclcpp#2702's
+    /// rule and keeps every group in its pool. `a` states no `concurrency:`,
+    /// so its timer shares rclcpp's default group with its parameter
+    /// services, and is bounded there all the same, resting on the dispatch;
+    /// so is `b`, with `exclusive: []`. In rclcpp's own container `a` is
+    /// withheld for starvation. A fixed priority of 1 pins too.
     #[test]
-    fn a_pinned_pool_runs_a_group_of_several_below_its_workers() {
+    fn a_pinned_pool_keeps_a_group_of_several_on_its_workers() {
         let launch = r#"<launch>
   <node_container pkg="rclcpp_components" exec="component_container_mt" name="box" namespace="/">
     <composable_node pkg="p" plugin="p::A" name="a"/>
@@ -10227,61 +10863,178 @@ overrides:
                 other => panic!("{n}: {other:?}"),
             };
         let pinned = run_in(launch, contract, &plan(20), &host, false, false);
-        assert_eq!(kind(&pinned, "/a"), Kind::NotBounded);
-        let why = missing(&pinned, "/a");
-        assert!(
-            why.starts_with(BELOW_POOL) && why.contains(KEEP_IN_POOL),
-            "{why}"
-        );
-        assert!(
-            !why.contains(WORK_CONSERVING),
-            "not starvable below the pool: {why}"
-        );
-        assert_eq!(figure(&pinned, "/a"), None, "no figure of its own");
-        assert!(
-            matches!(kind(&pinned, "/b"), Kind::Bounded { why, .. } if why.contains("pinned one per CPU")),
-            "{:?}",
-            kind(&pinned, "/b")
-        );
+        for n in ["/a", "/b"] {
+            assert!(
+                matches!(kind(&pinned, n), Kind::Bounded { why, .. }
+                    if why.contains("pinned one per CPU") && why.contains(FAIR_POOL)
+                        && !why.contains(POOL_ASSUMPTION)),
+                "{n}: {:?}",
+                kind(&pinned, n)
+            );
+        }
         let said = pinned.render();
-        assert!(
-            said.contains("one priority below the pinned workers"),
-            "{said}"
-        );
-        let warned: Vec<String> = pinned
-            .diagnostics()
-            .iter()
-            .map(|d| d.message.clone())
-            .filter(|m| m.starts_with("/a/tick has no response time"))
-            .collect();
-        assert!(
-            warned.len() == 1
-                && warned[0].contains("one priority below")
-                && warned[0].contains(KEEP_IN_POOL),
-            "{warned:?}"
-        );
-        // On one CPU no worker is pinned apart: not below a pinned pool (#34).
+        assert!(!said.contains("one priority below"), "{said}");
+        // On one CPU no worker is pinned apart (#34): not the pinned pool's
+        // dispatch, so a group of several stays starvable.
         let one = plan(20).replace("cpus: [2, 3]", "cpus: [2]");
         let single = run_in(launch, contract, &one, &host, false, false);
+        let why = missing(&single, "/a");
         assert!(
-            !missing(&single, "/a").contains(BELOW_POOL),
-            "{}",
-            missing(&single, "/a")
+            why.contains(WORK_CONSERVING) && !why.contains(FAIR_POOL),
+            "{why}"
         );
         // rclcpp's own container: starvable, as #577.
         let stock = run_in(launch, contract, &plan(20), &host, false, true);
         assert!(missing(&stock, "/a").contains(WORK_CONSERVING));
-        // Priority 1: not pinned, a stock pool.
-        let bottom = run_in(launch, contract, &plan(1), &host, false, false);
-        let why = missing(&bottom, "/a");
         assert!(
-            why.contains(WORK_CONSERVING) && !why.contains(BELOW_POOL),
-            "{why}"
-        );
-        assert!(
-            !matches!(kind(&bottom, "/b"), Kind::Bounded { why, .. } if why.contains("pinned one per CPU")),
+            matches!(kind(&stock, "/b"), Kind::Bounded { why, .. }
+                if why.contains(POOL_ASSUMPTION) && !why.contains(FAIR_POOL)),
             "{:?}",
-            kind(&bottom, "/b")
+            kind(&stock, "/b")
+        );
+        // Priority 1: pinned as well, no group runs below the workers now.
+        let bottom = run_in(launch, contract, &plan(1), &host, false, false);
+        assert!(
+            matches!(kind(&bottom, "/a"), Kind::Bounded { why, .. }
+                if why.contains("pinned one per CPU") && why.contains(FAIR_POOL)),
+            "{:?}",
+            kind(&bottom, "/a")
+        );
+    }
+
+    /// #572, ros-contract #172: a pinned pool of play_launch's executor is
+    /// written as a pool case (format 11): its dispatch stated
+    /// work-conserving and pinned by the replay test, its two composables'
+    /// timers as jobs, a more urgent thread on CPU 2 as `above`, and one
+    /// bound for every job. The real checker certifies it, and it stays
+    /// bounded, never proved. Controls: half the bound is not shown; rclcpp's
+    /// own container writes no pool case (its dispatch can starve); with no
+    /// hand-off stated, the case is not written and says what it needs.
+    #[test]
+    fn a_pinned_pool_is_written_as_a_pool_case_and_certified() {
+        let launch = r#"<launch>
+  <node pkg="p" exec="hi" name="hi"/>
+  <node_container pkg="rclcpp_components" exec="component_container_mt" name="box" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+</launch>"#;
+        let contract = r#"
+nodes:
+  hi:
+    pub: { h: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 100Hz } }, output: [h], max_latency: 5ms }
+  a:
+    pub: { x: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }
+  b:
+    concurrency: { exclusive: [] }
+    pub: { y: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [y], max_latency: 20ms }
+topics:
+  /h: { type: std_msgs/msg/Header, pub: [hi/h] }
+  /x: { type: std_msgs/msg/Header, pub: [a/x] }
+  /y: { type: std_msgs/msg/Header, pub: [b/y] }
+"#;
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 1, max: 40 } }
+overrides:
+  hi: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 1ms, sleep_setup: 0us }
+  box: { sched_class: SCHED_FIFO, priority: 20, cpus: [2, 3], sleep_setup: 0us }
+  a: { budget: 4ms, sleep_setup: 0us }
+  b: { budget: 4ms, sleep_setup: 0us }
+";
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        let bare = run_in(launch, contract, plan, &host, false, false);
+        assert!(bare.pool_cases.is_empty());
+        assert!(
+            bare.pool_unwritten
+                .iter()
+                .any(|(t, why)| t == "/box" && why.contains("executor_handoff")),
+            "{:?}",
+            bare.pool_unwritten
+        );
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let r = run_in(launch, contract, plan, &host, false, false);
+        assert_eq!(r.pool_cases.len(), 1, "{:?}", r.pool_unwritten);
+        assert!(r.pool_twins.is_empty(), "no arithmetic twin beside it");
+        let (case, names) = &r.pool_cases[0];
+        let json = serde_json::to_value(case).unwrap();
+        assert_eq!(json["format"], 11);
+        let pool = &json["facts"]["pool"];
+        assert_eq!(pool["thread"], "/box");
+        assert_eq!(pool["set"], serde_json::json!([2, 3]));
+        assert_eq!(pool["dispatch"], "work-conserving");
+        assert_eq!(pool["pinned_by"]["test"], PINNED_BY_TEST);
+        assert_eq!(pool["handoff"], 100_000);
+        for premise in ["fifo", "set_fixed", "confined"] {
+            assert_eq!(pool[premise], true, "{premise}");
+        }
+        assert_eq!(pool["suspends"], false);
+        assert_eq!(names.len(), 2, "{names:?}");
+        let jobs = json["facts"]["jobs"].as_array().unwrap();
+        assert!(
+            jobs.iter()
+                .all(|j| j["releases"] == "proved" && j["period"] == 20_000_000),
+            "{jobs:?}"
+        );
+        let above = json["facts"]["above"].as_array().unwrap();
+        assert!(
+            above.iter().any(|a| a["name"] == "/hi/tick"
+                && a["cpu"] == 2
+                && a["priority"] == "above"
+                && a.get("R").is_none()),
+            "{above:?}"
+        );
+        let largest = ["/a", "/b"]
+            .into_iter()
+            .map(|n| figure(&r, n).unwrap())
+            .fold(0.0, f64::max);
+        // The serialised core's window, which the pinned figure is below.
+        assert!(
+            case.claim.r as f64 / MS >= largest,
+            "{} {largest}",
+            case.claim.r
+        );
+        // rclcpp's own container: its dispatch can starve, no pool case.
+        let stock = run_in(launch, contract, plan, &host, false, true);
+        assert!(stock.pool_cases.is_empty() && stock.pool_unwritten.is_empty());
+        let Some(exe) = real_checker("a_pinned_pool_is_written_as_a_pool_case_and_certified")
+        else {
+            return;
+        };
+        let mut checked = r.clone();
+        checked.check_with_lean(&Checker::Found(exe.clone()));
+        assert_eq!(
+            checked.pool_verdicts,
+            vec![(
+                "/box".to_string(),
+                PoolVerdict::Certified { r: case.claim.r }
+            )],
+            "{:?}",
+            checked.lean
+        );
+        for n in ["/a", "/b"] {
+            assert!(
+                matches!(kind(&checked, n), Kind::Bounded { why, .. }
+                    if why.contains("format 11") && why.contains(POOL_CASE_ASSUMES)),
+                "{n}: {:?}",
+                kind(&checked, n)
+            );
+        }
+        let note = checked.lean.clone().unwrap_or_default();
+        assert!(note.contains("1 of 1 pools"), "{note}");
+        let mut short = r.clone();
+        short.pool_cases[0].0.claim.r /= 2;
+        short.check_with_lean(&Checker::Found(exe));
+        assert_eq!(
+            short.pool_verdicts,
+            vec![("/box".to_string(), PoolVerdict::NotShown)]
         );
     }
 
