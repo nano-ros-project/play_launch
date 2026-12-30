@@ -6549,6 +6549,28 @@ topics:
                 .any(|m| m.contains("NOT BOUNDED") && m.contains("execution time of /lidar")),
             "{said:?}"
         );
+        // #608: by its own rule, a warning-free info, and only where the
+        // limit is off: with it on, the kernel keeps a share.
+        let rule = |r: &Responses| -> Vec<Severity> {
+            r.diagnostics()
+                .into_iter()
+                .filter(|d| d.rule_id == "best-effort-share-unbounded")
+                .map(|d| d.severity)
+                .collect()
+        };
+        assert_eq!(rule(&r), [Severity::Info]);
+        let on = [hosts::model("6.8.0-rt", true, 950_000), QUIET.to_string()];
+        let on: Vec<&str> = on.iter().map(String::as_str).collect();
+        assert_eq!(
+            rule(&run(
+                LAUNCH,
+                CONTRACT,
+                &PLAN.replace(", budget: 2ms", ""),
+                &on,
+                false
+            )),
+            Vec::<Severity>::new()
+        );
         // Unread on 6.12: the server keeps a share, so nothing is said.
         let unread = hosts::model("6.12.0-rt", true, -1)
             .replace("\"rt_runtime_us\":{\"value\":\"-1\"},", "");

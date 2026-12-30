@@ -7158,7 +7158,7 @@ impl RuleEngine {
             event.stamp_nanosec, event.stamp_sec,
         );
         self.emit_repeatable(
-            "drop-rate-runtime".to_string(),
+            "dds-message-lost-runtime".to_string(),
             Severity::Warning,
             fqn,
             msg,
@@ -9115,6 +9115,64 @@ pub(crate) mod tests {
         // The tick does not report it a second time.
         re.tick(1_300_000_000);
         assert_eq!(re.violation_count, 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// #608: the three monitors of what the middleware itself reports. Each
+    /// fires on an event that carries a new count, and stays silent on one
+    /// that carries none (the middleware's callback with nothing new).
+    #[test]
+    fn the_middlewares_own_status_events_fire_on_a_new_count_only() {
+        use crate::interception::{EventKind, InterceptionEvent};
+        let tmp = std::env::temp_dir().join(format!("play_launch_dds_status_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut re = RuleEngine::new(Arc::new(ContractView::default()), EnforceMode::Warn, &tmp);
+        let event = |kind: EventKind, pad: [u8; 3], total: i32, new: u32| InterceptionEvent {
+            kind,
+            _pad: pad,
+            topic_hash: fnv1a(b"/scan"),
+            stamp_sec: total,
+            stamp_nanosec: new,
+            handle: 1,
+            monotonic_ns: 1_000_000_000,
+            cpu_ns: 0,
+            tid: 1,
+            payload_bytes: 0,
+            recv_ns: 0,
+        };
+        let rules = |re: &RuleEngine| re.verdicts.iter().map(|v| v.0.clone()).collect::<Vec<_>>();
+        // Silent: no new count.
+        for (kind, pad) in [
+            (EventKind::RequestedDeadlineMissed, [0; 3]),
+            (EventKind::OfferedDeadlineMissed, [0; 3]),
+            (EventKind::LivelinessLost, [0; 3]),
+            (EventKind::LivelinessChanged, [0; 3]),
+            (EventKind::MessageLost, [0; 3]),
+        ] {
+            re.observe(&event(kind, pad, 3, 0));
+        }
+        assert!(rules(&re).is_empty(), "{:?}", rules(&re));
+        // Firing: one each.
+        re.observe(&event(EventKind::RequestedDeadlineMissed, [0; 3], 1, 1));
+        re.observe(&event(EventKind::OfferedDeadlineMissed, [0; 3], 2, 1));
+        re.observe(&event(EventKind::LivelinessLost, [0; 3], 1, 1));
+        re.observe(&event(EventKind::LivelinessChanged, [0xff, 1, 0], 0, 1));
+        re.observe(&event(EventKind::MessageLost, [0; 3], 4, 2));
+        let said = rules(&re);
+        assert_eq!(
+            said,
+            [
+                "deadline-runtime",
+                "deadline-runtime",
+                "liveliness-runtime",
+                "liveliness-runtime",
+                "dds-message-lost-runtime",
+            ],
+            "{:?}",
+            re.verdicts
+        );
+        // The removed key's name is gone (ros-contract v0.3.48).
+        assert!(!said.iter().any(|r| r == "drop-rate-runtime"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
