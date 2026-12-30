@@ -201,6 +201,82 @@ pub struct PoolClaim {
     pub r: Ns,
 }
 
+/// The format of a core on one CPU of a pool's set, below the pool
+/// (ros-contract #208, v0.3.85): a pool case and a format 5 case of the
+/// threads below it.
+pub const FORMAT_BELOW: u32 = 14;
+
+/// A core below a pool (format 14). The pool is charged on `cpu` as one task
+/// above the whole core: what of the pool's `above` and `equal` work is on
+/// `cpu`, and the pool's demand over a window `R - 1` longer, `R` its
+/// format 11 bound. The core's claims are answered only where the pool is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BelowCase {
+    pub format: u32,
+    pub id: String,
+    pub producer: Producer,
+    pub cpu: u32,
+    pub pool: PoolCase,
+    pub core: Case,
+}
+
+/// `core`'s case below `pool` on `cpu` (format 14). `core` holds the threads
+/// below the pool on that CPU and their own loads, followed by `charged`
+/// loads that state the pool's charge there, at no priority (above every
+/// thread); its claims are `verdicts`, found with that charge. The charge's
+/// loads are left out of the case, since the checker charges the pool
+/// itself, at level 0 (`Unfit::Tail` where a level of the core would not be
+/// below it). A core with tails keeps them (v0.3.86).
+#[allow(clippy::too_many_arguments)] // the pool case and its CPU are the format's two halves
+pub fn below_case(
+    core: &Core,
+    verdicts: &[Verdict],
+    charged: usize,
+    cpu: u32,
+    pool: PoolCase,
+    id: &str,
+    producer: Producer,
+    premises: Premises,
+) -> Result<BelowCase, Unfit> {
+    let mut case = case(
+        core,
+        verdicts,
+        &format!("{id}-core"),
+        producer.clone(),
+        premises,
+    )?;
+    let kept = case.facts.tasks.len() - charged;
+    case.facts.tasks.truncate(kept);
+    case.facts.slot.truncate(kept);
+    // The charge was the one most urgent level; what is left starts at 1.
+    if case
+        .facts
+        .tasks
+        .iter()
+        .any(|t| t.level == 0 || t.threshold == 0)
+    {
+        return Err(Unfit::Tail);
+    }
+    for t in &mut case.facts.tasks {
+        t.releases = Some("proved");
+    }
+    case.claims.retain(|c| c.task < kept);
+    if let Some(tails) = &mut case.facts.tail_cost {
+        tails.retain(|t| t.task < kept);
+    }
+    case.format = FORMAT_RELEASES;
+    case.check = "answer";
+    case.r_ends.get_or_insert("tail");
+    Ok(BelowCase {
+        format: FORMAT_BELOW,
+        id: id.to_string(),
+        producer,
+        cpu,
+        pool,
+        core: case,
+    })
+}
+
 impl ClusterCase {
     /// The case of `tasks` on `cpus` CPUs with lag `lag` and sources `irq`,
     /// claiming each bound [`crate::cluster::global_fp_lag_irq`] finds.
@@ -510,6 +586,9 @@ pub enum Unfit {
     /// proof covers it, and its work delays every other task of the core, so
     /// the whole core is refused.
     Pooled(String),
+    /// Below a pool (format 14), a level of the core the pool's charge does
+    /// not stay above.
+    Tail,
 }
 
 /// What the realizer states of the core that the engine's model does not

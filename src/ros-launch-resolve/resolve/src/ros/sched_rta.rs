@@ -35,8 +35,8 @@ use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
     certificate::{
-        self, Case, ClusterCase, PinnedBy, PoolAbove, PoolCase, PoolClaim, PoolFacts, PoolHead,
-        PoolJob, Premises, Producer, Stream, SystemCase,
+        self, BelowCase, Case, ClusterCase, PinnedBy, PoolAbove, PoolCase, PoolClaim, PoolFacts,
+        PoolHead, PoolJob, Premises, Producer, Stream, SystemCase,
     },
     chains, cluster, pool, route, search,
 };
@@ -416,6 +416,13 @@ pub struct Responses {
     pub pool_unwritten: Vec<(String, String)>,
     /// What the checker said of each pool case, by its thread.
     pub pool_verdicts: Vec<(String, PoolVerdict)>,
+    /// Each core below a pool case's pool, on one CPU of its set, as a
+    /// below-pool case (format 14), with the callback of each task.
+    pub below_cases: Vec<(BelowCase, Vec<String>)>,
+    /// A core below a pool whose case is not written, with why.
+    pub below_unwritten: Vec<(String, String)>,
+    /// Callbacks a below-pool case certified, with the bound it certified.
+    pub below_certified: BTreeMap<String, Ns>,
     /// What [`Self::check_with_lean`] found, for the closing note.
     pub lean: Option<String>,
     /// Claims ros-contract's checker did not accept, and checker failures: errors.
@@ -615,6 +622,9 @@ struct Builder<'a> {
     /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
     pool_cases: std::cell::RefCell<Vec<(PoolCase, Vec<String>)>>,
     pool_unwritten: std::cell::RefCell<Vec<(String, String)>>,
+    /// As [`Responses::below_cases`] and [`Responses::below_unwritten`].
+    below_cases: std::cell::RefCell<Vec<(BelowCase, Vec<String>)>>,
+    below_unwritten: std::cell::RefCell<Vec<(String, String)>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
     in_order: std::cell::Cell<bool>,
     /// The callbacks of a multi-threaded executor that it can starve (#572),
@@ -960,6 +970,8 @@ impl<'a> Builder<'a> {
             clusters: Default::default(),
             pool_cases: Default::default(),
             pool_unwritten: Default::default(),
+            below_cases: Default::default(),
+            below_unwritten: Default::default(),
             shares: Default::default(),
             in_order: Default::default(),
             starvable: Default::default(),
@@ -2754,6 +2766,7 @@ impl<'a> Builder<'a> {
             &settled.serialised,
             &settled.above,
         );
+        self.below_cases(&pools, &cpus, &timed);
         self.solve_on(&cpus, timed, limited, pool_verdicts, &settled.fed)
     }
 
@@ -3010,6 +3023,132 @@ impl<'a> Builder<'a> {
             claim: PoolClaim { r: claim },
         };
         Ok((case, names))
+    }
+
+    /// Each core below a pool case's pool, on each CPU of its set, as
+    /// ros-contract's below-pool case (format 14, ros-contract #208): the
+    /// threads below the pool on that CPU, analysed again with the pool's
+    /// charge the checker proves (v0.3.86): what of the pool's `above` and
+    /// `equal` work is on the CPU, and each job of the pool carried into the
+    /// window by the pool's bound `R` less its cost (within(C + handoff, T,
+    /// R + J, L)), or, for a job longer than its period or `R`, every one
+    /// released in a window `R - 1` longer. `R` is the pool case's claim,
+    /// which can exceed the window the CPU's own analysis carried by, so the
+    /// core's claims are the ones this charge gives, which are no lower. A
+    /// core the case cannot state (a fact missing, several callbacks in
+    /// rclcpp's order) is not written, and keeps the CPU's own analysis.
+    fn below_cases(
+        &self,
+        pools: &[pool::Pool],
+        cpus: &[Option<u32>],
+        timed: &ros_launch_rt_engine::Timed,
+    ) {
+        let cases = self.pool_cases.borrow().clone();
+        for (pool_case, _) in &cases {
+            let Some(p) = pools
+                .iter()
+                .find(|p| p.thread.name == pool_case.facts.pool.thread)
+            else {
+                continue;
+            };
+            let prio = p.thread.priority;
+            let r = pool_case.claim.r;
+            let handoff = pool_case.facts.pool.handoff;
+            for &c in &p.set {
+                let Some(cpu) = cpus[c] else { continue };
+                let given = timed.analysis.stated(&timed.cores[c]);
+                let threads: Vec<Thread> = given
+                    .threads
+                    .iter()
+                    .filter(|t| t.priority < prio && t.name != p.thread.name)
+                    .cloned()
+                    .collect();
+                if threads.is_empty() {
+                    continue;
+                }
+                let mut loads: Vec<Load> = given
+                    .loads
+                    .iter()
+                    .filter(|l| l.above.is_some_and(|a| a < prio))
+                    .cloned()
+                    .collect();
+                let charge = |name: String, cost: Ns, period: Ns, jitter: Ns| Load {
+                    name,
+                    above: None,
+                    work: Fact::Known((cost, Arrival { period, jitter })),
+                    also: Vec::new(),
+                    after: None,
+                };
+                let mut charged = Vec::new();
+                for a in pool_case.facts.above.iter().filter(|a| a.cpu == cpu) {
+                    // An equal one runs within(C, T, R + J, L), at most what
+                    // its jitter widened by its response less its cost gives.
+                    let jitter = a.jitter + a.r.map_or(0, |r| r.saturating_sub(a.cost));
+                    charged.push(charge(a.name.clone(), a.cost, a.period, jitter));
+                }
+                for j in &pool_case.facts.jobs {
+                    // Carried into the window by its bound less its cost,
+                    // as play_launch's own charge: within(C + handoff, T,
+                    // R + J, L), which the checker takes where the run fits
+                    // its period and the bound; else every job released in
+                    // a window R - 1 longer.
+                    let c = j.cost + handoff;
+                    let carry = if c <= j.period && c <= r {
+                        r - c
+                    } else {
+                        r.saturating_sub(1)
+                    };
+                    charged.push(charge(
+                        format!("{} (in {}, carried in by its bound)", j.task, p.thread.name),
+                        c,
+                        j.period,
+                        j.jitter + carry,
+                    ));
+                }
+                let n = charged.len();
+                loads.extend(charged);
+                let core = Core {
+                    threads,
+                    loads,
+                    blocking: given.blocking.clone(),
+                };
+                let found = ros_launch_rt_engine::analyse(std::slice::from_ref(&core));
+                let producer = Producer {
+                    name: "play_launch check".into(),
+                    version: crate::producer::DEFAULT_VERSION.into(),
+                };
+                let premises = Premises {
+                    budgeted: false,
+                    suspends: false,
+                };
+                let id = format!("{}-below-cpu{cpu}", pool_case.id);
+                match certificate::below_case(
+                    &core,
+                    &found.verdicts[0],
+                    n,
+                    cpu,
+                    pool_case.clone(),
+                    &id,
+                    producer,
+                    premises,
+                ) {
+                    Ok(case) if !case.core.claims.is_empty() => {
+                        let names: Vec<String> = core
+                            .threads
+                            .iter()
+                            .flat_map(|t| &t.callbacks)
+                            .map(|c| c.name.clone())
+                            .collect();
+                        self.below_cases.borrow_mut().push((case, names));
+                    }
+                    Ok(_) => {}
+                    Err(u) => self
+                        .below_unwritten
+                        .borrow_mut()
+                        .push((format!("CPU {cpu} below {}", p.thread.name), unfit_why(&u))),
+                }
+            }
+        }
     }
 
     fn solve_on(
@@ -3332,6 +3471,9 @@ fn unfit_why(u: &ros_launch_rt_engine::certificate::Unfit) -> String {
             "{t} is a multi-threaded executor, which is analysed by standard analysis and not \
              proved"
         ),
+        Unfit::Tail => "below a pool, a level of this CPU would not be below the pool's \
+                        charge (format 14)"
+            .to_string(),
     }
 }
 
@@ -3803,6 +3945,8 @@ pub(super) fn responses_of(
     out.clusters = builder.clusters.take();
     out.pool_cases = builder.pool_cases.take();
     out.pool_unwritten = builder.pool_unwritten.take();
+    out.below_cases = builder.below_cases.take();
+    out.below_unwritten = builder.below_unwritten.take();
     out.shares = builder.shares.take();
     out.in_order = builder.in_order.get();
     out.parameter_services = host.parameter_services().map(|(_, _, from)| from);
@@ -4443,10 +4587,15 @@ impl Responses {
             .pool_cases
             .iter()
             .map(|(c, _)| serde_json::to_string(c).expect("a pool case serializes") + "\n");
+        let below = self
+            .below_cases
+            .iter()
+            .map(|(c, _)| serde_json::to_string(c).expect("a below-pool case serializes") + "\n");
         cases
             .chain(systems)
             .chain(pools)
             .chain(pool_cases)
+            .chain(below)
             .chain(clusters)
             .collect()
     }
@@ -4474,6 +4623,7 @@ impl Responses {
             .any(|p| matches!(p.kind, Kind::Proved { .. }) || p.message == Some(Message::Claimed))
             && self.pool_twins.is_empty()
             && self.pool_cases.is_empty()
+            && self.below_cases.is_empty()
             && self.routes.is_empty()
             && !self
                 .clusters
@@ -4650,6 +4800,78 @@ impl Responses {
             self.pool_verdicts
                 .push((case.facts.pool.thread.clone(), verdict));
         }
+        // Each core below a pool (format 14): its claims hold jointly, each
+        // answered only where its pool is bounded.
+        let mut below = (0, 0);
+        let mut below_refused = Vec::new();
+        for (case, names) in &self.below_cases {
+            below.1 += 1;
+            let said: Vec<(usize, String)> = case
+                .core
+                .claims
+                .iter()
+                .map(|c| {
+                    let a = answers
+                        .get(&(case.id.clone(), c.task))
+                        .cloned()
+                        .unwrap_or_else(|| "no answer".into());
+                    (c.task, a)
+                })
+                .collect();
+            if said.iter().all(|(_, a)| a == "bounded") {
+                below.0 += 1;
+                for c in &case.core.claims {
+                    if let Some(n) = names.get(c.task) {
+                        self.below_certified.insert(n.clone(), c.r);
+                    }
+                }
+                continue;
+            }
+            let refused: Vec<String> = said
+                .iter()
+                .filter(|(_, a)| a != "bounded")
+                .map(|(k, a)| format!("{}: {a}", names.get(*k).cloned().unwrap_or_default()))
+                .collect();
+            below_refused.push(format!("{}'s case: {}", case.id, refused.join(", ")));
+        }
+        for p in &mut self.paths {
+            let Some(r) = p
+                .callbacks
+                .iter()
+                .map(|c| self.below_certified.get(c).copied())
+                .collect::<Option<Vec<Ns>>>()
+                .and_then(|rs| rs.into_iter().max())
+            else {
+                continue;
+            };
+            if p.callbacks.is_empty() {
+                continue;
+            }
+            if let Kind::Bounded { why, .. } = &mut p.kind {
+                // The certified bound is the one printed where it is the
+                // looser: its charge is the checker's, not this analysis's.
+                let own = match p.outcome {
+                    Outcome::Bounded(x) => Some(x),
+                    _ => None,
+                };
+                if own.is_some_and(|x| x < r) {
+                    p.outcome = Outcome::Bounded(r);
+                    why.push_str(&format!(
+                        "; {} ms as certified by ros-contract's checker below its CPU's pool \
+                         (format 14), never proved, where this analysis found {} ms: \
+                         {POOL_CASE_ASSUMES}",
+                        r as f64 / MS,
+                        own.unwrap_or_default() as f64 / MS
+                    ));
+                } else {
+                    why.push_str(&format!(
+                        "; certified within {} ms by ros-contract's checker below its CPU's \
+                         pool (format 14), never proved: {POOL_CASE_ASSUMES}",
+                        r as f64 / MS
+                    ));
+                }
+            }
+        }
         // Of proved bounds, and of those with a message on their CPU.
         let (mut accepted, mut claimed) = ([0, 0], [0, 0]);
         for p in &mut self.paths {
@@ -4727,6 +4949,19 @@ impl Responses {
             }
             for (thread, why) in &self.pool_unwritten {
                 note += &format!("; {thread}'s case is not written: it needs {why}");
+            }
+        }
+        if below.1 > 0 || !self.below_unwritten.is_empty() {
+            note += &format!(
+                ", and {} of {} cores below such a pool certified with its charge (format 14)",
+                below.0,
+                below.1 + self.below_unwritten.len()
+            );
+            for r in &below_refused {
+                note += &format!("; {r}");
+            }
+            for (core, why) in &self.below_unwritten {
+                note += &format!("; {core} is not written: {why}");
             }
         }
         note += &self.judge_routes(&route_answers);
@@ -11036,6 +11271,119 @@ overrides:
             short.pool_verdicts,
             vec![("/box".to_string(), PoolVerdict::NotShown)]
         );
+    }
+
+    /// ros-contract #208: a thread below a pinned pool, on a CPU of its set,
+    /// is written as a below-pool case (format 14) with the pool's case and
+    /// the charge the checker proves, and the real checker certifies it.
+    /// Controls: a claim halved is refused; a thread below the pool on a
+    /// CPU outside the set has no such case; with no pool case written, no
+    /// below-pool case is either.
+    #[test]
+    fn a_thread_below_a_pinned_pool_is_certified_with_the_pool_s_charge() {
+        let launch = r#"<launch>
+  <node pkg="p" exec="hi" name="hi"/>
+  <node pkg="p" exec="lo" name="lo"/>
+  <node pkg="p" exec="far" name="far"/>
+  <node_container pkg="rclcpp_components" exec="component_container_mt" name="box" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+</launch>"#;
+        let contract = r#"
+nodes:
+  hi:
+    pub: { h: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 100Hz } }, output: [h], max_latency: 5ms }
+  lo:
+    pub: { l: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 10Hz } }, output: [l], max_latency: 90ms }
+  far:
+    pub: { f: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 10Hz } }, output: [f], max_latency: 90ms }
+  a:
+    pub: { x: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }
+  b:
+    concurrency: { exclusive: [] }
+    pub: { y: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [y], max_latency: 20ms }
+topics:
+  /h: { type: std_msgs/msg/Header, pub: [hi/h] }
+  /l: { type: std_msgs/msg/Header, pub: [lo/l] }
+  /f: { type: std_msgs/msg/Header, pub: [far/f] }
+  /x: { type: std_msgs/msg/Header, pub: [a/x] }
+  /y: { type: std_msgs/msg/Header, pub: [b/y] }
+"#;
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 1, max: 40 } }
+overrides:
+  hi: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 1ms, sleep_setup: 0us }
+  lo: { sched_class: SCHED_FIFO, priority: 10, core: 3, budget: 2ms, sleep_setup: 0us }
+  far: { sched_class: SCHED_FIFO, priority: 10, core: 5, budget: 2ms, sleep_setup: 0us }
+  box: { sched_class: SCHED_FIFO, priority: 20, cpus: [2, 3], sleep_setup: 0us }
+  a: { budget: 4ms, sleep_setup: 0us }
+  b: { budget: 4ms, sleep_setup: 0us }
+";
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        let bare = run_in(launch, contract, plan, &host, false, false);
+        assert!(bare.pool_cases.is_empty() && bare.below_cases.is_empty());
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let r = run_in(launch, contract, plan, &host, false, false);
+        assert_eq!(r.pool_cases.len(), 1, "{:?}", r.pool_unwritten);
+        assert_eq!(r.below_cases.len(), 1, "{:?}", r.below_unwritten);
+        let (case, names) = &r.below_cases[0];
+        let json = serde_json::to_value(case).unwrap();
+        assert_eq!(json["format"], 14);
+        assert_eq!(json["cpu"], 3);
+        assert_eq!(json["pool"]["format"], 11);
+        assert_eq!(json["core"]["format"], 5);
+        assert_eq!(json["core"]["check"], "answer");
+        assert_eq!(json["core"]["r_ends"], "tail");
+        assert!(json["core"]["facts"].get("tail_cost").is_none());
+        let tasks = json["core"]["facts"]["tasks"].as_array().unwrap();
+        assert!(
+            tasks.iter().all(|t| t["level"].as_u64() >= Some(1)),
+            "{tasks:?}"
+        );
+        assert_eq!(names, &vec!["/lo/tick".to_string()]);
+        // Charged by the pool case's bound, no lower than the CPU's own.
+        let own = figure(&r, "/lo").unwrap();
+        assert!(case.core.claims[0].r as f64 / MS >= own);
+        let Some(exe) =
+            real_checker("a_thread_below_a_pinned_pool_is_certified_with_the_pool_s_charge")
+        else {
+            return;
+        };
+        let mut checked = r.clone();
+        checked.check_with_lean(&Checker::Found(exe.clone()));
+        assert_eq!(
+            checked.below_certified.get("/lo/tick"),
+            Some(&case.core.claims[0].r),
+            "{:?}",
+            checked.lean
+        );
+        assert!(
+            matches!(kind(&checked, "/lo"), Kind::Bounded { why, .. } if why.contains("format 14")),
+            "{:?}",
+            kind(&checked, "/lo")
+        );
+        assert!(!checked.below_certified.contains_key("/far/tick"));
+        // Tight both ways: half the claim, and one nanosecond under it, are
+        // refused.
+        for less in [case.core.claims[0].r / 2, 1] {
+            let mut short = r.clone();
+            short.below_cases[0].0.core.claims[0].r -= less;
+            short.check_with_lean(&Checker::Found(exe.clone()));
+            assert!(short.below_certified.is_empty(), "{less}: {:?}", short.lean);
+        }
     }
 
     /// #236: a thread released by two of a pool's callbacks, as rt_av_demo's
