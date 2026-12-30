@@ -2059,7 +2059,10 @@ rclcpp's `MultiThreadedExecutor` runs a
 `component_container_mt` (or a container given `--use_multi_threaded_executor`),
 each of its composables that has a process of its own under
 `--container-mode isolated`, and, as `check` takes it, any node that states
-`concurrency:`. Such an executor is analysed on one CPU and under `SCHED_FIFO` only. There a
+`concurrency:`, except a composable of a `component_container`: that container
+runs its composables on one thread, so their paths run serialised whatever the
+contract claims, and are analysed so, with an info
+(`concurrency-exceeds-executor`) saying the claim exceeds the executor. Such an executor is analysed on one CPU and under `SCHED_FIFO` only. There a
 worker that has started a callback keeps the CPU against the other workers, which
 share its priority, until the callback ends, so the executor still runs one callback at
 a time, whatever its callback groups. What the workers do between callbacks is
