@@ -16,8 +16,13 @@ and compares the worst response from the nominal release. The engine's
 claim R is timed from the actual release, so its bound from the nominal
 one is R + J. Classic response-time analysis is exact for this model, so
 where MAST's bound is above R + J the engine's claim is lower than a
-sound bound that is reached: a failure. Where it is below, the engine is
-pessimistic there, which is counted.
+sound bound that is reached: a failure. Where it is below, the engine
+charges something this MAST model leaves out, and each such claim is
+counted by what: the core's stated blocking section, several jobs of the
+callback in one window (the engine serves them in any order, MAST in
+order), or the jitter (R + J from the actual release is looser than a
+bound from the nominal one). A claim above MAST's with none of those is a
+failure too: a term charged with no fact behind it.
 
 usage: mast_oracle.py [--cases FILE] [--limit N] [--self-test]
 """
@@ -179,14 +184,36 @@ def compare(exe: str, cases: list[dict], limit: int) -> tuple[list[str], dict]:
             if theirs >= 1e99:
                 stats["unbounded by MAST"] = stats.get("unbounded by MAST", 0) + 1
                 continue
+            # Where the engine charges what MAST's model here leaves out, a
+            # claim above MAST's is expected: the core's stated blocking
+            # section, several jobs of the callback in one window (served in
+            # any order), and R + J from the actual release.
+            found = c.get("found", {})
+            why = (
+                "blocking section"
+                if found.get("blocking", 0) > 0
+                else "several jobs in its window"
+                if len(found.get("starts", [])) > 1
+                else "jitter"
+                if tasks[c["task"]]["jitter"] > 0
+                else None
+            )
             if theirs > ours + 1e-6:
                 low.append(
                     f"{case['id']}: {n} engine {ours} (R + J, in units of {g} ns), MAST {theirs}"
                 )
             elif abs(theirs - ours) <= 1e-6:
                 stats["equal"] += 1
+            elif why is None:
+                low.append(
+                    f"{case['id']}: {n} engine {ours} above MAST {theirs} with nothing MAST "
+                    f"leaves out to explain it (one job, no jitter, no blocking)"
+                )
             else:
                 stats["above"] += 1
+                stats.setdefault("above, by", {})[why] = (
+                    stats.setdefault("above, by", {}).get(why, 0) + 1
+                )
     return low, stats
 
 
@@ -210,6 +237,13 @@ def self_test(exe: str) -> None:
     case["claims"][1]["R"] = 2
     low, _ = compare(exe, [case], 1)
     assert low, "a claim below MAST's bound was not caught"
+    # Above it with nothing MAST leaves out: a term with no fact behind it.
+    case["claims"][1]["R"] = 4
+    low, _ = compare(exe, [case], 1)
+    assert low, "a claim above MAST's with nothing to explain it was not caught"
+    case["claims"][1]["found"] = {"blocking": 1, "starts": [0]}
+    low, stats = compare(exe, [case], 1)
+    assert low == [] and stats["above"] == 1, (low, stats)
 
 
 def main() -> int:
@@ -229,13 +263,14 @@ def main() -> int:
     cases = [json.loads(line) for line in Path(args.cases).read_text().splitlines() if line]
     low, stats = compare(exe, cases, args.limit)
     skipped = ", ".join(f"{n} {why}" for why, n in sorted(stats["skipped"].items())) or "none"
+    by = ", ".join(f"{n} {why}" for why, n in sorted(stats.get("above, by", {}).items())) or "none"
     print(
         f"mast_oracle: {stats['cases']} cases, {stats['claims']} claims: {stats['equal']} equal to "
-        f"MAST's, {stats['above']} above it, {len(low)} below it, "
+        f"MAST's, {stats['above']} above it ({by}), {len(low)} failing, "
         f"{stats.get('unbounded by MAST', 0)} MAST gives no bound; skipped: {skipped}"
     )
     for line in low:
-        print(f"  below MAST: {line}")
+        print(f"  {line}")
     return 1 if low else 0
 
 
