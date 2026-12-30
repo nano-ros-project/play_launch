@@ -80,6 +80,12 @@ const GIVEN: &str = "given that the stated costs include the executor's work bet
 /// What a response time lacks that others keep raising ([`Outcome::Unsettled`]).
 const UNSETTLED: &str = "a response time that settles";
 
+/// How long ros-contract's checker may take on one certificate unless
+/// `check --lean-timeout` says otherwise (#612): it answers in well under a
+/// second, but its time can grow without practical end on a system it does
+/// not accept.
+pub const LEAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Where `check` finds ros-contract's Lean checker, `rta-check`, or why it did not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checker {
@@ -4948,7 +4954,20 @@ impl Responses {
     /// `bounded`. A claim it does not accept makes the path bounded, not
     /// proved, and is an error; with no checker, the closing note says the
     /// plan was not checked.
+    ///
+    /// Each certificate has [`LEAN_TIMEOUT`]; see [`Self::check_with_lean_within`].
     pub fn check_with_lean(&mut self, checker: &Checker) {
+        self.check_with_lean_within(checker, Some(LEAN_TIMEOUT));
+    }
+
+    /// [`Self::check_with_lean`] with `limit` for each certificate, or none.
+    /// One that takes longer is not checked (#612): its bounds stay bounded,
+    /// never proved, and it is no rejection.
+    pub fn check_with_lean_within(
+        &mut self,
+        checker: &Checker,
+        limit: Option<std::time::Duration>,
+    ) {
         if !self
             .paths
             .iter()
@@ -4982,7 +5001,15 @@ impl Responses {
                 return;
             }
         };
-        let (answers, assumed, route_answers, joint, refused) = match run_checker(exe, &input) {
+        let Checked {
+            answers,
+            assumed,
+            routes: route_answers,
+            joint,
+            unchecked,
+            unreadable,
+            refused,
+        } = match run_checker(exe, &input, limit) {
             Ok(a) => a,
             Err(e) => {
                 self.lean_rejected
@@ -5006,10 +5033,36 @@ impl Responses {
                 ),
             ));
         }
+        // A certificate whose answer does not read: one error, naming it
+        // (#31). Its claims read as not checked, below.
+        for (id, why) in unreadable {
+            self.lean_rejected.push((
+                id.clone(),
+                format!(
+                    "ros-contract's answer reader could not read the checker's answer to \
+                     certificate {id}: {why} (the cases are written for ros-contract {})",
+                    crate::producer::RLM_TAG
+                ),
+            ));
+        }
         self.joint = joint;
+        // What the checker said of a claim. One it had no time for is not
+        // refused.
+        let said = |id: &str, task: usize| -> String {
+            match answers.get(&(id.to_string(), task)) {
+                Some(a) => a.clone(),
+                None => match unchecked.get(id) {
+                    Some(words) => words.clone(),
+                    None => "no answer".into(),
+                },
+            }
+        };
         // Each cluster's claims (format 12): bounded only all together.
         for (set, c) in &self.clusters {
             let Ok((case, _, _)) = c else { continue };
+            if unchecked.contains_key(&case.id) {
+                continue;
+            }
             let bounded = case
                 .claims
                 .iter()
@@ -5026,10 +5079,7 @@ impl Responses {
         let mut by_callback: BTreeMap<&str, String> = BTreeMap::new();
         for (case, names) in &self.cases {
             for claim in &case.claims {
-                let answer = answers
-                    .get(&(case.id.clone(), claim.task))
-                    .cloned()
-                    .unwrap_or_else(|| "no answer".into());
+                let answer = said(&case.id, claim.task);
                 if let Some(n) = names.get(claim.task) {
                     by_callback.insert(n, answer);
                 }
@@ -5043,10 +5093,7 @@ impl Responses {
         for (system, names) in &self.systems {
             for (case, names) in system.cases.iter().zip(names) {
                 for claim in &case.claims {
-                    let answer = answers
-                        .get(&(case.id.clone(), claim.task))
-                        .cloned()
-                        .unwrap_or_else(|| "no answer".into());
+                    let answer = said(&case.id, claim.task);
                     if let Some(n) = names.get(claim.task) {
                         by_stream.insert(n, answer.clone());
                         by_callback.entry(n).or_insert(answer);
@@ -5096,13 +5143,13 @@ impl Responses {
         let mut pool = (0, 0);
         for (case, names) in &self.pool_twins {
             for claim in &case.claims {
-                let answer = answers
-                    .get(&(case.id.clone(), claim.task))
-                    .cloned()
-                    .unwrap_or_else(|| "no answer".into());
+                let answer = said(&case.id, claim.task);
                 pool.1 += 1;
                 if answer == "bounded" {
                     pool.0 += 1;
+                    continue;
+                }
+                if is_not_checked(&answer) {
                     continue;
                 }
                 let name = names.get(claim.task).cloned().unwrap_or_default();
@@ -5119,14 +5166,7 @@ impl Responses {
         // Each pool case: every job answered alike (format 11).
         let mut certified = 0;
         for (case, names) in &self.pool_cases {
-            let said: Vec<String> = (0..names.len())
-                .map(|k| {
-                    answers
-                        .get(&(case.id.clone(), k))
-                        .cloned()
-                        .unwrap_or_else(|| "no answer".into())
-                })
-                .collect();
+            let said: Vec<String> = (0..names.len()).map(|k| said(&case.id, k)).collect();
             let verdict = if said.iter().all(|a| a == "bounded") {
                 certified += 1;
                 PoolVerdict::Certified { r: case.claim.r }
@@ -5167,10 +5207,7 @@ impl Responses {
                 .claims
                 .iter()
                 .map(|c| {
-                    let a = answers
-                        .get(&(case.id.clone(), c.task))
-                        .cloned()
-                        .unwrap_or_else(|| "no answer".into());
+                    let a = said(&case.id, c.task);
                     (c.task, a)
                 })
                 .collect();
@@ -5252,6 +5289,27 @@ impl Responses {
                 accepted[of] += answered.len();
                 continue;
             }
+            // Not refused: the checker had no time for it (#612), or its
+            // answer does not read (#31).
+            if answered
+                .iter()
+                .all(|(_, a)| a.is_some_and(|a| *a == "bounded" || is_not_checked(a)))
+            {
+                let not_checked = answered
+                    .iter()
+                    .filter_map(|(_, a)| *a)
+                    .find(|a| is_not_checked(a))
+                    .cloned()
+                    .unwrap_or_default();
+                let why = match &p.kind {
+                    Kind::Bounded { why, .. } => {
+                        format!("{why}; its certificate was {not_checked}")
+                    }
+                    _ => format!("its certificate was {not_checked}"),
+                };
+                p.kind = Kind::Bounded { row, why };
+                continue;
+            }
             self.lean_rejected.push((
                 format!("nodes.{}.paths.{}", p.node, p.path),
                 format!(
@@ -5320,7 +5378,14 @@ impl Responses {
                 note += &format!("; {core} is not written: {why}");
             }
         }
-        note += &self.judge_routes(&route_answers);
+        let mut by_words: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (id, words) in &unchecked {
+            by_words.entry(words).or_default().push(id);
+        }
+        for (words, ids) in by_words {
+            note += &format!(", and these certificates were {words}: {}", ids.join(", "));
+        }
+        note += &self.judge_routes(&route_answers, &unchecked);
         self.lean = Some(note);
     }
 
@@ -5339,7 +5404,15 @@ impl Responses {
     /// did not bound, or a stream that does not hold, leaves the chain bounded
     /// and names it. A chain is proved only where its route is certified and
     /// every hop's bound is proved.
-    fn judge_routes(&mut self, answers: &RouteAnswers) -> String {
+    ///
+    /// A route in a certificate the checker did not check (`unchecked`: no
+    /// time for it, or an answer that does not read) is not answered, and no
+    /// error of its own.
+    fn judge_routes(
+        &mut self,
+        answers: &RouteAnswers,
+        unchecked: &BTreeMap<String, String>,
+    ) -> String {
         let mut count = [0usize; 4]; // certified, exceeds, unknown, not written
         let routes = std::mem::take(&mut self.routes);
         for rc in &routes {
@@ -5351,6 +5424,9 @@ impl Responses {
             let line = answers.get(&(certificate::routes_id(&system.id), kind, rc.route));
             let total = line.and_then(|v| v["total"].as_u64());
             let verdict = match line.map(|v| &v["answer"]) {
+                None if unchecked.contains_key(&certificate::routes_id(&system.id)) => {
+                    RouteVerdict::Unknown(unchecked[&certificate::routes_id(&system.id)].clone())
+                }
                 None => {
                     self.lean_rejected.push((
                         at,
@@ -6096,8 +6172,6 @@ impl Responses {
     }
 }
 
-/// Run `rta-check` on `input`: each claim's answer by (case id, task), an
-/// `unanalysable` reason as `unanalysable: <why>`.
 /// What a stream that holds takes on trust: (system id, stream, the premise in
 /// words).
 type Assumed = Vec<(String, usize, String)>;
@@ -6116,29 +6190,190 @@ type Joint = Vec<(String, String)>;
 /// was unreadable), with its reason. The checker answers every other line.
 type Refused = Vec<(Option<String>, String)>;
 
-/// What [`run_checker`] read: each claim's answer, what streams assume, each
-/// route's line, each system's joint verdict, and the cases refused.
-type CheckerOut = (Answers, Assumed, RouteAnswers, Joint, Refused);
+/// What `rta-check` said of a set of certificates.
+#[derive(Default)]
+struct Checked {
+    answers: Answers,
+    assumed: Assumed,
+    routes: RouteAnswers,
+    joint: Joint,
+    /// The ids of the certificates it did not check, and of their cases,
+    /// each with the words for why: no time for it (#612), or an answer
+    /// ros-contract's reader cannot read (#31).
+    unchecked: BTreeMap<String, String>,
+    /// One error per certificate whose answer could not be read: its id and
+    /// what the reader said.
+    unreadable: Vec<(String, String)>,
+    refused: Refused,
+}
 
-/// Every line the checker wrote is read, whatever its exit status: it
-/// decodes each case alone, answers every case it can, and exits 1 when it
-/// refused any, naming each in an `error` line. Only a crash, a signal or an
-/// exit with no such line is "not checked" for everything.
-fn run_checker(exe: &Path, input: &str) -> eyre::Result<CheckerOut> {
-    use std::io::Write;
-    let mut child = std::process::Command::new(exe)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()?;
-    // Written from a thread: the checker answers as it reads.
-    let mut stdin = child.stdin.take().expect("piped");
-    let owned = input.to_string();
-    let writer = std::thread::spawn(move || stdin.write_all(owned.as_bytes()));
-    let out = child.wait_with_output()?;
-    writer
-        .join()
-        .map_err(|_| eyre::eyre!("writing to it panicked"))??;
-    let text = String::from_utf8_lossy(&out.stdout);
+/// Whether a claim's answer is that its certificate was not checked: no
+/// time for it (#612), or an answer that does not read (#31).
+fn is_not_checked(answer: &str) -> bool {
+    answer.starts_with("not checked (")
+}
+
+/// The words for a certificate the checker had no time for (#612).
+fn not_checked(limit: Option<std::time::Duration>) -> String {
+    format!(
+        "not checked (checker timed out after {} s)",
+        limit.unwrap_or_default().as_secs_f64()
+    )
+}
+
+/// Run `rta-check` on `input`: each claim's answer by (case id, task), an
+/// `unanalysable` reason as `unanalysable: <why>`.
+///
+/// Each line, one certificate, runs in a process of its own with `limit` of
+/// its own (#612), as many at once as there are CPUs: one the checker cannot
+/// finish takes nothing from the others. Every line it wrote is read, whatever
+/// its exit status: it exits 1 when it refused a certificate, naming it in an
+/// `error` line. Only a crash, a signal or an exit with no such line is "not
+/// checked" for everything.
+fn run_checker(
+    exe: &Path,
+    input: &str,
+    limit: Option<std::time::Duration>,
+) -> eyre::Result<Checked> {
+    let lines: Vec<&str> = input.lines().collect();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(lines.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = std::sync::Mutex::new(BTreeMap::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(line) = lines.get(i) else { break };
+                    let got = check_line(exe, line, limit);
+                    found.lock().expect("no worker panics").insert(i, got);
+                }
+            });
+        }
+    });
+    let mut all = Checked::default();
+    for (_, one) in found.into_inner().expect("no worker panics") {
+        let one = one?;
+        all.answers.extend(one.answers);
+        all.assumed.extend(one.assumed);
+        all.routes.extend(one.routes);
+        all.joint.extend(one.joint);
+        all.unchecked.extend(one.unchecked);
+        all.unreadable.extend(one.unreadable);
+        all.refused.extend(one.refused);
+    }
+    Ok(all)
+}
+
+/// The id of a certificate and of each case in it.
+fn ids_of(line: &str) -> eyre::Result<BTreeSet<String>> {
+    let v: serde_json::Value = serde_json::from_str(line)?;
+    let cases = v["cases"].as_array().into_iter().flatten();
+    Ok(std::iter::once(&v)
+        .chain(cases)
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .collect())
+}
+
+/// What one checker run said, line by line.
+#[derive(Debug, Default, PartialEq)]
+struct CheckerRead {
+    answers: Answers,
+    assumed: Assumed,
+    routes: RouteAnswers,
+    joint: Joint,
+    refused: Refused,
+}
+
+/// A claim's or a job's verdict in the words the rest of this file reads:
+/// a word as it is, `unanalysable: <why>` for an object.
+fn verdict_words(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(o) => o
+            .iter()
+            .map(|(k, why)| format!("{k}: {}", why.as_str().unwrap_or_default()))
+            .collect(),
+        other => other.to_string(),
+    }
+}
+
+/// A stream's `assumed` delays in words (format 6).
+fn stream_words(dmin: u64, dmax: u64, best: Option<u64>) -> String {
+    let ms = |ns: u64| format!("{} ms", ns as f64 / MS);
+    let mut words = format!("within {} to {} of being sent", ms(dmin), ms(dmax));
+    if let Some(b) = best {
+        words += &format!(
+            ", and its sender ends no sooner than {} after its release",
+            ms(b)
+        );
+    }
+    words
+}
+
+/// The checker's answer lines, each read by ros-contract's certificate crate
+/// (#31). A line it cannot read is an error for the whole run, as a line
+/// that was not JSON was before; a case the checker refused is its `error`
+/// line, and sinks only that case (#609).
+fn read_answers(text: &str) -> eyre::Result<CheckerRead> {
+    use ros_launch_manifest_cert::Answer;
+    let mut read = CheckerRead::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let answer = Answer::parse(line)
+            .map_err(|e| eyre::eyre!("an answer line it wrote does not read ({e}): {line}"))?;
+        match answer {
+            // Format 13: a system's joint verdict, before its cases' answers.
+            Answer::Joint(l) => {
+                let word = verdict_words(&value(&l.joint));
+                read.joint.push((l.id, word));
+            }
+            // Format 7: one line per route; format 10: one per chain.
+            Answer::Route(l) => {
+                let k = l.route as usize;
+                read.routes.insert((l.id.clone(), "route", k), value(&l));
+            }
+            Answer::Chain(l) => {
+                let k = l.chain as usize;
+                read.routes.insert((l.id.clone(), "chain", k), value(&l));
+            }
+            // Format 6: what a stream that holds takes on trust.
+            Answer::Stream(l) => {
+                let a = &l.assumed;
+                let words = stream_words(a.dmin, a.dmax, a.best);
+                read.assumed.push((l.id, l.stream as usize, words));
+            }
+            // That case alone (#609): the next line is still answered.
+            Answer::Error(l) => read.refused.push((l.id, l.error)),
+            // Format 11: one line per job, keyed by the job's index.
+            Answer::Job(l) => {
+                let words = verdict_words(&value(&l.answer));
+                read.answers.insert((l.id, l.job as usize), words);
+            }
+            Answer::Claim(l) => {
+                let words = verdict_words(&value(&l.answer));
+                read.answers.insert((l.id, l.task as usize), words);
+            }
+            Answer::Twca(l) => {
+                eyre::bail!(
+                    "a format 8 answer, which play_launch does not write: {}",
+                    l.id
+                )
+            }
+        }
+    }
+    Ok(read)
+}
+
+/// A typed answer as the JSON the rest of this file reads.
+fn value<T: serde::Serialize>(x: &T) -> serde_json::Value {
+    serde_json::to_value(x).expect("an answer serializes")
+}
+
+/// The reader [`read_answers`] replaced, kept for the differential (#31).
+#[cfg(test)]
+fn read_answers_by_hand(text: &str) -> eyre::Result<CheckerRead> {
     let mut answers = BTreeMap::new();
     let mut assumed = Assumed::new();
     let mut routes = RouteAnswers::new();
@@ -6202,11 +6437,113 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<CheckerOut> {
         };
         answers.insert((id, task), answer);
     }
+    Ok(CheckerRead {
+        answers,
+        assumed,
+        routes,
+        joint,
+        refused,
+    })
+}
+
+/// [`run_checker`] on one certificate.
+fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyre::Result<Checked> {
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new(exe)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    // Written and read from threads: the checker answers as it reads, and
+    // this one keeps the time.
+    let mut stdin = child.stdin.take().expect("piped");
+    let owned = format!("{line}\n");
+    let writer = std::thread::spawn(move || stdin.write_all(owned.as_bytes()));
+    let mut stdout = child.stdout.take().expect("piped");
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = stdout.read_to_end(&mut out).map(|_| out);
+        // Nobody listens once the time is up.
+        let _ = send.send(read);
+    });
+    let read = match limit {
+        Some(limit) => receive.recv_timeout(limit),
+        None => receive
+            .recv()
+            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+    };
+    let out = match read {
+        Ok(out) => out?,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Our own child, not yet waited for, so its pid is still its.
+            child.kill()?;
+            child.wait()?;
+            let words = not_checked(limit);
+            return Ok(Checked {
+                unchecked: ids_of(line)?
+                    .into_iter()
+                    .map(|id| (id, words.clone()))
+                    .collect(),
+                ..Checked::default()
+            });
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            eyre::bail!("reading from it panicked")
+        }
+    };
+    let status = child.wait()?;
+    writer
+        .join()
+        .map_err(|_| eyre::eyre!("writing to it panicked"))??;
+    let text = String::from_utf8_lossy(&out);
+    // An answer that does not read leaves this certificate alone not
+    // checked, as one past the time limit is: a word a later checker adds
+    // takes nothing from the others.
+    let read = match read_answers(&text) {
+        Ok(read) => read,
+        Err(e) => {
+            let ids = ids_of(line)?;
+            let words = format!("not checked (unreadable answer: {e})");
+            let first = ids.iter().next().cloned().unwrap_or_default();
+            return Ok(Checked {
+                unchecked: ids.into_iter().map(|id| (id, words.clone())).collect(),
+                unreadable: vec![(first, e.to_string())],
+                ..Checked::default()
+            });
+        }
+    };
+    let CheckerRead {
+        answers,
+        assumed,
+        routes,
+        joint,
+        refused,
+    } = read;
+    // #31: what the hand reader made of the same lines, while it is kept.
+    #[cfg(test)]
+    assert_eq!(
+        read_answers_by_hand(&text)?,
+        CheckerRead {
+            answers: answers.clone(),
+            assumed: assumed.clone(),
+            routes: routes.clone(),
+            joint: joint.clone(),
+            refused: refused.clone(),
+        },
+        "ros-contract's answer reader reads {text} differently"
+    );
     // Exit 1 with refusals named is an answer; anything else is not.
-    if !out.status.success() && (out.status.code() != Some(1) || refused.is_empty()) {
-        eyre::bail!("it exited with {}", out.status);
+    if !status.success() && (status.code() != Some(1) || refused.is_empty()) {
+        eyre::bail!("it exited with {status}");
     }
-    Ok((answers, assumed, routes, joint, refused))
+    Ok(Checked {
+        answers,
+        assumed,
+        routes,
+        joint,
+        refused,
+        ..Checked::default()
+    })
 }
 
 /// A chain's route verdict as `check --explain` prints it.
@@ -8154,8 +8491,10 @@ overrides:
         else {
             return;
         };
-        let (answers, .., refused) =
-            run_checker(&exe, &r.certificates().unwrap()).expect("the checker reads every case");
+        let Checked {
+            answers, refused, ..
+        } = run_checker(&exe, &r.certificates().unwrap(), None)
+            .expect("the checker reads every case");
         assert!(refused.is_empty(), "{refused:?}");
         // A case the checker refuses sinks only itself: one with a section
         // far past what its jitter covers, before the rest.
@@ -8168,7 +8507,11 @@ overrides:
             .replacen("\"section\":200000", "\"section\":9000000", 1)
             .replacen("\"id\":\"", "\"id\":\"bad-", 1);
         let input = format!("{bad}\n{}", r.certificates().unwrap());
-        let (again, .., refused) = run_checker(&exe, &input).expect("the rest is answered");
+        let Checked {
+            answers: again,
+            refused,
+            ..
+        } = run_checker(&exe, &input, None).expect("the rest is answered");
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(
             refused[0]
@@ -9654,8 +9997,10 @@ overrides:
             "accept" => {
                 "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'bounded'}))"
             }
+            // What rta-check answers a claim it does not accept: no
+            // `unbounded`, which ros-contract's answer reader refuses (#31).
             "reject" => {
-                "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'unbounded'}))"
+                "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'not_shown'}))"
             }
             // As format 6 answers where no stream holds: a claim refused
             // `releases` at or below a task a stream releases.
@@ -9681,6 +10026,322 @@ overrides:
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         executable(&exe);
         exe
+    }
+
+    /// A checker that answers `bounded`, but never ends on a line that holds
+    /// `slow`, where it leaves its pid beside itself.
+    fn slow_checker(dir: &std::path::Path, slow: &str) -> PathBuf {
+        let exe = dir.join("rta-check-slow");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/usr/bin/env python3\nimport json, os, sys, time\nfor line in sys.stdin:\n    \
+                 if {slow:?} in line:\n        open({:?}, 'w').write(str(os.getpid()))\n        \
+                 time.sleep(600)\n    s = json.loads(line)\n    for c in s.get('cases', [s]):\n        \
+                 for k in c['claims']:\n            print(json.dumps({{'id': c['id'], 'task': \
+                 k['task'], 'answer': 'bounded'}}))\n",
+                dir.join("pid"),
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&exe);
+        exe
+    }
+
+    /// #31: one certificate whose answer ros-contract's reader cannot read
+    /// (a word no checker writes) beside one it answers `bounded`. Only the
+    /// first is not checked, with one error naming it; the other is answered
+    /// as usual.
+    #[test]
+    fn an_unreadable_answer_leaves_only_its_certificate_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("rta-check-odd");
+        std::fs::write(
+            &exe,
+            "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+             json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
+             c['claims']:\n            a = 'maybe' if c['id'] == 'odd' else 'bounded'\n            \
+             print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': a}))\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&exe);
+        let line = |id: &str| format!("{{\"id\":\"{id}\",\"claims\":[{{\"task\":0}}]}}\n");
+        let got = run_checker(&exe, &(line("good") + &line("odd")), Some(SHORT)).unwrap();
+        assert_eq!(got.answers[&("good".into(), 0)], "bounded");
+        assert!(!got.answers.contains_key(&("odd".into(), 0)));
+        let words = &got.unchecked["odd"];
+        assert!(is_not_checked(words), "{words}");
+        assert!(words.contains("unreadable answer"), "{words}");
+        assert!(!got.unchecked.contains_key("good"));
+        assert_eq!(got.unreadable.len(), 1, "{:?}", got.unreadable);
+        assert_eq!(got.unreadable[0].0, "odd");
+    }
+
+    /// Long enough for a stub to start on a busy host.
+    const SHORT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// #612: a certificate the checker cannot finish ends at the limit. Its
+    /// bounds read "not checked", never proved, and are no error; the
+    /// checker's process is gone.
+    #[test]
+    fn a_checker_that_never_ends_is_stopped_and_proves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = std::time::Instant::now();
+        let mut r = proved_plan();
+        let before = r.paths.clone();
+        assert!(before.iter().any(|p| matches!(p.kind, Kind::Proved { .. })));
+        let exe = slow_checker(dir.path(), "claims");
+        r.check_with_lean_within(&Checker::Found(exe), Some(SHORT));
+        assert!(began.elapsed() < 12 * SHORT, "{:?}", began.elapsed());
+        let words = "not checked (checker timed out after 5 s)";
+        for (p, was) in r.paths.iter().zip(&before) {
+            assert_eq!(p.outcome, was.outcome, "the bound itself stays");
+            assert!(!p.lean && !matches!(p.kind, Kind::Proved { .. }), "{p:?}");
+            if matches!(was.kind, Kind::Proved { .. }) || was.message == Some(Message::Claimed) {
+                let said = p.describe();
+                assert!(
+                    said.starts_with("bounded, not proved") && said.contains(words),
+                    "{said}"
+                );
+            }
+        }
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        assert!(
+            r.diagnostics()
+                .iter()
+                .all(|d| d.rule_id != "response-certificate-rejected")
+        );
+        assert!(r.render().contains(words), "{}", r.render());
+        let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "the checker {pid} still runs"
+        );
+    }
+
+    /// #612: each certificate has its own time, so one that never ends takes
+    /// no answer from another, before or after it.
+    #[test]
+    fn a_certificate_that_times_out_takes_nothing_from_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |id: &str| format!("{{\"id\":\"{id}\",\"claims\":[{{\"task\":0}}]}}\n");
+        let slow = "{\"id\":\"slow\",\"cases\":[{\"id\":\"inner\",\"claims\":[{\"task\":0}]}]}\n";
+        let input = line("first") + slow + &line("last");
+        let exe = slow_checker(dir.path(), "slow");
+        let got = run_checker(&exe, &input, Some(SHORT)).unwrap();
+        let answered: Vec<&str> = got.answers.keys().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(answered, ["first", "last"]);
+        assert_eq!(
+            got.unchecked.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["inner", "slow"]
+        );
+    }
+
+    /// #612, #614: a certificate the checker cannot finish, one it refuses and
+    /// one it accepts, in one plan, each on a CPU of its own. The first is not
+    /// checked and no error, the second alone is rejected, the third is proved.
+    #[test]
+    fn the_answer_reader_reads_each_kind_of_line_as_the_hand_reader_did() {
+        // #31: one line of each kind the checker writes for play_launch's
+        // formats, read by ros-contract's certificate crate and by hand.
+        let text = [
+            r#"{"id":"c","task":0,"answer":"bounded"}"#,
+            r#"{"id":"c","task":1,"answer":{"unanalysable":"releases"}}"#,
+            r#"{"id":"k","task":0,"answer":"lag_exceeds","assumed":{"irq":[{"name":"eth","R":5}]}}"#,
+            r#"{"id":"p","job":0,"task":"t","answer":"bounded","R":5}"#,
+            r#"{"id":"s","joint":"not_shown"}"#,
+            r#"{"id":"s","stream":0,"assumed":{"best":1000000,"dmin":0,"dmax":2000000}}"#,
+            r#"{"id":"s-routes","route":0,"answer":"certified","total":9,"assumed":{"lossless":[0]}}"#,
+            r#"{"id":"s-routes","chain":0,"answer":{"unknown":{"segment":0,"why":{"not_held":1}}}}"#,
+            r#"{"error":"unknown format 99","id":"x"}"#,
+            r#"{"error":"not JSON","id":null}"#,
+        ]
+        .join("\n");
+        let read = read_answers(&text).unwrap();
+        assert_eq!(read, read_answers_by_hand(&text).unwrap());
+        assert_eq!(read.answers[&("c".into(), 1)], "unanalysable: releases");
+        assert_eq!(read.answers[&("p".into(), 0)], "bounded");
+        assert_eq!(read.joint, [("s".to_string(), "not_shown".to_string())]);
+        assert_eq!(read.refused.len(), 2);
+        assert_eq!(read.routes.len(), 2);
+        // Stricter than by hand: a key no answer has, and format 8, which
+        // play_launch does not write, are errors, not guesses.
+        let extra = r#"{"id":"c","task":0,"answer":"bounded","by":"hand"}"#;
+        assert!(read_answers_by_hand(extra).is_ok());
+        assert!(read_answers(extra).is_err());
+        let twca = r#"{"id":"t","task":0,"twca":"certified"}"#;
+        assert!(read_answers(twca).is_err());
+    }
+
+    #[test]
+    fn a_timed_out_a_refused_and_a_good_certificate_each_get_their_own_outcome() {
+        let launch = r#"<launch>
+  <node pkg="p" exec="slow" name="slow"/>
+  <node pkg="p" exec="bad" name="bad"/>
+  <node pkg="p" exec="good" name="good"/>
+</launch>"#;
+        let mut contract = String::from("nodes:\n");
+        let mut plan = String::from(
+            "target: posix\npriority_assignment: manual\n\
+             resources: { rt_priority_band: { min: 1, max: 40 } }\noverrides:\n",
+        );
+        for (core, n) in [(2, "slow"), (3, "bad"), (4, "good")] {
+            contract += &format!(
+                "  {n}:\n    paths:\n      work: {{ trigger: {{ timer: {{ rate: 100Hz }} }}, \
+                 max_latency: 10ms }}\n"
+            );
+            plan += &format!(
+                "  {n}: {{ sched_class: SCHED_FIFO, priority: 20, core: {core}, budget: 1ms, \
+                 sleep_setup: 0us }}\n"
+            );
+        }
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let real =
+            real_checker("a_timed_out_a_refused_and_a_good_certificate_each_get_their_own_outcome");
+        for real in std::iter::once(None).chain(real.map(Some)) {
+            let mut r = run_in(launch, &contract, &plan, &q, false, false);
+            let id = |node: &str| {
+                let name = format!("{node}/work");
+                let (case, _) = r.cases.iter().find(|(_, n)| n.contains(&name)).unwrap();
+                case.id.clone()
+            };
+            let (slow, bad) = (id("/slow"), id("/bad"));
+            assert_eq!(
+                r.certificates().unwrap().lines().count(),
+                3,
+                "{}",
+                r.certificates().unwrap()
+            );
+            let exe = mixed_checker(dir.path(), &slow, &bad, real.as_deref());
+            r.check_with_lean_within(&Checker::Found(exe), Some(SHORT));
+
+            let path = |node: &str| r.paths.iter().find(|p| p.node == node).unwrap();
+            let words = "not checked (checker timed out after 5 s)";
+            let timed_out = path("/slow");
+            assert!(!timed_out.lean && matches!(timed_out.kind, Kind::Bounded { .. }));
+            assert!(timed_out.describe().contains(words), "{timed_out:?}");
+            let refused = path("/bad");
+            assert!(!refused.lean && matches!(refused.kind, Kind::Bounded { .. }));
+            assert!(!refused.describe().contains("not checked"), "{refused:?}");
+            let good = path("/good");
+            assert!(
+                good.lean && matches!(good.kind, Kind::Proved { .. }),
+                "{good:?}"
+            );
+
+            // Every rejection is the refused certificate's, one with the
+            // checker's reason.
+            let said: Vec<String> = r
+                .diagnostics()
+                .iter()
+                .filter(|d| d.rule_id == "response-certificate-rejected")
+                .map(|d| format!("{}: {}", d.path, d.message))
+                .collect();
+            assert!(
+                said.iter()
+                    .any(|m| m.contains(&format!("refused case {bad}: "))),
+                "{said:?}"
+            );
+            assert!(
+                said.iter()
+                    .all(|m| m.contains(&bad) || m.contains("nodes./bad.")),
+                "{said:?}"
+            );
+        }
+    }
+
+    /// A checker that never ends on the certificate `slow` and refuses `bad`.
+    /// It accepts the rest, or hands every other line to `real`, `bad`'s
+    /// without its facts.
+    fn mixed_checker(
+        dir: &std::path::Path,
+        slow: &str,
+        bad: &str,
+        real: Option<&std::path::Path>,
+    ) -> PathBuf {
+        let exe = dir.join(format!("rta-check-mixed-{}", real.is_some()));
+        let real = real.map_or("None".into(), |p| format!("{:?}", p.display().to_string()));
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/usr/bin/env python3\nimport json, subprocess, sys, time\nreal = {real}\n\
+                 for line in sys.stdin:\n    s = json.loads(line)\n    if s['id'] == {slow:?}:\n        \
+                 time.sleep(600)\n    if real:\n        if s['id'] == {bad:?}:\n            \
+                 del s['facts']\n        sys.exit(subprocess.run([real], text=True, \
+                 input=json.dumps(s) + '\\n').returncode)\n    if s['id'] == {bad:?}:\n        \
+                 print(json.dumps({{'error': 'facts: missing', 'id': s['id']}}))\n        \
+                 sys.exit(1)\n    for c in s.get('cases', [s]):\n        \
+                 for k in c['claims']:\n            print(json.dumps({{'id': c['id'], 'task': \
+                 k['task'], 'answer': 'bounded'}}))\n"
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&exe);
+        exe
+    }
+
+    /// #612 with ros-contract's own checker: five tasks on one CPU, each but
+    /// the first released by the one before it, the first stream 1 ns short.
+    /// v0.3.89 does not finish it in 15 s. A checker that does must answer
+    /// every claim.
+    #[test]
+    fn a_line_the_real_checker_cannot_finish_ends_at_the_limit() {
+        let Some(exe) = real_checker("a_line_the_real_checker_cannot_finish_ends_at_the_limit")
+        else {
+            return;
+        };
+        let (ms, producer) = (
+            1_000_000u64,
+            serde_json::json!({"name": "x", "version": "0"}),
+        );
+        let mut jitter = 0;
+        let (mut tasks, mut claims, mut streams) = (vec![], vec![], vec![]);
+        for i in 0..5u64 {
+            let mut task = serde_json::json!({
+                "level": i, "rank": 0, "threshold": i, "cost": ms, "period": 100 * ms,
+                "jitter": jitter, "budgeted": false, "suspends": false, "waits": false,
+                "bursts": false,
+            });
+            if i > 0 {
+                task["releases"] = "stream".into();
+                streams.push(serde_json::json!({
+                    "consumer": {"case": 0, "task": i}, "producer": {"case": 0, "task": i - 1},
+                    "best": 0, "dmin": 0, "dmax": 0,
+                }));
+            }
+            tasks.push(task);
+            let r = (i + 1) * ms;
+            claims.push(serde_json::json!({
+                "task": i, "R": r,
+                "found": {"blocking": 0, "length": r, "starts": [i * ms], "ends": [r]},
+            }));
+            jitter += r - u64::from(i == 0);
+        }
+        let line = serde_json::json!({
+            "format": 6, "id": "system", "producer": producer, "streams": streams,
+            "cases": [{
+                "format": 5, "id": "c", "producer": producer, "origin": "actual",
+                "check": "answer", "r_ends": "callback", "claims": claims,
+                "facts": {"tasks": tasks, "locks": false, "tail": false},
+            }],
+        });
+        let began = std::time::Instant::now();
+        let got = run_checker(&exe, &format!("{line}\n"), Some(SHORT)).unwrap();
+        assert!(began.elapsed() < 6 * SHORT, "{:?}", began.elapsed());
+        eprintln!("timed out: {:?}, answers: {:?}", got.unchecked, got.answers);
+        if got.unchecked.is_empty() {
+            assert_eq!(got.answers.len(), 5, "{:?}", got.answers);
+        } else {
+            assert!(got.unchecked.contains_key("c") && got.answers.is_empty());
+        }
     }
 
     /// #34 (mutants): what the checker answers decides what reads as proved,
@@ -10657,7 +11318,7 @@ overrides:
                 "total": rc.total, "assumed": {"lossless": [], "legs": [{"from_out": "/relay", "bound": 7_000_000}]}}),
         );
         r.routes = vec![rc];
-        r.judge_routes(&a);
+        r.judge_routes(&a, &BTreeMap::new());
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
             matches!(
@@ -10746,7 +11407,7 @@ overrides:
         let answer = |r: &mut Responses, line: serde_json::Value| {
             let mut a = RouteAnswers::new();
             a.insert((certificate::routes_id("system"), "route", 0), line);
-            let note = r.judge_routes(&a);
+            let note = r.judge_routes(&a, &BTreeMap::new());
             let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
             (note, stop.lean.clone())
         };
@@ -10878,7 +11539,7 @@ overrides:
         let mut r = fresh();
         r.routes.clear();
         r.chains.clear();
-        assert_eq!(r.judge_routes(&RouteAnswers::new()), "");
+        assert_eq!(r.judge_routes(&RouteAnswers::new(), &BTreeMap::new()), "");
     }
 
     /// #372, #34: a hop's callback is found by its own node and path, and a
