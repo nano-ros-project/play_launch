@@ -46,6 +46,11 @@ launch_args := ""
 # fix — counting them makes any baseline look like it failed, which would let
 # a workload that never actually contends pass for a successful experiment.
 warmup := "200"
+# A platform file `check` reads in the fault recipes, for the derivation they
+# compare a run with. Empty: the provider's bringup.system.posix.yaml, which
+# states no clock, so the derived side is skipped (#583). On host118:
+# `just --set check_platform bringup.system.host118.posix.yaml fault`.
+check_platform := ""
 
 default:
     @just --list
@@ -423,12 +428,16 @@ fault:
     printf 'interception:\n  enabled: true\n  events: true\n' > cfg.yaml
 
     share="$(ros2 pkg prefix rt_av_demo)/share/rt_av_demo/launch"
+    platform=""
+    if [ -n "{{ check_platform }}" ]; then
+        platform="--sched $(ros2 pkg prefix rt_av_demo)/share/rt_av_demo/launch/{{ check_platform }}"
+    fi
     export PLAY_LAUNCH_INTERCEPTION_SO="{{ interception_so }}"
     export ROS_DOMAIN_ID=$(( 60 + RANDOM % 20 ))
 
     "{{ play_launch }}" resolve rt_av_demo bringup.launch.xml \
         --sched "$share/bringup.system.posix.yaml" -o model.yaml > resolve.log 2>&1
-    "{{ play_launch }}" check rt_av_demo bringup.launch.xml 2>&1 \
+    "{{ play_launch }}" check rt_av_demo bringup.launch.xml $platform 2>&1 \
         | sed -E 's/\x1b\[[0-9;]*m//g' | grep -E '\[(fault-reaction-time|fdti-unverified)\]' > derived.txt || true
     echo "derived: $(head -1 derived.txt | cut -c1-160)…"
 
@@ -571,6 +580,10 @@ fault-recovery:
     cd "{{ justfile_directory() }}"
     rm -rf out/recovery && mkdir -p out/recovery
     export PLAY_LAUNCH_INTERCEPTION_SO="{{ interception_so }}"
+    platform=""
+    if [ -n "{{ check_platform }}" ]; then
+        platform="--sched $(ros2 pkg prefix rt_av_demo)/share/rt_av_demo/launch/{{ check_platform }}"
+    fi
     for case in fits:0.1 unfit:1.0; do
         name="${case%%:*}" delay="${case#*:}"
         dir="out/recovery/$name"; mkdir -p "$dir"; cd "$dir"
@@ -580,7 +593,7 @@ fault-recovery:
         echo "=== $name: lidar process exits at 8s, respawn_delay $delay s ==="
         timeout 16 "{{ play_launch }}" launch rt_av_demo bringup.launch.xml \
             --sched-apply off --config cfg.yaml --disable-web-ui $args > run.log 2>&1 || true
-        "{{ play_launch }}" check rt_av_demo bringup.launch.xml $args --explain \
+        "{{ play_launch }}" check rt_av_demo bringup.launch.xml $args $platform --explain \
             --against play_log/latest 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' > check.txt || true
         cd "{{ justfile_directory() }}"
     done
