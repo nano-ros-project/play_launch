@@ -86,20 +86,87 @@ are a different phase (a phase's term holds only while no node, endpoint or
 participant appears or leaves, `locks.json`'s note), so a bound proved on
 the steady figures is stated as such (section 4).
 
-### 1.4 What this census does not show yet
+### 1.4 Nesting, condition waits and the middleware's threads (P1)
 
-- **Nesting.** The interposer keeps a stack of the locks each thread holds
-  (`locks.c`, `depth`), but `locks.json` does not report a lock taken while
-  another is held. Section 3 needs it.
-- **Condition waits with another lock held.** `pthread_cond_wait` and
-  `pthread_cond_timedwait` are wrapped; a wait releases its own mutex, which
-  is fine, but a wait while holding a *different* mutex suspends inside that
-  section. Not reported yet.
-- **Locks interposition cannot see** (section 2.3).
-- **A PREEMPT_RT host.** On PREEMPT_RT a plain `pthread_mutex` is the same
-  futex, but the kernel's own locks become sleeping rt_mutexes, and the
-  study saw Fast DDS's holders sleep in steady state (#244) where this host
-  shows none. Every hold length here is host118's, not the target's.
+Measured with the census extension (#628 P1): composed rt_av_demo, UDPv4,
+90 s, host118 quiet, run `play_log/2026-12-30_20-50-18`.
+
+| container | locks taken nested, steady / graph change / startup | nested takes in steady state | condition waits inside a section, any phase |
+|---|---|---|---|
+| lidar_box | 79 / 148 / 217 | 286552 | 0 |
+| detector_box | 86 / 153 / 223 | 813891 | 0 |
+| brake_box | 83 / 118 / 217 | 596728 | 0 |
+
+- **Fast DDS nests**, every second, as expected: a `DataWriterImpl` lock
+  around the writer's history and liveliness locks, `StatusCondition`
+  inside the entity's status lock, `MessageReceiver` inside
+  `ReceiverResource::OnDataReceived`, and a `StatefulReader` lock taken
+  under another of its own. So the facts state `nested: true`, which
+  ros-contract's checker admits for single-level `plain` from v0.3.93
+  (5aae070), each section stated to include the sections inside it.
+- **No condition wait was made while another middleware lock was held**,
+  in any phase. That is the suspension the census could not see before; it
+  stays a premise checked every run (`locks.json` `nesting`,
+  `cond_waits_holding`).
+- **`single_level_locks` held in every part** for all three containers:
+  one level, one CPU, not shared, no hold off the CPU, no `sched_yield`
+  while holding (the RankedExecutor yields before each look, never inside a
+  section), every wait on the waiter's level. A first run with a build
+  beside it saw six holds off the CPU per container; on a quiet host none.
+  A loaded host is part of what the premise judges.
+- **Under load the holders do leave the CPU, and not by preemption.** The
+  same census beside a build loop in another worktree (memory locked with
+  `realtime.lock_memory: on`, so no fault reads from disk), with the census
+  telling a hold the thread gave up the CPU in (`off_cpu_blocked`, a
+  voluntary context switch) from one it was preempted in
+  (`off_cpu_preempted`): each container had **one** hold off the CPU in
+  the steady state in 90 s, **blocked**, never preempted, on Fast DDS's
+  `WaitSetImpl::wait` lock taken under `ConditionNotifier`, 15 to 72 us off
+  the CPU. The kernel's `migration/N` threads (priority 99, above every
+  real-time thread) ran 1000 to 1500 times on each real-time CPU, because
+  the build's ordinary threads were balanced onto CPUs 4, 6 and 8 while the
+  nodes idled, but they preempted no holder; every wait for a lock was on
+  the waiter's own level. What is left is a sleep in the kernel inside the
+  section: most likely an allocation that entered direct reclaim, or a page
+  fault waiting for the process's `mmap_lock`, under the build's memory
+  pressure. Telling which needs the kernel stack of that switch, which no
+  tool here records yet (#636: the BPF helper records the switching-out
+  stack of a planned thread whose voluntary switch the lock census
+  marks).
+
+  The split costs one `getrusage(RUSAGE_THREAD)` per hold when the lock is
+  taken, and one more at unlock only for a hold that was off the CPU:
+  267 ns a call on host118, beside the two `CLOCK_THREAD_CPUTIME_ID` reads
+  (343 ns each) that `locks: cpu` already makes. It runs only under
+  `interception.locks: cpu`; the default `locks` measurement (wall time
+  only) makes no system call per hold.
+
+  So `no_suspension` does not hold on a loaded host, and the design does
+  not pretend it does: the premise reports each such hold as broken for
+  its window, with the lock, the site and the kind (blocked or
+  preempted), and a bound proved under it holds only for windows the
+  premise held. Two things narrow it, neither yet measured: real-time
+  CPUs the general scheduler does not use (a cpuset partition, which
+  `play_launch setcap --partition-cpus` provisions; it also keeps
+  `migration/N` off them), and no allocation inside a section (Fast DDS's
+  `WaitSetImpl` reuses its vectors after warm-up; one that grows is a
+  section that can block).
+
+- **The middleware's threads have names now**, after the function that
+  created them (`threads.json`, and `locks.json` `threads_started` with the
+  full creating site). Per container: `ResourceEven` (Fast DDS's event
+  thread, `ResourceEvent::init_thread`), `UDPChannelRe`, `-2` and `-3`
+  (receive threads, one per locator), `fastrtps` (an unexported Fast DDS
+  function), `rmw_fastrtps` (the rmw listener), with the container's
+  own threads (`ControlChann`, `timer_alarm`, `SignalHandle`) and the
+  executor (`component_conta`). The terms name a thread
+  `<member>#<name>`, unique within a process.
+
+Still not seen: locks interposition cannot reach (section 2.3), and a
+PREEMPT_RT host. On PREEMPT_RT a plain `pthread_mutex` is the same futex,
+but the kernel's own locks become sleeping rt_mutexes, and the study saw
+Fast DDS's holders sleep in steady state (#244) where this host shows
+none. Every hold length here is host118's, not the target's.
 
 ## 2. Per lock: remove it from the path, or prove it
 
@@ -178,16 +245,16 @@ What must be true for that, and what checks each (section 5):
 2. No taker is in another process: no lock in a shared mapping (`locks.json`
    `sharing.in_shared_memory` = 0; true under 2.1).
 3. **No section suspends**: no hold off the CPU (`holds_off_cpu` = 0 in the
-   phase the bound is for), no condition wait or blocking call with another
-   lock held (1.4, to be measured).
-4. **Nesting**, as the format requires (`nested: false` is what the checker
-   reads). Fast DDS very likely nests its locks (a writer's mutex around its history's, by its source); the census extension (section 5) measures it.
-   Whether nesting among same-level takers on one CPU is admissible under
-   `plain` (a nested section only makes the outer section longer, and no
-   taker can preempt the holder) is the open question to nros 241 in
-   section 3. If it is not, those locks stay NOT BOUNDED until a format
-   admits them; the design does not state `nested: false` for code that
-   nests.
+   phase the bound is for), no condition wait with another lock held (1.4:
+   none measured), no `sched_yield` while holding (1.4: none).
+4. **Nesting is stated**: Fast DDS nests (1.4), so the facts say
+   `nested: true` with each section including the sections inside it.
+   ros-contract's checker admits that for single-level `plain` from v0.3.93
+   (5aae070: under single-level `plain` no taker ever waits for a lock,
+   whatever it already holds); with any ceiling, inherit or two-level lock
+   in the case it stays `unanalysable lock`. Equal-level takers add nothing
+   to `blocking` (nros 241): a same-level task behind a claim already
+   blocks by its whole cost.
 
 ### 2.3 Where `plain` does not hold: a ceiling (option A), and what interposition cannot reach
 

@@ -372,7 +372,9 @@ impl EndpointTracker {
             | EventKind::ThreadName
             | EventKind::LockMapping
             | EventKind::LockWait
-            | EventKind::LockHolder => self.locks.observe(child, event),
+            | EventKind::LockHolder
+            | EventKind::LockNest
+            | EventKind::ThreadStart => self.locks.observe(child, event),
             EventKind::JobEnd => {
                 let node = self
                     .owners

@@ -53,6 +53,22 @@ struct Library {
     /// `sched_yield` calls made while holding a middleware lock (#124 B);
     /// absent from a library older than its wrapper.
     yields: Option<unsafe extern "C" fn() -> u64>,
+    /// Nesting and condition waits per lock (#628); absent from an older
+    /// library.
+    nest: Option<unsafe extern "C" fn(usize, *mut NestRow) -> libc::c_int>,
+    /// The threads named at their creation (#628).
+    starts: Option<unsafe extern "C" fn(usize, *mut i32, *mut u32) -> libc::c_int>,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NestRow {
+    lock: u64,
+    nested: u64,
+    outer: u64,
+    cond_inside: u64,
+    off_blocked: u64,
+    off_preempted: u64,
 }
 
 /// The (lock, thread) table's entry points (#124 B).
@@ -125,6 +141,24 @@ fn find() -> Option<Library> {
                 unsafe extern "C" fn(u32) -> *const libc::c_void,
             >(site),
             lost: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn() -> u64>(lost),
+            nest: {
+                let f = sym(b"pl_locks_nest_take\0");
+                (!f.is_null()).then(|| {
+                    std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(usize, *mut NestRow) -> libc::c_int,
+                    >(f)
+                })
+            },
+            starts: {
+                let f = sym(b"pl_locks_start_take\0");
+                (!f.is_null()).then(|| {
+                    std::mem::transmute::<
+                        *mut libc::c_void,
+                        unsafe extern "C" fn(usize, *mut i32, *mut u32) -> libc::c_int,
+                    >(f)
+                })
+            },
             yields: {
                 let f = sym(b"pl_locks_yields_holding\0");
                 (!f.is_null()).then(|| {
@@ -202,13 +236,18 @@ struct Reported {
     users_lost: Option<(u64, u64)>,
     /// Waits already reported per (lock, generation, waiter, holder).
     holder_waits: HashMap<(u64, u32, u32, i32), u64>,
+    /// Nested takes and condition waits already reported per lock (#628).
+    nest: HashMap<u64, [u64; 4]>,
+    /// Threads named at creation already reported, by their place.
+    starts: usize,
 }
 
 /// Called once, when the process's ring opens.
 pub(crate) fn enable(sink: &Sink) {
     // `cpu`: the holder's CPU time too, at about 20 times the cost.
     let mode = match std::env::var(ENV).as_deref() {
-        Ok("cpu") => 1 | 4,
+        // 8: and why a hold was off the CPU (#628).
+        Ok("cpu") => 1 | 4 | 8,
         Ok(_) => 1,
         Err(_) => return,
     };
@@ -232,6 +271,8 @@ pub(crate) fn enable(sink: &Sink) {
         mapped: HashSet::new(),
         users_lost: None,
         holder_waits: HashMap::new(),
+        nest: HashMap::new(),
+        starts: 0,
     });
     // SAFETY: stores a flag the wrappers read.
     unsafe { (library.enable)(mode) };
@@ -266,12 +307,14 @@ fn flush() {
         let since = reported.at_ns;
         let mut i = 0;
         let mut row = Row::default();
+        let mut by_lib = HashMap::new();
         // SAFETY: `row` is a valid `Row` for the C side to fill.
         while unsafe { (library.row)(i, &mut row) } != 0 {
             i += 1;
             if row.lock == 0 || row.holds == 0 {
                 continue;
             }
+            by_lib.insert(row.lock, row.lib);
             let last = reported.holds.entry(row.lock).or_insert((0, 0));
             if last.0 == row.holds {
                 continue;
@@ -287,6 +330,12 @@ fn flush() {
         }
         if let Some(user) = library.user {
             users(user, reported, &mut events);
+        }
+        if let Some(nest) = library.nest {
+            nesting(nest, &by_lib, reported, &mut events);
+        }
+        if let Some(starts) = library.starts {
+            thread_starts(starts, library, reported, &mut events);
         }
         // Read after the table, so no hold in it ended later.
         now = monotonic_ns();
@@ -413,6 +462,7 @@ fn stamp(events: &mut [InterceptionEvent], now: u64, since: u64) {
                 | EventKind::LockUser
                 | EventKind::LockWait
                 | EventKind::LockHolder
+                | EventKind::LockNest
         ) && (e.kind != EventKind::LockHolds || e._pad[2] != 2)
     }) {
         e.monotonic_ns = now;
@@ -721,6 +771,92 @@ fn site_events(site: u32, name: &str, events: &mut Vec<InterceptionEvent>) {
     events.extend(chunks.enumerate().map(|(i, chunk)| {
         InterceptionEvent::name_chunk(EventKind::LockSite, site.into(), i as u8, total, chunk)
     }));
+}
+
+/// One `LockNest` per lock whose nested takes or condition waits grew since
+/// the last call (#628).
+fn nesting(
+    take: unsafe extern "C" fn(usize, *mut NestRow) -> libc::c_int,
+    by_lib: &HashMap<u64, u8>,
+    reported: &mut Reported,
+    events: &mut Vec<InterceptionEvent>,
+) {
+    let sat = |n: u64| n.min(i32::MAX as u64) as u32;
+    let (mut i, mut row) = (0, NestRow::default());
+    // SAFETY: `row` is a valid `NestRow` for the C side to fill.
+    while unsafe { take(i, &mut row) } != 0 {
+        i += 1;
+        let now = [
+            row.nested,
+            row.cond_inside,
+            row.off_blocked,
+            row.off_preempted,
+        ];
+        if row.lock == 0 || now == [0; 4] {
+            continue;
+        }
+        let last = reported.nest.entry(row.lock).or_insert([0; 4]);
+        if *last == now {
+            continue;
+        }
+        let d: Vec<u64> = now
+            .iter()
+            .zip(last.iter())
+            .map(|(n, l)| n.saturating_sub(*l))
+            .collect();
+        let (nested, cond) = (d[0], d[1]);
+        *last = now;
+        events.push(InterceptionEvent {
+            kind: EventKind::LockNest,
+            _pad: [by_lib.get(&row.lock).copied().unwrap_or(0), 0, 0],
+            handle: row.lock,
+            topic_hash: row.outer,
+            cpu_ns: d[3],
+            stamp_sec: sat(nested) as i32,
+            stamp_nanosec: sat(cond),
+            monotonic_ns: 0,
+            tid: sat(d[2]),
+            payload_bytes: 0,
+            recv_ns: 0,
+        });
+    }
+}
+
+/// One `ThreadStart` per thread named at its creation since the last call,
+/// its creator's site named first (#628).
+fn thread_starts(
+    take: unsafe extern "C" fn(usize, *mut i32, *mut u32) -> libc::c_int,
+    library: &Library,
+    reported: &mut Reported,
+    events: &mut Vec<InterceptionEvent>,
+) {
+    let (mut tid, mut site) = (0, 0);
+    // SAFETY: plain out-parameters for the C side to fill.
+    while unsafe { take(reported.starts, &mut tid, &mut site) } != 0 {
+        if tid == 0 {
+            // Created, not started yet: read again next time.
+            break;
+        }
+        reported.starts += 1;
+        if site != 0 && reported.sites.insert(site) {
+            // SAFETY: reads an address from the library's table.
+            let name = site_name(unsafe { (library.site)(site) });
+            site_events(site, &name, events);
+        }
+        events.push(InterceptionEvent {
+            kind: EventKind::ThreadStart,
+            _pad: [0; 3],
+            handle: tid as u64,
+            topic_hash: 0,
+            cpu_ns: 0,
+            stamp_sec: 0,
+            stamp_nanosec: 0,
+            monotonic_ns: monotonic_ns(),
+            tid: site,
+            payload_bytes: 0,
+            recv_ns: 0,
+        });
+    }
 }
 
 /// `flush` fills in when, once the table is read.

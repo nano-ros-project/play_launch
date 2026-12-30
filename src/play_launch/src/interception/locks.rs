@@ -227,6 +227,10 @@ pub(super) struct LockBook {
     yields_counted: HashMap<usize, u64>,
     /// Which threads held which locks (#124 B).
     users: super::lock_users::Users,
+    /// (ring, lock address): nested takes and condition waits (#628).
+    nest: HashMap<(usize, u64), Nest>,
+    /// (ring, thread id): the site of the function that created it (#628).
+    starts: BTreeMap<(usize, i32), u32>,
 }
 
 pub(super) fn library(lib: u8) -> &'static str {
@@ -292,10 +296,61 @@ struct ProcessRow {
     locks_not_listed: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     holds_not_counted: Option<u64>,
+    /// What the middleware's sections did that the `plain` protocol's
+    /// premises exclude (#628): a lock taken while the thread held another,
+    /// a condition wait made while one was held, and a hold off the CPU
+    /// because the holder blocked or was preempted; per lock and phase.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sections: Vec<NestRow>,
+    /// The threads named at their creation after the function that created
+    /// them (#628): `started_by` is that function's site.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    threads_started: Vec<StartRow>,
     /// Holds and waits whose thread the (lock, thread) table had no room
     /// for: `sharing` may miss a thread of this process.
     #[serde(skip_serializing_if = "Option::is_none")]
     user_holds_not_counted: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct NestRow {
+    library: &'static str,
+    lock: String,
+    /// Where its longest hold was taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<String>,
+    /// The outer lock last seen when it was taken nested, and its site.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outer_site: Option<String>,
+    /// Per phase: `nested` takes, and `cond_waits_holding` (condition waits
+    /// made while this lock was held: its section suspended).
+    phases: BTreeMap<Phase, NestCount>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize)]
+struct NestCount {
+    nested: u64,
+    cond_waits_holding: u64,
+    /// Holds off the CPU in which the holder blocked (gave up the CPU
+    /// itself), and those in which it was preempted (#628).
+    off_cpu_blocked: u64,
+    off_cpu_preempted: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct StartRow {
+    tid: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_by: Option<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct Nest {
+    lib: u8,
+    outer: u64,
+    phases: BTreeMap<Phase, NestCount>,
 }
 
 #[derive(Debug, Serialize)]
@@ -331,8 +386,15 @@ impl LockBook {
         match e.kind {
             EventKind::ThreadName => return self.users.name(ring, e),
             EventKind::LockMapping => return self.users.mapping(ring, e),
-            EventKind::LockUser | EventKind::LockWait | EventKind::LockHolder => {
+            EventKind::LockUser
+            | EventKind::LockWait
+            | EventKind::LockHolder
+            | EventKind::LockNest => {
                 return self.pending.push_back((ring, *e));
+            }
+            EventKind::ThreadStart => {
+                self.starts.insert((ring, e.handle as i32), e.tid);
+                return;
             }
             _ => {}
         }
@@ -381,6 +443,23 @@ impl LockBook {
                 .phases
                 .of(e.monotonic_ns.saturating_sub(span), e.monotonic_ns);
             return self.users.count(ring, phase, e);
+        }
+        if e.kind == EventKind::LockNest {
+            let span = u64::from(e.payload_bytes) * 1_000_000;
+            let phase = self
+                .phases
+                .of(e.monotonic_ns.saturating_sub(span), e.monotonic_ns);
+            let n = self.nest.entry((ring, e.handle)).or_default();
+            n.lib = e._pad[0];
+            if e.topic_hash != 0 {
+                n.outer = e.topic_hash;
+            }
+            let c = n.phases.entry(phase).or_default();
+            c.nested += e.stamp_sec.max(0) as u64;
+            c.cond_waits_holding += u64::from(e.stamp_nanosec);
+            c.off_cpu_blocked += u64::from(e.tid);
+            c.off_cpu_preempted += e.cpu_ns;
+            return;
         }
         if e.kind == EventKind::LockHolder {
             // `payload_bytes` is the waiter's id here: the waits ended within
@@ -574,8 +653,62 @@ impl LockBook {
                 })
                 .collect(),
             holds_not_counted: self.lost.get(&ring).copied(),
+            sections: self.nesting(ring),
+            threads_started: self
+                .starts
+                .range((ring, i32::MIN)..=(ring, i32::MAX))
+                .map(|(&(_, tid), &site)| StartRow {
+                    tid,
+                    started_by: self.site_name(ring, site),
+                })
+                .collect(),
             user_holds_not_counted: self.users.not_counted(ring),
         }
+    }
+
+    fn site_name(&self, ring: usize, site: u32) -> Option<String> {
+        self.sites
+            .get(&(ring, site))
+            .and_then(TopicNameAssembly::assembled)
+    }
+
+    /// The site of a lock's longest hold, over the run.
+    fn lock_site(&self, ring: usize, lock: u64) -> Option<String> {
+        let site = self.by_lock.get(&(ring, lock))?.whole_run().site;
+        self.site_name(ring, site)
+    }
+
+    /// The middleware locks of a process that were taken nested or held
+    /// across a condition wait, most counted first (#628).
+    fn nesting(&self, ring: usize) -> Vec<NestRow> {
+        let counted = |n: &Nest| {
+            n.phases
+                .iter()
+                .filter(|(p, _)| matches!(p, Phase::Steady | Phase::GraphChange))
+                .map(|(_, c)| {
+                    c.nested + c.cond_waits_holding + c.off_cpu_blocked + c.off_cpu_preempted
+                })
+                .sum::<u64>()
+        };
+        let mut rows: Vec<(u64, u64, &Nest)> = self
+            .nest
+            .iter()
+            .filter(|((r, _), n)| *r == ring && middleware(n.lib))
+            .map(|((_, lock), n)| (counted(n), *lock, n))
+            .collect();
+        rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        rows.into_iter()
+            .map(|(_, lock, n)| NestRow {
+                library: library(n.lib),
+                lock: format!("{lock:#x}"),
+                site: self.lock_site(ring, lock),
+                outer: (n.outer != 0).then(|| format!("{:#x}", n.outer)),
+                outer_site: (n.outer != 0)
+                    .then(|| self.lock_site(ring, n.outer))
+                    .flatten(),
+                phases: n.phases.clone(),
+            })
+            .collect()
     }
 
     /// The longest counted holds, per process (`LocksNow`).
@@ -847,6 +980,81 @@ mod tests {
         assert_eq!(of(&b, "m1"), None, "never read");
         // A reading of the yields is not a hold.
         assert_eq!(b.file(&|_| "m".into()).processes[0].locks.len(), 1);
+    }
+
+    /// #628: nested takes and condition waits made while holding are
+    /// totalled per lock and phase with the outer lock and both sites named;
+    /// a thread named at its creation lists its creator; rcl's locks are not
+    /// the middleware's and are left out.
+    #[test]
+    fn nesting_and_thread_starts_are_listed_per_process() {
+        let nest =
+            |lock: u64, lib: u8, outer: u64, n: i32, cond: u32, at_ns: u64| InterceptionEvent {
+                kind: EventKind::LockNest,
+                _pad: [lib, 0, 0],
+                topic_hash: outer,
+                stamp_sec: n,
+                stamp_nanosec: cond,
+                monotonic_ns: at_ns,
+                payload_bytes: 1000,
+                ..holds(lock, lib, 0, 0, 0)
+            };
+        let phases = Phases::new();
+        let mut b = LockBook::default();
+        b.watch(Some(phases.clone()));
+        phases.startup_completed(10 * S);
+        b.observe(0, &named(1, "f.so+0x1 inner"));
+        b.observe(0, &named(2, "f.so+0x2 outer"));
+        b.observe(0, &named(3, "f.so+0x3 Thread"));
+        b.observe(0, &second(0x10, 1_000, 1, 12 * S));
+        b.observe(0, &second(0x20, 2_000, 2, 12 * S));
+        b.observe(0, &nest(0x10, 1, 0x20, 3, 0, 9 * S));
+        b.observe(0, &nest(0x10, 1, 0x20, 5, 0, 12 * S));
+        b.observe(0, &nest(0x20, 1, 0, 0, 2, 13 * S));
+        b.observe(
+            0,
+            &InterceptionEvent {
+                tid: 4,
+                cpu_ns: 1,
+                ..nest(0x20, 1, 0, 0, 0, 14 * S)
+            },
+        );
+        b.observe(0, &nest(0x30, 5, 0x20, 9, 0, 13 * S));
+        b.observe(
+            0,
+            &InterceptionEvent {
+                kind: EventKind::ThreadStart,
+                handle: 77,
+                tid: 3,
+                ..holds(0, 0, 0, 0, 0)
+            },
+        );
+        b.settle_all();
+        let f = b.file(&|r| format!("m{r}"));
+        let p = &f.processes[0];
+        assert_eq!(
+            p.sections.len(),
+            2,
+            "rcl's lock is not listed: {:?}",
+            p.sections
+        );
+        let inner = p.sections.iter().find(|n| n.lock == "0x10").unwrap();
+        assert_eq!(inner.site.as_deref(), Some("f.so+0x1 inner"));
+        assert_eq!(inner.outer.as_deref(), Some("0x20"));
+        assert_eq!(inner.outer_site.as_deref(), Some("f.so+0x2 outer"));
+        assert_eq!(inner.phases[&Phase::Startup].nested, 3);
+        assert_eq!(inner.phases[&Phase::Steady].nested, 5);
+        let outer = p.sections.iter().find(|n| n.lock == "0x20").unwrap();
+        assert_eq!(outer.phases[&Phase::Steady].cond_waits_holding, 2);
+        assert_eq!(outer.phases[&Phase::Steady].off_cpu_blocked, 4);
+        assert_eq!(outer.phases[&Phase::Steady].off_cpu_preempted, 1);
+        assert_eq!(outer.outer, None);
+        assert_eq!(p.threads_started.len(), 1);
+        assert_eq!(p.threads_started[0].tid, 77);
+        assert_eq!(
+            p.threads_started[0].started_by.as_deref(),
+            Some("f.so+0x3 Thread")
+        );
     }
 
     /// A graph change a process saw late is counted as one by the site of

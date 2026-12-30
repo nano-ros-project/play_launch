@@ -261,6 +261,19 @@ pub enum EventKind {
     /// not read), `stamp_sec` = the waits, `topic_hash` = the longest in wall
     /// ns, `_pad` = the waiter's policy, priority and nice value.
     LockHolder = 43,
+    /// A middleware lock taken while its thread held another (#628), and
+    /// condition waits made while it was held: per lock since the last such
+    /// event, once a second. Field overload: `handle` = the lock, `topic_hash`
+    /// = the outer lock last seen (0 none), `stamp_sec` = the nested takes,
+    /// `stamp_nanosec` = the condition waits made while holding it,
+    /// `tid` = its holds off the CPU in which the thread blocked, `cpu_ns` =
+    /// those in which it was preempted, `_pad[0]` = its library, `monotonic_ns` and `payload_bytes` as
+    /// `LockHolds`.
+    LockNest = 44,
+    /// A thread named at its creation after the function that created it
+    /// (#628), once: `handle` = its thread id, `tid` = the creating
+    /// function's site (`LockSite`).
+    ThreadStart = 45,
 }
 
 /// A single interception event (64 bytes, `#[repr(C)]`).
