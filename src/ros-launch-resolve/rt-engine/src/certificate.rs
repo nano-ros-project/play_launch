@@ -73,10 +73,243 @@ pub const FORMAT_SYSTEM: u32 = 6;
 /// and chains of tasks joined by its streams, each with a bound.
 pub const FORMAT_ROUTES: u32 = 7;
 
+/// The format of a cluster under global fixed priority with its dispatch lag
+/// and interrupt sources (ros-contract #151, v0.3.83): format 9 plus
+/// `facts.cluster.irq`.
+pub const FORMAT_CLUSTER_IRQ: u32 = 12;
+
+/// A cluster of `cpus` identical CPUs under global fixed priority, with its
+/// dispatch lag and interrupt sources (format 12). Its claims hold jointly:
+/// `rta-check` answers each `bounded` only when every one passes
+/// `claimTestIrq` (`answer_irq_sound`), else names the claim at fault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClusterCase {
+    pub format: u32,
+    pub id: String,
+    pub producer: Producer,
+    pub facts: ClusterFacts,
+    pub claims: Vec<ClusterClaim>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClusterFacts {
+    pub cluster: Cluster,
+    pub tasks: Vec<crate::cluster::LevelTask>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Cluster {
+    pub cpus: u32,
+    pub policy: &'static str,
+    /// The dispatch lag Δ: a stated premise, measured on Linux.
+    pub lag: Ns,
+    pub irq: Vec<crate::cluster::IrqSource>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ClusterClaim {
+    pub task: usize,
+    #[serde(rename = "R")]
+    pub r: Ns,
+}
+
 /// The format of a system with chains (ros-contract #30, v0.3.82): format 7
 /// and routes joined by external legs, each a stated bound through a node
 /// with no case.
 pub const FORMAT_CHAINS: u32 = 10;
+
+/// The format of a pool of workers on a set of CPUs (ros-contract #172,
+/// v0.3.83), bounded by its serialised core: a case of its own.
+pub const FORMAT_POOL: u32 = 11;
+
+/// A pool of an executor whose dispatch a test pins as work-conserving, as
+/// ros-contract's checker reads it (format 11): one bound `R` for every job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolCase {
+    pub format: u32,
+    pub id: String,
+    pub producer: Producer,
+    pub facts: PoolFacts,
+    pub claim: PoolClaim,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolFacts {
+    pub pool: PoolHead,
+    pub jobs: Vec<PoolJob>,
+    pub above: Vec<PoolAbove>,
+}
+
+/// The pool, its dispatch and what its run keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolHead {
+    pub thread: String,
+    pub set: Vec<u32>,
+    pub wake: Ns,
+    pub handoff: Ns,
+    pub dispatch: String,
+    pub pinned_by: PinnedBy,
+    pub fifo: bool,
+    pub set_fixed: bool,
+    pub throttling: bool,
+    pub confined: bool,
+    pub suspends: bool,
+}
+
+/// The executor and the test that pin its dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PinnedBy {
+    pub executor: String,
+    pub version: String,
+    pub distro: String,
+    pub test: String,
+}
+
+/// One callback of the pool. `releases` is `proved`, `stream` (with
+/// `from`, stated) or `unproved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolJob {
+    pub task: String,
+    pub cost: Ns,
+    pub period: Ns,
+    pub jitter: Ns,
+    pub releases: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// Work of the set at the pool's priority (`equal`, with its own bound
+/// `R`) or above (`above`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolAbove {
+    pub name: String,
+    pub cpu: u32,
+    pub cost: Ns,
+    pub period: Ns,
+    pub jitter: Ns,
+    pub priority: String,
+    #[serde(rename = "R", skip_serializing_if = "Option::is_none")]
+    pub r: Option<Ns>,
+    pub releases: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolClaim {
+    #[serde(rename = "R")]
+    pub r: Ns,
+}
+
+/// The format of a core on one CPU of a pool's set, below the pool
+/// (ros-contract #208, v0.3.85): a pool case and a format 5 case of the
+/// threads below it.
+pub const FORMAT_BELOW: u32 = 14;
+
+/// A core below a pool (format 14). The pool is charged on `cpu` as one task
+/// above the whole core: what of the pool's `above` and `equal` work is on
+/// `cpu`, and the pool's demand over a window `R - 1` longer, `R` its
+/// format 11 bound. The core's claims are answered only where the pool is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BelowCase {
+    pub format: u32,
+    pub id: String,
+    pub producer: Producer,
+    pub cpu: u32,
+    pub pool: PoolCase,
+    pub core: Case,
+}
+
+/// `core`'s case below `pool` on `cpu` (format 14). `core` holds the threads
+/// below the pool on that CPU and their own loads, followed by `charged`
+/// loads that state the pool's charge there, at no priority (above every
+/// thread); its claims are `verdicts`, found with that charge. The charge's
+/// loads are left out of the case, since the checker charges the pool
+/// itself, at level 0 (`Unfit::Tail` where a level of the core would not be
+/// below it). A core with tails keeps them (v0.3.86).
+#[allow(clippy::too_many_arguments)] // the pool case and its CPU are the format's two halves
+pub fn below_case(
+    core: &Core,
+    verdicts: &[Verdict],
+    charged: usize,
+    cpu: u32,
+    pool: PoolCase,
+    id: &str,
+    producer: Producer,
+    premises: Premises,
+) -> Result<BelowCase, Unfit> {
+    let mut case = case(
+        core,
+        verdicts,
+        &format!("{id}-core"),
+        producer.clone(),
+        premises,
+    )?;
+    let kept = case.facts.tasks.len() - charged;
+    case.facts.tasks.truncate(kept);
+    case.facts.slot.truncate(kept);
+    // The charge was the one most urgent level; what is left starts at 1.
+    if case
+        .facts
+        .tasks
+        .iter()
+        .any(|t| t.level == 0 || t.threshold == 0)
+    {
+        return Err(Unfit::Tail);
+    }
+    for t in &mut case.facts.tasks {
+        t.releases = Some("proved");
+    }
+    case.claims.retain(|c| c.task < kept);
+    if let Some(tails) = &mut case.facts.tail_cost {
+        tails.retain(|t| t.task < kept);
+    }
+    case.format = FORMAT_RELEASES;
+    case.check = "answer";
+    case.r_ends.get_or_insert("tail");
+    Ok(BelowCase {
+        format: FORMAT_BELOW,
+        id: id.to_string(),
+        producer,
+        cpu,
+        pool,
+        core: case,
+    })
+}
+
+impl ClusterCase {
+    /// The case of `tasks` on `cpus` CPUs with lag `lag` and sources `irq`,
+    /// claiming each bound [`crate::cluster::global_fp_lag_irq`] finds.
+    pub fn new(
+        id: &str,
+        producer: Producer,
+        cpus: u32,
+        tasks: Vec<crate::cluster::LevelTask>,
+        lag: Ns,
+        irq: Vec<crate::cluster::IrqSource>,
+    ) -> Self {
+        let claims = crate::cluster::global_fp_lag_irq(cpus, &tasks, lag, &irq)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(task, r)| Some(ClusterClaim { task, r: r? }))
+            .collect();
+        ClusterCase {
+            format: FORMAT_CLUSTER_IRQ,
+            id: id.to_string(),
+            producer,
+            facts: ClusterFacts {
+                cluster: Cluster {
+                    cpus,
+                    policy: "global_fixed_priority",
+                    lag,
+                    irq,
+                },
+                tasks,
+            },
+            claims,
+        }
+    }
+}
 
 /// A system: several cores' cases and the streams that release a callback on
 /// one by the messages of a callback on another (format 6). A consumer's
@@ -353,6 +586,9 @@ pub enum Unfit {
     /// proof covers it, and its work delays every other task of the core, so
     /// the whole core is refused.
     Pooled(String),
+    /// Below a pool (format 14), a level of the core the pool's charge does
+    /// not stay above.
+    Tail,
 }
 
 /// What the realizer states of the core that the engine's model does not

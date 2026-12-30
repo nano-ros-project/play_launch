@@ -5,8 +5,8 @@
 //! container's `PinnedExecutor` pins worker `i` alone to the `i`-th CPU, the
 //! apply sweep leaves those pins, and the audit takes a worker on one CPU of
 //! the set as planned. A worker moved to a CPU outside the set is still a
-//! deviation: the negative control. Each composable's default group runs on
-//! a `pl-excl-*` thread one priority below the workers (#572).
+//! deviation: the negative control. Every callback group stays in the pool,
+//! the default groups included: the executor's dispatch starves none (#572).
 //!
 //! Needs `just setcap` (the real-time helper) and three usable CPUs, or it
 //! skips with a reason.
@@ -203,33 +203,21 @@ fn a_real_time_multi_threaded_container_runs_one_pinned_worker_per_cpu() {
     let run = dir.join("play_log/latest");
     assert!(changed(&run).is_empty(), "{:?}", changed(&run));
 
-    // #572: each composable's default group (a timer, its parameter
-    // services), and the container node's own, runs on a `pl-excl-*`
-    // thread of the set, one priority below
-    // the container, and the audit takes that as planned (no
-    // `sched_changed` above).
-    let excl: Vec<(u32, u32, u32)> = threads
-        .iter()
-        .filter_map(|(tid, c)| {
-            let comm = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm")).ok()?;
-            if !comm.starts_with("pl-excl-") {
-                return None;
-            }
-            assert_eq!(*c, planned, "{comm}: on the pool's CPUs");
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
-            let after: Vec<&str> = stat[stat.rfind(')')? + 2..].split_whitespace().collect();
-            // Fields 40 and 41 of stat(5): rt_priority and policy.
-            Some((*tid, after[37].parse().ok()?, after[38].parse().ok()?))
-        })
-        .collect();
-    assert_eq!(
-        excl.len(),
-        3,
-        "one per default group, the two composables' and the container's: {excl:?}"
+    // #572: every group stays in the pool. play_launch tells the container
+    // so, and the container starts no thread of its own for a group.
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).expect("environ");
+    assert!(
+        environ
+            .split(|b| *b == 0)
+            .any(|v| v == b"PLAY_LAUNCH_EXECUTOR_GROUPS=pool"),
+        "the container is told to keep every group in the pool"
     );
-    for (tid, priority, policy) in &excl {
-        assert_eq!((*priority, *policy), (19, 1), "thread {tid}: SCHED_FIFO 19");
-    }
+    let moved_out: Vec<String> = threads
+        .iter()
+        .filter_map(|(tid, _)| std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/comm")).ok())
+        .filter(|comm| comm.starts_with("pl-excl-"))
+        .collect();
+    assert!(moved_out.is_empty(), "a group left the pool: {moved_out:?}");
 
     // Negative control: a worker moved outside the set is a deviation.
     let (tid, _) = threads.iter().find(|(_, c)| c.len() == 1).unwrap();

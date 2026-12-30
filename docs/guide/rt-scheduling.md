@@ -2028,32 +2028,33 @@ work-conserving where no mutually exclusive group holds two or more callbacks.
 That is an argument from the paper, not a proof, so such a bound is never
 proved. (Until 2026-12-29 `check` printed every such figure as a bound.)
 
-**In play_launch's pinned container, such a group leaves the pool.** A
+**In play_launch's pinned container, no such group is starved.** A
 real-time multi-threaded container on several CPUs pins its workers, one per
-CPU (#522). It runs each mutually exclusive group of two or more callbacks on
-a thread of its own instead, named `pl-excl-<n>`, free on the container's CPUs
-and one priority below the workers. play_launch gives it that priority when it
-appears, so it never delays the pool, and the audit holds it there. It is a
-`SingleThreadedExecutor`, so no member of the group can starve another. The
-container logs one line for each group it moves. `check --explain` prints such
-a callback, and any callback its messages release, as NOT BOUNDED, because
-that lower thread is not analysed; it does not report it as starved.
+CPU (#522), and dispatches by rclcpp#2702's rule: a callback passed over
+because a busy member of its group held the group is remembered, and runs
+before any other member of its group once the group is free. This is the
+rule rclcpp itself adopted on Rolling; play_launch_container carries it on
+Humble and Jazzy. Every callback stays in the pool, the default group
+included, and `check --explain` bounds it there.
 
-Every rclcpp node's default group holds two or more callbacks of rclcpp's own:
-its parameter services, and even without them the `/parameter_events`
-subscription of its time source and that subscription's QoS event. So the
-default group always leaves the pool, with every callback a node does not put
-elsewhere. To keep a callback in the pool, give it a callback group of its own
-(reentrant, or mutually exclusive with one callback) and state that in the
-contract's `concurrency:`. The default group then holds only rclcpp's own
-callbacks, and only those run on the lower thread.
+The bound rests on that rule, which a test pins rather than a proof: a model
+of it is checked over every small system, and CI replays the container's own
+dispatch traces against the model on each distribution it builds. `check`
+writes such a pool as one case for ros-contract's checker, which certifies one
+bound for all its callbacks, and prints each as bounded, never proved,
+naming what the case assumes.
 
-Two limits. A group a node creates after it is loaded goes to the pool as
-rclcpp adds it, and may be starved there. The analysis cannot see it either,
-so it keeps treating every callback a contract does not place in a group of
-its own as in the default group. And at real-time priority 1 there is no
-priority below, so play_launch does not pin such a container and says why;
-the analysis then bounds it as rclcpp's own pool.
+A thread below such a pool, on one of its CPUs, is certified the same way:
+`check` writes its CPU as a second case that names the pool's, and the checker
+charges the pool there by its certified bound: each run of the pool carried
+into a window by that bound less its cost, as `check` charges it itself. The
+pool's certified bound can exceed the window `check` carried by, so the
+certified figure can be the higher one, and then it is the one printed, with
+`check`'s own named beside it. A thread released by a message the case cannot
+state keeps `check`'s figure alone, and says why.
+
+rclcpp's own `component_container_mt`, and any container play_launch does not
+pin, keeps the stock rule, and what follows applies to it.
 
 rclcpp's `MultiThreadedExecutor` runs a
 `component_container_mt` (or a container given `--use_multi_threaded_executor`),
@@ -2324,6 +2325,29 @@ held a callback for 692 ms.
   leg still needs its own fact (an `arrival_curve` on its subscription), or
   that hop has no bound.
 - `NOT BOUNDED`: a fact is missing, as above.
+- A *cluster*, threads free on a set of several CPUs under global fixed
+  priority, is written as ros-contract's format 12 (#407, ros-contract
+  #151). The engine finds each thread's bound by the test the checker runs:
+  Bertogna and Cirinei's, plus the dispatch lag Δ charged per scheduling
+  event, plus every interrupt source charged to each job. Under the table,
+  `--explain` prints either `Cluster [cpus]: ros-contract format 12,
+  certified ...; ASSUMED: a dispatch lag of <Δ> ms (measured), <n>
+  interrupt source(s) (affinity unstated, every source counted; hard
+  interrupts do not nest)` or `not written as ros-contract format 12:
+  <why>`. No case is written:
+  - without a stated Δ;
+  - where the host model does not say which CPUs the kernel isolates, or
+    one of the cluster's is isolated (`isolcpus`: the balancer never
+    reaches it);
+  - where real-time throttling is not shown off;
+  - with sections no thread preempts, a lock, work above the threads other
+    than interrupts, a thread released by another's message, or a timer set
+    up after the clock is read.
+
+  Δ is measured on Linux, so a certified cluster holds assuming that
+  figure. Until `measured.<target>.dispatch_lag` (ros-contract v0.3.87) is
+  read, no Δ is stated and every cluster says why. The cluster's bounds in
+  the table do not change either way.
 
 With `--format json` each kind is an info finding, `response-kind`.
 

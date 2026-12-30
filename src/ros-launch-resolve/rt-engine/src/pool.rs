@@ -313,6 +313,10 @@ pub struct Settled<T> {
     /// ([`serialized`]): what a certificate of the reduction states
     /// (ros-contract #172).
     pub serialised: Vec<Core>,
+    /// Each pool's work that can delay it, as its serialised core charges
+    /// it before the carry-in: what ros-contract's pool case (format 11)
+    /// states of it.
+    pub above: Vec<Vec<Above>>,
 }
 
 /// How many rounds [`settle`] takes before it says the windows do not settle.
@@ -369,6 +373,7 @@ pub fn settle_within<T>(
             pools: Vec::new(),
             fed: BTreeSet::new(),
             serialised: Vec::new(),
+            above: Vec::new(),
         };
     }
     let in_pool: BTreeMap<&str, usize> = pools
@@ -469,7 +474,8 @@ pub fn settle_within<T>(
         if repeated || round > rounds {
             let unsettled = !repeated;
             let mut cpus = analyse_cpus(&patched);
-            let (mut verdicts, serialised) = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
+            let (mut verdicts, serialised, above) =
+                pool_verdicts(cores, pools, &arrivals, &cpus, &view);
             if unsettled {
                 let why = "response times that settle: a multi-threaded executor on several \
                            CPUs and the threads it exchanges messages with keep raising each \
@@ -493,10 +499,11 @@ pub fn settle_within<T>(
                 pools: verdicts,
                 fed,
                 serialised,
+                above,
             };
         }
         let cpus = analyse_cpus(&patched);
-        let (verdicts, _) = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
+        let (verdicts, _, _) = pool_verdicts(cores, pools, &arrivals, &cpus, &view);
         let (analysis, _) = view(&cpus);
         let own = stated_of(&cpus, &view);
         // A CPU callback's window is the least it has: the busy window, or its
@@ -722,6 +729,83 @@ pub fn work_name(label: &str) -> String {
 /// What every name of a pool's work on a CPU holds.
 pub const WORK: &str = ", a multi-threaded executor free on ";
 
+/// One piece of the work of a pool's set that can delay it, for its
+/// format 11 case: a callback of a thread at the pool's priority or above,
+/// or a load, on one CPU of the set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Above {
+    pub name: String,
+    /// Its CPU, as an index into the pool's [`Pool::set`].
+    pub cpu: usize,
+    /// Cost and release, `Missing` where either is unknown.
+    pub work: Fact<(Ns, Arrival)>,
+    /// At exactly the pool's priority, which the pool can delay.
+    pub equal: bool,
+    /// Its bound on its CPU, from its release: for an equal one.
+    pub bound: Option<Ns>,
+    /// Released by the messages of this callback, where it is.
+    pub from: Option<String>,
+}
+
+/// The work of `pool`'s set that can delay it, as [`Above`] states it:
+/// each CPU's threads at the pool's priority or above and its loads that
+/// delay it, before [`carry_in`], less the pool's own work there.
+fn above_of(pool: &Pool, set: &[Core], analysis: &Analysis, t: &Thread) -> Vec<Above> {
+    let mut out = Vec::new();
+    for (i, (&c, k)) in pool.set.iter().zip(set).enumerate() {
+        for th in k
+            .threads
+            .iter()
+            .filter(|th| th.name != t.name && th.priority >= t.priority)
+        {
+            for cb in &th.callbacks {
+                let (arrival, from) = match cb.releases.as_slice() {
+                    [Release::Every(Fact::Known(a))] => (Some(*a), None),
+                    [Release::After { callback, .. }] => {
+                        (analysis.stated_release(&cb.name), Some(callback.clone()))
+                    }
+                    _ => (None, None),
+                };
+                let work = match (&cb.cost, arrival) {
+                    (Fact::Known(c), Some(a)) => Fact::Known((*c + cb.tail, a)),
+                    (Fact::Missing(m), _) => Fact::Missing(m.clone()),
+                    (_, None) => Fact::Missing(format!("how often {} is released", cb.name)),
+                };
+                let bound = analysis.verdicts[c]
+                    .iter()
+                    .find(|v| v.callback == cb.name)
+                    .and_then(|v| match v.outcome {
+                        Outcome::Bounded(b) => Some(b),
+                        _ => None,
+                    });
+                out.push(Above {
+                    name: cb.name.clone(),
+                    cpu: i,
+                    work,
+                    equal: th.priority == t.priority,
+                    bound,
+                    from,
+                });
+            }
+        }
+        for l in k
+            .loads
+            .iter()
+            .filter(|l| l.above.is_none_or(|p| p >= t.priority))
+        {
+            out.push(Above {
+                name: l.name.clone(),
+                cpu: i,
+                work: l.work.clone(),
+                equal: l.above == Some(t.priority),
+                bound: None,
+                from: l.after.as_ref().map(|(c, _)| c.clone()),
+            });
+        }
+    }
+    out
+}
+
 /// Raises the releases of the work of `k`, a CPU of `pool`'s set, that can
 /// delay the pool by what of it can run into the pool's window from before
 /// it (#594). The window starts at a release of the pool's work, which need
@@ -843,7 +927,7 @@ fn pool_verdicts<T>(
     arrivals: &BTreeMap<String, Fact<Arrival>>,
     cpus: &T,
     view: &impl Fn(&T) -> (&Analysis, &[Core]),
-) -> (Vec<Vec<Verdict>>, Vec<Core>) {
+) -> (Vec<Vec<Verdict>>, Vec<Core>, Vec<Vec<Above>>) {
     let (analysis, ran) = view(cpus);
     pools
         .iter()
@@ -896,6 +980,7 @@ fn pool_verdicts<T>(
                     k
                 })
                 .collect();
+            let above = above_of(pool, &set, analysis, &t);
             for (&c, k) in pool.set.iter().zip(&mut set) {
                 t.missing.extend(carry_in(
                     k,
@@ -928,9 +1013,17 @@ fn pool_verdicts<T>(
                     }
                 }
             }
-            (v, core)
+            (v, core, above)
         })
-        .unzip()
+        .fold(
+            (Vec::new(), Vec::new(), Vec::new()),
+            |mut out, (v, c, a)| {
+                out.0.push(v);
+                out.1.push(c);
+                out.2.push(a);
+                out
+            },
+        )
 }
 
 #[cfg(test)]
