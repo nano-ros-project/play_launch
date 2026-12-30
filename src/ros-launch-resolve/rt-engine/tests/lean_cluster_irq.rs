@@ -22,6 +22,17 @@ use ros_launch_rt_engine::{
     cluster::{IrqSource, LevelTask, claim_test_irq, global_fp_lag_irq},
 };
 
+/// The case's line as ros-contract's certificate crate writes it, `Err`
+/// where the crate refuses it or where it differs from this crate's own
+/// serde writer, JSON-equal (#31).
+fn line<T: ros_launch_rt_engine::cert_line::CertLine + serde::Serialize>(
+    c: &T,
+) -> Result<String, String> {
+    let l = c.line().map_err(|e| e.to_string())?;
+    ros_launch_rt_engine::certificate::same_as_old_writer(c, &l)?;
+    Ok(l)
+}
+
 const US: Ns = 1_000;
 
 struct Rng(u64);
@@ -183,7 +194,7 @@ fn a_cluster_with_lag_and_interrupts_is_certified_as_format_12() {
             lag,
             irq.clone(),
         );
-        lines.push(("bounded".into(), serde_json::to_string(&case).unwrap()));
+        lines.push(("bounded".into(), line(&case).unwrap()));
         // One nanosecond under, at the least urgent claim with room.
         if let Some(k) = (0..tasks.len())
             .filter(|&k| found[k].is_some_and(|rk| rk > tasks[k].cost))
@@ -194,7 +205,7 @@ fn a_cluster_with_lag_and_interrupts_is_certified_as_format_12() {
             tight += 1;
             lines.push((
                 format!("refused:{k}"),
-                serde_json::to_string(&stated(
+                line(&stated(
                     format!("c{seed}-less"),
                     cpus,
                     &tasks,
@@ -220,7 +231,7 @@ fn a_cluster_with_lag_and_interrupts_is_certified_as_format_12() {
             }
             lines.push((
                 expect,
-                serde_json::to_string(&stated(
+                line(&stated(
                     format!("c{seed}-noirq"),
                     cpus,
                     &tasks,
@@ -246,7 +257,7 @@ fn a_cluster_with_lag_and_interrupts_is_certified_as_format_12() {
             }
             lines.push((
                 expect,
-                serde_json::to_string(&stated(
+                line(&stated(
                     format!("c{seed}-nolag"),
                     cpus,
                     &tasks,

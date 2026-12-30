@@ -1,0 +1,68 @@
+# bringup.system.posix.yaml as measured on ONE host: host118, the
+# development machine this file was measured on (AMD, Ubuntu 6.8.0-generic,
+# NOT PREEMPT_RT, its clock disciplined by chrony). It is not the real-time
+# laptop of docs/research/linux-rt-study.md and nothing here describes it.
+# The target is `posix` because that is the realizer; the host is in each
+# figure's `run`. Use it only on host118:
+#
+#   just --set check_platform bringup.system.host118.posix.yaml fault
+#
+# Everything above `measured:` is a copy of bringup.system.posix.yaml and
+# must change with it.
+target: posix
+priority_assignment: chain_aware
+
+resources:
+  rt_priority_band: { min: 10, max: 40 }
+
+  # THE experiment's precondition. This machine has 32 logical CPUs; ten nodes
+  # on 32 CPUs never contend, so RT-on and RT-off would produce identical
+  # timelines and the honest conclusion would be "scheduling changed nothing".
+  #
+  # ONE CPU, and that is measured rather than assumed. On two the safety chain
+  # missed zero deadlines at every load tried, up to 60 ms best-effort burns:
+  # CFS sleeper fairness serves a low-duty-cycle chain promptly while a spare
+  # CPU exists. Only on a single runqueue does priority decide anything.
+  #
+  # Note this declares intent to the mapper; it is not kernel isolation
+  # (`/sys/devices/system/cpu/isolated` is empty here). The justfile's
+  # `taskset` is what actually confines the processes, and the two must agree
+  # — they did not until 2026-08-05, when this still said [2, 3].
+  isolated_cpus: [2]
+
+overrides:
+  # Best-effort work is pinned OUT of the real-time band explicitly rather
+  # than left to the mapper's default. If these ever drifted into SCHED_FIFO
+  # they would compete with the safety chain on equal terms and the demo would
+  # quietly stop demonstrating anything.
+  map_loader: { sched_class: SCHED_OTHER }
+  telemetry_logger: { sched_class: SCHED_OTHER }
+
+realization:
+  nodes:
+    obstacle_detector:
+      # The node's watchdog tick detects (`max_outage`); DDS's lease is
+      # applied and only reported (#532).
+      fault_reaction: { scan: { mechanism: application } }
+    brake_controller:
+      fault_reaction: { obstacles: { mechanism: application } }
+
+# ros-contract K59: what a silence's detection is charged besides its bound
+# (`play_launch measure` on a `just fault` run on host118,
+# play_log/2026-12-30_15-44-09). Only the clock: the hazard's detectors are
+# obstacle_detector's own watchdog and the scan's QoS lease, and the
+# monitor figures `measure` prints are play_launch's runtime monitor's, not
+# the node's, so they are not stated here. With the clock known the lease is
+# charged (its time + the clock error); the watchdog stays uncharged until
+# the node's credit lag is stated.
+measured:
+  posix:
+    clock:
+      # clock_getres(CLOCK_MONOTONIC) on host118.
+      granularity: { max: 1ns, source: measured, n: 1, run: "host118 play_log/2026-12-30_15-44-09: clock_getres(CLOCK_MONOTONIC)" }
+      # chrony's tracking against its NTP reference (stratum 2) at that
+      # run: residual frequency 0.037 ppm + skew 1.119 ppm = 1.156 ppm, i.e.
+      # 1.156 us per second. CLOCK_MONOTONIC is slewed by chrony's frequency
+      # correction, so its rate error is chrony's residual. From chrony, not
+      # from this host alone and not from an oscillator specification.
+      drift: { max: 1.156us, source: measured, n: 1, run: "host118 play_log/2026-12-30_15-44-09: chronyc tracking, residual 0.037 ppm + skew 1.119 ppm" }

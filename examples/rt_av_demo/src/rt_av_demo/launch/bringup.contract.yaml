@@ -93,6 +93,7 @@ nodes:
   obstacle_detector:
     sub:
       scan:
+        link: local
         min_rate: $(let lidar_rate)
         # The detector: `watchdog_ms` without a scan is a lost lidar, read
         # from bringup.launch.xml, where the node applies it itself.
@@ -123,11 +124,22 @@ nodes:
         reads: [scan]
         output: [obstacles]
         max_latency: 2ms
+        # It ticks always but publishes only once the scans have stopped.
+        in_mode: { scan: lost }
 
   brake_controller:
     sub:
       obstacles:
+        link: local
         min_rate: $(let lidar_rate)
+        # How often this callback is released, a FACT the run monitors
+        # (`arrival-curve-runtime`). Without it the analysis releases it once
+        # per run of every path that outputs `obstacles`, and declare_lost's
+        # 200 Hz tick outputs it only on its first fault, so the brake would
+        # be charged 250 messages a second where 50 arrive. A detect output
+        # per scan, two at most together after a late one; the one "lost"
+        # comes only after 100 ms with none.
+        arrival_curve: { rate: $(let lidar_rate), burst: 2 }
         max_outage: $(param max_outage_ms) ms
         # The node evaluates the outage on its own tick (the platform file's
         # `mechanism: application`) and acts on nothing else: it does not
@@ -167,11 +179,20 @@ nodes:
 # and the deadline is missed. The budget is deliberately not tight — a chain
 # that only just fits would miss for arithmetic reasons rather than scheduling
 # ones, and would prove nothing.
+# The one transport the chain crosses: two processes on one host. A design
+# bound, stated rather than measured; a run's `play_launch measure` prints
+# the platform file's `measured: { links }` to judge it against.
+links:
+  local: { max_transport: 1ms }
+
 event_chains:
   lidar_to_brake:
     trigger: { input: [/safety/scan] }
     output: [/safety/brake_cmd]
     max_latency: 60ms
+    # Judged while scans arrive: then a scan reaches the brake through
+    # detect, and declare_lost (`in_mode: { scan: lost }`) publishes nothing.
+    in_mode: { scan: live }
   # The reaction route, from the guarded topic to the safe-state command.
   safety.stop:
     trigger: { input: [/safety/scan] }

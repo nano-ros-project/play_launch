@@ -130,6 +130,10 @@ id = "chain-response-time"
 lean = ["RlmProofs.Check.seriesCheck_sound", "RlmProofs.Check.latestCheck_sound", "RlmProofs.Check.earliestCheck_sound", "RlmProofs.Check.graphCheck_sound", "RlmProofs.Check.joinCheck_sound"]
 
 [[rule]]
+id = "concurrency-exceeds-executor"
+lean_none = "says a composable's `concurrency:` claims more than its single-threaded container runs; the paths are then analysed serialised, which the fixed-priority core's theorems cover, so the rule itself states no bound"
+
+[[rule]]
 id = "consistency-runtime"
 lean_none = "ros-contract's Lean model has no definition of this key yet"
 

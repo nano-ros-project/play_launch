@@ -6048,12 +6048,24 @@ fn rt_av_demo_rates_follow_the_command_line() {
     );
     let (code, fast) = run(&["lidar_hz:=100"]);
     assert_eq!(code, 0, "{fast}");
+    // The line of the lidar's `rate_hz` <param> in the process layout (the
+    // first; `composed:=true` has its own), read from the file so an edit
+    // above it does not break the test.
+    let param_line = std::fs::read_to_string(&launch)
+        .expect("the demo's launch file")
+        .lines()
+        .position(|l| l.contains(r#"<param name="rate_hz" value="$(var lidar_hz)"/>"#))
+        .expect("the lidar's rate_hz <param>")
+        + 1;
+    let param = format!(
+        "<- /safety/lidar_driver rate_hz = 100 Hz, <param> bringup.launch.xml:{param_line} = $(var lidar_hz)\n"
+    );
     for needle in [
         "lidar_to_brake boundary RM period=10ms",
         "/safety/lidar_driver paths.sample.trigger.timer.rate = 100 Hz",
         // W2.3: the parameter followed to the `$(var)` it was written as,
         // and on to the command line.
-        "<- /safety/lidar_driver rate_hz = 100 Hz, <param> bringup.launch.xml:40 = $(var lidar_hz)\n",
+        param.as_str(),
         "<- lidar_hz = 100, command line\n",
         "/safety/brake_controller sub.obstacles.min_rate = 100 Hz",
         "<- lidar_hz = 100 Hz, command line",

@@ -16,8 +16,8 @@
 class BrakeController : public rclcpp::Node
 {
 public:
-  BrakeController()
-  : Node("brake_controller")
+  explicit BrakeController(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
+  : Node("brake_controller", options)
   {
     burn_ms_ = this->declare_parameter<double>("burn_ms", 3.0);
     deadline_ms_ = this->declare_parameter<double>("deadline_ms", 60.0);
@@ -93,6 +93,13 @@ private:
   rclcpp::Subscription<rt_av_demo::msg::Stamped>::SharedPtr sub_;
 };
 
+// Built twice (CMakeLists.txt): as this executable, a process of its own,
+// and as a component a container loads (`composed:=true`), whose executor
+// can run the node's callbacks by rank and so be certified.
+#ifdef RT_AV_DEMO_COMPONENT
+#include <rclcpp_components/register_node_macro.hpp>
+RCLCPP_COMPONENTS_REGISTER_NODE(BrakeController)
+#else
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
@@ -100,3 +107,4 @@ int main(int argc, char ** argv)
   rclcpp::shutdown();
   return 0;
 }
+#endif

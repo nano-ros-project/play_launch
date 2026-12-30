@@ -13,8 +13,8 @@ using namespace std::chrono_literals;
 class LidarDriver : public rclcpp::Node
 {
 public:
-  LidarDriver()
-  : Node("lidar_driver")
+  explicit LidarDriver(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
+  : Node("lidar_driver", options)
   {
     rate_hz_ = this->declare_parameter<double>("rate_hz", 50.0);
     burn_ms_ = this->declare_parameter<double>("burn_ms", 2.0);
@@ -73,6 +73,13 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
 };
 
+// Built twice (CMakeLists.txt): as this executable, a process of its own,
+// and as a component a container loads (`composed:=true`), whose executor
+// can run the node's callbacks by rank and so be certified.
+#ifdef RT_AV_DEMO_COMPONENT
+#include <rclcpp_components/register_node_macro.hpp>
+RCLCPP_COMPONENTS_REGISTER_NODE(LidarDriver)
+#else
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
@@ -80,3 +87,4 @@ int main(int argc, char ** argv)
   rclcpp::shutdown();
   return 0;
 }
+#endif

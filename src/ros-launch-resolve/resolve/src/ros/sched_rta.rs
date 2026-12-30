@@ -33,7 +33,7 @@ use ros_launch_manifest_sched::{ResolvedTask, ResolvedTaskTable, posix::PosixAff
 use ros_launch_manifest_types::{CallMode, EffectiveTrigger};
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
-    analyse_timers,
+    analyse_timers, cert_line,
     certificate::{
         self, BelowCase, Case, ClusterCase, PinnedBy, PoolAbove, PoolCase, PoolClaim, PoolFacts,
         PoolHead, PoolJob, Premises, Producer, Stream, SystemCase,
@@ -419,6 +419,10 @@ pub struct Responses {
     pub cluster_answers: BTreeMap<Vec<u32>, (usize, usize)>,
     /// Of the claims of [`Self::pool_twins`]: accepted, and claimed.
     pub pool_arithmetic: (usize, usize),
+    /// Each node that states `concurrency:` in a container that runs its
+    /// composables on one thread, with the container (#601): analysed
+    /// serialised, as it runs.
+    pub loose_concurrency: BTreeSet<(String, String)>,
     /// Each pinned pool of play_launch_container's executor as a format 11
     /// case (#572, ros-contract #172), with the callback of each job.
     pub pool_cases: Vec<(PoolCase, Vec<String>)>,
@@ -627,6 +631,8 @@ struct Builder<'a> {
     systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
     /// As [`Responses::pool_twins`].
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
+    /// As [`Responses::loose_concurrency`].
+    loose_concurrency: std::cell::RefCell<BTreeSet<(String, String)>>,
     /// As [`Responses::clusters`].
     clusters: std::cell::RefCell<Vec<ClusterEntry>>,
     /// A case states a thread that runs by rank beside threads of its
@@ -1065,6 +1071,7 @@ impl<'a> Builder<'a> {
             cases: Default::default(),
             systems: Default::default(),
             pool_twins: Default::default(),
+            loose_concurrency: Default::default(),
             clusters: Default::default(),
             ranked_ties: Default::default(),
             base_jitter: Default::default(),
@@ -1953,13 +1960,21 @@ impl<'a> Builder<'a> {
             // process of its own.
             // A pool of threads (#35): a composable of a multi-threaded
             // container, or a node that states `concurrency:`, whose executor
-            // can only be one with several threads.
+            // can only be one with several threads. In a container known to
+            // run its composables on one thread the claim is only loose: the
+            // paths run serialised, and are analysed so (#601).
             let concurrent = self
                 .graph
                 .nodes
                 .get(node)
                 .is_some_and(|n| n.concurrency.is_some());
-            let pooled = self.containers.pooled(node, self.index) || concurrent;
+            let one_thread = shared && self.containers.single_threaded.contains(&executor);
+            if concurrent && one_thread {
+                self.loose_concurrency
+                    .borrow_mut()
+                    .insert((node.to_string(), executor.clone()));
+            }
+            let pooled = self.containers.pooled(node, self.index) || (concurrent && !one_thread);
             if (shared || (is_container && !self.index.composable_processes.all()))
                 && !self.containers.single_threaded.contains(&executor)
                 && !self.containers.multi_threaded.contains(&executor)
@@ -4201,6 +4216,7 @@ pub(super) fn responses_of(
     out.systems = builder.systems.take();
     attach_routes(&mut out);
     out.pool_twins = builder.pool_twins.take();
+    out.loose_concurrency = builder.loose_concurrency.take();
     out.clusters = builder.clusters.take();
     if builder.ranked_ties.get() {
         out.premises.insert(RANKED_TIE_PREMISE.to_string());
@@ -4829,43 +4845,97 @@ impl Responses {
     /// What the plan does not keep. A warning and never an error: a response
     /// time is an upper bound, so one past its limit shows that the limit is
     /// not proved, not that it will be missed.
-    /// The certificates as JSON Lines, ros-contract's `rta-check` format.
-    pub fn certificates(&self) -> String {
+    /// The certificates as JSON Lines, ros-contract's `rta-check` format,
+    /// each written by ros-contract's certificate crate. `Err` names a case
+    /// the crate refused to write: a mapping bug, since every case here is
+    /// meant to be well formed, and no case of the plan is then checked.
+    pub fn certificates(&self) -> Result<String, cert_line::Refused> {
+        use cert_line::CertLine;
+        let mut out = String::new();
+        let mut put = |c: &dyn CertLine| -> Result<(), cert_line::Refused> {
+            out += &c.line()?;
+            out.push('\n');
+            Ok(())
+        };
+        for (c, _) in &self.cases {
+            put(c)?;
+        }
+        // Each system judged jointly (format 13), and its routes in a format
+        // 7 copy, since format 13 takes none.
+        for (s, _) in &self.systems {
+            put(&s.joint())?;
+            if let Some(copy) = s.routes_copy() {
+                put(&copy)?;
+            }
+        }
+        for (c, _) in &self.pool_twins {
+            put(c)?;
+        }
+        for (c, _) in &self.pool_cases {
+            put(c)?;
+        }
+        for (c, _) in &self.below_cases {
+            put(c)?;
+        }
+        for (_, c) in &self.clusters {
+            if let Ok((case, _, _)) = c
+                && !case.claims.is_empty()
+            {
+                put(case)?;
+            }
+        }
+        // #31: line for line what rt-engine's own serde writer wrote,
+        // JSON-equal, while that writer is kept for this.
+        #[cfg(test)]
+        self.same_as_old_writer(&out);
+        Ok(out)
+    }
+
+    /// The certificates as rt-engine's own serde writer wrote them, before
+    /// ros-contract's certificate crate (#31), checked against `new` line
+    /// for line.
+    #[cfg(test)]
+    fn same_as_old_writer(&self, new: &str) {
         let cases = self
             .cases
             .iter()
-            .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
-        // Each system judged jointly (format 13), and its routes in a format
-        // 7 copy, since format 13 takes none.
+            .map(|(c, _)| serde_json::to_value(c).unwrap());
         let systems = self.systems.iter().flat_map(|(s, _)| {
             std::iter::once(s.joint())
                 .chain(s.routes_copy())
-                .map(|s| serde_json::to_string(&s).expect("a system serializes") + "\n")
+                .map(|s| serde_json::to_value(&s).unwrap())
         });
-        let pools = self
+        let twins = self
             .pool_twins
             .iter()
-            .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
-        let clusters = self.clusters.iter().filter_map(|(_, c)| {
-            let (case, _, _) = c.as_ref().ok()?;
-            (!case.claims.is_empty())
-                .then(|| serde_json::to_string(case).expect("a cluster serializes") + "\n")
-        });
-        let pool_cases = self
+            .map(|(c, _)| serde_json::to_value(c).unwrap());
+        let pools = self
             .pool_cases
             .iter()
-            .map(|(c, _)| serde_json::to_string(c).expect("a pool case serializes") + "\n");
+            .map(|(c, _)| serde_json::to_value(c).unwrap());
         let below = self
             .below_cases
             .iter()
-            .map(|(c, _)| serde_json::to_string(c).expect("a below-pool case serializes") + "\n");
-        cases
+            .map(|(c, _)| serde_json::to_value(c).unwrap());
+        let clusters = self.clusters.iter().filter_map(|(_, c)| {
+            let (case, _, _) = c.as_ref().ok()?;
+            (!case.claims.is_empty()).then(|| serde_json::to_value(case).unwrap())
+        });
+        let old: Vec<serde_json::Value> = cases
             .chain(systems)
+            .chain(twins)
             .chain(pools)
-            .chain(pool_cases)
             .chain(below)
             .chain(clusters)
-            .collect()
+            .collect();
+        let new: Vec<serde_json::Value> = new
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(old.len(), new.len(), "as many lines");
+        for (o, n) in old.iter().zip(&new) {
+            assert_eq!(o, n, "the certificate crate writes it differently");
+        }
     }
 
     /// Every case, each with the callback of each task: those written alone,
@@ -4923,6 +4993,14 @@ impl Responses {
             }
             Checker::Found(exe) => exe,
         };
+        let input = match self.certificates() {
+            Ok(input) => input,
+            Err(e) => {
+                self.lean_rejected.push(("rta-check".into(), e.to_string()));
+                self.lower_proved("a certificate could not be written");
+                return;
+            }
+        };
         let Checked {
             answers,
             assumed,
@@ -4930,7 +5008,7 @@ impl Responses {
             joint,
             timed_out,
             refused,
-        } = match run_checker(exe, &self.certificates(), limit) {
+        } = match run_checker(exe, &input, limit) {
             Ok(a) => a,
             Err(e) => {
                 self.lean_rejected
@@ -5558,6 +5636,20 @@ impl Responses {
             span: None,
         };
         let mut out = Vec::new();
+        for (node, container) in &self.loose_concurrency {
+            out.push(Diagnostic {
+                rule_id: "concurrency-exceeds-executor".into(),
+                severity: Severity::Info,
+                message: format!(
+                    "{node} states `concurrency:`, but {container} runs its composables on one \
+                     thread, so no two of its paths run at once: they are analysed serialised, \
+                     as they run. The claim holds there, loosely; it matters only in a \
+                     multi-threaded container"
+                ),
+                path: format!("nodes.{}.concurrency", node.trim_start_matches('/')),
+                span: None,
+            });
+        }
         for share in &self.shares {
             let cpu = share.cpu.map_or_else(
                 || "the CPUs of the real-time threads with no CPU of their own".to_string(),
@@ -7319,7 +7411,7 @@ topics:
                 .render()
                 .contains("Cluster [2, 3]: not written as ros-contract format 12")
         );
-        assert!(!unstated.certificates().contains("\"format\":12"));
+        assert!(!unstated.certificates().unwrap().contains("\"format\":12"));
         let w = why(&with(Some(20_000), host(Some("3"), -1)));
         assert!(
             w.contains("CPU 3 is isolated (`isolcpus`)")
@@ -7341,7 +7433,7 @@ topics:
         );
         assert_eq!(case.claims.len(), names.len(), "{case:?}");
         let n = case.claims.len();
-        assert!(r.certificates().contains("\"format\":12"));
+        assert!(r.certificates().unwrap().contains("\"format\":12"));
         // No reported bound changes.
         assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
         let Some(exe) = real_checker("a_cluster_is_written_as_format_12_only_on_its_premises")
@@ -7410,6 +7502,13 @@ interrupts:
             panic!("{:?}", r.clusters)
         };
         let (case, assumed) = (case.clone(), assumed.clone());
+        // #31: format 12 with a lag and a stated response, through
+        // ros-contract's certificate crate (checked in `certificates`).
+        let certs = r.certificates().unwrap();
+        assert!(
+            certs.contains("\"lag\":30000") && certs.contains("\"R\":40000"),
+            "{certs}"
+        );
         assert_eq!(case.facts.cluster.lag, 30_000);
         let irq: Vec<(Ns, Ns)> = case
             .facts
@@ -8179,10 +8278,11 @@ overrides:
                         .is_some_and(|i| case.facts.tasks[i].set_late.is_some())
                 })
         };
-        assert!(!stated(&r), "{}", r.certificates());
+        assert!(!stated(&r), "{}", r.certificates().unwrap());
         // n1, alone on its CPU, is still stated late and certified.
         assert!(
             r.certificates()
+                .unwrap()
                 .contains("\"set_late\":{\"section\":200000")
         );
         let Some(exe) = real_checker("a_late_timer_is_stated_only_where_the_checker_s_count_fits")
@@ -8191,18 +8291,20 @@ overrides:
         };
         let Checked {
             answers, refused, ..
-        } = run_checker(&exe, &r.certificates(), None).expect("the checker reads every case");
+        } = run_checker(&exe, &r.certificates().unwrap(), None)
+            .expect("the checker reads every case");
         assert!(refused.is_empty(), "{refused:?}");
         // A case the checker refuses sinks only itself: one with a section
         // far past what its jitter covers, before the rest.
         let bad = r
             .certificates()
+            .unwrap()
             .lines()
             .find(|l| l.contains("\"set_late\":{\"section\":200000"))
             .expect("n1's case")
             .replacen("\"section\":200000", "\"section\":9000000", 1)
             .replacen("\"id\":\"", "\"id\":\"bad-", 1);
-        let input = format!("{bad}\n{}", r.certificates());
+        let input = format!("{bad}\n{}", r.certificates().unwrap());
         let Checked {
             answers: again,
             refused,
@@ -8269,6 +8371,13 @@ topics:
         assert!(!before.cases.is_empty());
 
         let r = with(stated, "core: 2");
+        // #31: a timer set late (format 5 `set_late`), through ros-contract's
+        // certificate crate (checked in `certificates`).
+        assert!(
+            r.certificates().unwrap().contains("\"set_late\""),
+            "{}",
+            r.certificates().unwrap()
+        );
         near(&r, "/steer", 4.82);
         near(&r, "/brake", 14.42);
         let text = r.render();
@@ -8282,7 +8391,7 @@ topics:
             !text.contains("the timer of /brake/work can be set late"),
             "{text}"
         );
-        assert_eq!(r.cases.len(), 1, "{}", r.certificates());
+        assert_eq!(r.cases.len(), 1, "{}", r.certificates().unwrap());
         let (case, names) = &r.cases[0];
         assert!(case.format >= certificate::FORMAT_RELEASES);
         let brake = names.iter().position(|n| n == "/brake/work").unwrap();
@@ -8343,7 +8452,11 @@ topics:
             &host,
             false,
         );
-        assert!(skipping.cases.is_empty(), "{}", skipping.certificates());
+        assert!(
+            skipping.cases.is_empty(),
+            "{}",
+            skipping.certificates().unwrap()
+        );
         assert!(
             matches!(kind(&skipping, "/brake"), Kind::Bounded { why, .. } if why.contains("by its period or more")),
             "{:?}",
@@ -9622,9 +9735,9 @@ overrides:
     fn with_no_checker_no_bound_is_reported_as_accepted() {
         let mut r = proved_plan();
         assert!(
-            r.certificates().contains("\"format\":1"),
+            r.certificates().unwrap().contains("\"format\":1"),
             "{}",
-            r.certificates()
+            r.certificates().unwrap()
         );
         let absent = find_checker_in(None, Some("/nonexistent".into()), None);
         assert!(matches!(absent, Checker::Absent(_)), "{absent:?}");
@@ -9831,7 +9944,12 @@ overrides:
                 case.id.clone()
             };
             let (slow, bad) = (id("/slow"), id("/bad"));
-            assert_eq!(r.certificates().lines().count(), 3, "{}", r.certificates());
+            assert_eq!(
+                r.certificates().unwrap().lines().count(),
+                3,
+                "{}",
+                r.certificates().unwrap()
+            );
             let exe = mixed_checker(dir.path(), &slow, &bad, real.as_deref());
             r.check_with_lean_within(&Checker::Found(exe), Some(SHORT));
 
@@ -10113,6 +10231,77 @@ topics:
         let q = quiet();
         let q: Vec<&str> = q.iter().map(String::as_str).collect();
         run_with(BOX, TIMERS, plan, &q, processes, false)
+    }
+
+    /// #601: `concurrency:` on a composable of a single-threaded container
+    /// claims more than the executor gives. Its paths run serialised there,
+    /// so they are analysed as without the key, and `check` says the claim
+    /// exceeds the executor. The control: in `component_container_mt` the
+    /// same claim is a pool, which wants the workers' hand-off.
+    #[test]
+    fn concurrency_in_a_single_threaded_container_is_serialised() {
+        const CONCURRENT: &str = r#"
+nodes:
+  lidar:
+    pub: { scan: {} }
+    paths: { sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms } }
+  detect:
+    concurrency: { exclusive: [] }
+    pub: { obstacles: {} }
+    paths: { detect: { trigger: { timer: { rate: 10Hz } }, output: [obstacles], max_latency: 40ms } }
+  brake:
+    concurrency: { exclusive: [] }
+    pub: { cmd: {} }
+    paths: { brake: { trigger: { timer: { rate: 20Hz } }, output: [cmd], max_latency: 20ms } }
+topics:
+  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan] }
+  /obstacles: { type: std_msgs/msg/Header, pub: [detect/obstacles] }
+  /cmd: { type: std_msgs/msg/Header, pub: [brake/cmd] }
+"#;
+        const BOX: &str = r#"<launch>
+  <node pkg="p" exec="lidar" name="lidar"/>
+  <node_container pkg="rclcpp_components" exec="component_container" name="box" namespace="/">
+    <composable_node pkg="p" plugin="p::Detect" name="detect"/>
+    <composable_node pkg="p" plugin="p::Brake" name="brake"/>
+  </node_container>
+</launch>"#;
+        let plan = PLAN.to_string()
+            + "  box: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms }\n";
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let without = ranked_plan(&plan);
+        let with = run_in(BOX, CONCURRENT, &plan, &q, false, false);
+        for node in ["/detect", "/brake"] {
+            assert_eq!(kind(&with, node), kind(&without, node), "{node}");
+            assert_eq!(ms(&with, node), ms(&without, node), "{node}");
+        }
+        let said: Vec<Diagnostic> = with
+            .diagnostics()
+            .into_iter()
+            .filter(|d| d.rule_id == "concurrency-exceeds-executor")
+            .collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said.iter()
+                .all(|d| d.severity == Severity::Info && d.message.contains("/box"))
+        );
+        assert!(
+            without
+                .diagnostics()
+                .iter()
+                .all(|d| d.rule_id != "concurrency-exceeds-executor")
+        );
+        // The control: a multi-threaded container is a pool.
+        let mt = BOX.replace("\"component_container\"", "\"component_container_mt\"");
+        let pool = run_in(&mt, CONCURRENT, &plan, &q, false, false);
+        assert!(
+            missing(&pool, "/brake")
+                .iter()
+                .any(|m| m.contains("executor_handoff") || m.contains("hand-off")),
+            "{:?}",
+            missing(&pool, "/brake")
+        );
+        assert!(pool.loose_concurrency.is_empty());
     }
 
     /// #234's survey, run by hand (`--ignored --nocapture`): random systems
@@ -10411,7 +10600,7 @@ overrides:
         // One system (format 6, #234): the CPU's case states both messages'
         // releases as streams, from lidar and from detect, and claims all
         // three; the twin claims the two with the releases given.
-        assert_eq!(r.systems.len(), 1, "{}", r.certificates());
+        assert_eq!(r.systems.len(), 1, "{}", r.certificates().unwrap());
         let (system, names) = &r.systems[0];
         assert_eq!(system.format, 6);
         assert_eq!(names[0].len(), 3, "the callbacks; the host's loads follow");
@@ -10443,7 +10632,7 @@ overrides:
                 .iter()
                 .all(|s| (s.best, s.dmin, s.dmax) == (0, 0, 1_000_000))
         );
-        assert_eq!(r.cases.len(), 1, "{}", r.certificates());
+        assert_eq!(r.cases.len(), 1, "{}", r.certificates().unwrap());
         assert!(r.cases[0].0.id.ends_with("-given"));
         assert!(
             r.cases[0]
@@ -10536,7 +10725,7 @@ overrides:
             system.cases[0].claims.iter().any(|c| c.task == lidar),
             "the producer's window is claimed in the system line"
         );
-        let certs = r.certificates();
+        let certs = r.certificates().unwrap();
         assert!(certs.contains("\"format\":13"), "{certs}");
         // The chain stop's route goes in the format 7 copy.
         assert!(
@@ -10590,7 +10779,7 @@ overrides:
                 kind(&r, node)
             );
         }
-        assert_eq!(r.systems.len(), 1, "{}", r.certificates());
+        assert_eq!(r.systems.len(), 1, "{}", r.certificates().unwrap());
         assert_eq!(r.systems[0].0.streams.len(), 2);
         // #372, format 7: the chain stop's route is detect, then the stream
         // from detect to brake, bounded by its max_latency.
@@ -10608,7 +10797,7 @@ overrides:
         );
         assert_eq!(route.bound, 60_000_000);
         assert_eq!(system.route_total(route), Some(r.routes[0].total));
-        assert!(r.certificates().contains("\"routes\""));
+        assert!(r.certificates().unwrap().contains("\"routes\""));
         let Some(exe) = real_checker("a_stream_that_holds_proves_what_a_message_releases") else {
             return;
         };
@@ -10783,6 +10972,13 @@ overrides:
         let (system, names) = &r.systems[rc.system];
         assert_eq!(system.format, certificate::FORMAT_CHAINS);
         let chain = &system.chains[rc.route];
+        // #31: the format 13 line and its format 10 copy, through
+        // ros-contract's certificate crate (checked in `certificates`).
+        let certs = r.certificates().unwrap();
+        assert!(
+            certs.contains("\"format\":13") && certs.contains("\"format\":10"),
+            "{certs}"
+        );
         let [
             certificate::Leg::Route(a),
             certificate::Leg::External { from_out, bound },
@@ -11874,7 +12070,7 @@ overrides:
             "a hand-off on each run in the window: {pooled} against {single}"
         );
         // Nothing else on CPU 2 is certified either: the pool's work delays it.
-        assert!(r.cases.is_empty(), "{}", r.certificates());
+        assert!(r.cases.is_empty(), "{}", r.certificates().unwrap());
         assert!(
             !plain.cases.is_empty(),
             "the same plan without a pool is stated"
@@ -12204,7 +12400,7 @@ overrides:
         // detect's window at 16.1 again (#594), so is brake's: 8.0 ms.
         assert_eq!(figure(&r, "/brake"), Some(8.0));
         // Nothing on CPU 2, which carries the pool's work, is certified.
-        assert!(r.cases.is_empty(), "{}", r.certificates());
+        assert!(r.cases.is_empty(), "{}", r.certificates().unwrap());
         // brake on a CPU outside the pool's set: its release comes from the
         // pool's bound, which nothing proves, so brake is not proved either,
         // though the core states it a period and a jitter (#527).
@@ -12296,14 +12492,18 @@ overrides:
         let stock = run_in(launch, contract, plan, &host, false, true);
         // The serialised core's certificate claims a bound it gives: the
         // stock container's, not the pinned one's lower bound (#35).
-        assert!(pinned.pool_twins.is_empty(), "{}", pinned.certificates());
+        assert!(
+            pinned.pool_twins.is_empty(),
+            "{}",
+            pinned.certificates().unwrap()
+        );
         let claims = |r: &Responses| {
             r.pool_twins
                 .iter()
                 .map(|(c, _)| c.claims.len())
                 .sum::<usize>()
         };
-        assert_eq!(claims(&stock), 2, "{}", stock.certificates());
+        assert_eq!(claims(&stock), 2, "{}", stock.certificates().unwrap());
         for n in ["/a", "/b"] {
             assert_eq!(figure(&stock, n), Some(16.2), "{n}: serialised");
             assert_eq!(
@@ -12469,6 +12669,9 @@ overrides:
         let r = run_in(launch, contract, plan, &host, false, false);
         assert_eq!(r.pool_cases.len(), 1, "{:?}", r.pool_unwritten);
         assert!(r.pool_twins.is_empty(), "no arithmetic twin beside it");
+        // #31: through ros-contract's certificate crate (checked in
+        // `certificates`), without a checker too.
+        assert!(r.certificates().unwrap().contains("\"format\":11"));
         let (case, names) = &r.pool_cases[0];
         let json = serde_json::to_value(case).unwrap();
         assert_eq!(json["format"], 11);
@@ -12610,6 +12813,9 @@ overrides:
         let r = run_in(launch, contract, plan, &host, false, false);
         assert_eq!(r.pool_cases.len(), 1, "{:?}", r.pool_unwritten);
         assert_eq!(r.below_cases.len(), 1, "{:?}", r.below_unwritten);
+        // #31: through ros-contract's certificate crate (checked in
+        // `certificates`), without a checker too.
+        assert!(r.certificates().unwrap().contains("\"format\":14"));
         let (case, names) = &r.below_cases[0];
         let json = serde_json::to_value(case).unwrap();
         assert_eq!(json["format"], 14);
@@ -12738,7 +12944,7 @@ overrides:
         let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
         host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
         let mut r = run(LAUNCH, &contract, &plan, &host, false);
-        assert_eq!(r.pool_twins.len(), 1, "{}", r.certificates());
+        assert_eq!(r.pool_twins.len(), 1, "{}", r.certificates().unwrap());
         let (case, names) = &r.pool_twins[0];
         assert!(case.id.ends_with("-serialised"), "{}", case.id);
         let claimed: Vec<String> = case.claims.iter().map(|c| names[c.task].clone()).collect();
@@ -12922,7 +13128,7 @@ overrides:
         assert!(
             r.cases.is_empty(),
             "no certificate states a pool: {}",
-            r.certificates()
+            r.certificates().unwrap()
         );
         // In a process of its own, `component_node` runs a pool too.
         let r = of("component_container_mt", true, false);

@@ -17,6 +17,17 @@ use ros_launch_rt_engine::{
 };
 use std::io::Write;
 
+/// The case's line as ros-contract's certificate crate writes it, `Err`
+/// where the crate refuses it or where it differs from this crate's own
+/// serde writer, JSON-equal (#31).
+fn line<T: ros_launch_rt_engine::cert_line::CertLine + serde::Serialize>(
+    c: &T,
+) -> Result<String, String> {
+    let l = c.line().map_err(|e| e.to_string())?;
+    ros_launch_rt_engine::certificate::same_as_old_writer(c, &l)?;
+    Ok(l)
+}
+
 /// rlm's checker's answers, one per claim, in order.
 fn ask(exe: &str, input: String) -> Vec<serde_json::Value> {
     let mut child = std::process::Command::new(exe)
@@ -68,7 +79,7 @@ fn every_bounded_verdict_is_a_case_the_lean_checker_accepts() {
         ) {
             Ok(c) => {
                 claims += c.claims.len();
-                lines.push(serde_json::to_string(&c).unwrap());
+                lines.push(line(&c).unwrap());
             }
             Err(e) => {
                 other += 1;
@@ -171,7 +182,7 @@ fn a_load_of_several_windows_is_a_case_the_lean_checker_accepts() {
         .stdin
         .take()
         .unwrap()
-        .write_all((serde_json::to_string(&c).unwrap() + "\n").as_bytes())
+        .write_all((line(&c).unwrap() + "\n").as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -275,10 +286,7 @@ fn ranked_callbacks_are_cases_the_lean_checker_accepts() {
         return;
     };
     let bounded = |cases: &[ros_launch_rt_engine::certificate::Case]| {
-        let lines: Vec<String> = cases
-            .iter()
-            .map(|c| serde_json::to_string(c).unwrap())
-            .collect();
+        let lines: Vec<String> = cases.iter().map(|c| line(c).unwrap()).collect();
         let answers = ask(&exe, lines.join("\n") + "\n");
         assert_eq!(answers.len(), claims(cases));
         answers.iter().filter(|a| a["answer"] == "bounded").count()
@@ -364,7 +372,7 @@ fn claims_beside_messages_are_kept_exactly_where_the_lean_checker_accepts_them()
             let out = all.clone().drop_unstated();
             dropped += out.len();
             kept.extend(all.claims.iter().map(|c| !out.contains(&c.task)));
-            lines.push(serde_json::to_string(&all).unwrap());
+            lines.push(line(&all).unwrap());
         }
     }
     eprintln!("{} claims beside messages, {dropped} dropped", kept.len());
@@ -421,7 +429,7 @@ fn a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused()
         assert_eq!(c.format, 4);
         assert_eq!(c.r_ends, Some("callback"));
         claims += c.claims.len();
-        lines.push(serde_json::to_string(&c).unwrap());
+        lines.push(line(&c).unwrap());
         // The same facts, the bounds found without the tail.
         if let Ok(mut c) = case(
             &tailed,
@@ -441,7 +449,7 @@ fn a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused()
             c.claims.retain(tighter);
             moved += c.claims.len();
             if !c.claims.is_empty() {
-                control.push(serde_json::to_string(&c).unwrap());
+                control.push(line(&c).unwrap());
             }
         }
     }
@@ -553,16 +561,16 @@ fn a_claim_above_every_message_is_judged_and_one_beside_a_message_is_not() {
         assert_eq!(proof.format, 5);
         above += proof.claims.len();
         cut += given.as_ref().map_or(0, |g| g.claims.len());
-        split.push(serde_json::to_string(&proof).unwrap());
+        split.push(line(&proof).unwrap());
         if let Some(g) = given {
             assert_eq!(g.id, format!("rel-{n}-given"), "the twin says it is given");
-            split.push(serde_json::to_string(&g).unwrap());
+            split.push(line(&g).unwrap());
         }
         // The control: every claim in the format-5 case.
         let mut full = proof.clone();
         full.id = format!("rel-{n}-full");
         full.claims = all.claims.clone();
-        control.push((serde_json::to_string(&full).unwrap(), full));
+        control.push((line(&full).unwrap(), full));
     }
     eprintln!("{above} claims above every message, {cut} cut");
     assert!(above > 100 && cut > 100, "neither is rare");
