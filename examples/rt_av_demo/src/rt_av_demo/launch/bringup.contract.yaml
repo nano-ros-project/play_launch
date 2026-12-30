@@ -52,8 +52,9 @@ modes:
     requires: []
     reaction: safety.stop
     # Phase 102 E3/E4: what the level commands while it lasts. The brake
-    # controller sends one emergency command; the brake holds it, which the
-    # topic's `on_silence` states.
+    # controller commands the emergency on every tick of its watchdog while
+    # the level holds (100 Hz), since the brake takes 200 ms of silence as a
+    # fault of its own (the topic's `on_silence`, #621).
     commands:
       /safety/brake_cmd:
         - { field: payload, equals: "emergency" }
