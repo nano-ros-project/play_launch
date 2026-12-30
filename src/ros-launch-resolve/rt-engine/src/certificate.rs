@@ -73,6 +73,46 @@ pub const FORMAT_SYSTEM: u32 = 6;
 /// and chains of tasks joined by its streams, each with a bound.
 pub const FORMAT_ROUTES: u32 = 7;
 
+/// The format of a cluster under global fixed priority with its dispatch lag
+/// and interrupt sources (ros-contract #151, v0.3.83): format 9 plus
+/// `facts.cluster.irq`.
+pub const FORMAT_CLUSTER_IRQ: u32 = 12;
+
+/// A cluster of `cpus` identical CPUs under global fixed priority, with its
+/// dispatch lag and interrupt sources (format 12). Its claims hold jointly:
+/// `rta-check` answers each `bounded` only when every one passes
+/// `claimTestIrq` (`answer_irq_sound`), else names the claim at fault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClusterCase {
+    pub format: u32,
+    pub id: String,
+    pub producer: Producer,
+    pub facts: ClusterFacts,
+    pub claims: Vec<ClusterClaim>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClusterFacts {
+    pub cluster: Cluster,
+    pub tasks: Vec<crate::cluster::LevelTask>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Cluster {
+    pub cpus: u32,
+    pub policy: &'static str,
+    /// The dispatch lag Δ: a stated premise, measured on Linux.
+    pub lag: Ns,
+    pub irq: Vec<crate::cluster::IrqSource>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ClusterClaim {
+    pub task: usize,
+    #[serde(rename = "R")]
+    pub r: Ns,
+}
+
 /// The format of a system with chains (ros-contract #30, v0.3.82): format 7
 /// and routes joined by external legs, each a stated bound through a node
 /// with no case.
@@ -174,6 +214,40 @@ pub const FORMAT_JOINT: u32 = 13;
 /// [`SystemCase::routes_copy`]).
 pub fn routes_id(system: &str) -> String {
     format!("{system}-routes")
+}
+
+impl ClusterCase {
+    /// The case of `tasks` on `cpus` CPUs with lag `lag` and sources `irq`,
+    /// claiming each bound [`crate::cluster::global_fp_lag_irq`] finds.
+    pub fn new(
+        id: &str,
+        producer: Producer,
+        cpus: u32,
+        tasks: Vec<crate::cluster::LevelTask>,
+        lag: Ns,
+        irq: Vec<crate::cluster::IrqSource>,
+    ) -> Self {
+        let claims = crate::cluster::global_fp_lag_irq(cpus, &tasks, lag, &irq)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(task, r)| Some(ClusterClaim { task, r: r? }))
+            .collect();
+        ClusterCase {
+            format: FORMAT_CLUSTER_IRQ,
+            id: id.to_string(),
+            producer,
+            facts: ClusterFacts {
+                cluster: Cluster {
+                    cpus,
+                    policy: "global_fixed_priority",
+                    lag,
+                    irq,
+                },
+                tasks,
+            },
+            claims,
+        }
+    }
 }
 
 /// A system: several cores' cases and the streams that release a callback on
