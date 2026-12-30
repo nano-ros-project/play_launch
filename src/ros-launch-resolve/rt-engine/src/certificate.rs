@@ -274,7 +274,7 @@ impl SystemCaseExt for SystemCase {
 
 /// The tasks with each one's tail charged to its cost: what the checker
 /// judges every job but the claimed one's finish by.
-fn charged(facts: &Facts) -> Vec<Task> {
+pub(crate) fn charged(facts: &Facts) -> Vec<Task> {
     let mut tasks = facts.tasks.clone();
     if let Some(TailCosts::PerTask(tails)) = &facts.tail_cost {
         for t in tails {
@@ -795,7 +795,7 @@ fn eta(t: &Task, window: Ns) -> Ns {
     window.saturating_add(t.jitter).saturating_add(t.period - 1) / t.period
 }
 
-fn demand(t: &Task, window: Ns) -> Ns {
+pub(crate) fn demand(t: &Task, window: Ns) -> Ns {
     eta(t, window).saturating_mul(t.cost)
 }
 
@@ -804,7 +804,7 @@ fn demand(t: &Task, window: Ns) -> Ns {
 /// `SolvesUpTo`. `section` is what the core states as blocking. `tasks` are
 /// charged their tails ([`charged`]); `own` is task `i`'s callback
 /// cost, all its job's finish asks for.
-fn found(tasks: &[Task], i: usize, section: Ns, length: Ns, own: Ns) -> Found {
+pub(crate) fn found(tasks: &[Task], i: usize, section: Ns, length: Ns, own: Ns) -> Found {
     let me = &tasks[i];
     // A callback of this level and a lower rank that has started runs on.
     let running = tasks
@@ -877,7 +877,7 @@ fn found(tasks: &[Task], i: usize, section: Ns, length: Ns, own: Ns) -> Found {
 /// The least busy period of task `i`'s level and rank: `L` with `L >=
 /// blocking + demand(L)` of every task that runs ahead of one of its jobs, its
 /// own included. `None` where there is none within the horizon.
-fn busy(tasks: &[Task], i: usize, section: Ns) -> Option<Ns> {
+pub(crate) fn busy(tasks: &[Task], i: usize, section: Ns) -> Option<Ns> {
     let mut l: Ns = 1;
     for _ in 0..1_000_000 {
         let next = busy_demand(tasks, i, section, l);
@@ -926,7 +926,7 @@ fn solves(tasks: &[Task], i: usize, w: &Found, r: Ns) -> bool {
 
 /// [`solves`] with `own` in place of task `i`'s cost in its job's finish only:
 /// `Check.solvesUpTo` (`Check/OwnTail.lean`), `tasks` charged their tails.
-fn solves_up_to(tasks: &[Task], i: usize, w: &Found, r: Ns, own: Ns) -> bool {
+pub(crate) fn solves_up_to(tasks: &[Task], i: usize, w: &Found, r: Ns, own: Ns) -> bool {
     let me = &tasks[i];
     let ahead = |t: &Task| (t.level, t.rank) <= (me.level, me.rank);
     let before = |m: usize| m != i && ahead(&tasks[m]);

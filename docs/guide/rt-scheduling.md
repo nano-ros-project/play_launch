@@ -2375,9 +2375,22 @@ held a callback for 692 ms.
   A sender whose own reported bound is shorter run by run is claimed there
   at its window, as the hop's premise only. Under the table, `--explain`
   says whether the streams of the system hold jointly or were answered as
-  format 6, one by one. Today they are not shown to: a callback's stated
-  jitter rests on its sender's run-by-run response, below the window the
-  checker certifies, so the hop fails, and the answers are format 6's.
+  format 6, one by one. The system as the analysis states it is often not
+  shown to: a callback's jitter there can rest on its sender's run-by-run
+  response, below the window the checker certifies, so that hop fails.
+- So the system is asked a second time, *restated from its own claims*: from
+  no jitter, each round claims every sender's least bound and gives the
+  callback it releases the jitter that bound asks for, until nothing
+  changes. A callback is proved by this system where its streams hold jointly
+  and the bound certified there is no more than the one reported; its line
+  says `in its system restated from its own claims (format 13)`. Where the
+  certified bound is more, the reported one stays, not proved, and the line
+  names the certified figure: `ros-contract's Lean checker certified 16.000
+  ms for it, ..., which is more than this bound`. No reported bound changes. Where no round
+  is the last, or callbacks release each other in a circle with no timer in
+  it, the system cannot be restated, and the line under the table says why.
+  Event chains' routes are not taken from the restated system, and a callback
+  whose sender is on a CPU with no case has no stream in either.
 - An *event chain* whose route runs through such a system is written as a
   route of it too (ros-contract's format 7): its first charged callback,
   then the stream to each next one, with `max_latency` as the bound. The

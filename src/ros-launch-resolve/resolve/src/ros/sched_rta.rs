@@ -39,7 +39,7 @@ use ros_launch_rt_engine::{
         PoolFacts, PoolHead, PoolJob, Premises, Producer, Stream, SystemCase, SystemCaseExt, at,
         ix,
     },
-    chains, cluster, pool, route, search,
+    chains, cluster, joint, pool, route, search,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -64,7 +64,7 @@ thread_local! {
 
 /// What "proved" rests on beyond the plan, at the end of the table.
 const PROVED_NOTE: &str = "  Proved: the row names ros-contract's theorem answer_sound (and \
-    system_sound where a message's releases are proved by a stream), and the plan meets its \
+    system_sound or joint_sound_rules where a message's releases are proved by a stream), and the plan meets its \
     premises. The premises of a run (no callback suspends or yields partway through, \
     priorities as planned, no throttling engaged, at most one message on a topic in a run) are checked while it runs (Health). That the \
     stated costs include the executor's own work, and that it wakes up only for a callback, is \
@@ -255,6 +255,11 @@ pub struct PathResponse {
     /// The one thing between a bounded path and a proof is a callback on its
     /// CPU that a message releases (#234).
     pub message: Option<Message>,
+    /// The bound ros-contract's checker certified for this path in its
+    /// system restated from its own claims ([`Responses::restated`], #206),
+    /// its wake-up included. The path is proved by it where it is no more
+    /// than `outcome`.
+    pub restated: Option<Ns>,
     /// The clients, as `<node>/cli.<endpoint>`, that the bound takes not to
     /// wait for their answer, though no contract says so (#265).
     pub assumes: Vec<String>,
@@ -280,21 +285,36 @@ impl PathResponse {
     pub fn describe(&self) -> String {
         match &self.kind {
             Kind::Proved { row } if self.lean => format!(
-                "proved ({row}), {GIVEN}: ros-contract's Lean checker accepted its certificate; the run \
-                 must keep the premises"
+                "proved ({row}), {GIVEN}: ros-contract's Lean checker accepted its certificate{}; \
+                 the run must keep the premises",
+                if self.restated.is_some() {
+                    ", in its system restated from its own claims (format 13)"
+                } else {
+                    ""
+                }
             ),
-            k => match self.message {
-                Some(Message::Claimed) if self.lean => format!(
-                    "{}. ros-contract's Lean checker accepted the arithmetic",
-                    k.describe()
-                ),
-                Some(Message::Unstated) => format!(
-                    "{}. The certificate leaves this bound out: it counts messages with \
-                     what sends them",
-                    k.describe()
-                ),
-                _ => k.describe(),
-            },
+            k => {
+                let mut said = match self.message {
+                    Some(Message::Claimed) if self.lean => format!(
+                        "{}. ros-contract's Lean checker accepted the arithmetic",
+                        k.describe()
+                    ),
+                    Some(Message::Unstated) => format!(
+                        "{}. The certificate leaves this bound out: it counts messages with \
+                         what sends them",
+                        k.describe()
+                    ),
+                    _ => k.describe(),
+                };
+                if let Some(at) = self.restated {
+                    said.push_str(&format!(
+                        ". ros-contract's Lean checker certified {:.3} ms for it, in its system \
+                         restated from its own claims (format 13), which is more than this bound",
+                        at as f64 / MS
+                    ));
+                }
+                said
+            }
         }
     }
 }
@@ -380,6 +400,18 @@ pub struct RouteCase {
     pub total: Ns,
 }
 
+/// A system on its way to the joint check with jitters that follow from its
+/// own claims (#206).
+#[derive(Debug, Clone)]
+pub struct RestatedSystem {
+    /// The id of the system it restates.
+    pub of: String,
+    /// The callback of each task of each case.
+    pub names: Vec<Vec<String>>,
+    /// Or why there is none.
+    pub system: Result<joint::Restated, String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Responses {
     pub paths: Vec<PathResponse>,
@@ -398,6 +430,14 @@ pub struct Responses {
     /// streams (ros-contract format 6, #234), with the callback of each task
     /// of each case.
     pub systems: Vec<(SystemCase, Vec<Vec<String>>)>,
+    /// Each of `systems` with its streams restated from its own claims
+    /// (#206, [`joint::restate`]).
+    pub restated: Vec<RestatedSystem>,
+    /// Each callback's bound on its CPU before its thread's wake-up, which no
+    /// certificate states.
+    pub before_wake: BTreeMap<String, Ns>,
+    /// That wake-up, where the host states it.
+    pub wake: Ns,
     /// The chains' routes written into `systems` (format 7, #372).
     pub routes: Vec<RouteCase>,
     /// What each stream that holds takes on trust, as the checker names it.
@@ -669,6 +709,9 @@ struct Builder<'a> {
     cases: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     /// As [`Responses::systems`].
     systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
+    /// As [`Responses::restated`] and [`Responses::before_wake`].
+    restated: std::cell::RefCell<Vec<RestatedSystem>>,
+    before_wake: std::cell::RefCell<BTreeMap<String, Ns>>,
     /// As [`Responses::pool_twins`].
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     /// As [`Responses::loose_concurrency`].
@@ -723,6 +766,8 @@ struct Part {
     windows: Vec<certificate::Claim>,
     names: Vec<String>,
     senders: Vec<(usize, String, Ns)>,
+    /// What the core states as blocking, which [`joint::restate`] needs.
+    section: Ns,
 }
 
 /// The callback `name` of `core`.
@@ -781,6 +826,13 @@ impl<'a> Builder<'a> {
             return;
         }
         let names: Vec<Vec<String>> = parts.iter().map(|p| p.names.clone()).collect();
+        let shapes: Vec<joint::Shape> = parts
+            .iter()
+            .map(|p| joint::Shape {
+                section: p.section,
+                callbacks: p.names.len(),
+            })
+            .collect();
         // Format 13 checks each hop with its producer's claimed `R`: a
         // producer whose bound is reported run by run is claimed at its
         // window here, a premise only (#206).
@@ -813,10 +865,13 @@ impl<'a> Builder<'a> {
             name: "play_launch check".into(),
             version: crate::producer::DEFAULT_VERSION.into(),
         };
-        self.systems.borrow_mut().push((
-            certificate::system_case("system", producer, cases, streams),
-            names,
-        ));
+        let system = certificate::system_case("system", producer, cases, streams);
+        self.restated.borrow_mut().push(RestatedSystem {
+            of: system.id.clone(),
+            system: joint::restate(&system, &shapes).map_err(|e| refusal_why(&e, &names)),
+            names: names.clone(),
+        });
+        self.systems.borrow_mut().push((system, names));
     }
 
     /// The dispatch lag Δ of this target's clusters: `measured.<target>.
@@ -1127,6 +1182,8 @@ impl<'a> Builder<'a> {
             messages: Default::default(),
             cases: Default::default(),
             systems: Default::default(),
+            restated: Default::default(),
+            before_wake: Default::default(),
             pool_twins: Default::default(),
             loose_concurrency: Default::default(),
             clusters: Default::default(),
@@ -3825,6 +3882,15 @@ impl<'a> Builder<'a> {
                     windows,
                     names: names.clone(),
                     senders,
+                    // A case is made only where each is known.
+                    section: core
+                        .blocking
+                        .iter()
+                        .filter_map(|b| match &b.longest {
+                            Fact::Known(l) => Some(*l),
+                            Fact::Missing(_) => None,
+                        })
+                        .sum(),
                 });
             } else if changed.is_some() {
                 // Several windows of a host term that no one task states.
@@ -3926,6 +3992,13 @@ impl<'a> Builder<'a> {
                 .into_iter()
                 .map(|(name, v)| (name, (None, v))),
         );
+        *self.before_wake.borrow_mut() = out
+            .iter()
+            .filter_map(|(n, (_, v))| match v.outcome {
+                Outcome::Bounded(x) => Some((n.clone(), x)),
+                _ => None,
+            })
+            .collect();
         // Each job also waits for its own thread to be woken.
         if let Some(l) = self.latency() {
             for (_, v) in out.values_mut() {
@@ -3952,6 +4025,33 @@ impl<'a> Builder<'a> {
                 .map(|(name, v)| (name, (None, v))),
         );
         out
+    }
+}
+
+/// Why a system has no restated one (#206), naming its callbacks.
+fn refusal_why(e: &joint::Refusal, names: &[Vec<String>]) -> String {
+    let name = |e: &certificate::End| names[ix(e.case)][ix(e.task)].clone();
+    match e {
+        joint::Refusal::Cycle(circle) => format!(
+            "{} release each other in a circle, with no timer in it",
+            circle.iter().map(name).collect::<Vec<_>>().join(", ")
+        ),
+        joint::Refusal::NoBound(e) => format!(
+            "{}, whose messages release another callback, has no bound at the jitters its own \
+             claims ask for",
+            name(e)
+        ),
+        joint::Refusal::TimerSkips(e) => format!(
+            "the timer of {} can be set late by a period or more at the jitters its own claims \
+             ask for",
+            name(e)
+        ),
+        joint::Refusal::NotSettled(n) => {
+            format!("the jitters its own claims ask for still grow after {n} rounds")
+        }
+        joint::Refusal::NoStream => "every message's sender runs at or below a callback whose \
+                                     releases nothing proves"
+            .into(),
     }
 }
 
@@ -4479,6 +4579,7 @@ pub(super) fn responses_of(
                 callbacks: names,
                 lean: false,
                 message: of_message,
+                restated: None,
                 assumes: Vec::new(),
                 node: node.to_string(),
                 path: path.clone(),
@@ -4517,6 +4618,9 @@ pub(super) fn responses_of(
     out.chains = chains(index, graph, &out.paths);
     out.cases = builder.cases.take();
     out.systems = builder.systems.take();
+    out.restated = builder.restated.take();
+    out.before_wake = builder.before_wake.take();
+    out.wake = builder.latency().unwrap_or_default();
     attach_routes(&mut out);
     out.pool_twins = builder.pool_twins.take();
     out.loose_concurrency = builder.loose_concurrency.take();
@@ -5193,6 +5297,12 @@ impl Responses {
                 put(&copy)?;
             }
         }
+        // Each system restated from its own claims (#206).
+        for r in &self.restated {
+            if let Ok(r) = &r.system {
+                put(&r.system)?;
+            }
+        }
         for (c, _) in &self.pool_twins {
             put(c)?;
         }
@@ -5246,6 +5356,8 @@ impl Responses {
             .paths
             .iter()
             .any(|p| matches!(p.kind, Kind::Proved { .. }) || p.message == Some(Message::Claimed))
+            && !(self.restated.iter().any(|r| r.system.is_ok())
+                && self.paths.iter().any(|p| p.message.is_some()))
             && self.pool_twins.is_empty()
             && self.pool_cases.is_empty()
             && self.below_cases.is_empty()
@@ -5410,6 +5522,94 @@ impl Responses {
             if proved {
                 p.kind = Kind::Proved { row };
                 p.message = None;
+            }
+        }
+        // What is left is asked of the system restated from its own claims
+        // (#206): a path is proved where the streams hold jointly there and
+        // each of its callbacks is bounded there within what is reported.
+        for sys in &self.restated {
+            let Ok(restated) = &sys.system else { continue };
+            let id = &restated.system.id;
+            if !self.joint.iter().any(|(i, j)| i == id && j == "holds") {
+                continue;
+            }
+            let mut certified: BTreeMap<&str, Ns> = BTreeMap::new();
+            for (case, names) in restated.system.cases.iter().zip(&sys.names) {
+                for claim in &case.claims {
+                    if said(&case.id, ix(claim.task)) != "bounded" {
+                        continue;
+                    }
+                    let Some(n) = names.get(ix(claim.task)) else {
+                        continue;
+                    };
+                    // A timer's claim runs from when it was set, its reported
+                    // bound from the timer's own time (#220).
+                    let task = &case.facts.tasks[ix(claim.task)];
+                    let late = task
+                        .set_late
+                        .as_ref()
+                        .map_or(0, |l| task.jitter.saturating_sub(l.base_jitter));
+                    certified.insert(n, claim.r.saturating_add(late));
+                }
+            }
+            let mut proved_one = false;
+            for p in &mut self.paths {
+                let (Kind::Bounded { row, .. }, Some(_), Outcome::Bounded(_)) =
+                    (&p.kind, p.message, &p.outcome)
+                else {
+                    continue;
+                };
+                let row = *row;
+                let Some(bounds) = p
+                    .callbacks
+                    .iter()
+                    .map(|c| {
+                        Some((
+                            *certified.get(c.as_str())?,
+                            *self.before_wake.get(c.as_str())?,
+                        ))
+                    })
+                    .collect::<Option<Vec<(Ns, Ns)>>>()
+                    .filter(|b| !b.is_empty())
+                else {
+                    continue;
+                };
+                p.restated = bounds
+                    .iter()
+                    .map(|(c, _)| c.saturating_add(self.wake))
+                    .max();
+                if bounds.iter().any(|(c, reported)| c > reported) {
+                    continue;
+                }
+                proved_one = true;
+                // No other line claims a bound that counts messages with what
+                // sends them, so none can have accepted or refused it.
+                if p.message == Some(Message::Unstated) {
+                    for c in &p.callbacks {
+                        if let Some((n, _)) = certified.get_key_value(c.as_str()) {
+                            by_callback.insert(n, "bounded".into());
+                        }
+                    }
+                }
+                p.kind = Kind::Proved { row };
+                p.message = None;
+            }
+            if !proved_one {
+                continue;
+            }
+            for (_, k, what) in assumed.iter().filter(|(i, ..)| i == id) {
+                let Some(st) = restated.system.streams.get(*k) else {
+                    continue;
+                };
+                let name = |e: &certificate::End| &sys.names[ix(e.case)][ix(e.task)];
+                let said = format!(
+                    "the messages of {} reach {} {what}",
+                    name(&st.producer),
+                    name(&st.consumer)
+                );
+                if !self.streams_assumed.contains(&said) {
+                    self.streams_assumed.push(said);
+                }
             }
         }
         // A pool's serialised core: arithmetic only, the pool stays bounded
@@ -6423,7 +6623,33 @@ impl Responses {
         }
         // Format 13 (ros-contract #206): whether the streams were shown to
         // hold together, or each only as format 6 builds them.
+        let restated = |id: &str| {
+            self.restated
+                .iter()
+                .find(|r| r.system.as_ref().is_ok_and(|s| s.system.id == id))
+        };
         for (id, j) in &self.joint {
+            if let Some(r) = restated(id) {
+                out.push_str(&match j.as_str() {
+                    "holds" => format!(
+                        "  The streams of {}, restated with the jitters its own claims ask for, \
+                         hold jointly (ros-contract format 13): {} path(s) are proved by them.\n",
+                        r.of,
+                        self.paths
+                            .iter()
+                            .filter(
+                                |p| p.restated.is_some() && matches!(p.kind, Kind::Proved { .. })
+                            )
+                            .count()
+                    ),
+                    _ => format!(
+                        "  The streams of {}, restated with the jitters its own claims ask for, \
+                         were not shown to hold jointly ({j}): no path is proved by them.\n",
+                        r.of
+                    ),
+                });
+                continue;
+            }
             out.push_str(&match j.as_str() {
                 "holds" => format!(
                     "  The streams of {id} hold jointly (ros-contract format 13): each claim \
@@ -6435,6 +6661,14 @@ impl Responses {
                      answered as format 6 builds the streams, one by one.\n"
                 ),
             });
+        }
+        for r in &self.restated {
+            if let (Err(why), false) = (&r.system, self.joint.is_empty()) {
+                out.push_str(&format!(
+                    "  The streams of {} cannot be restated from its own claims: {why}.\n",
+                    r.of
+                ));
+            }
         }
         if let Some(l) = &self.lean {
             out.push_str(&format!("  {l}.\n"));
@@ -10803,6 +11037,7 @@ topics:
         let mut r = ros_launch_rt_engine::simulate::Random::new(234);
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut systems = 0;
+        let exe = real_checker("survey_what_keeps_a_ranked_callback_unproved");
         let q = quiet();
         let host: Vec<&str> = q.iter().map(String::as_str).collect();
         for _ in 0..400 {
@@ -10875,7 +11110,11 @@ topics:
                 "  box: {{ sched_class: SCHED_FIFO, priority: 20, core: 2, sleep_setup: {} }}\n  peer: {{ sched_class: SCHED_FIFO, priority: {peer}, core: 2, budget: 500us, sleep_setup: 0us }}\n  src: {{ sched_class: SCHED_FIFO, priority: 35, core: {src_cpu}, budget: 1ms, sleep_setup: 0us }}\n",
                 if late { "100us" } else { "0us" }
             );
-            let out = run_in(&launch, &contract, &plan, &host, false, false);
+            let mut out = run_in(&launch, &contract, &plan, &host, false, false);
+            if let Some(exe) = &exe {
+                out.check_with_lean(&Checker::Found(exe.clone()));
+                assert!(out.lean_rejected.is_empty(), "{:?}", out.lean_rejected);
+            }
             systems += 1;
             for i in 0..n {
                 let node = format!("/c{i}");
@@ -10884,7 +11123,13 @@ topics:
                     continue;
                 };
                 let key = match &p.kind {
+                    Kind::Proved { .. } if p.restated.is_some() => {
+                        "proved by the restated system".to_string()
+                    }
                     Kind::Proved { .. } => "proved".to_string(),
+                    Kind::Bounded { .. } if p.restated.is_some() => {
+                        "bounded: certified by the restated system at more".into()
+                    }
                     Kind::NotBounded => format!("not bounded: {:?}", p.outcome)
                         .chars()
                         .take(120)
@@ -10898,7 +11143,16 @@ topics:
                         } else if why.contains("released by a message")
                             || why.contains("is released when")
                         {
-                            "bounded: released by a message".into()
+                            match &out.restated[..] {
+                                [r] => match &r.system {
+                                    Err(e) => format!("bounded: not restated, {e}"),
+                                    Ok(_) if out.joint.iter().any(|(_, j)| j == "holds") => {
+                                        "bounded: not certified in the restated system".into()
+                                    }
+                                    Ok(_) => "bounded: the restated system is not shown".into(),
+                                },
+                                _ => "bounded: released by a message, in no system".to_string(),
+                            }
                         } else if why.contains("standard analysis") {
                             "bounded: a pool's work".into()
                         } else {
@@ -11144,6 +11398,19 @@ overrides:
             assert!(p.describe().starts_with("bounded, not proved"), "{p:?}");
         }
         assert!(r.render().contains("accepted the arithmetic"));
+        // Restated (#206) the streams hold together, at more than the bounds
+        // reported, which count each message with what sends it: neither is
+        // proved, and the certified figure is named.
+        for (node, at) in [("/detect", 16_000_000), ("/brake", 8_000_000)] {
+            let p = r.paths.iter().find(|p| p.node == node).unwrap();
+            assert_eq!(p.restated, Some(at), "{p:?}");
+            assert!(
+                p.describe()
+                    .contains(&format!("certified {}.000 ms for it", at / 1_000_000)),
+                "{}",
+                p.describe()
+            );
+        }
         // brake is more urgent than detect, which sends its messages: that
         // stream never holds, and detect's claim reads brake's releases, so
         // neither is proved. lidar's stream to detect holds, and what it
@@ -11179,8 +11446,10 @@ overrides:
     /// stream's producer, is claimed at its window there as the hop's
     /// premise, though its reported bound is the shorter run-by-run one. The
     /// joint check is not shown: detect's stated jitter rests on lidar's
-    /// run-by-run response, below its window, so the hop fails. The answers
-    /// are format 6's, and `--explain` says so. No bound changes.
+    /// run-by-run response, below its window, so the hop fails. Restated from
+    /// its own claims the system does hold jointly, and detect is proved there
+    /// at the bound reported; lidar and brake are certified at more than
+    /// theirs, so each stays bounded, naming the figure. No bound changes.
     #[test]
     fn a_timer_feeding_its_own_level_is_judged_jointly() {
         let one = PLAN
@@ -11197,6 +11466,7 @@ overrides:
             .iter()
             .map(|n| kind(&r, n))
             .collect();
+        let bounds: Vec<Outcome> = r.paths.iter().map(|p| p.outcome.clone()).collect();
         let (system, names) = &r.systems[0];
         let lidar = names[0].iter().position(|n| n == "/lidar/sample").unwrap();
         assert!(
@@ -11221,20 +11491,80 @@ overrides:
         let Some(exe) = real_checker("a_timer_feeding_its_own_level_is_judged_jointly") else {
             return;
         };
-        r.check_with_lean(&Checker::Found(exe));
+        r.check_with_lean(&Checker::Found(exe.clone()));
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
-        assert_eq!(r.joint, [("system".to_string(), "not_shown".to_string())]);
-        assert!(
-            r.render()
-                .contains("were not shown to hold jointly (not_shown)"),
-            "{}",
-            r.render()
+        let verdict = |id: &str, j: &str| (id.to_string(), j.to_string());
+        assert_eq!(
+            r.joint,
+            [
+                verdict("system", "not_shown"),
+                verdict("system-joint", "holds")
+            ]
         );
-        let after: Vec<Kind> = ["/lidar", "/detect", "/brake"]
-            .iter()
-            .map(|n| kind(&r, n))
-            .collect();
-        assert_eq!(before, after, "no bound changes");
+        let text = r.render();
+        assert!(
+            text.contains("were not shown to hold jointly (not_shown)")
+                && text.contains("hold jointly (ros-contract format 13): 1 path(s) are proved"),
+            "{text}"
+        );
+        assert_eq!(kind(&r, "/lidar"), before[0]);
+        assert_eq!(kind(&r, "/detect"), Kind::Proved { row: "R2" });
+        assert_eq!(kind(&r, "/brake"), before[2]);
+        let at = |n: &str| r.paths.iter().find(|p| p.node == n).unwrap();
+        assert!(at("/detect").lean);
+        assert_eq!(at("/detect").restated, Some(10_000_000));
+        assert!(
+            at("/detect")
+                .describe()
+                .contains("in its system restated from its own claims"),
+            "{}",
+            at("/detect").describe()
+        );
+        assert_eq!(at("/lidar").restated, Some(10_000_000));
+        assert_eq!(at("/brake").restated, Some(6_000_000));
+        for (p, was) in r.paths.iter().zip(&bounds) {
+            assert_eq!(&p.outcome, was, "no bound changes");
+        }
+
+        // Controls, each of which leaves detect bounded: a reported bound one
+        // nanosecond under the certified one, a restated system whose hop
+        // fails by one nanosecond, and none at all, which says why.
+        let twin = |change: &dyn Fn(&mut Responses)| {
+            let mut r = on_quiet(CONTRACT, &one);
+            change(&mut r);
+            r.check_with_lean(&Checker::Found(exe.clone()));
+            assert_eq!(kind(&r, "/detect"), before[1]);
+            assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+            r
+        };
+        let short = twin(&|r| *r.before_wake.get_mut("/detect/scan").unwrap() -= 1);
+        let p = short.paths.iter().find(|p| p.node == "/detect").unwrap();
+        assert_eq!(p.restated, Some(10_000_000));
+        let late = twin(&|r| {
+            let s = r.restated[0].system.as_mut().unwrap();
+            s.system.streams.iter_mut().for_each(|s| s.dmax += 1);
+        });
+        assert_eq!(late.joint[1], verdict("system-joint", "not_shown"));
+        assert!(late.paths.iter().all(|p| p.restated.is_none()));
+        assert!(
+            late.render().contains("no path is proved by them"),
+            "{}",
+            late.render()
+        );
+        let none = twin(&|r| {
+            let cycle = joint::Refusal::Cycle(vec![certificate::End {
+                case: 0,
+                task: certificate::at(lidar),
+            }]);
+            r.restated[0].system = Err(refusal_why(&cycle, &r.restated[0].names));
+        });
+        assert!(
+            none.render().contains(
+                "The streams of system cannot be restated from its own claims: /lidar/sample"
+            ),
+            "{}",
+            none.render()
+        );
     }
 
     /// #234, format 6: detect on a CPU of its own is released by lidar's
@@ -11367,11 +11697,15 @@ overrides:
 
         // Twin: lidar's messages take longer than detect's jitter allows.
         let mut late = fresh();
-        late.systems[0].0.streams.iter_mut().for_each(|s| {
-            if s.producer.task == 0 {
-                s.dmax += 1_000_000_000;
-            }
-        });
+        // Both lines state the longer delivery, neither the jitter for it.
+        let restated = late.restated[0].system.as_mut().unwrap();
+        late.systems[0]
+            .0
+            .streams
+            .iter_mut()
+            .chain(&mut restated.system.streams)
+            .filter(|s| s.producer.task == 0)
+            .for_each(|s| s.dmax += 1_000_000_000);
         let late = checked(late);
         for node in ["/detect", "/brake"] {
             assert!(
@@ -11399,7 +11733,14 @@ overrides:
         // Twin: the checker does not bound lidar, the sender.
         let mut unbounded = fresh();
         let names = unbounded.systems[0].1.clone();
-        for (case, names) in unbounded.systems[0].0.cases.iter_mut().zip(&names) {
+        let restated = unbounded.restated[0].system.as_mut().unwrap();
+        for (case, names) in unbounded.systems[0]
+            .0
+            .cases
+            .iter_mut()
+            .zip(&names)
+            .chain(restated.system.cases.iter_mut().zip(&names))
+        {
             case.claims.retain(|c| names[ix(c.task)] != "/lidar/sample");
         }
         let unbounded = checked(unbounded);
