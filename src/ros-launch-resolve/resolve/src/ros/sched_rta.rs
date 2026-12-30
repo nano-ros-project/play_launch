@@ -619,6 +619,9 @@ struct Builder<'a> {
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     /// As [`Responses::clusters`].
     clusters: std::cell::RefCell<Vec<ClusterEntry>>,
+    /// A case states a thread that runs by rank beside threads of its
+    /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
+    ranked_ties: std::cell::Cell<bool>,
     /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
     pool_cases: std::cell::RefCell<Vec<(PoolCase, Vec<String>)>>,
     pool_unwritten: std::cell::RefCell<Vec<(String, String)>>,
@@ -968,6 +971,7 @@ impl<'a> Builder<'a> {
             systems: Default::default(),
             pool_twins: Default::default(),
             clusters: Default::default(),
+            ranked_ties: Default::default(),
             pool_cases: Default::default(),
             pool_unwritten: Default::default(),
             below_cases: Default::default(),
@@ -1121,15 +1125,19 @@ impl<'a> Builder<'a> {
                     t.name
                 ));
             }
-            let equal = core
+            // Beside threads of one callback each, a thread that runs by rank
+            // is stated with them ranked ahead (#234): its executor yields to
+            // them before each look. Beside another that runs several, no
+            // rank order states which runs first.
+            let ordered = t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank);
+            let several_equal = core
                 .threads
                 .iter()
-                .find(|o| o.name != t.name && o.priority == t.priority);
-            let ordered = t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank);
-            if let (true, Some(o)) = (ordered, equal) {
+                .find(|o| o.name != t.name && o.priority == t.priority && o.callbacks.len() > 1);
+            if let (true, Some(o)) = (ordered, several_equal) {
                 return Some(format!(
-                    "{} runs its callbacks by rank at the priority of {}, and no rank relates \
-                     the two",
+                    "{} runs its callbacks by rank at the priority of {}, which runs several, \
+                     and no rank relates the two",
                     t.name, o.name
                 ));
             }
@@ -3261,6 +3269,15 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Ok(mut case) = made {
+                if core.threads.iter().any(|t| {
+                    t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank)
+                        && core
+                            .threads
+                            .iter()
+                            .any(|o| o.name != t.name && o.priority == t.priority)
+                }) {
+                    self.ranked_ties.set(true);
+                }
                 // `case` lists the callbacks first, in order.
                 let names: Vec<String> = core
                     .threads
@@ -3615,6 +3632,17 @@ fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> 
     None
 }
 
+/// What a thread that runs by rank beside one-callback threads of its
+/// priority rests on, where a case states them ranked ahead of its callbacks
+/// (#234): its executor yields before each look, so a ready thread of its
+/// priority runs before its next callback.
+pub(crate) const RANKED_TIE_PREMISE: &str = "a thread that runs its callbacks by rank beside \
+     threads of its priority, each running one callback, is stated with them ranked ahead: \
+     play_launch_container's RankedExecutor yields before each look under SCHED_FIFO, which a \
+     ready thread of that priority on its CPU then runs before its next callback (pinned by \
+     play_launch_container test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; \
+     a SCHED_RR tie is not stated, and none under SCHED_DEADLINE, where it does not yield)";
+
 /// The test a pool case's `pinned_by` names (#572): CI replays the traces of
 /// the pinned play_launch_container's `test_fair_dispatch` against the
 /// rule's model, on each distribution it builds (`just test-cpp`).
@@ -3943,6 +3971,9 @@ pub(super) fn responses_of(
     attach_routes(&mut out);
     out.pool_twins = builder.pool_twins.take();
     out.clusters = builder.clusters.take();
+    if builder.ranked_ties.get() {
+        out.premises.insert(RANKED_TIE_PREMISE.to_string());
+    }
     out.pool_cases = builder.pool_cases.take();
     out.pool_unwritten = builder.pool_unwritten.take();
     out.below_cases = builder.below_cases.take();
@@ -9138,6 +9169,134 @@ topics:
         run_with(BOX, TIMERS, plan, &q, processes, false)
     }
 
+    /// #234's survey, run by hand (`--ignored --nocapture`): random systems
+    /// with a ranked container (play_launch's `RankedExecutor`) of two to
+    /// four composables, each a timer or released by a message of a plain
+    /// node or of an earlier composable, a peer node above, beside or below
+    /// the container on its CPU, and timers that can be set late or not.
+    /// Prints, for every composable's path, what keeps it from a proof,
+    /// counted by reason.
+    #[test]
+    #[ignore]
+    fn survey_what_keeps_a_ranked_callback_unproved() {
+        let mut r = ros_launch_rt_engine::simulate::Random::new(234);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut systems = 0;
+        let q = quiet();
+        let host: Vec<&str> = q.iter().map(String::as_str).collect();
+        for _ in 0..400 {
+            let n = 2 + r.below(3) as usize;
+            let mut launch = String::from(
+                "<launch>\n  <node pkg=\"p\" exec=\"src\" name=\"src\"/>\n  <node pkg=\"p\" exec=\"peer\" name=\"peer\"/>\n  <node_container pkg=\"rclcpp_components\" exec=\"component_container\" name=\"box\" namespace=\"/\">\n",
+            );
+            let mut contract = String::from(
+                "nodes:\n  src:\n    pub: { s: {} }\n    paths: { tick: { trigger: { timer: { rate: 50Hz } }, output: [s], max_latency: 20ms } }\n  peer:\n    pub: { p: {} }\n    paths: { tick: { trigger: { timer: { rate: 100Hz } }, output: [p], max_latency: 10ms } }\n",
+            );
+            let mut topics = vec![("s".to_string(), "src/s".to_string(), Vec::<String>::new())];
+            topics.push(("p".into(), "peer/p".into(), vec![]));
+            let late = r.below(3) == 0;
+            let mut plan = String::from(
+                "target: posix\npriority_assignment: manual\nresources: { rt_priority_band: { min: 1, max: 40 } }\noverrides:\n",
+            );
+            for i in 0..n {
+                launch +=
+                    &format!("    <composable_node pkg=\"p\" plugin=\"p::C{i}\" name=\"c{i}\"/>\n");
+                // A timer, or a message of src, of peer or of an earlier one.
+                let pick = r.below(4 + i as u64);
+                let trigger = match pick {
+                    0 | 1 => format!(
+                        "{{ timer: {{ rate: {}Hz }} }}",
+                        [10, 20, 50][r.below(3) as usize]
+                    ),
+                    2 => {
+                        topics[0].2.push(format!("c{i}/s"));
+                        "{ input: [s] }".to_string()
+                    }
+                    3 => {
+                        topics[1].2.push(format!("c{i}/p"));
+                        "{ input: [p] }".to_string()
+                    }
+                    k => {
+                        let j = (k - 4) as usize;
+                        topics[2 + j].2.push(format!("c{i}/o{j}"));
+                        format!("{{ input: [o{j}] }}")
+                    }
+                };
+                let input = match pick {
+                    2 => "    sub: { s: { link: local } }\n".to_string(),
+                    3 => "    sub: { p: { link: local } }\n".to_string(),
+                    k if k >= 4 => format!("    sub: {{ o{}: {{ link: local }} }}\n", k - 4),
+                    _ => String::new(),
+                };
+                contract += &format!(
+                    "  c{i}:\n{input}    pub: {{ o{i}: {{}} }}\n    paths: {{ run: {{ trigger: {trigger}, output: [o{i}], max_latency: 100ms }} }}\n"
+                );
+                topics.push((format!("o{i}"), format!("c{i}/o{i}"), vec![]));
+                plan += &format!(
+                    "  c{i}: {{ budget: {}us, sleep_setup: {} }}\n",
+                    500 + 500 * r.below(4),
+                    if late { "100us" } else { "0us" }
+                );
+            }
+            launch += "  </node_container>\n</launch>\n";
+            contract += "links:\n  local: { max_transport: 100us }\ntopics:\n";
+            for (t, p, subs) in &topics {
+                let subs = if subs.is_empty() {
+                    String::new()
+                } else {
+                    format!(", sub: [{}]", subs.join(", "))
+                };
+                contract += &format!("  /{t}: {{ type: std_msgs/msg/Header, pub: [{p}]{subs} }}\n");
+            }
+            let peer = [30, 20, 10][r.below(3) as usize];
+            let src_cpu = [2, 3][r.below(2) as usize];
+            plan += &format!(
+                "  box: {{ sched_class: SCHED_FIFO, priority: 20, core: 2, sleep_setup: {} }}\n  peer: {{ sched_class: SCHED_FIFO, priority: {peer}, core: 2, budget: 500us, sleep_setup: 0us }}\n  src: {{ sched_class: SCHED_FIFO, priority: 35, core: {src_cpu}, budget: 1ms, sleep_setup: 0us }}\n",
+                if late { "100us" } else { "0us" }
+            );
+            let out = run_in(&launch, &contract, &plan, &host, false, false);
+            systems += 1;
+            for i in 0..n {
+                let node = format!("/c{i}");
+                let Some(p) = out.paths.iter().find(|p| p.node == node) else {
+                    *counts.entry("no path".into()).or_default() += 1;
+                    continue;
+                };
+                let key = match &p.kind {
+                    Kind::Proved { .. } => "proved".to_string(),
+                    Kind::NotBounded => format!("not bounded: {:?}", p.outcome)
+                        .chars()
+                        .take(120)
+                        .collect(),
+                    Kind::Bounded { why, .. } => {
+                        let why = why.as_str();
+                        if why.contains("no rank relates") {
+                            "bounded: ranked thread tied with another (RanksInTie)".into()
+                        } else if why.contains("set late") {
+                            "bounded: a timer can be set late (sleep_setup)".into()
+                        } else if why.contains("released by a message")
+                            || why.contains("is released when")
+                        {
+                            "bounded: released by a message".into()
+                        } else if why.contains("standard analysis") {
+                            "bounded: a pool's work".into()
+                        } else {
+                            format!("bounded: {}", why.chars().take(80).collect::<String>())
+                        }
+                    }
+                };
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+        let total: usize = counts.values().sum();
+        eprintln!("survey: {systems} systems, {total} composable paths");
+        let mut sorted: Vec<_> = counts.into_iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1));
+        for (k, v) in sorted {
+            eprintln!("{v:>5}  {k}");
+        }
+    }
+
     /// Realization map R8: composables that play_launch's container runs by
     /// rank. brake comes first and waits for a detect that is running.
     #[test]
@@ -9164,26 +9323,126 @@ topics:
         let names = &r.cases[0].1;
         assert_eq!(names.len(), 3, "{names:?}");
 
-        // At lidar's priority no rank relates the two threads.
-        let tied = ranked_plan(&plan.replace(
+        // #234: at lidar's priority, lidar's one callback is stated ranked
+        // ahead of the box's, since its executor yields before each look.
+        let tie_plan = plan.replace(
             "box: { sched_class: SCHED_FIFO, priority: 20",
             "box: { sched_class: SCHED_FIFO, priority: 30",
-        ));
-        match kind(&tied, "/brake") {
-            Kind::Bounded { row: "R8", why } => assert!(why.contains("no rank relates"), "{why}"),
-            k => panic!("{k:?}"),
+        );
+        let mut tied = ranked_plan(&tie_plan);
+        for node in ["/lidar", "/detect", "/brake"] {
+            assert!(
+                matches!(kind(&tied, node), Kind::Proved { .. }),
+                "{node}: {:?}",
+                kind(&tied, node)
+            );
         }
+        assert!(tied.premises.contains(RANKED_TIE_PREMISE));
+        assert!(
+            !r.premises.contains(RANKED_TIE_PREMISE),
+            "no tie, no premise"
+        );
+        let tasks = &tied.cases[0].0.facts.tasks;
+        let names = tied.cases[0].1.clone();
+        let rank_of = |n: &str| tasks[names.iter().position(|x| x.starts_with(n)).unwrap()].rank;
+        assert_eq!(rank_of("/lidar"), 0);
+        assert!(rank_of("/detect") >= 1 && rank_of("/brake") >= 1);
+        // Under SCHED_RR a slice can end mid-callback: not stated (R3).
+        let rr = ranked_plan(
+            &tie_plan
+                .replace(
+                    "box: { sched_class: SCHED_FIFO",
+                    "box: { sched_class: SCHED_RR",
+                )
+                .replace(
+                    "lidar: { sched_class: SCHED_FIFO",
+                    "lidar: { sched_class: SCHED_RR",
+                ),
+        );
+        assert!(
+            matches!(kind(&rr, "/brake"), Kind::Bounded { row: "R3", .. }),
+            "{:?}",
+            kind(&rr, "/brake")
+        );
 
         let Some(exe) = real_checker("composables_run_by_rank_are_proved") else {
             return;
         };
-        r.check_with_lean(&Checker::Found(exe));
+        r.check_with_lean(&Checker::Found(exe.clone()));
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         assert!(r.paths.iter().all(|p| p.lean));
+        // The tie: accepted, and refused one nanosecond lower.
+        let short = tied.clone();
+        tied.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(tied.lean_rejected.is_empty(), "{:?}", tied.lean_rejected);
+        assert!(tied.paths.iter().all(|p| p.lean));
+        let at = names.iter().position(|n| n.starts_with("/brake")).unwrap();
+        let mut short = short;
+        let claim = short.cases[0]
+            .0
+            .claims
+            .iter_mut()
+            .find(|c| c.task == at)
+            .unwrap();
+        claim.r -= 1;
+        short.check_with_lean(&Checker::Found(exe));
+        assert!(
+            !short.lean_rejected.is_empty(),
+            "one nanosecond lower is refused"
+        );
         eprintln!(
             "lean-ranked-plan: {}",
             r.lean.as_deref().unwrap_or_default()
         );
+    }
+
+    /// #234's control: two threads that both run by rank at one priority
+    /// take turns, which no rank order states, so neither is proved and the
+    /// reason names the other.
+    #[test]
+    fn two_ranked_threads_at_one_priority_are_not_proved() {
+        const TWO: &str = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+  <node_container pkg="rclcpp_components" exec="component_container" name="two" namespace="/">
+    <composable_node pkg="p" plugin="p::C" name="c"/>
+    <composable_node pkg="p" plugin="p::D" name="d"/>
+  </node_container>
+</launch>"#;
+        let mut contract = String::from("nodes:\n");
+        for (n, hz) in [("a", 50), ("b", 20), ("c", 50), ("d", 20)] {
+            contract += &format!(
+                "  {n}:\n    pub: {{ {n}o: {{}} }}\n    paths: {{ run: {{ trigger: {{ timer: {{ rate: {hz}Hz }} }}, output: [{n}o], max_latency: 50ms }} }}\n"
+            );
+        }
+        contract += "topics:\n";
+        for n in ["a", "b", "c", "d"] {
+            contract += &format!("  /{n}o: {{ type: std_msgs/msg/Header, pub: [{n}/{n}o] }}\n");
+        }
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 10, max: 40 } }
+overrides:
+  one: { sched_class: SCHED_FIFO, priority: 20, core: 2 }
+  two: { sched_class: SCHED_FIFO, priority: 20, core: 2 }
+  a: { budget: 1ms }
+  b: { budget: 2ms }
+  c: { budget: 1ms }
+  d: { budget: 2ms }
+";
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let r = run_in(TWO, &contract, plan, &q, false, false);
+        for n in ["/a", "/b", "/c", "/d"] {
+            assert!(
+                matches!(kind(&r, n), Kind::Bounded { why, .. } if why.contains("no rank relates")),
+                "{n}: {:?}",
+                kind(&r, n)
+            );
+        }
+        assert!(!r.premises.contains(RANKED_TIE_PREMISE));
     }
 
     /// #234: detect and brake are released by messages, on lidar's CPU.

@@ -110,6 +110,8 @@ evidence = [
   { kind = "test", ref = "the_container_s_dispatch_replays_as_the_fair_rule" },
   { kind = "test", ref = "a_pinned_pool_is_written_as_a_pool_case_and_certified" },
   { kind = "test", ref = "a_thread_below_a_pinned_pool_is_certified_with_the_pool_s_charge" },
+  { kind = "test", ref = "ranks_beside_a_tied_thread_come_after_it" },
+  { kind = "test", ref = "two_ranked_threads_at_one_priority_are_not_proved" },
 ]
 issues = [31, 35, 234, 344]
 [property.runtime]

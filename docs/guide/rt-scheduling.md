@@ -2253,8 +2253,13 @@ held a callback for 692 ms.
 
 - *proved*: the configuration is one ros-contract's response-time theorem covers
   (`SCHED_FIFO`, one CPU per node, one periodic callback per node, or
-  several periodic ones that play_launch's container runs by rank at a priority
-  no other thread has, and nothing on the CPU the theorem leaves out), with tied priorities run first-come. It is
+  several periodic ones that play_launch's container runs by rank, and nothing
+  on the CPU the theorem leaves out), with tied priorities run first-come. A
+  container that runs by rank may share its priority with threads that each
+  run one callback: its executor yields to them before each look under
+  `SCHED_FIFO`, so they are stated ranked ahead of its callbacks, and the
+  bound names that premise. Beside another thread that runs several callbacks,
+  or under `SCHED_RR`, it is bounded, not proved. It is
   proved once the theorem's checker accepts the bound's certificate and a
   run keeps the premises the plan cannot show. `check` writes each CPU's
   certificate (`--certificates <file>`, ros-contract's `rta-check` format) and has
