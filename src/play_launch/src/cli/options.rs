@@ -595,6 +595,12 @@ pub struct CheckArgs {
     #[arg(long, value_name = "PATH")]
     pub lean: Option<std::path::PathBuf>,
 
+    /// How long ros-contract's Lean checker may take on each certificate, in
+    /// seconds; 0 is no limit. One that takes longer reads "not checked":
+    /// its bounds are never reported as proved, and it is not an error.
+    #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+    pub lean_timeout: u64,
+
     /// Write the plan's response-time certificates (rlm's `rta-check`
     /// format, JSON Lines) to this file.
     #[arg(long, value_name = "FILE")]

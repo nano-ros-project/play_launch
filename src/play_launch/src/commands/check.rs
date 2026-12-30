@@ -39,6 +39,7 @@ pub fn handle_check(args: &CheckArgs) -> Result<()> {
         silence_margin: args.silence_margin,
         host: args.host.clone(),
         lean: args.lean.clone(),
+        lean_timeout: args.lean_timeout,
         certificates: args.certificates.clone(),
         rule: args.rule.clone(),
         explain: args.explain,
