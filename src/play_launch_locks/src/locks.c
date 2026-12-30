@@ -155,7 +155,8 @@ static _Atomic int owner_readable; // the self-test passed
 // says so, through this, rather than reading short.
 static _Atomic uint64_t lost;
 // Bits: 1 on, 2 every caller (tests), 4 also the holder's CPU time, 8 also
-// why a hold was off the CPU (a `getrusage` per hold, about 300 ns more). Reading
+// why a hold was off the CPU (a `getrusage` per hold, 267 ns on host118;
+// the interceptor sets it only with `interception.locks: cpu`). Reading
 // the thread's CPU clock is a system call (about 350 ns each, measured), so
 // it is asked for, never the default.
 static _Atomic int on;

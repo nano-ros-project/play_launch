@@ -130,9 +130,16 @@ Measured with the census extension (#628 P1): composed rt_av_demo, UDPv4,
   section: most likely an allocation that entered direct reclaim, or a page
   fault waiting for the process's `mmap_lock`, under the build's memory
   pressure. Telling which needs the kernel stack of that switch, which no
-  tool here records yet (P1 follow-up: the BPF helper records the
-  switching-out stack of a planned thread whose voluntary switch the lock
-  census marks).
+  tool here records yet (#636: the BPF helper records the switching-out
+  stack of a planned thread whose voluntary switch the lock census
+  marks).
+
+  The split costs one `getrusage(RUSAGE_THREAD)` per hold when the lock is
+  taken, and one more at unlock only for a hold that was off the CPU:
+  267 ns a call on host118, beside the two `CLOCK_THREAD_CPUTIME_ID` reads
+  (343 ns each) that `locks: cpu` already makes. It runs only under
+  `interception.locks: cpu`; the default `locks` measurement (wall time
+  only) makes no system call per hold.
 
   So `no_suspension` does not hold on a loaded host, and the design does
   not pretend it does: the premise reports each such hold as broken for
