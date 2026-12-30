@@ -748,17 +748,34 @@ fn a_schedule_changed_during_the_run_is_reported() {
                 rest.split_whitespace().nth(38) == Some("5")
             })
     });
-    // Two sweeps with the plan in force: they must report nothing.
+    // #627: the talker runs as SCHED_IDLE from just after its spawn, so on a
+    // loaded host it can take far longer than usual to load its libraries
+    // and start the middleware's threads, and `threads.json` truthfully
+    // lists its main thread alone until it does. So wait for the threads,
+    // with a bound that only ends a hang, instead of for a fixed time.
+    let talker = || {
+        let record = std::fs::read_to_string(log.join("threads.json")).ok()?;
+        let record: serde_json::Value = serde_json::from_str(&record).ok()?;
+        let (_, talker) = record["processes"]
+            .as_object()?
+            .iter()
+            .find(|(member, _)| member.contains("talker"))?;
+        Some(talker.clone())
+    };
+    let start = std::time::Instant::now();
+    while talker().is_none_or(|t| t["threads"].as_array().is_none_or(|ts| ts.len() < 2)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "the talker's middleware threads never appeared in threads.json: {:#}",
+            talker().unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Then two sweeps over every thread with the plan in force: they must
+    // report nothing.
     std::thread::sleep(Duration::from_secs(11));
     assert!(!journal().contains("sched_"), "{}", journal());
-    let record = std::fs::read_to_string(log.join("threads.json")).expect("threads.json");
-    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
-    let (_, talker) = record["processes"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .find(|(member, _)| member.contains("talker"))
-        .expect("talker in threads.json");
+    let talker = talker().expect("talker in threads.json");
     assert_eq!(talker["pid"].to_string(), pid().trim());
     let threads = talker["threads"].as_array().unwrap();
     assert!(threads.len() > 1, "{talker:#}");
@@ -1981,9 +1998,31 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
         .to_os_string();
     let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
     let log = work.path().join("play_log/latest");
+    // #627: what the run heard, from its own log, not guessed from fixed
+    // times: on a loaded host startup can end late, and `ros2 run` can take
+    // longer than any fixed wait to bring the guest up, so the guest's
+    // change may fall in startup or never be seen at all.
+    let heard = |what: &str| {
+        std::fs::read_to_string(log.join("play_launch.log"))
+            .unwrap_or_default()
+            .matches(what)
+            .count()
+    };
+    let wait_for = |what: &str, n: usize| {
+        let start = std::time::Instant::now();
+        while heard(what) < n {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "never heard {n} `{what}`"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
     // #174: startup ends 5 s after the graph's last change; then a few
     // steady seconds, and a node that joins and leaves.
-    std::thread::sleep(Duration::from_secs(14));
+    wait_for("lock holds: startup ended", 1);
+    std::thread::sleep(Duration::from_secs(3));
+    let before = heard("lock holds: a graph change after startup");
     let mut guest = std::process::Command::new("/usr/bin/env");
     guest
         .env_clear()
@@ -1994,7 +2033,8 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let guest = ManagedProcess::spawn(&mut guest).expect("spawn the guest");
-    std::thread::sleep(Duration::from_secs(4));
+    wait_for("lock holds: a graph change after startup", before + 1);
+    std::thread::sleep(Duration::from_secs(2));
     drop(guest);
     std::thread::sleep(Duration::from_secs(3));
     // SAFETY: signals the play_launch this test started.
