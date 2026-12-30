@@ -8091,10 +8091,11 @@ overrides:
                         .is_some_and(|i| case.facts.tasks[i].set_late.is_some())
                 })
         };
-        assert!(!stated(&r), "{}", r.certificates());
+        assert!(!stated(&r), "{}", r.certificates().unwrap());
         // n1, alone on its CPU, is still stated late and certified.
         assert!(
             r.certificates()
+                .unwrap()
                 .contains("\"set_late\":{\"section\":200000")
         );
         let Some(exe) = real_checker("a_late_timer_is_stated_only_where_the_checker_s_count_fits")
@@ -8102,18 +8103,19 @@ overrides:
             return;
         };
         let (answers, .., refused) =
-            run_checker(&exe, &r.certificates()).expect("the checker reads every case");
+            run_checker(&exe, &r.certificates().unwrap()).expect("the checker reads every case");
         assert!(refused.is_empty(), "{refused:?}");
         // A case the checker refuses sinks only itself: one with a section
         // far past what its jitter covers, before the rest.
         let bad = r
             .certificates()
+            .unwrap()
             .lines()
             .find(|l| l.contains("\"set_late\":{\"section\":200000"))
             .expect("n1's case")
             .replacen("\"section\":200000", "\"section\":9000000", 1)
             .replacen("\"id\":\"", "\"id\":\"bad-", 1);
-        let input = format!("{bad}\n{}", r.certificates());
+        let input = format!("{bad}\n{}", r.certificates().unwrap());
         let (again, .., refused) = run_checker(&exe, &input).expect("the rest is answered");
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(
