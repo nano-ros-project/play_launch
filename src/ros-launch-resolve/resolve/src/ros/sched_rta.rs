@@ -6243,52 +6243,103 @@ fn ids_of(line: &str) -> eyre::Result<BTreeSet<String>> {
         .collect())
 }
 
-/// [`run_checker`] on one certificate.
-fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyre::Result<Checked> {
-    use std::io::{Read, Write};
-    let mut child = std::process::Command::new(exe)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()?;
-    // Written and read from threads: the checker answers as it reads, and
-    // this one keeps the time.
-    let mut stdin = child.stdin.take().expect("piped");
-    let owned = format!("{line}\n");
-    let writer = std::thread::spawn(move || stdin.write_all(owned.as_bytes()));
-    let mut stdout = child.stdout.take().expect("piped");
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let read = stdout.read_to_end(&mut out).map(|_| out);
-        // Nobody listens once the time is up.
-        let _ = send.send(read);
-    });
-    let read = match limit {
-        Some(limit) => receive.recv_timeout(limit),
-        None => receive
-            .recv()
-            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
-    };
-    let out = match read {
-        Ok(out) => out?,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            // Our own child, not yet waited for, so its pid is still its.
-            child.kill()?;
-            child.wait()?;
-            return Ok(Checked {
-                timed_out: ids_of(line)?,
-                ..Checked::default()
-            });
+/// What one checker run said, line by line.
+#[derive(Debug, Default, PartialEq)]
+struct CheckerRead {
+    answers: Answers,
+    assumed: Assumed,
+    routes: RouteAnswers,
+    joint: Joint,
+    refused: Refused,
+}
+
+/// A claim's or a job's verdict in the words the rest of this file reads:
+/// a word as it is, `unanalysable: <why>` for an object.
+fn verdict_words(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(o) => o
+            .iter()
+            .map(|(k, why)| format!("{k}: {}", why.as_str().unwrap_or_default()))
+            .collect(),
+        other => other.to_string(),
+    }
+}
+
+/// A stream's `assumed` delays in words (format 6).
+fn stream_words(dmin: u64, dmax: u64, best: Option<u64>) -> String {
+    let ms = |ns: u64| format!("{} ms", ns as f64 / MS);
+    let mut words = format!("within {} to {} of being sent", ms(dmin), ms(dmax));
+    if let Some(b) = best {
+        words += &format!(
+            ", and its sender ends no sooner than {} after its release",
+            ms(b)
+        );
+    }
+    words
+}
+
+/// The checker's answer lines, each read by ros-contract's certificate crate
+/// (#31). A line it cannot read is an error for the whole run, as a line
+/// that was not JSON was before; a case the checker refused is its `error`
+/// line, and sinks only that case (#609).
+fn read_answers(text: &str) -> eyre::Result<CheckerRead> {
+    use ros_launch_manifest_cert::Answer;
+    let mut read = CheckerRead::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let answer = Answer::parse(line)
+            .map_err(|e| eyre::eyre!("an answer line it wrote does not read ({e}): {line}"))?;
+        match answer {
+            // Format 13: a system's joint verdict, before its cases' answers.
+            Answer::Joint(l) => {
+                let word = verdict_words(&value(&l.joint));
+                read.joint.push((l.id, word));
+            }
+            // Format 7: one line per route; format 10: one per chain.
+            Answer::Route(l) => {
+                let k = l.route as usize;
+                read.routes.insert((l.id.clone(), "route", k), value(&l));
+            }
+            Answer::Chain(l) => {
+                let k = l.chain as usize;
+                read.routes.insert((l.id.clone(), "chain", k), value(&l));
+            }
+            // Format 6: what a stream that holds takes on trust.
+            Answer::Stream(l) => {
+                let a = &l.assumed;
+                let words = stream_words(a.dmin, a.dmax, a.best);
+                read.assumed.push((l.id, l.stream as usize, words));
+            }
+            // That case alone (#609): the next line is still answered.
+            Answer::Error(l) => read.refused.push((l.id, l.error)),
+            // Format 11: one line per job, keyed by the job's index.
+            Answer::Job(l) => {
+                let words = verdict_words(&value(&l.answer));
+                read.answers.insert((l.id, l.job as usize), words);
+            }
+            Answer::Claim(l) => {
+                let words = verdict_words(&value(&l.answer));
+                read.answers.insert((l.id, l.task as usize), words);
+            }
+            Answer::Twca(l) => {
+                eyre::bail!(
+                    "a format 8 answer, which play_launch does not write: {}",
+                    l.id
+                )
+            }
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            eyre::bail!("reading from it panicked")
-        }
-    };
-    let status = child.wait()?;
-    writer
-        .join()
-        .map_err(|_| eyre::eyre!("writing to it panicked"))??;
-    let text = String::from_utf8_lossy(&out);
+    }
+    Ok(read)
+}
+
+/// A typed answer as the JSON the rest of this file reads.
+fn value<T: serde::Serialize>(x: &T) -> serde_json::Value {
+    serde_json::to_value(x).expect("an answer serializes")
+}
+
+/// The reader [`read_answers`] replaced, kept for the differential (#31).
+#[cfg(test)]
+fn read_answers_by_hand(text: &str) -> eyre::Result<CheckerRead> {
     let mut answers = BTreeMap::new();
     let mut assumed = Assumed::new();
     let mut routes = RouteAnswers::new();
@@ -6352,6 +6403,81 @@ fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyr
         };
         answers.insert((id, task), answer);
     }
+    Ok(CheckerRead {
+        answers,
+        assumed,
+        routes,
+        joint,
+        refused,
+    })
+}
+
+/// [`run_checker`] on one certificate.
+fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyre::Result<Checked> {
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new(exe)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    // Written and read from threads: the checker answers as it reads, and
+    // this one keeps the time.
+    let mut stdin = child.stdin.take().expect("piped");
+    let owned = format!("{line}\n");
+    let writer = std::thread::spawn(move || stdin.write_all(owned.as_bytes()));
+    let mut stdout = child.stdout.take().expect("piped");
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let read = stdout.read_to_end(&mut out).map(|_| out);
+        // Nobody listens once the time is up.
+        let _ = send.send(read);
+    });
+    let read = match limit {
+        Some(limit) => receive.recv_timeout(limit),
+        None => receive
+            .recv()
+            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+    };
+    let out = match read {
+        Ok(out) => out?,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Our own child, not yet waited for, so its pid is still its.
+            child.kill()?;
+            child.wait()?;
+            return Ok(Checked {
+                timed_out: ids_of(line)?,
+                ..Checked::default()
+            });
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            eyre::bail!("reading from it panicked")
+        }
+    };
+    let status = child.wait()?;
+    writer
+        .join()
+        .map_err(|_| eyre::eyre!("writing to it panicked"))??;
+    let text = String::from_utf8_lossy(&out);
+    let CheckerRead {
+        answers,
+        assumed,
+        routes,
+        joint,
+        refused,
+    } = read_answers(&text)?;
+    // #31: what the hand reader made of the same lines, while it is kept.
+    #[cfg(test)]
+    assert_eq!(
+        read_answers_by_hand(&text)?,
+        CheckerRead {
+            answers: answers.clone(),
+            assumed: assumed.clone(),
+            routes: routes.clone(),
+            joint: joint.clone(),
+            refused: refused.clone(),
+        },
+        "ros-contract's answer reader reads {text} differently"
+    );
     // Exit 1 with refusals named is an answer; anything else is not.
     if !status.success() && (status.code() != Some(1) || refused.is_empty()) {
         eyre::bail!("it exited with {status}");
@@ -9817,8 +9943,10 @@ overrides:
             "accept" => {
                 "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'bounded'}))"
             }
+            // What rta-check answers a claim it does not accept: no
+            // `unbounded`, which ros-contract's answer reader refuses (#31).
             "reject" => {
-                "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'unbounded'}))"
+                "print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': 'not_shown'}))"
             }
             // As format 6 answers where no stream holds: a claim refused
             // `releases` at or below a task a stream releases.
@@ -9931,6 +10059,39 @@ overrides:
     /// #612, #614: a certificate the checker cannot finish, one it refuses and
     /// one it accepts, in one plan, each on a CPU of its own. The first is not
     /// checked and no error, the second alone is rejected, the third is proved.
+    #[test]
+    fn the_answer_reader_reads_each_kind_of_line_as_the_hand_reader_did() {
+        // #31: one line of each kind the checker writes for play_launch's
+        // formats, read by ros-contract's certificate crate and by hand.
+        let text = [
+            r#"{"id":"c","task":0,"answer":"bounded"}"#,
+            r#"{"id":"c","task":1,"answer":{"unanalysable":"releases"}}"#,
+            r#"{"id":"k","task":0,"answer":"lag_exceeds","assumed":{"irq":[{"name":"eth","R":5}]}}"#,
+            r#"{"id":"p","job":0,"task":"t","answer":"bounded","R":5}"#,
+            r#"{"id":"s","joint":"not_shown"}"#,
+            r#"{"id":"s","stream":0,"assumed":{"best":1000000,"dmin":0,"dmax":2000000}}"#,
+            r#"{"id":"s-routes","route":0,"answer":"certified","total":9,"assumed":{"lossless":[0]}}"#,
+            r#"{"id":"s-routes","chain":0,"answer":{"unknown":{"segment":0,"why":{"not_held":1}}}}"#,
+            r#"{"error":"unknown format 99","id":"x"}"#,
+            r#"{"error":"not JSON","id":null}"#,
+        ]
+        .join("\n");
+        let read = read_answers(&text).unwrap();
+        assert_eq!(read, read_answers_by_hand(&text).unwrap());
+        assert_eq!(read.answers[&("c".into(), 1)], "unanalysable: releases");
+        assert_eq!(read.answers[&("p".into(), 0)], "bounded");
+        assert_eq!(read.joint, [("s".to_string(), "not_shown".to_string())]);
+        assert_eq!(read.refused.len(), 2);
+        assert_eq!(read.routes.len(), 2);
+        // Stricter than by hand: a key no answer has, and format 8, which
+        // play_launch does not write, are errors, not guesses.
+        let extra = r#"{"id":"c","task":0,"answer":"bounded","by":"hand"}"#;
+        assert!(read_answers_by_hand(extra).is_ok());
+        assert!(read_answers(extra).is_err());
+        let twca = r#"{"id":"t","task":0,"twca":"certified"}"#;
+        assert!(read_answers(twca).is_err());
+    }
+
     #[test]
     fn a_timed_out_a_refused_and_a_good_certificate_each_get_their_own_outcome() {
         let launch = r#"<launch>
