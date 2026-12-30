@@ -1449,3 +1449,266 @@ mod tests {
         assert_eq!(on(1, &[], &[unknown], 0), Err(vec!["its cost".to_string()]));
     }
 }
+
+/// One interrupt source of a cluster (ros-contract format 12, rlm #151): one
+/// IRQ line, or one per-CPU source such as a CPU's local tick, in at most one
+/// CPU's handler at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IrqSource {
+    pub name: String,
+    /// The handler, its entry and exit, and the softirq work run at its exit.
+    pub cost: Ns,
+    /// The least time between occurrences.
+    pub period: Ns,
+    pub jitter: Ns,
+    /// Its response bound from its actual release: `cost` where interrupts
+    /// do not nest.
+    #[serde(rename = "R")]
+    pub response: Ns,
+}
+
+impl IrqSource {
+    /// What the source occupies in any window of length `l`
+    /// (`IrqSource.U`).
+    fn occupies(&self, l: Ns) -> Ns {
+        within(
+            self.cost,
+            self.period,
+            self.response.saturating_add(self.jitter),
+            l,
+        )
+    }
+
+    /// A source the bound applies to (`IrqSource.ok`).
+    fn ok(&self) -> bool {
+        self.period > 0 && self.cost <= self.period && self.cost <= self.response
+    }
+}
+
+/// A thread of a cluster as ros-contract's format 9 and 12 state it:
+/// `level` smaller is more urgent, equal levels delay each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LevelTask {
+    pub level: u32,
+    pub cost: Ns,
+    pub period: Ns,
+    pub jitter: Ns,
+}
+
+/// Bertogna and Cirinei's window bound, `within` of ros-contract's
+/// `Rta/Workload.lean`: `wcap C T (L + R - C)`.
+fn within(c: Ns, t: Ns, r: Ns, l: Ns) -> Ns {
+    let z = l.saturating_add(r).saturating_sub(c);
+    (z / t).saturating_mul(c).saturating_add(c.min(z % t))
+}
+
+/// `eta T J Δ` of ros-contract's `Rta/Arrivals.lean`.
+fn eta_of(t: Ns, j: Ns, d: Ns) -> Ns {
+    d.saturating_add(j).saturating_add(t - 1) / t
+}
+
+/// The events of a job of `k` that may open a lag in a window of length `r`
+/// (`lagEvents`): one completion carried in and two per release, for every
+/// task at least as urgent, itself included.
+fn lag_events(tasks: &[LevelTask], lag: Ns, k: usize, r: Ns) -> Ns {
+    tasks
+        .iter()
+        .filter(|t| t.level <= tasks[k].level)
+        .map(|t| 2 * eta_of(t.period, t.jitter, (r + lag).saturating_sub(1)) + 1)
+        .fold(0, Ns::saturating_add)
+}
+
+/// Whether claim `r[k]` passes ros-contract's `claimTestIrq` with dispatch lag
+/// `lag` and interrupt sources `irq` on `cpus` CPUs, given every other
+/// task's `r`: the test `rta-check` format 12 runs, the same arithmetic.
+pub fn claim_test_irq(
+    cpus: u32,
+    tasks: &[LevelTask],
+    lag: Ns,
+    irq: &[IrqSource],
+    r: &[Ns],
+    k: usize,
+) -> bool {
+    let t = tasks[k];
+    let rk = r[k];
+    if cpus == 0 || t.period == 0 || !irq.iter().all(IrqSource::ok) {
+        return false;
+    }
+    let held: Ns = irq
+        .iter()
+        .map(|s| s.occupies(rk))
+        .fold(0, Ns::saturating_add);
+    let fixed = t
+        .cost
+        .saturating_add(lag.saturating_mul(lag_events(tasks, lag, k, rk)))
+        .saturating_add(held);
+    if fixed > rk || rk.saturating_add(t.jitter) > t.period {
+        return false;
+    }
+    let cap = rk - fixed + 1;
+    let tasks_work: Ns = tasks
+        .iter()
+        .enumerate()
+        .filter(|&(i, o)| i != k && o.level <= t.level)
+        .map(|(i, o)| within(o.cost, o.period, r[i].saturating_add(o.jitter), rk).min(cap))
+        .fold(0, Ns::saturating_add);
+    let irq_work: Ns = irq
+        .iter()
+        .map(|s| s.occupies(rk).min(cap))
+        .fold(0, Ns::saturating_add);
+    fixed.saturating_add(tasks_work.saturating_add(irq_work) / u64::from(cpus)) <= rk
+}
+
+/// Lower `r[k]`, which passes [`claim_test_irq`], while it passes, in
+/// halving steps, to a claim one less than which is refused. The test need
+/// not be monotone in `R`, so this is not the least passing `R`, only one
+/// with nothing passing a nanosecond below.
+fn walk_down(
+    cpus: u32,
+    tasks: &[LevelTask],
+    lag: Ns,
+    irq: &[IrqSource],
+    r: &mut [Ns],
+    k: usize,
+) -> Ns {
+    let floor = tasks[k].cost.max(1);
+    let mut step = r[k].saturating_sub(floor).max(1);
+    while step > 0 {
+        if r[k] >= floor + step {
+            let at = r[k];
+            r[k] = at - step;
+            if claim_test_irq(cpus, tasks, lag, irq, r, k) {
+                continue;
+            }
+            r[k] = at;
+        }
+        step /= 2;
+    }
+    r[k]
+}
+
+/// Response bounds of a cluster's threads under global fixed priority with
+/// dispatch lag `lag` and interrupt sources `irq`, each the least `R` that
+/// passes [`claim_test_irq`], the test ros-contract's checker runs on a
+/// format 12 case (`answer_irq_sound`). Most urgent first; a thread at an
+/// equal level not yet bounded is counted at its period less its jitter, the
+/// most any claim of it can be, so the claims found pass the test together.
+/// `None` where no `R` within the period less the jitter passes, and then for
+/// every thread at that level and below, which a claim needs above it.
+pub fn global_fp_lag_irq(
+    cpus: u32,
+    tasks: &[LevelTask],
+    lag: Ns,
+    irq: &[IrqSource],
+) -> Vec<Option<Ns>> {
+    let n = tasks.len();
+    let mut out: Vec<Option<Ns>> = vec![None; n];
+    if cpus == 0 || tasks.iter().any(|t| t.period == 0) || !irq.iter().all(IrqSource::ok) {
+        return out;
+    }
+    let mut levels: Vec<u32> = tasks.iter().map(|t| t.level).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    // Upper bounds: each task's most, until it is bounded.
+    let mut r: Vec<Ns> = tasks
+        .iter()
+        .map(|t| t.period.saturating_sub(t.jitter))
+        .collect();
+    for level in levels {
+        let at: Vec<usize> = (0..n).filter(|&i| tasks[i].level == level).collect();
+        let mut found = Vec::new();
+        for &k in &at {
+            let t = tasks[k];
+            let limit = t.period.saturating_sub(t.jitter);
+            let mut probe = r.clone();
+            let mut x = t.cost.max(1);
+            let mut steps = 0u32;
+            let bound = loop {
+                steps += 1;
+                if x > limit || steps > STEPS {
+                    break None;
+                }
+                probe[k] = x;
+                if claim_test_irq(cpus, tasks, lag, irq, &probe, k) {
+                    // The steps can jump past a smaller `R` that passes:
+                    // walk back until one less is refused.
+                    break Some(walk_down(cpus, tasks, lag, irq, &mut probe, k));
+                }
+                // The test's left side at `x`, or one more: the least `R`
+                // that can pass is above `x`.
+                let held: Ns = irq
+                    .iter()
+                    .map(|s| s.occupies(x))
+                    .fold(0, Ns::saturating_add);
+                let fixed = t
+                    .cost
+                    .saturating_add(lag.saturating_mul(lag_events(tasks, lag, k, x)))
+                    .saturating_add(held);
+                let next = if fixed > x {
+                    fixed
+                } else {
+                    let cap = x - fixed + 1;
+                    let mut works: Vec<Ns> = tasks
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, o)| i != k && o.level <= t.level)
+                        .map(|(i, o)| {
+                            within(o.cost, o.period, probe[i].saturating_add(o.jitter), x)
+                        })
+                        .chain(irq.iter().map(|s| s.occupies(x)))
+                        .collect();
+                    let w: Ns = works
+                        .iter()
+                        .map(|w| (*w).min(cap))
+                        .fold(0, Ns::saturating_add);
+                    let next = fixed.saturating_add(w / u64::from(cpus));
+                    // While `cpus` of them have at least the cap, the left
+                    // side is past `x`. Below `fixed + the cpus-th largest
+                    // work` that stays so, since both only grow with `x`:
+                    // skip there, else this creeps a nanosecond a step.
+                    works.sort_unstable_by(|a, b| b.cmp(a));
+                    let past = works
+                        .get(cpus as usize - 1)
+                        .map_or(0, |w| fixed.saturating_add(*w));
+                    next.max(past)
+                };
+                x = next.max(x + 1);
+            };
+            found.push((k, bound));
+        }
+        if found.iter().any(|(_, b)| b.is_none()) {
+            // No claim at this level: nothing at or below it is claimed.
+            break;
+        }
+        for (k, b) in found {
+            r[k] = b.expect("checked");
+            out[k] = b;
+        }
+    }
+    // The equal-level ones were found against the others' most. With the
+    // claims as found each may pass lower: walk each down while it passes,
+    // until none moves. A lower claim only lowers the work the others' tests
+    // read, so every claim still passes, and each ends with one less refused.
+    loop {
+        let mut moved = false;
+        for k in 0..n {
+            if out[k].is_none() {
+                continue;
+            }
+            let was = r[k];
+            if walk_down(cpus, tasks, lag, irq, &mut r, k) < was {
+                moved = true;
+            }
+            out[k] = Some(r[k]);
+        }
+        if !moved {
+            break;
+        }
+    }
+    for (k, o) in out.iter().enumerate() {
+        if o.is_some() {
+            debug_assert!(claim_test_irq(cpus, tasks, lag, irq, &r, k));
+        }
+    }
+    out
+}

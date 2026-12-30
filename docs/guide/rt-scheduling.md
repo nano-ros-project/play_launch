@@ -2322,6 +2322,29 @@ held a callback for 692 ms.
   leg still needs its own fact (an `arrival_curve` on its subscription), or
   that hop has no bound.
 - `NOT BOUNDED`: a fact is missing, as above.
+- A *cluster*, threads free on a set of several CPUs under global fixed
+  priority, is written as ros-contract's format 12 (#407, ros-contract
+  #151). The engine finds each thread's bound by the test the checker runs:
+  Bertogna and Cirinei's, plus the dispatch lag Δ charged per scheduling
+  event, plus every interrupt source charged to each job. Under the table,
+  `--explain` prints either `Cluster [cpus]: ros-contract format 12,
+  certified ...; ASSUMED: a dispatch lag of <Δ> ms (measured), <n>
+  interrupt source(s) (affinity unstated, every source counted; hard
+  interrupts do not nest)` or `not written as ros-contract format 12:
+  <why>`. No case is written:
+  - without a stated Δ;
+  - where the host model does not say which CPUs the kernel isolates, or
+    one of the cluster's is isolated (`isolcpus`: the balancer never
+    reaches it);
+  - where real-time throttling is not shown off;
+  - with sections no thread preempts, a lock, work above the threads other
+    than interrupts, a thread released by another's message, or a timer set
+    up after the clock is read.
+
+  Δ is measured on Linux, so a certified cluster holds assuming that
+  figure. Until `measured.<target>.dispatch_lag` (ros-contract v0.3.87) is
+  read, no Δ is stated and every cluster says why. The cluster's bounds in
+  the table do not change either way.
 
 With `--format json` each kind is an info finding, `response-kind`.
 
