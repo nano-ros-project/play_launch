@@ -5,7 +5,8 @@
 //! timer nodes and the nodes their messages release, on one CPU or two, at
 //! random priorities (ties included), and sometimes play_launch's pinned
 //! pool with threads below it, or a set of two CPUs served by global fixed
-//! priority. `check`'s own path writes the certificates (formats 1, 4, 5,
+//! priority, timers their executor sets late. `check`'s own path writes the
+//! certificates (formats 1, 4, 5,
 //! 6, 7, 9, 10, 11, 12, 13, 14, whichever the system needs), and the real
 //! checker reads them. Two ways to disagree, both a failure naming the seed:
 //!
@@ -67,6 +68,7 @@ fn system(seed: u64) -> System {
     let sources = 1 + r.below(3);
     let consumers = r.below(3);
     let cluster = r.chance(20);
+    let late = r.chance(30);
     let mut published: Vec<String> = Vec::new();
     let mut trigger_of: Vec<String> = Vec::new();
     for i in 0..sources + consumers {
@@ -113,9 +115,16 @@ fn system(seed: u64) -> System {
              work: {{ trigger: {trigger}, output: [{topic}], max_latency: {latency_ms}ms }}\n"
         );
         topics += &format!("  /{topic}: {{ type: std_msgs/msg/Header, pub: [{name}/{topic}] }}\n");
+        // Sometimes a timer its executor can set late (ros-contract #220).
+        let sleep = if late && i < sources {
+            shape.push("late");
+            *r.pick(&[20u64, 200, 2000])
+        } else {
+            0
+        };
         plan += &format!(
             "  {name}: {{ sched_class: SCHED_FIFO, priority: {prio}, {place}, \
-             budget: {budget_us}us, sleep_setup: 0us }}\n"
+             budget: {budget_us}us, sleep_setup: {sleep}us }}\n"
         );
         published.push(topic);
     }
@@ -237,6 +246,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
     let mut disagree = Vec::new();
     let mut by_shape: BTreeMap<String, (usize, usize, usize, usize, usize)> = BTreeMap::new();
     let (mut asked, mut lower_refused, mut lower_asked) = (0, 0, 0);
+    let mut joints: BTreeMap<String, usize> = BTreeMap::new();
     for seed in first..first + count {
         let s = system(seed);
         let host: Vec<&str> = s.host.iter().map(String::as_str).collect();
@@ -256,9 +266,21 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
         if claims.is_empty() && pools == 0 && clusters == 0 {
             continue;
         }
-        let (answers, _, route_answers) = run_checker(&exe, &r.certificates())
+        let (answers, _, route_answers, joint, refused) = run_checker(&exe, &r.certificates())
             .unwrap_or_else(|e| panic!("seed {seed}: the checker failed: {e}"));
         asked += answers.len();
+        // A case the engine wrote that the checker refused to decode.
+        for (id, why) in &refused {
+            disagree.push(format!(
+                "seed {seed} ({}): case {id:?} refused: {why}",
+                s.shape
+            ));
+        }
+        for (id, j) in &joint {
+            *joints
+                .entry(format!("{id}: {j}").split(": ").nth(1).unwrap().to_string())
+                .or_default() += 1;
+        }
         // A claim the engine wrote that the checker does not back. In a
         // system, a claim whose releases rest on a stream that does not hold
         // is refused as `unanalysable: releases` by design: it must then have
@@ -281,7 +303,12 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
                     .paths
                     .iter()
                     .any(|p| p.callbacks.contains(name) && matches!(p.kind, Kind::Proved { .. }));
-                if given.get(name.as_str()).copied().flatten() != Some("bounded") || proved {
+                // Format 13: a system whose streams were not shown to hold
+                // jointly has its claims refused as a whole, with no twin.
+                let not_shown = joint.iter().any(|(_, j)| j != "holds");
+                if (given.get(name.as_str()).copied().flatten() != Some("bounded") && !not_shown)
+                    || proved
+                {
                     disagree.push(format!(
                         "seed {seed} ({}): {name} in {id} rests on a stream that does not hold, \
                          and its twin answered {:?} (proved: {proved})",
@@ -329,7 +356,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
         // and certifies it or says it exceeds its bound.
         for rc in &r.routes {
             entry.4 += 1;
-            let id = &r.systems[rc.system].0.id;
+            let id = certificate::routes_id(&r.systems[rc.system].0.id);
             let kind = if rc.legs { "chain" } else { "route" };
             let line = route_answers.get(&(id.clone(), kind, rc.route));
             let total = line.and_then(|v| v["total"].as_u64());
@@ -339,7 +366,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
             if let Some(hop) = line.map(|v| &v["answer"]["unknown"]["not_bounded"])
                 && let (Some(c), Some(t)) = (hop["case"].as_u64(), hop["task"].as_u64())
             {
-                let case = &r.systems[rc.system].0.cases[c as usize].id;
+                let case = &certificate::routes_id(&r.systems[rc.system].0.cases[c as usize].id);
                 let said = answers.get(&(case.clone(), t as usize)).map(String::as_str);
                 if said == Some("bounded") {
                     disagree.push(format!(
@@ -395,7 +422,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
             lower.below_cases.clear();
             lower.clusters.clear();
             lower.routes.clear();
-            if let Ok((a, _, _)) = run_checker(&exe, &lower.certificates()) {
+            if let Ok((a, ..)) = run_checker(&exe, &lower.certificates()) {
                 for (case, _) in &lower.cases {
                     for k in &case.claims {
                         lower_asked += 1;
@@ -418,6 +445,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
         "lean-diff: {count} systems from seed {first}: {asked} answers; one nanosecond lower, \
          {lower_refused} of {lower_asked} single-CPU claims refused"
     );
+    eprintln!("lean-diff: format 13 joint verdicts: {joints:?}");
     assert!(
         asked > 0,
         "no system was certified: the generator is not testing anything"
