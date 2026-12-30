@@ -2364,10 +2364,18 @@ held a callback for 692 ms.
     than interrupts, a thread released by another's message, or a timer set
     up after the clock is read.
 
-  Δ is measured on Linux, so a certified cluster holds assuming that
-  figure. Until `measured.<target>.dispatch_lag` (ros-contract v0.3.87) is
-  read, no Δ is stated and every cluster says why. The cluster's bounds in
-  the table do not change either way.
+  Δ is `measured.<target>.dispatch_lag` (ros-contract v0.3.87). Measured
+  on Linux, it is printed as "measured: a figure of a run, not a
+  guarantee", and a certified cluster holds assuming that figure. Each
+  `measured.<target>.interrupts` row is a source:
+  - its `cpus`, where stated, decide whether it is counted: a row whose
+    CPUs miss the cluster is not, and one with none stated is counted on
+    every CPU;
+  - its `response`, where stated, is its `R`; otherwise `R` is its
+    handler's cost, under the premise that hard interrupts do not nest,
+    which the line names.
+
+  The cluster's bounds in the table do not change.
 
 With `--format json` each kind is an info finding, `response-kind`.
 
