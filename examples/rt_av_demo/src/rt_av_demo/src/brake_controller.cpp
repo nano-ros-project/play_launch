@@ -40,7 +40,16 @@ public:
     watch_ = this->create_wall_timer(
       std::chrono::duration<double>(1.0 / watch_hz),
       [this]() {
-        if (emergency_ || !seen_) {return;}
+        // Once commanded, the emergency is commanded again on every tick
+        // while it holds (#621): the brake's consumer cannot tell a held
+        // command from a dead controller by silence, and treats silence
+        // past `on_silence.after` (200 ms) as a fault of its own; and a
+        // command sent once is lost with its one message.
+        if (emergency_) {
+          pub_->publish(rt_av_demo::make_msg(this->now(), 0, "emergency"));
+          return;
+        }
+        if (!seen_) {return;}
         const double since_ms = (this->now() - last_obstacles_).nanoseconds() / 1.0e6;
         const bool silent = max_outage_ms_ > 0.0 && since_ms >= max_outage_ms_;
         if (!lost_ && !silent) {return;}
