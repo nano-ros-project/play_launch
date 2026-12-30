@@ -260,7 +260,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
             .clusters
             .iter()
             .filter_map(|(_, c)| c.as_ref().ok())
-            .map(|(k, _)| k.claims.len())
+            .map(|(k, ..)| k.claims.len())
             .sum();
         entry.1 += claims.len() + pools + clusters;
         if claims.is_empty() && pools == 0 && clusters == 0 {
@@ -339,7 +339,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
         }
         // A cluster (formats 9, 12): every claim bounded.
         for (_, c) in &r.clusters {
-            let Ok((case, names)) = c else { continue };
+            let Ok((case, names, _)) = c else { continue };
             for k in &case.claims {
                 let a = answers.get(&(case.id.clone(), k.task)).map(String::as_str);
                 if a != Some("bounded") {
