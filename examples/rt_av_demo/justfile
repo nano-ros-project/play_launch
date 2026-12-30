@@ -458,9 +458,11 @@ fault:
     if not m:
         sys.exit("FAIL: measure did not observe a reaction to the dead lidar")
     observed = float(m.group(1))
-    # route: declare_lost 2 + its 5 ms tick + emergency_stop 5 + its 10 ms
-    # tick, as `check` derives it since #532 made declare_lost a timer path.
-    lease = 100.0; route = 22.0; outage = 60.0
+    # route: the scan's link 1 + declare_lost 12 + its 5 ms tick +
+    # emergency_stop 10 + its 10 ms tick, as `check` derives it (#532 made
+    # declare_lost a timer path; #617 gave the two ticks the latency their
+    # shared executor allows).
+    lease = 100.0; route = 38.0; outage = 60.0
     # Two detectors race. The detector's lease (100ms on scan) is the one the
     # hazard names; the brake's own watchdog (max_outage 60ms on obstacles,
     # which stop with the scans) usually wins, so the earliest reaction is
