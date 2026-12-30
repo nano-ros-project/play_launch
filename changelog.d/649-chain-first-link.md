@@ -6,3 +6,5 @@
   a bound it did not meet, by up to that link's `max_transport`. The link is
   now off the bound the checker is given, in the total printed, and named among
   what the certificate assumes. `chain-response-time` always counted it.
+  A chain's bound is also written rounded down to a whole nanosecond and a
+  stated leg's rounded up; both went to the nearest.

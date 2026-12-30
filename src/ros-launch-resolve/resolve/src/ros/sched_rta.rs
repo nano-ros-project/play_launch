@@ -4875,7 +4875,7 @@ fn route_of(
                 legs.push(certificate::Leg::Route(close(&mut run, system, names)?));
                 legs.push(certificate::Leg::External(certificate::ExternalLeg {
                     from_out: from_out.clone(),
-                    bound: (bound_ms * MS).round() as Ns,
+                    bound: up(*bound_ms),
                 }));
             }
         }
