@@ -163,6 +163,13 @@ Measured with the census extension (#628 P1): composed rt_av_demo, UDPv4,
   user (`kptr_restrict`). Either way the section suspends, so a hold like
   this breaks `no_suspension` for its window. The premise has to report
   it, and a bound holds only for windows without one.
+  #637 is the follow-up that tells the two apart.
+
+  This verdict is host118's (not PREEMPT_RT). On PREEMPT_RT, spinlocks
+  and most kernel locks become sleeping rt-mutexes, so an uninterruptible
+  sleep inside a section may be more common there, not less. The host
+  where it counts is #618's, and the classification has to be repeated
+  there.
 
   Where the classification can be wrong:
   - **`reclaim` too often:** `PF_MEMALLOC` is also set by a few other
