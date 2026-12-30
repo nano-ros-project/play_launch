@@ -2044,6 +2044,15 @@ writes such a pool as one case for ros-contract's checker, which certifies one
 bound for all its callbacks, and prints each as bounded, never proved,
 naming what the case assumes.
 
+A thread below such a pool, on one of its CPUs, is certified the same way:
+`check` writes its CPU as a second case that names the pool's, and the checker
+charges the pool there by its certified bound: each run of the pool carried
+into a window by that bound less its cost, as `check` charges it itself. The
+pool's certified bound can exceed the window `check` carried by, so the
+certified figure can be the higher one, and then it is the one printed, with
+`check`'s own named beside it. A thread released by a message the case cannot
+state keeps `check`'s figure alone, and says why.
+
 rclcpp's own `component_container_mt`, and any container play_launch does not
 pin, keeps the stock rule, and what follows applies to it.
 
