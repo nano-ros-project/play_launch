@@ -86,10 +86,11 @@ check:
 #                   locks listed as a census of another host found them under
 #                   Fast DDS over UDPv4, each lock taken on one level; what
 #                   it assumes is in the file
-#   assumed         terms-assumed-ceiling.yaml, the middleware's locks under a
-#                   priority ceiling, which no DDS has
-#   counterfactual  terms-counterfactual-no-lock.yaml, no middleware lock at
-#                   all: how far a certificate reaches once that is settled
+#   assumed-ceiling terms-assumed-ceiling.yaml, a counterfactual: the
+#                   middleware's locks under a priority ceiling, which no DDS
+#                   has, and never nested, which the census contradicts
+#   no-lock         terms-counterfactual-no-lock.yaml, a counterfactual: no
+#                   middleware lock at all
 check-certified:
     #!/usr/bin/env bash
     set -e
@@ -102,7 +103,7 @@ check-certified:
         exit 1
     }
     mkdir -p out/certified
-    for terms in measured:terms-rt-laptop one-level:terms-one-level assumed:terms-assumed-ceiling counterfactual:terms-counterfactual-no-lock; do
+    for terms in measured:terms-rt-laptop one-level:terms-one-level assumed-ceiling:terms-assumed-ceiling no-lock:terms-counterfactual-no-lock; do
         name=${terms%%:*}
         out=out/certified/$name.txt
         RMW_IMPLEMENTATION=rmw_cyclonedds_cpp "{{ play_launch }}" check rt_av_demo bringup.launch.xml \
@@ -111,6 +112,11 @@ check-certified:
             --explain --host host-laptop-unthrottled.json --host "${terms#*:}.yaml" \
             --lean "$lean" --ascii > "$out" 2>&1 || true
         echo "== $name (${terms#*:}.yaml; all of it in $out)"
+        case $name in
+            one-level) echo "   certified, assuming the file's figures: no one host measured them all" ;;
+            assumed-ceiling) echo "   COUNTERFACTUAL: no DDS here has a priority ceiling, and Fast DDS does nest its locks (79 to 86 of a container's, census of #628)" ;;
+            no-lock) echo "   COUNTERFACTUAL: the middleware does take locks" ;;
+        esac
         sed -n '/-- Response times/,/Taken as given/p' "$out" | grep -v '^             =\|Taken as given' \
             | cut -c1-160
         grep -m1 '  Lean: ' "$out" | sed 's/^ *//' | cut -c1-200 || true

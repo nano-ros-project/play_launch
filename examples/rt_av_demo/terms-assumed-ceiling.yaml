@@ -1,8 +1,17 @@
-# terms-rt-laptop.yaml with ONE thing ASSUMED: that the middleware's locks
-# follow a priority ceiling and are never taken inside one another. No DDS on
-# the laptop does the first (docs/research/linux-rt-study.md section 6) and
-# nobody has checked the second; a bound proved with this file holds only
-# under that assumption, and `just check-certified` says so beside it.
+# A COUNTERFACTUAL, like terms-counterfactual-no-lock.yaml: a proof with this
+# file is not about any real run. terms-rt-laptop.yaml, with the middleware's
+# locks said to follow a priority ceiling and never to be taken inside one
+# another. Neither is so:
+#
+#   the ceiling   no DDS on the laptop has one
+#       (docs/research/linux-rt-study.md section 6), and #628 is to add it.
+#   `nested: false`   contradicted by measurement: Fast DDS takes 79 to 86
+#       locks of each container while it holds another, in steady state
+#       (host118, play_log/2026-12-30_20-50-18, the census of #628). Cyclone
+#       DDS, whose hold is stated below, was not looked at for this.
+#
+# It shows what a ceiling would give if the locks were also never nested.
+# terms-one-level.yaml is the arm that rests on what the census found.
 terms:
   # cyclictest, four hours in four runs (section 4).
   kernel_release_latency: { longest: 34us, source: "cyclictest, docs/research/linux-rt-study.md section 4" }
@@ -15,8 +24,8 @@ terms:
     windows: [{ cost: 441us, period: 20ms }, { cost: 889us, period: 100ms }]
     source: "docs/research/linux-rt-study.md section 6, the 20 ms and 100 ms windows"
   # Cyclone DDS's longest hold with nodes joining and leaving (section 6).
-  # ASSUMED here: a priority ceiling, which no DDS on the laptop has, and
-  # that no lock is taken inside another.
+  # COUNTERFACTUAL here: a priority ceiling, and no lock taken inside
+  # another (see the top).
   middleware_locks: { longest: 164us, source: "docs/research/linux-rt-study.md section 6, Cyclone DDS", protocol: ceiling, nested: false }
   # Waking play_launch's executor for a timer, `play_launch measure` on the
   # laptop (docs/reports/rt-laptop/data/timer-alarm.txt).
