@@ -672,7 +672,7 @@ mod tests {
             libc::pthread_attr_init(&mut a);
             let none: libc::cpu_set_t = std::mem::zeroed();
             libc::pthread_attr_setaffinity_np(&mut a, std::mem::size_of_val(&none), &none);
-            let mut join = |rc: i32, t: libc::pthread_t| {
+            let join = |rc: i32, t: libc::pthread_t| {
                 if rc == 0 {
                     libc::pthread_join(t, std::ptr::null_mut());
                 }
