@@ -1,6 +1,7 @@
-# terms-rt-laptop.yaml with ONE fact ASSUMED: that the middleware's locks
-# follow a priority ceiling. No DDS on the laptop does (docs/research/
-# linux-rt-study.md section 6); a bound proved with this file holds only
+# terms-rt-laptop.yaml with ONE thing ASSUMED: that the middleware's locks
+# follow a priority ceiling and are never taken inside one another. No DDS on
+# the laptop does the first (docs/research/linux-rt-study.md section 6) and
+# nobody has checked the second; a bound proved with this file holds only
 # under that assumption, and `just check-certified` says so beside it.
 terms:
   # cyclictest, four hours in four runs (section 4).
@@ -14,8 +15,9 @@ terms:
     windows: [{ cost: 441us, period: 20ms }, { cost: 889us, period: 100ms }]
     source: "docs/research/linux-rt-study.md section 6, the 20 ms and 100 ms windows"
   # Cyclone DDS's longest hold with nodes joining and leaving (section 6).
-  # ASSUMED here: a priority ceiling, which no DDS on the laptop has.
-  middleware_locks: { longest: 164us, source: "docs/research/linux-rt-study.md section 6, Cyclone DDS", protocol: ceiling }
+  # ASSUMED here: a priority ceiling, which no DDS on the laptop has, and
+  # that no lock is taken inside another.
+  middleware_locks: { longest: 164us, source: "docs/research/linux-rt-study.md section 6, Cyclone DDS", protocol: ceiling, nested: false }
   # Waking play_launch's executor for a timer, `play_launch measure` on the
   # laptop (docs/reports/rt-laptop/data/timer-alarm.txt).
   release_overhead: { longest: 46us, source: "play_launch measure, docs/reports/rt-laptop/data/timer-alarm.txt" }

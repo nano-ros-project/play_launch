@@ -20,7 +20,7 @@
 
 use super::{
     callback_ranks::{self, CallbackRanks, UNRANKED},
-    host_terms::{FAIR_SERVER_NAME, Host},
+    host_terms::{FAIR_SERVER_NAME, Host, MIDDLEWARE_NAME, OnCpu, StatedLocks, ThreadRow},
     manifest_graph::{
         GlobalDataflowGraph, build_global_graph, route_graph, subgraph_for_scope_path,
         subtree_scope_ids,
@@ -447,6 +447,13 @@ pub struct Responses {
     /// rest on one (`terms.middleware_locks`): a run backs them only where
     /// its `middleware_locks` premise held, judged against this value.
     pub lock_longest: Option<Ns>,
+    /// A certificate states the middleware's locks under a priority ceiling,
+    /// as the terms do: a run backs the bounds only where it recorded
+    /// [`LOCK_PROTOCOL_PREMISE`].
+    pub ceiling_lock: bool,
+    /// A bound rests on the middleware's plain locks being taken on one level
+    /// of one CPU, as the terms list them: [`SINGLE_LEVEL_PREMISE`].
+    pub plain_lock: bool,
     /// Some figure counts a callback's runs one by one, so those that are not
     /// proved rest on [`RUN_ORDER`]: what is released by it is later or sooner.
     pub in_order: bool,
@@ -481,8 +488,8 @@ const RUN_PREMISES: [&str; 4] = ["priorities", "throttling", "suspension", "sing
 /// One that no proof needs: the figures that count a callback's runs one by one,
 /// in the order their messages were sent (`Analysis::shorter`, #359).
 const RUN_ORDER: &str = "message_order";
-/// Evidence only, until a platform file states the middleware's threads as
-/// tasks (play_launch #124 B, ros-contract #171): no bound rests on it.
+/// A bound rests on it where the terms list the middleware's plain locks
+/// (`Responses::plain_lock`); evidence only elsewhere (play_launch #124 B).
 const SINGLE_LEVEL_PREMISE: &str = "single_level_locks";
 
 /// `premises.json` of a run (play_launch's `health::premises`, format 1).
@@ -526,6 +533,38 @@ const COSTS_PREMISE: &str = "callback_costs";
 
 /// The premise a run records for the middleware's locks (play_launch #124).
 const LOCK_PREMISE: &str = "middleware_locks";
+
+/// The premise a run would record for the protocol of the middleware's locks:
+/// each is taken under a priority ceiling, and none inside another. How long
+/// one was held ([`LOCK_PREMISE`]) says nothing of either, and no run records
+/// this yet (#628), so none backs a bound that rests on it.
+const LOCK_PROTOCOL_PREMISE: &str = "middleware_lock_protocol";
+
+/// What a bound proved with the middleware's locks stated rests on.
+pub(crate) const CEILING_LOCK_PREMISE: &str = "ASSUMED: every lock of the middleware follows a \
+     priority ceiling and is never taken inside another (`terms.middleware_locks`: `protocol: \
+     ceiling`, `nested: false`), and its `longest` includes the kernel's work to raise and lower \
+     the holder's priority. A bound proved here holds under that assumption only: play_launch \
+     neither sets the protocol nor checks it, and no DDS is known to use one";
+
+/// What a bound proved with each of the middleware's locks stated plain
+/// rests on.
+pub(crate) const PLAIN_LOCK_PREMISE: &str = "ASSUMED: `terms.middleware_locks.locks` lists every \
+     lock of the middleware that a real-time thread takes, and every thread that takes it; each \
+     `section` includes the locks taken inside it; none is shared by two processes; and a \
+     holder neither sleeps nor yields. `terms.middleware_threads.threads` lists every thread of the middleware, \
+     with its priority, CPU, cost and releases. A bound proved here holds under those figures \
+     only, measured or assumed as their `source` says";
+
+/// What a bound proved with each lock stated under a ceiling rests on,
+/// besides [`CEILING_LOCK_PREMISE`].
+pub(crate) const LISTED_CEILING_PREMISE: &str = "ASSUMED: `terms.middleware_locks.locks` lists \
+     every lock of the middleware that a real-time thread takes, and every thread that takes it";
+
+/// How [`CEILING_LOCK_PREMISE`] is met where no lock is listed.
+pub(crate) const ASSUMED_FORM_PREMISE: &str = "ASSUMED: the middleware's locks are stated in the \
+     assumed form, one lock on each CPU that every thread there takes for `longest`, because \
+     `terms.middleware_locks.locks` lists none";
 
 fn utc(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
@@ -643,6 +682,13 @@ struct Builder<'a> {
     /// A case states a timer set late (#220), which rests on
     /// [`SET_LATE_PREMISE`].
     set_late: std::cell::Cell<bool>,
+    /// A case states the middleware's locks under a priority ceiling, which
+    /// rests on [`CEILING_LOCK_PREMISE`].
+    ceiling_lock: std::cell::Cell<bool>,
+    /// The locks the terms list, on each CPU where a wait for one has a bound.
+    stated_locks: std::cell::RefCell<BTreeMap<u32, StatedLocks>>,
+    /// The premises of the cases that state a lock.
+    lock_premises: std::cell::RefCell<BTreeSet<&'static str>>,
     /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
     pool_cases: std::cell::RefCell<Vec<(PoolCase, Vec<String>)>>,
     pool_unwritten: std::cell::RefCell<Vec<(String, String)>>,
@@ -1076,6 +1122,9 @@ impl<'a> Builder<'a> {
             ranked_ties: Default::default(),
             base_jitter: Default::default(),
             set_late: Default::default(),
+            ceiling_lock: Default::default(),
+            stated_locks: Default::default(),
+            lock_premises: Default::default(),
             pool_cases: Default::default(),
             pool_unwritten: Default::default(),
             below_cases: Default::default(),
@@ -1202,7 +1251,14 @@ impl<'a> Builder<'a> {
     /// real-time work was found to reach this CPU, and `message` the callback
     /// that a message releases and `core` states by a period and a jitter, and
     /// `late` one whose timer can be set late (#336).
-    fn note_rows(&self, core: &Core, throttled: bool, messages: &[&str], late: Option<&str>) {
+    fn note_rows(
+        &self,
+        core: &Core,
+        throttled: bool,
+        messages: &[&str],
+        late: Option<&str>,
+        locks: Option<&StatedLocks>,
+    ) {
         // The priority of each callback's thread.
         let priority_of = |name: &str| {
             core.threads
@@ -1297,10 +1353,22 @@ impl<'a> Builder<'a> {
             )
         });
         let server = core.loads.iter().any(|l| l.name == FAIR_SERVER_NAME);
-        let lock = core
-            .blocking
-            .iter()
-            .find(|b| matches!(b.longest, Fact::Known(x) if x > 0));
+        // A middleware lock the certificate states is judged with it (R10);
+        // any other blocking keeps the CPU from a proof.
+        let ceiling: Option<Result<(), &str>> = match locks {
+            Some(l) => Some(l.unproved.map_or(Ok(()), Err)),
+            None if self.host.locks_stated() => None,
+            None => self.host.ceiling_lock().map(|r| r.map(|_| ())),
+        };
+        let lock_name = self.host.lock_blocking().name;
+        let judged = matches!(ceiling, Some(Ok(_)));
+        // A listed lock that is not stated keeps the proof back even where
+        // it adds no wait.
+        let unstated = locks.is_some_and(|l| l.unproved.is_some());
+        let blocked = core.blocking.iter().find(|b| {
+            let lock = b.name == lock_name;
+            (lock && unstated) || matches!(b.longest, Fact::Known(x) if x > 0) && !(judged && lock)
+        });
         for t in &core.threads {
             let equals: Vec<&Thread> = core
                 .threads
@@ -1340,15 +1408,21 @@ impl<'a> Builder<'a> {
                             .to_string(),
                     ),
                 )
-            } else if let Some(b) = lock {
+            } else if let Some(b) = blocked {
                 (
                     "R10",
-                    Some(format!(
-                        "{} is charged as blocking, which the proof does not model",
-                        b.name
-                    )),
+                    Some(match ceiling {
+                        Some(Err(why)) if b.name == lock_name => {
+                            format!("{} is charged as blocking and not proved: {why}", b.name)
+                        }
+                        _ => format!(
+                            "{} is charged as blocking, which the proof does not model",
+                            b.name
+                        ),
+                    }),
                 )
             } else {
+                let row = if judged { "R10" } else { row };
                 let by_message = by_message(t);
                 if unfit.is_none() && by_timer.is_none() && by_message.is_some() {
                     let mut messages = self.messages.borrow_mut();
@@ -2171,6 +2245,15 @@ impl<'a> Builder<'a> {
         let monitor = self.monitor(&out.keys().copied().collect::<Vec<_>>());
         let mut reservations = self.reservation_loads();
         reservations.extend(self.reserved_alarms());
+        // Where the plan puts each executor.
+        let planned: BTreeMap<String, (Option<u32>, i32)> = out
+            .iter()
+            .flat_map(|(cpu, core)| {
+                core.threads
+                    .iter()
+                    .map(|t| (t.name.clone(), (*cpu, t.priority)))
+            })
+            .collect();
         for (cpu, core) in &mut out {
             core.blocking = self.host.blocking();
             // #124 C: on a CPU, the lock's reason names what each real-time
@@ -2183,7 +2266,35 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            core.loads.extend(self.host.loads());
+            let mut host_loads = self.host.loads();
+            if let (Some(c), Some(rows)) = (cpu, self.host.middleware_rows()) {
+                host_loads.retain(|l| l.name != MIDDLEWARE_NAME);
+                self.middleware_threads(*c, rows, &planned, core);
+            }
+            if let Some(c) = cpu {
+                let here: Vec<OnCpu> = core
+                    .threads
+                    .iter()
+                    .map(|t| OnCpu {
+                        name: &t.name,
+                        priority: t.priority,
+                    })
+                    .collect();
+                if let Some(stated) = self.host.locks_on(*c, &here) {
+                    let name = self.host.lock_blocking().name;
+                    let longest = match &stated {
+                        Ok(l) => Fact::Known(l.blocking),
+                        Err(why) => Fact::Missing(why.clone()),
+                    };
+                    for b in core.blocking.iter_mut().filter(|b| b.name == name) {
+                        b.longest = longest.clone();
+                    }
+                    if let Ok(l) = stated {
+                        self.stated_locks.borrow_mut().insert(*c, l);
+                    }
+                }
+            }
+            core.loads.extend(host_loads);
             core.loads.extend(monitor.clone());
             core.loads.extend(reservations.iter().cloned());
             if let Some(c) = cpu {
@@ -2216,6 +2327,86 @@ impl<'a> Builder<'a> {
             }
         }
         out
+    }
+
+    /// Put the middleware's threads the terms state on `cpu` beside its
+    /// executors, each a thread of one callback. What the terms leave out, or
+    /// state otherwise than the plan, is missing, never nothing.
+    fn middleware_threads(
+        &self,
+        cpu: u32,
+        rows: &[ThreadRow],
+        planned: &BTreeMap<String, (Option<u32>, i32)>,
+        core: &mut Core,
+    ) {
+        let mut missing = Vec::new();
+        for t in &core.threads {
+            if !rows.iter().any(|r| r.member() == t.name && r.cpu == cpu) {
+                missing.push(format!(
+                    "CPU time of the middleware's threads of {} on CPU {cpu}: \
+                     `terms.middleware_threads.threads` lists none",
+                    t.name
+                ));
+            }
+        }
+        let free = |list: &[(Vec<u32>, Thread)]| {
+            list.iter()
+                .find(|(set, _)| set.contains(&cpu))
+                .map(|(set, t)| (set.clone(), t.name.clone()))
+        };
+        if let Some((set, name)) =
+            free(&self.pools.borrow()).or_else(|| free(&self.clustered.borrow()))
+        {
+            missing.push(format!(
+                "CPU time on CPU {cpu} of the middleware's threads of {name}, which is free on \
+                 CPUs {set:?}: `terms.middleware_threads.threads` states a thread on one CPU"
+            ));
+        }
+        for r in rows {
+            let plan = planned.get(r.member());
+            let at = plan.and_then(|(c, _)| *c);
+            if r.cpu != cpu && at != Some(cpu) {
+                continue;
+            }
+            if let Some((c, p)) = plan
+                && (*c != Some(r.cpu) || *p != r.priority)
+            {
+                missing.push(format!(
+                    "CPU time of {}: `terms.middleware_threads.threads` states it on CPU {} at \
+                     priority {}, and the plan puts its process {} at priority {p}",
+                    r.name,
+                    r.cpu,
+                    r.priority,
+                    c.map_or("on no one CPU".into(), |c| format!("on CPU {c}")),
+                ));
+            }
+            if r.cpu != cpu {
+                continue;
+            }
+            let mut releases = vec![Release::Every(Fact::Known(r.arrival()))];
+            self.woken_late(&mut releases);
+            core.threads.push(Thread {
+                name: r.name.clone(),
+                priority: r.priority,
+                dispatch: Dispatch::AnyOrder,
+                callbacks: vec![Callback {
+                    name: r.name.clone(),
+                    cost: Fact::Known(r.cost()),
+                    best: None,
+                    releases,
+                    rank: UNRANKED,
+                    tail: 0,
+                }],
+                missing: vec![],
+            });
+        }
+        core.loads.extend(missing.into_iter().map(|m| Load {
+            name: MIDDLEWARE_NAME.into(),
+            above: None,
+            also: Vec::new(),
+            work: Fact::Missing(m),
+            after: None,
+        }));
     }
 
     /// The least time one run of `callback` takes (#0128): the smallest
@@ -3204,6 +3395,16 @@ impl<'a> Builder<'a> {
                 if threads.is_empty() {
                     continue;
                 }
+                // The case states no lock, so none may be claimed on it.
+                if self.host.locks_stated() || self.host.ceiling_lock().is_some() {
+                    self.below_unwritten.borrow_mut().push((
+                        format!("CPU {cpu} below {}", p.thread.name),
+                        "a lock of the middleware is charged there, which this certificate does \
+                         not state"
+                            .into(),
+                    ));
+                    continue;
+                }
                 let mut loads: Vec<Load> = given
                     .loads
                     .iter()
@@ -3361,7 +3562,14 @@ impl<'a> Builder<'a> {
                 .map(|(_, c)| c.name.as_str())
                 .collect();
             let changed = messages.first().copied();
-            self.note_rows(&stated, limited.contains(&c), &messages, late);
+            let stated_locks = cpus[c].and_then(|c| self.stated_locks.borrow().get(&c).cloned());
+            self.note_rows(
+                &stated,
+                limited.contains(&c),
+                &messages,
+                late,
+                stated_locks.as_ref(),
+            );
             // A response counted run by run is below the window that a certificate
             // states. A window that is proved is kept.
             let shorter: BTreeSet<&str> = {
@@ -3437,6 +3645,63 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Ok(mut case) = made {
+                if !self.host.locks_stated()
+                    && let Some(Ok(section)) = self.host.ceiling_lock()
+                {
+                    // Every thread is taken to need the lock; an interrupt
+                    // handler and the kernel's server take none. `case` lists
+                    // the callbacks, then the loads.
+                    let callbacks = core.threads.iter().map(|t| t.callbacks.len()).sum();
+                    let interrupts = self.host.interrupt_loads();
+                    let takers: Vec<usize> = (0..callbacks)
+                        .chain(
+                            core.loads
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, l)| {
+                                    l.name != FAIR_SERVER_NAME
+                                        && !interrupts.iter().any(|i| i.name == l.name)
+                                })
+                                .map(|(i, _)| callbacks + i),
+                        )
+                        .collect();
+                    case = case.with_ceiling_lock(section, &takers);
+                    self.ceiling_lock.set(true);
+                    self.lock_premises
+                        .borrow_mut()
+                        .extend([CEILING_LOCK_PREMISE, ASSUMED_FORM_PREMISE]);
+                }
+                if let Some(l) = stated_locks.as_ref().filter(|l| l.unproved.is_none()) {
+                    // A thread takes a lock in any of its callbacks.
+                    let of: Vec<&str> = core
+                        .threads
+                        .iter()
+                        .flat_map(|t| t.callbacks.iter().map(|_| t.name.as_str()))
+                        .collect();
+                    let locks: Vec<Vec<(usize, Ns)>> = l
+                        .locks
+                        .iter()
+                        .map(|lock| {
+                            lock.takers
+                                .iter()
+                                .flat_map(|(name, section)| {
+                                    of.iter()
+                                        .enumerate()
+                                        .filter(move |(_, t)| *t == name)
+                                        .map(|(i, _)| (i, *section))
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    case = case.with_locks(l.plain, l.nested, &locks);
+                    let mut premises = self.lock_premises.borrow_mut();
+                    if l.plain {
+                        premises.insert(PLAIN_LOCK_PREMISE);
+                    } else {
+                        self.ceiling_lock.set(true);
+                        premises.extend([CEILING_LOCK_PREMISE, LISTED_CEILING_PREMISE]);
+                    }
+                }
                 // Each late-set timer with its section (#220), format 5 on.
                 if !stateable.is_empty() {
                     let names: Vec<&str> = core
@@ -4221,6 +4486,11 @@ pub(super) fn responses_of(
     if builder.ranked_ties.get() {
         out.premises.insert(RANKED_TIE_PREMISE.to_string());
     }
+    let lock_premises = builder.lock_premises.take();
+    out.ceiling_lock = builder.ceiling_lock.get();
+    out.plain_lock = lock_premises.contains(PLAIN_LOCK_PREMISE);
+    out.premises
+        .extend(lock_premises.iter().map(|p| p.to_string()));
     if builder.set_late.get() {
         out.premises.insert(SET_LATE_PREMISE.to_string());
     }
@@ -4695,7 +4965,7 @@ impl Responses {
                             && q.premise != RUN_ORDER
                             && q.premise != LOCK_PREMISE
                             && q.premise != COSTS_PREMISE
-                            && q.premise != SINGLE_LEVEL_PREMISE
+                            && (self.plain_lock || q.premise != SINGLE_LEVEL_PREMISE)
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
@@ -4735,6 +5005,14 @@ impl Responses {
                             )),
                             Some(_) => {}
                         },
+                    }
+                }
+                for (rests, premise) in [
+                    (self.ceiling_lock, LOCK_PROTOCOL_PREMISE),
+                    (self.plain_lock, SINGLE_LEVEL_PREMISE),
+                ] {
+                    if rests && !p.premises.iter().any(|q| q.premise == premise) {
+                        missing.push(premise);
                     }
                 }
                 if not_held.is_empty() && missing.is_empty() {
@@ -11831,6 +12109,494 @@ overrides:
         ]);
         assert_eq!(row(&kind(&r, "/lidar")), "R10");
         assert!(matches!(kind(&r, "/lidar"), Kind::Bounded { .. }));
+    }
+
+    /// A middleware lock stated under a priority ceiling and never nested is
+    /// part of the certificate, and the bounds are proved under that
+    /// assumption. What the terms leave out, or a section longer than the
+    /// blocking charged, is not.
+    #[test]
+    fn a_ceiling_lock_never_nested_is_proved_as_an_assumption() {
+        let on = |lock: &str| {
+            let host = [
+                hosts::model("6.8.0-rt", true, -1),
+                QUIET.replace(
+                    "middleware_locks: { longest: 0us, source: test, protocol: ceiling }",
+                    &format!("middleware_locks: {{ longest: 20us, source: test{lock} }}"),
+                ),
+            ];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(LAUNCH, CONTRACT, PLAN, &host, false)
+        };
+        let nodes = ["/lidar", "/detect", "/brake"];
+        let r = on(", protocol: ceiling, nested: false");
+        // Without what the certificate needs: bounded, naming it, no case
+        // that states a lock, and the same numbers.
+        for (lock, says) in [
+            (
+                ", protocol: ceiling",
+                "`terms.middleware_locks.nested` is not stated",
+            ),
+            (", protocol: ceiling, nested: true", "nested` is true"),
+            (", protocol: stack, nested: false", "not `stack`"),
+        ] {
+            let b = on(lock);
+            for n in nodes {
+                match kind(&b, n) {
+                    Kind::Bounded { row: "R10", why } => assert!(why.contains(says), "{why}"),
+                    k => panic!("{lock} {n}: {k:?}"),
+                }
+                assert_eq!(ms(&b, n), ms(&r, n), "{n}");
+            }
+            assert!(!b.premises.contains(CEILING_LOCK_PREMISE));
+            assert!(!b.ceiling_lock);
+        }
+        // Plain, inherited and unstated locks have no bound at all.
+        for lock in [
+            ", protocol: none, nested: false",
+            ", protocol: inherit, nested: false",
+            ", nested: false",
+        ] {
+            let b = on(lock);
+            for n in nodes {
+                assert_eq!(ms(&b, n), None, "{lock} {n}");
+            }
+            assert!(b.cases.is_empty() && !b.ceiling_lock, "{lock}");
+        }
+
+        assert!(r.premises.contains(CEILING_LOCK_PREMISE));
+        assert!(r.render().contains("ASSUMED: every lock of the middleware"));
+        // Messages join the callbacks, so the CPU's case is in a system.
+        let (system, names) = &r.systems[0];
+        let (case, names) = (&system.cases[0], &names[0]);
+        assert_eq!(case.format, certificate::FORMAT_RELEASES);
+        let locks = case.facts.lock_facts.as_ref().expect("the lock is stated");
+        assert!(case.facts.locks && case.facts.nested == Some(false));
+        // Less urgent work holds it too: the last task, of no callback.
+        let below = case.facts.tasks.len() - 1;
+        assert!(below >= names.len());
+        assert_eq!(case.facts.tasks[below].releases, Some("unproved"));
+        assert!(locks[0].takers.iter().any(|t| t.task == below));
+        assert!((0..names.len()).all(|n| locks[0].takers.iter().any(|t| t.task == n)));
+
+        // #437: a run shows how long a lock was held, not its protocol.
+        let premises = r#"{"format":1,"run":{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000},
+            "premises":[PROTOCOL{"premise":"priorities","status":"held","detail":"d"},
+            {"premise":"throttling","status":"held","detail":"d"},
+            {"premise":"suspension","status":"held","detail":"d"},
+            {"premise":"single_publish","status":"held","detail":"d"},
+            {"premise":"middleware_locks","status":"held","detail":"d","largest_ns":1000},
+            {"premise":"callback_costs","status":"held","detail":"d","nodes":{
+            "/lidar":{"status":"held","detail":"d"},"/detect":{"status":"held","detail":"d"},
+            "/brake":{"status":"held","detail":"d"}}}]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let against = |protocol: &str| {
+            std::fs::write(
+                dir.path().join("premises.json"),
+                premises.replace("PROTOCOL", protocol),
+            )
+            .unwrap();
+            let mut b = r.clone();
+            b.against_run(dir.path());
+            b
+        };
+        let b = against("");
+        match kind(&b, "/lidar") {
+            Kind::Bounded { why, .. } => assert!(
+                why.contains("middleware_lock_protocol not recorded"),
+                "{why}"
+            ),
+            k => panic!("{k:?}"),
+        }
+        assert!(b.backed_by.is_none());
+        // Recorded and failed lowers it too.
+        let b = against(
+            r#"{"premise":"middleware_lock_protocol","status":"failed","detail":"plain"},"#,
+        );
+        assert!(matches!(kind(&b, "/lidar"), Kind::Bounded { .. }));
+
+        let Some(exe) = real_checker("a_ceiling_lock_never_nested_is_proved") else {
+            return;
+        };
+        let checked = |edit: &dyn Fn(&mut certificate::Case)| {
+            let mut c = r.clone();
+            c.cases.iter_mut().for_each(|(case, _)| edit(case));
+            c.systems
+                .iter_mut()
+                .flat_map(|(s, _)| &mut s.cases)
+                .for_each(edit);
+            c.check_with_lean(&Checker::Found(exe.clone()));
+            c
+        };
+        let ok = checked(&|_| {});
+        assert!(ok.lean_rejected.is_empty(), "{:?}", ok.lean_rejected);
+        // Proved exactly where the same plan is with no lock to wait for;
+        // /detect waits on a message to a more urgent thread in both.
+        let mut free = on_quiet(CONTRACT, PLAN);
+        free.check_with_lean(&Checker::Found(exe.clone()));
+        for n in nodes {
+            assert_eq!(row(&kind(&ok, n)), "R10");
+            assert_eq!(
+                matches!(kind(&ok, n), Kind::Proved { .. }),
+                matches!(kind(&free, n), Kind::Proved { .. }),
+                "{n}: {:?} and {:?}",
+                kind(&ok, n),
+                kind(&free, n)
+            );
+        }
+        assert_eq!(kind(&ok, "/lidar"), Kind::Proved { row: "R10" });
+        // The blocking charged is the section: a nanosecond more is refused.
+        let longer = checked(&|case| {
+            for t in &mut case.facts.lock_facts.as_mut().unwrap()[0].takers {
+                t.section += 1;
+            }
+        });
+        assert!(!longer.lean_rejected.is_empty());
+        // So is a ceiling below a thread that takes the lock.
+        let low = checked(&|case| case.facts.lock_facts.as_mut().unwrap()[0].ceiling += 1);
+        assert!(!low.lean_rejected.is_empty());
+        // And one that may be nested.
+        let nested = checked(&|case| case.facts.nested = Some(true));
+        assert!(!nested.lean_rejected.is_empty());
+    }
+
+    /// The middleware's threads beside each node of [`PLAN`], at `priority`,
+    /// and one lock for each process, taken by its executor and that thread.
+    fn listed_terms(protocol: &str, nested: &str, priority: [i32; 3]) -> String {
+        let nodes = ["/lidar", "/detect", "/brake"];
+        let threads: Vec<String> = nodes
+            .iter()
+            .zip(priority)
+            .map(|(n, p)| {
+                format!(
+                    "{{ name: \"{n}#rx\", cpu: 2, priority: {p}, cost: 100us, period: 20ms, jitter: 0us }}"
+                )
+            })
+            .collect();
+        let locks: Vec<String> = nodes
+            .iter()
+            .map(|n| {
+                format!(
+                    "{{ key: \"{n} dds\", takers: [{{ thread: \"{n}\", section: 40us }}, \
+                     {{ thread: \"{n}#rx\", section: 30us }}] }}"
+                )
+            })
+            .collect();
+        QUIET
+            .replace(
+                "middleware_threads: { cost: 0us, period: 10ms, source: test }",
+                &format!(
+                    "middleware_threads: {{ source: test, threads: [{}] }}",
+                    threads.join(", ")
+                ),
+            )
+            .replace(
+                "middleware_locks: { longest: 0us, source: test, protocol: ceiling }",
+                &format!(
+                    "middleware_locks: {{ longest: 40us, source: test, protocol: {protocol}\
+                     {nested}, locks: [{}] }}",
+                    locks.join(", ")
+                ),
+            )
+    }
+
+    /// The middleware's plain locks, each taken on one level of one CPU only,
+    /// are proved as listed, nested or not: they add no blocking. A taker
+    /// elsewhere, `nested` left out and a thread the terms leave out have no
+    /// bound, each named.
+    #[test]
+    fn plain_locks_taken_on_one_level_are_proved_as_an_assumption() {
+        let level = PLAN
+            .replace("priority: 20", "priority: 30")
+            .replace("priority: 25", "priority: 30");
+        let on = |plan: &str, terms: &str| {
+            let host = [hosts::model("6.8.0-rt", true, -1), terms.to_string()];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(LAUNCH, CONTRACT, plan, &host, false)
+        };
+        let nodes = ["/lidar", "/detect", "/brake"];
+        let good = listed_terms("plain", ", nested: false", [30; 3]);
+        let r = on(&level, &good);
+        for n in nodes {
+            assert!(ms(&r, n).is_some(), "{n}: {}", r.render());
+        }
+        assert!(r.plain_lock && !r.ceiling_lock);
+        assert!(r.premises.contains(PLAIN_LOCK_PREMISE));
+        assert!(!r.premises.contains(CEILING_LOCK_PREMISE));
+
+        for (terms, says) in [
+            (
+                listed_terms("plain", "", [30; 3]),
+                "`terms.middleware_locks.nested` is not stated",
+            ),
+            // A taker the terms do not list as a thread.
+            (
+                good.replace("thread: \"/lidar#rx\"", "thread: \"/lidar#tx\""),
+                "/lidar#tx takes it, and is not a real-time thread",
+            ),
+            // A thread of the middleware listed for no lock.
+            (
+                good.replace(", { thread: \"/lidar#rx\", section: 30us }", ""),
+                "which of the middleware's locks /lidar#rx takes",
+            ),
+            // A process with no thread of the middleware listed.
+            (
+                good.replace(
+                    "{ name: \"/lidar#rx\", cpu: 2, priority: 30, cost: 100us, period: 20ms, jitter: 0us }, ",
+                    "",
+                )
+                .replace(", { thread: \"/lidar#rx\", section: 30us }", ""),
+                "middleware's threads of /lidar on CPU 2",
+            ),
+        ] {
+            assert_ne!(terms, good, "{says}");
+            let b = on(&level, &terms);
+            for n in nodes {
+                assert_eq!(ms(&b, n), None, "{says}: {n}");
+            }
+            assert!(b.render().contains(says), "{says}: {}", b.render());
+            assert!(!b.plain_lock, "{says}");
+        }
+        // One taken inside another changes no bound, and is stated so.
+        let inside = on(&level, &listed_terms("plain", ", nested: true", [30; 3]));
+        assert!(inside.plain_lock);
+        for n in nodes {
+            assert_eq!(ms(&inside, n), ms(&r, n), "{n}");
+        }
+        for (b, nested) in [(&r, false), (&inside, true)] {
+            let facts = &b.systems[0].0.cases[0].facts;
+            assert!(facts.locks && facts.nested == Some(nested));
+        }
+        // Three levels, each process and its lock on one of them: proved too.
+        // A process's thread on another level than its executor is not.
+        let apart = |p| on(PLAN, &listed_terms("plain", ", nested: false", p));
+        assert!(apart([30, 20, 25]).plain_lock);
+        let b = apart([30, 30, 25]);
+        assert!(!b.plain_lock);
+        assert_eq!(ms(&b, "/detect"), None);
+        // One lock that two processes' threads take on two levels.
+        let shared = listed_terms("plain", ", nested: false", [30, 20, 25]).replace(
+            "key: \"/lidar dds\", takers: [",
+            "key: \"/lidar dds\", takers: [{ thread: \"/brake\", section: 10us }, ",
+        );
+        let b = on(PLAN, &shared);
+        assert!(!b.plain_lock);
+        assert_eq!(ms(&b, "/lidar"), None);
+        assert!(
+            b.render()
+                .contains("it is a plain lock, and /brake at priority 25"),
+            "{}",
+            b.render()
+        );
+        let b = on(PLAN, &shared.replace("nested: false", "nested: true"));
+        assert!(!b.plain_lock);
+        assert_eq!(ms(&b, "/lidar"), None);
+
+        // On three levels /lidar waits for no message's release.
+        let levels = apart([30, 20, 25]);
+        let Some(exe) = real_checker("plain_locks_taken_on_one_level_are_proved") else {
+            return;
+        };
+        let checked = |edit: &dyn Fn(&mut certificate::Case)| {
+            let mut c = levels.clone();
+            c.cases.iter_mut().for_each(|(case, _)| edit(case));
+            c.systems
+                .iter_mut()
+                .flat_map(|(s, _)| &mut s.cases)
+                .for_each(edit);
+            c.check_with_lean(&Checker::Found(exe.clone()));
+            c
+        };
+        let ok = checked(&|_| {});
+        assert!(ok.lean_rejected.is_empty(), "{:?}", ok.lean_rejected);
+        assert!(
+            matches!(kind(&ok, "/lidar"), Kind::Proved { .. }),
+            "{:?}",
+            kind(&ok, "/lidar")
+        );
+
+        // A run backs it only where every hold was on one level.
+        let premises = r#"{"format":1,"run":{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000},
+            "premises":[LEVEL{"premise":"priorities","status":"held","detail":"d"},
+            {"premise":"throttling","status":"held","detail":"d"},
+            {"premise":"suspension","status":"held","detail":"d"},
+            {"premise":"single_publish","status":"held","detail":"d"},
+            {"premise":"middleware_locks","status":"held","detail":"d","largest_ns":1000},
+            {"premise":"callback_costs","status":"held","detail":"d","nodes":{
+            "/lidar":{"status":"held","detail":"d"},"/detect":{"status":"held","detail":"d"},
+            "/brake":{"status":"held","detail":"d"}}}]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let against = |level: &str| {
+            let text = premises.replace("LEVEL", level);
+            std::fs::write(dir.path().join("premises.json"), text).unwrap();
+            let mut b = ok.clone();
+            b.against_run(dir.path());
+            b
+        };
+        let level_is =
+            |s: &str| format!(r#"{{"premise":"single_level_locks","status":"{s}","detail":"d"}},"#);
+        assert!(against(&level_is("held")).backed_by.is_some());
+        for (text, says) in [
+            (String::new(), "single_level_locks not recorded"),
+            (level_is("failed"), "single_level_locks failed (d)"),
+            (level_is("unknown"), "single_level_locks unknown (d)"),
+        ] {
+            let b = against(&text);
+            assert!(b.backed_by.is_none(), "{says}");
+            match kind(&b, "/lidar") {
+                Kind::Bounded { why, .. } => assert!(why.contains(says), "{why}"),
+                k => panic!("{says}: {k:?}"),
+            }
+        }
+
+        // Nested, on one level each: the checker accepts it too.
+        let nested = checked(&|case| case.facts.nested = Some(true));
+        assert!(
+            nested.lean_rejected.is_empty(),
+            "{:?}",
+            nested.lean_rejected
+        );
+        assert!(matches!(kind(&nested, "/lidar"), Kind::Proved { .. }));
+        // It refuses, nested or not, a lock with a taker on another level, and
+        // nested ones under a ceiling.
+        for inside in [false, true] {
+            let moved = checked(&|case| {
+                case.facts.nested = Some(inside);
+                let t = case.facts.lock_facts.as_ref().unwrap()[0].takers[0].task;
+                case.facts.tasks[t].level += 1;
+            });
+            assert!(!moved.lean_rejected.is_empty(), "{inside}");
+        }
+        let ceiling = |nested| {
+            checked(&|case| {
+                case.facts.nested = Some(nested);
+                for l in case.facts.lock_facts.as_mut().unwrap() {
+                    l.protocol = "ceiling";
+                }
+            })
+        };
+        assert!(ceiling(false).lean_rejected.is_empty());
+        assert!(!ceiling(true).lean_rejected.is_empty());
+    }
+
+    /// The middleware's locks listed one by one under their own ceilings, one
+    /// of them taken on two levels, are proved as listed, and charged only
+    /// what a less urgent taker holds.
+    #[test]
+    fn listed_ceiling_locks_are_proved_as_an_assumption() {
+        let with = |plan: &str, terms: &str| {
+            let host = [hosts::model("6.8.0-rt", true, -1), terms.to_string()];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(LAUNCH, CONTRACT, plan, &host, false)
+        };
+        let on = |terms: &str| with(PLAN, terms);
+        // /brake, at 25, takes /lidar's lock too.
+        let listed = |protocol: &str, nested: &str| {
+            listed_terms(protocol, nested, [30, 20, 25]).replace(
+                "key: \"/lidar dds\", takers: [",
+                "key: \"/lidar dds\", takers: [{ thread: \"/brake\", section: 25us }, ",
+            )
+        };
+        let nodes = ["/lidar", "/detect", "/brake"];
+        let good = listed("ceiling", ", nested: false");
+        let r = on(&good);
+        for n in nodes {
+            assert!(ms(&r, n).is_some(), "{n}: {}", r.render());
+        }
+        assert!(r.ceiling_lock && !r.plain_lock);
+        assert!(r.premises.contains(LISTED_CEILING_PREMISE));
+        assert!(!r.premises.contains(PLAIN_LOCK_PREMISE));
+        // /lidar waits for /brake's section, not for its own longer one.
+        let longer = on(&good.replace("section: 25us", "section: 35us"));
+        let more = ms(&longer, "/lidar").unwrap() - ms(&r, "/lidar").unwrap();
+        assert!((more - 0.01).abs() < 1e-9, "{more}");
+        let own = on(&good.replace("section: 40us", "section: 35us"));
+        assert_eq!(ms(&own, "/lidar"), ms(&r, "/lidar"));
+        // The same two levels under a plain lock have no bound.
+        let plain = on(&listed("plain", ", nested: false"));
+        assert_eq!(ms(&plain, "/lidar"), None);
+
+        // Nested, or not known not to be: bounded, naming it, never proved.
+        for (nested, says) in [
+            ("", "`terms.middleware_locks.nested` is not stated"),
+            (", nested: true", "nested` is true"),
+        ] {
+            let b = on(&listed("ceiling", nested));
+            assert!(!b.ceiling_lock, "{says}");
+            match kind(&b, "/lidar") {
+                Kind::Bounded { why, .. } => assert!(why.contains(says), "{why}"),
+                k => panic!("{says}: {k:?}"),
+            }
+        }
+        // A ceiling that is not its most urgent taker's priority: no bound.
+        let key = "key: \"/lidar dds\",";
+        assert_eq!(
+            ms(
+                &on(&good.replace(key, &format!("{key} ceiling: 30,"))),
+                "/lidar"
+            ),
+            ms(&r, "/lidar")
+        );
+        for (terms, says) in [
+            (
+                good.replace(key, &format!("{key} ceiling: 29,")),
+                "its ceiling, 29, is below priority 30",
+            ),
+            (
+                good.replace(key, &format!("{key} ceiling: 31,")),
+                "its ceiling, 31, is above its most urgent taker's priority 30",
+            ),
+        ] {
+            assert_ne!(terms, good, "{says}");
+            let b = on(&terms);
+            assert_eq!(ms(&b, "/lidar"), None, "{says}");
+            assert!(b.render().contains(says), "{says}: {}", b.render());
+            assert!(!b.ceiling_lock, "{says}");
+        }
+        // Nor one that a thread of another CPU takes.
+        let plan = PLAN.replace("priority: 25, core: 2,", "priority: 25, core: 3,");
+        assert_ne!(plan, PLAN);
+        let b = with(
+            &plan,
+            &good.replace("name: \"/brake#rx\", cpu: 2", "name: \"/brake#rx\", cpu: 3"),
+        );
+        assert_eq!(ms(&b, "/lidar"), None);
+        assert!(
+            b.render()
+                .contains("/brake takes it, and is not a real-time thread"),
+            "{}",
+            b.render()
+        );
+
+        let Some(exe) = real_checker("listed_ceiling_locks_are_proved") else {
+            return;
+        };
+        let checked = |edit: &dyn Fn(&mut certificate::Case)| {
+            let mut c = r.clone();
+            c.cases.iter_mut().for_each(|(case, _)| edit(case));
+            c.systems
+                .iter_mut()
+                .flat_map(|(s, _)| &mut s.cases)
+                .for_each(edit);
+            c.check_with_lean(&Checker::Found(exe.clone()));
+            c
+        };
+        let ok = checked(&|_| {});
+        assert!(ok.lean_rejected.is_empty(), "{:?}", ok.lean_rejected);
+        assert!(
+            matches!(kind(&ok, "/lidar"), Kind::Proved { .. }),
+            "{:?}",
+            kind(&ok, "/lidar")
+        );
+        // Every section one nanosecond longer is past the blocking charged.
+        let longer = checked(&|case| {
+            for l in case.facts.lock_facts.as_mut().unwrap() {
+                l.takers.iter_mut().for_each(|t| t.section += 1);
+            }
+        });
+        assert!(!longer.lean_rejected.is_empty());
+        let nested = checked(&|case| case.facts.nested = Some(true));
+        assert!(!nested.lean_rejected.is_empty());
     }
 
     /// #257 (P13): where real-time work can fill a CPU and the host's limit

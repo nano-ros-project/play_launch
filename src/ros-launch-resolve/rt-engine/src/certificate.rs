@@ -608,6 +608,40 @@ pub struct Facts {
         serde(skip_serializing_if = "Option::is_none")
     )]
     pub tail_cost: Option<Vec<TailCost>>,
+    /// The locks the tasks share, where `locks` is stated true
+    /// ([`Case::with_ceiling_lock`]).
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
+    pub lock_facts: Option<Vec<LockFacts>>,
+    /// Whether a lock can be taken inside another; stated with `lock_facts`.
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
+    pub nested: Option<bool>,
+}
+
+/// One lock (`facts.lock_facts`), under an immediate priority ceiling, or a
+/// plain mutex whose takers all have one level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
+pub struct LockFacts {
+    /// `"ceiling"` or `"plain"`.
+    pub protocol: &'static str,
+    /// The level a holder runs at: its most urgent taker's, which for a
+    /// plain lock is every taker's.
+    pub ceiling: u32,
+    pub takers: Vec<Taker>,
+}
+
+/// A task that takes a lock, and the longest it holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
+pub struct Taker {
+    pub task: usize,
+    pub section: Ns,
 }
 
 /// One task's tail (`facts.tail_cost`, format 4).
@@ -876,6 +910,8 @@ pub fn case(
         locks: false,
         tail: tail_cost.is_some(),
         tail_cost,
+        lock_facts: None,
+        nested: None,
     };
     let charged = facts.charged();
     let mut claims = Vec::new();
@@ -952,6 +988,84 @@ impl Case {
         self.r_ends.get_or_insert("callback");
         self.claims = kept;
         (self, twin)
+    }
+
+    /// State one lock under a priority ceiling, held at most `section`, never
+    /// inside another lock, which each of the tasks `takers` can take, and so
+    /// can work less urgent than every task of the case.
+    ///
+    /// The claims do not change: the core they came from has to charge
+    /// `section` as blocking already, and the checker refuses a claim whose
+    /// blocking is below it. That less urgent work is one more task, last,
+    /// its releases unproved: it delays a claim only by the lock, and without
+    /// it the least urgent claim would seem to have nobody to wait for.
+    pub fn with_ceiling_lock(mut self, section: Ns, takers: &[usize]) -> Case {
+        /// No claim reads it: the task is less urgent than each.
+        const PERIOD: Ns = 1_000_000_000;
+        let tasks = &mut self.facts.tasks;
+        let ceiling = takers
+            .iter()
+            .map(|&t| tasks[t].level)
+            .min()
+            .expect("a lock that some task takes");
+        let least = tasks.iter().map(|t| t.level).max().expect("not empty") + 1;
+        let below = tasks.len();
+        tasks.push(Task {
+            level: least,
+            rank: 0,
+            threshold: least,
+            cost: section,
+            period: PERIOD.max(section),
+            jitter: 0,
+            budgeted: false,
+            suspends: false,
+            waits: false,
+            bursts: false,
+            releases: Some("unproved"),
+            set_late: None,
+        });
+        self.facts.slot.push(below as u32);
+        self.facts.locks = true;
+        self.facts.nested = Some(false);
+        self.facts.lock_facts = Some(vec![LockFacts {
+            protocol: "ceiling",
+            ceiling,
+            takers: takers
+                .iter()
+                .copied()
+                .chain([below])
+                .map(|task| Taker { task, section })
+                .collect(),
+        }]);
+        self.as_format_5()
+    }
+
+    /// The case with each lock its tasks take stated, and whether one can be
+    /// taken inside another (`nested`): `locks` lists, for each, the tasks
+    /// that take it and how long each holds it, with what it takes inside.
+    /// Under a ceiling, the case's blocking must already cover
+    /// a less urgent task's section; a plain lock whose takers have one level
+    /// adds none. The checker judges both, and refuses a plain lock whose
+    /// takers differ and a nested one under a ceiling.
+    pub fn with_locks(mut self, plain: bool, nested: bool, locks: &[Vec<(usize, Ns)>]) -> Case {
+        let tasks = &self.facts.tasks;
+        let facts = locks
+            .iter()
+            .filter_map(|takers| {
+                Some(LockFacts {
+                    protocol: if plain { "plain" } else { "ceiling" },
+                    ceiling: takers.iter().map(|&(t, _)| tasks[t].level).min()?,
+                    takers: takers
+                        .iter()
+                        .map(|&(task, section)| Taker { task, section })
+                        .collect(),
+                })
+            })
+            .collect();
+        self.facts.locks = true;
+        self.facts.nested = Some(nested);
+        self.facts.lock_facts = Some(facts);
+        self.as_format_5()
     }
 
     /// The case as format 5, which every case of a system is: the releases
@@ -1753,6 +1867,8 @@ mod tests {
             facts: Facts {
                 tasks: vec![task(1), task(2)],
                 locks: false,
+                lock_facts: None,
+                nested: None,
                 tail: false,
                 slot: vec![0, 1],
                 tail_cost: None,

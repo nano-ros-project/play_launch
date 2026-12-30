@@ -1495,7 +1495,8 @@ terms:
   interrupts:         { cost: 60us, period: 10ms, source: "rtla osnoise" }
   middleware_threads: { cost: 200us, period: 10ms, source: "measured on the target" }
   # Charged once per job only under `protocol: ceiling` or `stack`:
-  middleware_locks:   { longest: 30us, source: "measured on the target", protocol: ceiling }
+  # `nested: false` says no lock is taken while another is held.
+  middleware_locks:   { longest: 30us, source: "measured on the target", protocol: ceiling, nested: false }
   # Each node's parameter services, on its own executor thread:
   parameter_services: { cost: 100us, period: 100ms, source: "measured on the target" }
   # What waking play_launch's own executor for a timer costs; `measure` prints it:
@@ -1701,7 +1702,59 @@ most one critical section. Under `inherit` (priority inheritance) a job can
 wait once per lock and per lower-priority thread, and under `none` (a plain
 mutex, which is what most middleware uses) a thread holding the lock can be
 preempted by any other, so its wait has no bound. Both, and a lock with no
-`protocol`, leave the response time NOT BOUNDED, naming why. (Until 2026-12-23
+`protocol`, leave the response time NOT BOUNDED, naming why. Under `ceiling`,
+`nested: false` (no lock is taken while another is held) puts the lock in the
+certificate ros-contract's checker judges, so the bound can be proved. That is
+a proof under an assumption, which `check --explain` prints as ASSUMED:
+play_launch neither sets the protocol nor checks it, no DDS is known to use a
+ceiling, and `check --against <run>` lowers such a bound to bounded, since no
+run records the protocol. Without `nested`, with `nested: true` or under
+`stack`, the bound is given and not proved. `longest` has to include the
+kernel's work to raise and lower the holder's priority.
+
+A plain mutex can be proved in one case: every thread that takes it has one
+priority on one CPU. No thread between them can then preempt the holder, and
+waiting for it is waiting for an equal thread, which is counted already.
+play_launch gives every thread of a real-time process one priority and one
+CPU, so this holds for each lock that stays inside a process. It does not for
+one that two processes share, such as Fast DDS's shared-memory transport
+(`FASTDDS_BUILTIN_TRANSPORTS=UDPv4` turns that off). State each of the
+middleware's threads and each lock, with `protocol: plain`:
+
+```yaml
+terms:
+  middleware_threads:
+    source: "measured on the target"
+    threads:          # <node or container>#<any name>, instead of cost/period
+      - { name: "/safety/brake_box#dds", cpu: 8, priority: 40,
+          cost: 441us, period: 20ms, jitter: 0us }
+  middleware_locks:
+    longest: 384us
+    source: "locks.json of a run on the target"
+    protocol: plain   # or ceiling, where a lock has takers at two priorities
+    nested: true      # one lock taken inside another; absent: NOT BOUNDED
+    locks:
+      - key: "Fast DDS"
+        takers:       # the executor's thread is the node or container itself
+          - { thread: /safety/brake_box, section: 384us }
+          - { thread: "/safety/brake_box#dds", section: 384us }
+```
+
+`nested: true` says a thread can take one of these locks while it holds
+another, which Fast DDS does. On one priority nothing waits for either, so the
+bound is the same; each `section` has to include the sections taken inside it,
+which a hold timed from lock to unlock does. Under `ceiling` only
+`nested: false` is proved.
+
+Every real-time process needs its threads listed, and every listed thread
+its locks (`section: 0us` for one that takes none): what is left out is a
+missing fact, and the response time is NOT BOUNDED naming it. The proof
+assumes these figures, and `check --explain` prints that as ASSUMED. `check
+--against <run>` keeps it only where the run's `single_level_locks` premise
+held. Under `ceiling` a lock's `ceiling` is its most urgent taker's priority
+unless stated, and any other value is refused.
+
+(Until 2026-12-23
 `longest` was charged once whatever the lock, which is sound only for the
 first two.)
 

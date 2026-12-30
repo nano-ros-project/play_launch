@@ -62,9 +62,9 @@ else *bounded, not proved*:
 | `SCHED_FIFO`, one callback a thread, periodic | proved | writes it |
 | Callbacks ranked in one container thread (`RankedExecutor`) | one level, one slot for each queue, a rank for each callback; `waits` where a callback can wait one more pass | writes it (#240) |
 | The executor's own work after a callback | format 4: each task's tail cost, and a bound to the end of the callback | not stated |
-| Locks under a ceiling or priority inheritance | format 3 | charged as blocking, "not proved" |
+| Locks under a ceiling or priority inheritance | format 3 | a stated ceiling, never nested: in the certificate, proved as an assumption (#628 is to realize it); a plain lock with every taker on one level, nested or not: the same; otherwise charged as blocking, "not proved", or not bounded |
 | A callback released by a message | a task with a period and a jitter, if both are given, and unproved releases (format 5) | writes it; *bounded*, with the arithmetic checked, and so is every callback at its priority or below; one above every message is proved (#234) |
-| A plain mutex | refused, whoever takes it | NOT BOUNDED |
+| A plain mutex | format 3 where every taker is a stated task on one level; else refused | writes it where `terms.middleware_locks.locks` lists each taker, all at one priority on one CPU; else NOT BOUNDED |
 | `SCHED_RR`, a budget, real-time throttling, `SCHED_DEADLINE` | outside the model | says so |
 
 Two rows need care:
