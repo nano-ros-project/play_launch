@@ -2278,8 +2278,12 @@ held a callback for 692 ms.
   reason it is not proved: `SCHED_RR` among equals, real-time throttling that
   can engage, the fair server of 6.12 and later, a reservation, several CPUs,
   a lock charged as blocking, a node with its own `main()` and several
-  callbacks, or a callback released by a message whose releases are not
-  proved. The proof takes as given the releases of everything that can delay a
+  callbacks, a timer that can be set late by its period or more (a tick can
+  then be skipped), or a callback released by a message whose releases are
+  not proved. A timer set late by less than its period is proved: its case
+  states its executor's `sleep_setup` and the jitter it has besides, and
+  ros-contract's checker computes the lateness again and refuses a jitter
+  below it (ros-contract #220). The proof takes as given the releases of everything that can delay a
   bound, so a message's callback keeps the bounds at its own priority and below
   on its CPU from being proved until something proves its period and jitter.
   `check` writes the CPUs as one system with a stream from each such

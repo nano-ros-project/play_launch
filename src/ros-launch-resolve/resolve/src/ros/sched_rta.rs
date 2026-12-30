@@ -622,6 +622,11 @@ struct Builder<'a> {
     /// A case states a thread that runs by rank beside threads of its
     /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
     ranked_ties: std::cell::Cell<bool>,
+    /// Each late-set timer's release jitter besides its lateness (#220).
+    base_jitter: std::cell::RefCell<BTreeMap<String, Ns>>,
+    /// A case states a timer set late (#220), which rests on
+    /// [`SET_LATE_PREMISE`].
+    set_late: std::cell::Cell<bool>,
     /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
     pool_cases: std::cell::RefCell<Vec<(PoolCase, Vec<String>)>>,
     pool_unwritten: std::cell::RefCell<Vec<(String, String)>>,
@@ -972,6 +977,8 @@ impl<'a> Builder<'a> {
             pool_twins: Default::default(),
             clusters: Default::default(),
             ranked_ties: Default::default(),
+            base_jitter: Default::default(),
+            set_late: Default::default(),
             pool_cases: Default::default(),
             pool_unwritten: Default::default(),
             below_cases: Default::default(),
@@ -1186,8 +1193,8 @@ impl<'a> Builder<'a> {
         };
         let by_timer = late.map(|name| {
             format!(
-                "the timer of {name} can be set late (`sleep_setup`), and no proof shows \
-                 yet that it is no later than calculated"
+                "the timer of {name} can be set late (`sleep_setup`) by its period or more, \
+                 so a tick can be skipped, which no proof covers (ros-contract #220)"
             )
         });
         let server = core.loads.iter().any(|l| l.name == FAIR_SERVER_NAME);
@@ -2766,6 +2773,22 @@ impl<'a> Builder<'a> {
             |(timed, _)| &mut timed.analysis,
         );
         let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        // Each late-set timer's jitter besides its lateness, from the cores
+        // before the timers were timed (#220).
+        {
+            let mut base_jitter = self.base_jitter.borrow_mut();
+            for cb in base
+                .iter()
+                .flat_map(|k| &k.threads)
+                .flat_map(|t| &t.callbacks)
+            {
+                if timed.late.contains_key(&cb.name)
+                    && let [Release::Every(Fact::Known(a))] = cb.releases.as_slice()
+                {
+                    base_jitter.insert(cb.name.clone(), a.jitter);
+                }
+            }
+        }
         self.pool_twins(&pools, &pool_verdicts, &settled.serialised);
         self.pool_cases(
             &pools,
@@ -3175,11 +3198,42 @@ impl<'a> Builder<'a> {
         let mut parts: Vec<Part> = Vec::new();
         for (c, core) in cores.iter().enumerate() {
             let stated = found.stated(core);
+            // Each late-set timer the case can state (#220): its section and
+            // the jitter it has besides, while its lateness stays below its
+            // period. One that reaches it (a skipped tick) keeps the CPU from
+            // a case, named.
+            let sections = self.timers();
+            let base_jitter = self.base_jitter.borrow().clone();
+            let mut stateable: BTreeMap<String, certificate::SetLate> = BTreeMap::new();
             let late = core
                 .threads
                 .iter()
                 .flat_map(|t| &t.callbacks)
-                .find(|cb| timed.late.contains_key(&cb.name))
+                .filter(|cb| timed.late.contains_key(&cb.name))
+                .find(|cb| {
+                    let l = timed.late[&cb.name];
+                    let fits = match (
+                        sections.get(&cb.name),
+                        base_jitter.get(&cb.name),
+                        cb.releases.as_slice(),
+                    ) {
+                        (Some(Fact::Known(s)), Some(&j0), [Release::Every(Fact::Known(a))]) => (l
+                            < a.period
+                            && a.jitter >= j0.saturating_add(l))
+                        .then(|| certificate::SetLate {
+                            section: *s,
+                            base_jitter: j0,
+                        }),
+                        _ => None,
+                    };
+                    match fits {
+                        Some(f) => {
+                            stateable.insert(cb.name.clone(), f);
+                            false
+                        }
+                        None => true,
+                    }
+                })
                 .map(|cb| cb.name.as_str());
             // The callbacks a message releases, which `stated` gave a period
             // and a jitter.
@@ -3269,6 +3323,21 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Ok(mut case) = made {
+                // Each late-set timer with its section (#220), format 5 on.
+                if !stateable.is_empty() {
+                    let names: Vec<&str> = core
+                        .threads
+                        .iter()
+                        .flat_map(|t| &t.callbacks)
+                        .map(|c| c.name.as_str())
+                        .collect();
+                    for (task, name) in case.facts.tasks.iter_mut().zip(&names) {
+                        task.set_late = stateable.get(*name).copied();
+                    }
+                    case.format = case.format.max(certificate::FORMAT_RELEASES);
+                    case.r_ends.get_or_insert("tail");
+                    self.set_late.set(true);
+                }
                 if core.threads.iter().any(|t| {
                     t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank)
                         && core
@@ -3643,6 +3712,14 @@ pub(crate) const RANKED_TIE_PREMISE: &str = "a thread that runs its callbacks by
      play_launch_container test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; \
      a SCHED_RR tie is not stated, and none under SCHED_DEADLINE, where it does not yield)";
 
+/// What a timer set late rests on, where its case states it (ros-contract
+/// #220, `set_late`): the checker computes the lateness again from the
+/// section and the more urgent tasks, and refuses a jitter below it.
+pub(crate) const SET_LATE_PREMISE: &str = "a timer its executor can set late is stated with its \
+     read-to-sleep section (`sleep_setup`): the executor arms the next release after a section \
+     of at most that, at the timer's priority, preempted only by more urgent work (ros-contract \
+     #220)";
+
 /// The test a pool case's `pinned_by` names (#572): CI replays the traces of
 /// the pinned play_launch_container's `test_fair_dispatch` against the
 /// rule's model, on each distribution it builds (`just test-cpp`).
@@ -3973,6 +4050,9 @@ pub(super) fn responses_of(
     out.clusters = builder.clusters.take();
     if builder.ranked_ties.get() {
         out.premises.insert(RANKED_TIE_PREMISE.to_string());
+    }
+    if builder.set_late.get() {
+        out.premises.insert(SET_LATE_PREMISE.to_string());
     }
     out.pool_cases = builder.pool_cases.take();
     out.pool_unwritten = builder.pool_unwritten.take();
@@ -7644,12 +7724,79 @@ topics:
             text.contains("a timer set late by more urgent work 4.82 ms"),
             "{text}"
         );
+        // ros-contract #220: brake's lateness, 4.82 ms, is below its period,
+        // so its case states the section and the jitter it has besides.
         assert!(
-            text.contains("the timer of /brake/work can be set late"),
+            !text.contains("the timer of /brake/work can be set late"),
             "{text}"
         );
-        assert!(r.cases.is_empty(), "no proof covers it yet");
+        assert_eq!(r.cases.len(), 1, "{}", r.certificates());
+        let (case, names) = &r.cases[0];
+        assert!(case.format >= certificate::FORMAT_RELEASES);
+        let brake = names.iter().position(|n| n == "/brake/work").unwrap();
+        let task = &case.facts.tasks[brake];
+        let set = task.set_late.expect("brake's timer states its section");
+        assert_eq!(set.section, 20_000);
+        assert_eq!(task.jitter, set.base_jitter + 4_820_000);
+        let steer = names.iter().position(|n| n == "/steer/work").unwrap();
+        assert_eq!(
+            case.facts.tasks[steer].set_late.map(|s| s.section),
+            Some(20_000)
+        );
+        assert!(r.premises.contains(SET_LATE_PREMISE));
+        assert!(!before.premises.contains(SET_LATE_PREMISE));
         assert!(late(&r), "14.42 ms is past the limit of 12 ms");
+        if let Some(exe) = real_checker("a_timer_can_be_set_late") {
+            let mut checked = r.clone();
+            checked.check_with_lean(&Checker::Found(exe.clone()));
+            assert!(
+                checked.lean_rejected.is_empty(),
+                "{:?}",
+                checked.lean_rejected
+            );
+            assert!(
+                matches!(kind(&checked, "/brake"), Kind::Proved { .. }),
+                "{:?}",
+                kind(&checked, "/brake")
+            );
+            // The section one nanosecond longer: its lateness passes the
+            // jitter stated, refused.
+            let mut longer = r.clone();
+            let t = &mut longer.cases[0].0.facts.tasks[brake];
+            t.set_late = Some(certificate::SetLate {
+                section: set.section + 1,
+                base_jitter: set.base_jitter,
+            });
+            longer.check_with_lean(&Checker::Found(exe));
+            assert!(
+                !longer.lean_rejected.is_empty(),
+                "one nanosecond over is refused"
+            );
+        }
+        // As late as its period or more, a tick can be skipped: no case,
+        // and the reason named.
+        let fast = contract.replace("rate: 77Hz", "rate: 200Hz");
+        let skipping = run(
+            launch,
+            &fast,
+            &plan(stated, "core: 2")
+                .replace(
+                    "budget: 4.8ms, sleep_setup: 20us }\n  brake",
+                    "budget: 6ms, sleep_setup: 20us }\n  brake",
+                )
+                .replace(
+                    "priority: 39, core: 2, budget: 4.8ms",
+                    "priority: 39, core: 2, budget: 1ms",
+                ),
+            &host,
+            false,
+        );
+        assert!(skipping.cases.is_empty(), "{}", skipping.certificates());
+        assert!(
+            matches!(kind(&skipping, "/brake"), Kind::Bounded { why, .. } if why.contains("by its period or more")),
+            "{:?}",
+            kind(&skipping, "/brake")
+        );
 
         // Not stated: named, for the node below it too, and left out of what
         // is known.

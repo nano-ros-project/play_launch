@@ -544,6 +544,19 @@ pub struct Task {
     /// prove them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub releases: Option<&'static str>,
+    /// Format 5 on (ros-contract #220): a timer its executor can set late,
+    /// by the read-to-sleep section and the jitter it has besides. `jitter`
+    /// already holds the lateness; the checker computes it again and refuses
+    /// a jitter below `base_jitter` plus it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_late: Option<SetLate>,
+}
+
+/// `facts.tasks[m].set_late` (ros-contract #220).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SetLate {
+    pub section: Ns,
+    pub base_jitter: Ns,
 }
 
 /// One claim: task `task` responds within `R` of its actual release.
@@ -730,6 +743,7 @@ pub fn case(
             suspends: premises.suspends,
             waits: false,
             bursts: false,
+            set_late: None,
             releases: None,
         })
         .collect();
@@ -1185,6 +1199,7 @@ mod tests {
             suspends: false,
             waits: false,
             bursts: false,
+            set_late: None,
             releases: None,
         };
         let tasks = [
@@ -1605,6 +1620,7 @@ mod tests {
             suspends: false,
             waits: false,
             bursts: false,
+            set_late: None,
             releases: None,
         };
         let case = |id: &str, claims: Vec<(usize, Ns)>| Case {
