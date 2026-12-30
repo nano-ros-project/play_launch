@@ -75,6 +75,44 @@ check:
         --sched "$(ros2 pkg prefix rt_av_demo)/share/rt_av_demo/launch/bringup.system.posix.yaml" \
         --explain
 
+# What can be certified of the safety chain run as composables
+# (`composed:=true`, bringup.system.composed.posix.yaml), on the PREEMPT_RT
+# laptop of docs/research/linux-rt-study.md with its throttle off
+# (host-laptop-unthrottled.json), judged by ros-contract's Lean checker of
+# the pinned tag. Static: no node runs. Three sets of host terms, each named
+# for what it is:
+#   measured        terms-rt-laptop.yaml, everything as the study measured it
+#   assumed         terms-assumed-ceiling.yaml, the middleware's locks under a
+#                   priority ceiling, which no DDS has
+#   counterfactual  terms-counterfactual-no-lock.yaml, no middleware lock at
+#                   all: how far a certificate reaches once that is settled
+check-certified:
+    #!/usr/bin/env bash
+    set -e
+    source "/opt/ros/{{ ros_distro }}/setup.bash"
+    source "{{ repo }}/install/setup.bash"
+    source "{{ justfile_directory() }}/install/setup.bash"
+    cd "{{ justfile_directory() }}"
+    lean=$("{{ repo }}/scripts/pinned_rta_check.sh" | sed -n 1p) || {
+        echo "check-certified: no rta-check of the pinned ros-contract; build it (see scripts/pinned_rta_check.sh)" >&2
+        exit 1
+    }
+    mkdir -p out/certified
+    for terms in measured:terms-rt-laptop assumed:terms-assumed-ceiling counterfactual:terms-counterfactual-no-lock; do
+        name=${terms%%:*}
+        out=out/certified/$name.txt
+        RMW_IMPLEMENTATION=rmw_cyclonedds_cpp "{{ play_launch }}" check rt_av_demo bringup.launch.xml \
+            composed:=true --container-mode observable \
+            --sched "$(ros2 pkg prefix rt_av_demo)/share/rt_av_demo/launch/bringup.system.composed.posix.yaml" \
+            --explain --host host-laptop-unthrottled.json --host "${terms#*:}.yaml" \
+            --lean "$lean" --ascii > "$out" 2>&1 || true
+        echo "== $name (${terms#*:}.yaml; all of it in $out)"
+        sed -n '/-- Response times/,/Taken as given/p' "$out" | grep -v '^             =\|Taken as given' \
+            | cut -c1-160
+        grep -m1 '  Lean: ' "$out" | sed 's/^ *//' | cut -c1-200 || true
+        echo
+    done
+
 # One run with RT applied; dumps a Chrome trace.
 #
 # Open the printed trace.json in chrome://tracing. Rows are nodes, arrows are

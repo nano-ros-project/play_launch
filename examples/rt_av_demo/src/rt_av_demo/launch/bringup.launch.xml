@@ -32,8 +32,13 @@
   <arg name="logger_burn"   default="25.0"/>
   <arg name="tool_burn"     default="5.0"/>
   <arg name="tool_hz"       default="30.0"/>
+  <!-- `composed:=true`: the safety chain as one composable per container, so
+       play_launch's container runs each node's callbacks by rank and its
+       bounds can be certified (`just check-certified`). Default false: the
+       processes every other recipe measures. -->
+  <arg name="composed"      default="false"/>
 
-  <group>
+  <group unless="$(var composed)">
     <push-ros-namespace namespace="safety"/>
     <node pkg="rt_av_demo" exec="lidar_driver" name="lidar_driver" output="screen"
           respawn="$(var lidar_respawn)" respawn_delay="$(var lidar_respawn_delay)">
@@ -54,6 +59,33 @@
       <param name="max_outage_ms" value="$(var obstacles_outage_ms)"/>
       <param name="watch_hz" value="$(var brake_watch_hz)"/>
     </node>
+  </group>
+  <group if="$(var composed)">
+    <push-ros-namespace namespace="safety"/>
+    <node_container pkg="rclcpp_components" exec="component_container" name="lidar_box" namespace="/safety">
+      <composable_node pkg="rt_av_demo" plugin="LidarDriver" name="lidar_driver">
+        <param name="rate_hz" value="$(var lidar_hz)"/>
+        <param name="burn_ms" value="2.0"/>
+        <param name="die_after" value="$(var die_after)"/>
+        <param name="exit_on_death" value="$(var exit_on_death)"/>
+      </composable_node>
+    </node_container>
+    <node_container pkg="rclcpp_components" exec="component_container" name="detector_box" namespace="/safety">
+      <composable_node pkg="rt_av_demo" plugin="ObstacleDetector" name="obstacle_detector">
+        <param name="burn_ms" value="$(var detect_burn)"/>
+        <param name="burn_jitter_ms" value="$(var detect_jitter)"/>
+        <param name="watchdog_ms" value="$(var watchdog_ms)"/>
+        <param name="silent_after" value="$(var detector_silent_after)"/>
+      </composable_node>
+    </node_container>
+    <node_container pkg="rclcpp_components" exec="component_container" name="brake_box" namespace="/safety">
+      <composable_node pkg="rt_av_demo" plugin="BrakeController" name="brake_controller">
+        <param name="burn_ms" value="$(var brake_burn)"/>
+        <param name="deadline_ms" value="$(var deadline_ms)"/>
+        <param name="max_outage_ms" value="$(var obstacles_outage_ms)"/>
+        <param name="watch_hz" value="$(var brake_watch_hz)"/>
+      </composable_node>
+    </node_container>
   </group>
 
   <group>

@@ -1,0 +1,21 @@
+# terms-rt-laptop.yaml with ONE fact ASSUMED: that the middleware's locks
+# follow a priority ceiling. No DDS on the laptop does (docs/research/
+# linux-rt-study.md section 6); a bound proved with this file holds only
+# under that assumption, and `just check-certified` says so beside it.
+terms:
+  # cyclictest, four hours in four runs (section 4).
+  kernel_release_latency: { longest: 34us, source: "cyclictest, docs/research/linux-rt-study.md section 4" }
+  # rtla osnoise, 15 minutes: the most of any 10 ms, on CPU 6 (section 3).
+  interrupts: { cost: 428us, period: 10ms, source: "rtla osnoise, docs/research/linux-rt-study.md section 3" }
+  # The nodes' non-executor threads on one CPU, 15 minutes, without
+  # play_launch's parameter check (section 6): the least of the windows is
+  # taken (#161).
+  middleware_threads:
+    windows: [{ cost: 441us, period: 20ms }, { cost: 889us, period: 100ms }]
+    source: "docs/research/linux-rt-study.md section 6, the 20 ms and 100 ms windows"
+  # Cyclone DDS's longest hold with nodes joining and leaving (section 6).
+  # ASSUMED here: a priority ceiling, which no DDS on the laptop has.
+  middleware_locks: { longest: 164us, source: "docs/research/linux-rt-study.md section 6, Cyclone DDS", protocol: ceiling }
+  # Waking play_launch's executor for a timer, `play_launch measure` on the
+  # laptop (docs/reports/rt-laptop/data/timer-alarm.txt).
+  release_overhead: { longest: 46us, source: "play_launch measure, docs/reports/rt-laptop/data/timer-alarm.txt" }
