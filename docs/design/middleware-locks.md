@@ -114,6 +114,37 @@ Measured with the census extension (#628 P1): composed rt_av_demo, UDPv4,
   section), every wait on the waiter's level. A first run with a build
   beside it saw six holds off the CPU per container; on a quiet host none.
   A loaded host is part of what the premise judges.
+- **Under load the holders do leave the CPU, and not by preemption.** The
+  same census beside a build loop in another worktree (memory locked with
+  `realtime.lock_memory: on`, so no fault reads from disk), with the census
+  telling a hold the thread gave up the CPU in (`off_cpu_blocked`, a
+  voluntary context switch) from one it was preempted in
+  (`off_cpu_preempted`): each container had **one** hold off the CPU in
+  the steady state in 90 s, **blocked**, never preempted, on Fast DDS's
+  `WaitSetImpl::wait` lock taken under `ConditionNotifier`, 15 to 72 us off
+  the CPU. The kernel's `migration/N` threads (priority 99, above every
+  real-time thread) ran 1000 to 1500 times on each real-time CPU, because
+  the build's ordinary threads were balanced onto CPUs 4, 6 and 8 while the
+  nodes idled, but they preempted no holder; every wait for a lock was on
+  the waiter's own level. What is left is a sleep in the kernel inside the
+  section: most likely an allocation that entered direct reclaim, or a page
+  fault waiting for the process's `mmap_lock`, under the build's memory
+  pressure. Telling which needs the kernel stack of that switch, which no
+  tool here records yet (P1 follow-up: the BPF helper records the
+  switching-out stack of a planned thread whose voluntary switch the lock
+  census marks).
+
+  So `no_suspension` does not hold on a loaded host, and the design does
+  not pretend it does: the premise reports each such hold as broken for
+  its window, with the lock, the site and the kind (blocked or
+  preempted), and a bound proved under it holds only for windows the
+  premise held. Two things narrow it, neither yet measured: real-time
+  CPUs the general scheduler does not use (a cpuset partition, which
+  `play_launch setcap --partition-cpus` provisions; it also keeps
+  `migration/N` off them), and no allocation inside a section (Fast DDS's
+  `WaitSetImpl` reuses its vectors after warm-up; one that grows is a
+  section that can block).
+
 - **The middleware's threads have names now**, after the function that
   created them (`threads.json`, and `locks.json` `threads_started` with the
   full creating site). Per container: `ResourceEven` (Fast DDS's event

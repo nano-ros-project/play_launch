@@ -2067,6 +2067,27 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
     // play_launch's graph event (#463, at `GraphCache::add_reader` and
     // `add_writer`); such a hold is a graph change's by its site (#473).
     assert_eq!(locks["steady_suspects"], 0, "{locks:#}");
+    // #628: Fast DDS takes some of its locks under others, and starts its
+    // threads through `std::thread`; each such thread is listed with the
+    // Fast DDS function that created it, and is named after it.
+    for p in processes {
+        let nested = p["sections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["library"] == "Fast DDS")
+            .flat_map(|r| r["phases"].as_object().unwrap().values())
+            .map(|c| c["nested"].as_u64().unwrap())
+            .sum::<u64>();
+        assert!(nested > 0, "no nested take: {p:#}");
+        let started = p["threads_started"].as_array().expect("threads_started");
+        assert!(
+            started.iter().any(|t| t["started_by"]
+                .as_str()
+                .is_some_and(|s| s.contains("libfastrtps"))),
+            "no thread started by Fast DDS: {p:#}"
+        );
+    }
     let _ = proc.try_wait();
 }
 

@@ -67,6 +67,8 @@ struct NestRow {
     nested: u64,
     outer: u64,
     cond_inside: u64,
+    off_blocked: u64,
+    off_preempted: u64,
 }
 
 /// The (lock, thread) table's entry points (#124 B).
@@ -235,7 +237,7 @@ struct Reported {
     /// Waits already reported per (lock, generation, waiter, holder).
     holder_waits: HashMap<(u64, u32, u32, i32), u64>,
     /// Nested takes and condition waits already reported per lock (#628).
-    nest: HashMap<u64, (u64, u64)>,
+    nest: HashMap<u64, [u64; 4]>,
     /// Threads named at creation already reported, by their place.
     starts: usize,
 }
@@ -244,7 +246,8 @@ struct Reported {
 pub(crate) fn enable(sink: &Sink) {
     // `cpu`: the holder's CPU time too, at about 20 times the cost.
     let mode = match std::env::var(ENV).as_deref() {
-        Ok("cpu") => 1 | 4,
+        // 8: and why a hold was off the CPU (#628).
+        Ok("cpu") => 1 | 4 | 8,
         Ok(_) => 1,
         Err(_) => return,
     };
@@ -783,28 +786,36 @@ fn nesting(
     // SAFETY: `row` is a valid `NestRow` for the C side to fill.
     while unsafe { take(i, &mut row) } != 0 {
         i += 1;
-        if row.lock == 0 || (row.nested == 0 && row.cond_inside == 0) {
+        let now = [
+            row.nested,
+            row.cond_inside,
+            row.off_blocked,
+            row.off_preempted,
+        ];
+        if row.lock == 0 || now == [0; 4] {
             continue;
         }
-        let last = reported.nest.entry(row.lock).or_insert((0, 0));
-        if *last == (row.nested, row.cond_inside) {
+        let last = reported.nest.entry(row.lock).or_insert([0; 4]);
+        if *last == now {
             continue;
         }
-        let (nested, cond) = (
-            row.nested.saturating_sub(last.0),
-            row.cond_inside.saturating_sub(last.1),
-        );
-        *last = (row.nested, row.cond_inside);
+        let d: Vec<u64> = now
+            .iter()
+            .zip(last.iter())
+            .map(|(n, l)| n.saturating_sub(*l))
+            .collect();
+        let (nested, cond) = (d[0], d[1]);
+        *last = now;
         events.push(InterceptionEvent {
             kind: EventKind::LockNest,
             _pad: [by_lib.get(&row.lock).copied().unwrap_or(0), 0, 0],
             handle: row.lock,
             topic_hash: row.outer,
-            cpu_ns: 0,
+            cpu_ns: d[3],
             stamp_sec: sat(nested) as i32,
             stamp_nanosec: sat(cond),
             monotonic_ns: 0,
-            tid: 0,
+            tid: sat(d[2]),
             payload_bytes: 0,
             recv_ns: 0,
         });

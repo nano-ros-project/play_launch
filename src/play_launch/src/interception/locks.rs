@@ -296,11 +296,12 @@ struct ProcessRow {
     locks_not_listed: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     holds_not_counted: Option<u64>,
-    /// Middleware locks taken while the thread held another, and the
-    /// condition waits made while a middleware lock was held (#628), counted
-    /// in the steady state and graph changes; startup is listed apart.
+    /// What the middleware's sections did that the `plain` protocol's
+    /// premises exclude (#628): a lock taken while the thread held another,
+    /// a condition wait made while one was held, and a hold off the CPU
+    /// because the holder blocked or was preempted; per lock and phase.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    nesting: Vec<NestRow>,
+    sections: Vec<NestRow>,
     /// The threads named at their creation after the function that created
     /// them (#628): `started_by` is that function's site.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -332,6 +333,10 @@ struct NestRow {
 struct NestCount {
     nested: u64,
     cond_waits_holding: u64,
+    /// Holds off the CPU in which the holder blocked (gave up the CPU
+    /// itself), and those in which it was preempted (#628).
+    off_cpu_blocked: u64,
+    off_cpu_preempted: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -452,6 +457,8 @@ impl LockBook {
             let c = n.phases.entry(phase).or_default();
             c.nested += e.stamp_sec.max(0) as u64;
             c.cond_waits_holding += u64::from(e.stamp_nanosec);
+            c.off_cpu_blocked += u64::from(e.tid);
+            c.off_cpu_preempted += e.cpu_ns;
             return;
         }
         if e.kind == EventKind::LockHolder {
@@ -646,7 +653,7 @@ impl LockBook {
                 })
                 .collect(),
             holds_not_counted: self.lost.get(&ring).copied(),
-            nesting: self.nesting(ring),
+            sections: self.nesting(ring),
             threads_started: self
                 .starts
                 .range((ring, i32::MIN)..=(ring, i32::MAX))
@@ -678,7 +685,9 @@ impl LockBook {
             n.phases
                 .iter()
                 .filter(|(p, _)| matches!(p, Phase::Steady | Phase::GraphChange))
-                .map(|(_, c)| c.nested + c.cond_waits_holding)
+                .map(|(_, c)| {
+                    c.nested + c.cond_waits_holding + c.off_cpu_blocked + c.off_cpu_preempted
+                })
                 .sum::<u64>()
         };
         let mut rows: Vec<(u64, u64, &Nest)> = self
@@ -1002,6 +1011,14 @@ mod tests {
         b.observe(0, &nest(0x10, 1, 0x20, 3, 0, 9 * S));
         b.observe(0, &nest(0x10, 1, 0x20, 5, 0, 12 * S));
         b.observe(0, &nest(0x20, 1, 0, 0, 2, 13 * S));
+        b.observe(
+            0,
+            &InterceptionEvent {
+                tid: 4,
+                cpu_ns: 1,
+                ..nest(0x20, 1, 0, 0, 0, 14 * S)
+            },
+        );
         b.observe(0, &nest(0x30, 5, 0x20, 9, 0, 13 * S));
         b.observe(
             0,
@@ -1016,19 +1033,21 @@ mod tests {
         let f = b.file(&|r| format!("m{r}"));
         let p = &f.processes[0];
         assert_eq!(
-            p.nesting.len(),
+            p.sections.len(),
             2,
             "rcl's lock is not listed: {:?}",
-            p.nesting
+            p.sections
         );
-        let inner = p.nesting.iter().find(|n| n.lock == "0x10").unwrap();
+        let inner = p.sections.iter().find(|n| n.lock == "0x10").unwrap();
         assert_eq!(inner.site.as_deref(), Some("f.so+0x1 inner"));
         assert_eq!(inner.outer.as_deref(), Some("0x20"));
         assert_eq!(inner.outer_site.as_deref(), Some("f.so+0x2 outer"));
         assert_eq!(inner.phases[&Phase::Startup].nested, 3);
         assert_eq!(inner.phases[&Phase::Steady].nested, 5);
-        let outer = p.nesting.iter().find(|n| n.lock == "0x20").unwrap();
+        let outer = p.sections.iter().find(|n| n.lock == "0x20").unwrap();
         assert_eq!(outer.phases[&Phase::Steady].cond_waits_holding, 2);
+        assert_eq!(outer.phases[&Phase::Steady].off_cpu_blocked, 4);
+        assert_eq!(outer.phases[&Phase::Steady].off_cpu_preempted, 1);
         assert_eq!(outer.outer, None);
         assert_eq!(p.threads_started.len(), 1);
         assert_eq!(p.threads_started[0].tid, 77);

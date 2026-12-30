@@ -211,7 +211,8 @@ pub enum EventKind {
     /// event, once a second. Field overload: `handle` = the lock, `topic_hash`
     /// = the outer lock last seen (0 none), `stamp_sec` = the nested takes,
     /// `stamp_nanosec` = the condition waits made while holding it,
-    /// `_pad[0]` = its library, `monotonic_ns` and `payload_bytes` as
+    /// `tid` = its holds off the CPU in which the thread blocked, `cpu_ns` =
+    /// those in which it was preempted, `_pad[0]` = its library, `monotonic_ns` and `payload_bytes` as
     /// `LockHolds`.
     LockNest = 44,
     /// A thread named at its creation after the function that created it

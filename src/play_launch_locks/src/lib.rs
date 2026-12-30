@@ -78,6 +78,8 @@ pub struct NestRow {
     pub nested: u64,
     pub outer: u64,
     pub cond_inside: u64,
+    pub off_blocked: u64,
+    pub off_preempted: u64,
 }
 
 #[cfg(test)]
@@ -565,6 +567,16 @@ mod tests {
             "taken under `outer`, and again on its return: {w:?}"
         );
         assert_eq!(w.cond_inside, 0, "a wait on a lock is not inside it: {w:?}");
+        // A hold that sleeps is off the CPU because it blocked.
+        unsafe { pl_locks_enable(1 | 2 | 4 | 8) };
+        let mut sleeper: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        unsafe {
+            libc::pthread_mutex_lock(&mut sleeper);
+            libc::usleep(2_000);
+            libc::pthread_mutex_unlock(&mut sleeper);
+        }
+        let z = nest(addr(&sleeper));
+        assert_eq!((z.off_blocked, z.off_preempted), (1, 0), "{z:?}");
         unsafe { pl_locks_enable(0) };
 
         // #628: a thread is named after the function that created it, and

@@ -58,6 +58,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -92,6 +93,12 @@ struct pl_lock_slot {
     _Atomic uintptr_t outer;
     // Condition waits made while this lock was held (not on it).
     _Atomic uint64_t cond_inside;
+    // Of the holds off the CPU, those in which the thread gave up the CPU
+    // itself (it blocked: a sleep, a wait, a page fault read from disk) and
+    // those in which it was only preempted, by the thread's context-switch
+    // counts (with `on & 8`; #628).
+    _Atomic uint64_t off_blocked;
+    _Atomic uint64_t off_preempted;
 };
 
 static struct pl_lock_slot slots[PL_SLOTS];
@@ -147,7 +154,8 @@ static _Atomic int owner_readable; // the self-test passed
 // taken on this thread since measuring began. A reading that is not complete
 // says so, through this, rather than reading short.
 static _Atomic uint64_t lost;
-// Bits: 1 on, 2 every caller (tests), 4 also the holder's CPU time. Reading
+// Bits: 1 on, 2 every caller (tests), 4 also the holder's CPU time, 8 also
+// why a hold was off the CPU (a `getrusage` per hold, about 300 ns more). Reading
 // the thread's CPU clock is a system call (about 350 ns each, measured), so
 // it is asked for, never the default.
 static _Atomic int on;
@@ -166,6 +174,7 @@ struct held {
     uint8_t lib;
     uint8_t kind;
     uint8_t mw; // counted in `mw_held`
+    uint32_t vcsw, ivcsw; // the thread's context switches when taken (`on & 8`)
 };
 static __thread struct held stack[PL_DEPTH] __attribute__((tls_model("initial-exec")));
 static __thread int depth __attribute__((tls_model("initial-exec")));
@@ -446,7 +455,7 @@ static void cond_wait_holding(void) {
 
 static void push(const void *lock, uint64_t wall, uint64_t cpu, uint16_t site, uint8_t lib,
                  uint8_t kind) {
-    stack[depth++] = (struct held){lock, wall, cpu, site, lib, kind, 0};
+    stack[depth++] = (struct held){lock, wall, cpu, site, lib, kind, 0, 0, 0};
 }
 
 // `lib`, `site`: the library and site to take it as, else 0xff to find them
@@ -465,6 +474,13 @@ static void taken_as(const void *lock, const void *caller, uint8_t kind, uint8_t
     if (lib != LIB_OTHER || (mode & 2)) {
         uint64_t cpu = (mode & 4) ? ns(CLOCK_THREAD_CPUTIME_ID) : 0;
         push(lock, ns(CLOCK_MONOTONIC), cpu, site, lib, kind);
+        if (mode & 8) {
+            struct rusage u;
+            if (getrusage(RUSAGE_THREAD, &u) == 0) {
+                stack[depth - 1].vcsw = (uint32_t)u.ru_nvcsw;
+                stack[depth - 1].ivcsw = (uint32_t)u.ru_nivcsw;
+            }
+        }
         if (middleware(lib, mode)) {
             stack[depth - 1].mw = 1;
             if (mw_held > 0) nested_under(lock, depth - 1);
@@ -518,8 +534,17 @@ static void given_as(const void *lock, uint8_t *lib_out, uint16_t *site_out) {
         atomic_store_explicit(&s->lib, h.lib, memory_order_relaxed);
         atomic_store_explicit(&s->kind, h.kind, memory_order_relaxed);
         atomic_fetch_add_explicit(&s->holds, 1, memory_order_relaxed);
-        if (with_cpu && wall > cpu + PL_OFF_CPU_NS)
+        if (with_cpu && wall > cpu + PL_OFF_CPU_NS) {
             atomic_fetch_add_explicit(&s->off_cpu, 1, memory_order_relaxed);
+            struct rusage u;
+            if ((atomic_load_explicit(&on, memory_order_relaxed) & 8) &&
+                getrusage(RUSAGE_THREAD, &u) == 0) {
+                if ((uint32_t)u.ru_nvcsw != h.vcsw)
+                    atomic_fetch_add_explicit(&s->off_blocked, 1, memory_order_relaxed);
+                else if ((uint32_t)u.ru_nivcsw != h.ivcsw)
+                    atomic_fetch_add_explicit(&s->off_preempted, 1, memory_order_relaxed);
+            }
+        }
         fetch_max(&s->longest, wall << PL_SITE_BITS | h.site);
         if (with_cpu) fetch_max(&s->max_cpu, cpu);
         if (middleware(h.lib, atomic_load_explicit(&on, memory_order_relaxed))) {
@@ -1130,6 +1155,8 @@ struct pl_nest_row {
     uint64_t nested;
     uint64_t outer;
     uint64_t cond_inside;
+    uint64_t off_blocked;
+    uint64_t off_preempted;
 };
 
 int pl_locks_nest_take(size_t i, struct pl_nest_row *out) {
@@ -1139,6 +1166,8 @@ int pl_locks_nest_take(size_t i, struct pl_nest_row *out) {
     out->nested = atomic_load_explicit(&s->nested, memory_order_relaxed);
     out->outer = atomic_load_explicit(&s->outer, memory_order_relaxed);
     out->cond_inside = atomic_load_explicit(&s->cond_inside, memory_order_relaxed);
+    out->off_blocked = atomic_load_explicit(&s->off_blocked, memory_order_relaxed);
+    out->off_preempted = atomic_load_explicit(&s->off_preempted, memory_order_relaxed);
     return 1;
 }
 
