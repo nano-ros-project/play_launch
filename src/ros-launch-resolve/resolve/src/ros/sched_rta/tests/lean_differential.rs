@@ -266,8 +266,9 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
         if claims.is_empty() && pools == 0 && clusters == 0 {
             continue;
         }
-        let (answers, _, route_answers, joint, refused) = run_checker(&exe, &r.certificates())
-            .unwrap_or_else(|e| panic!("seed {seed}: the checker failed: {e}"));
+        let (answers, _, route_answers, joint, refused) =
+            run_checker(&exe, &r.certificates().unwrap())
+                .unwrap_or_else(|e| panic!("seed {seed}: the checker failed: {e}"));
         asked += answers.len();
         // A case the engine wrote that the checker refused to decode.
         for (id, why) in &refused {
@@ -422,7 +423,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
             lower.below_cases.clear();
             lower.clusters.clear();
             lower.routes.clear();
-            if let Ok((a, ..)) = run_checker(&exe, &lower.certificates()) {
+            if let Ok((a, ..)) = run_checker(&exe, &lower.certificates().unwrap()) {
                 for (case, _) in &lower.cases {
                     for k in &case.claims {
                         lower_asked += 1;
@@ -472,7 +473,7 @@ fn dump_seed() {
     let host: Vec<&str> = s.host.iter().map(String::as_str).collect();
     let mut r = run_in(&s.launch, &s.contract, &s.plan, &host, false, false);
     eprintln!("{}\n{}\n{}", s.launch, s.contract, s.plan);
-    let certs = r.certificates();
+    let certs = r.certificates().unwrap();
     eprintln!("CERTS:\n{certs}");
     let exe = real_checker("dump_seed").unwrap();
     let out = std::process::Command::new(&exe)
