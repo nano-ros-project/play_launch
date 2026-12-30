@@ -1039,6 +1039,15 @@ test-lean-rta:
             cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_timer_feeding_its_own_level_is_judged_jointly
     fi
 
+# #34 (b): the engine's single-CPU claims against MAST, an independent
+# analyser (GPL-2.0-or-later, Universidad de Cantabria). Developer-only and
+# not gating: MAST is never linked, vendored or shipped. It reads the cases
+# `just test-lean-rta` writes; MAST is looked for at `$MAST_ANALYSIS`, else
+# `external/mast/x/mast-bin-linux-1-7-0-0/mast_analysis` (download the Linux
+# binary from https://mast.unican.es/ into external/mast/).
+mast-differential:
+    python3 scripts/mast_oracle.py --cases tmp/rta_check_cases.jsonl
+
 # Every submodule pin is on its tracking branch on the remote (CI runs it).
 check-submodule-pins:
     scripts/check_submodule_pins.sh
