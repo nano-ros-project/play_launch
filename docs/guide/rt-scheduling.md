@@ -2060,7 +2060,10 @@ rclcpp's `MultiThreadedExecutor` runs a
 `component_container_mt` (or a container given `--use_multi_threaded_executor`),
 each of its composables that has a process of its own under
 `--container-mode isolated`, and, as `check` takes it, any node that states
-`concurrency:`. Such an executor is analysed on one CPU and under `SCHED_FIFO` only. There a
+`concurrency:`, except a composable of a `component_container`: that container
+runs its composables on one thread, so their paths run serialised whatever the
+contract claims, and are analysed so, with an info
+(`concurrency-exceeds-executor`) saying the claim exceeds the executor. Such an executor is analysed on one CPU and under `SCHED_FIFO` only. There a
 worker that has started a callback keeps the CPU against the other workers, which
 share its priority, until the callback ends, so the executor still runs one callback at
 a time, whatever its callback groups. What the workers do between callbacks is
@@ -2283,7 +2286,11 @@ held a callback for 692 ms.
   not proved. A timer set late by less than its period is proved: its case
   states its executor's `sleep_setup` and the jitter it has besides, and
   ros-contract's checker computes the lateness again and refuses a jitter
-  below it (ros-contract #220). The proof takes as given the releases of everything that can delay a
+  below it (ros-contract #220). The checker counts the more urgent work by
+  its stated jitters; where a message releases some of it, `check` may count
+  that load by its sender's runs and find the timer less late. Such a timer's
+  CPU writes no case, and its bounds say so, since the checker would not
+  accept the lateness stated. The proof takes as given the releases of everything that can delay a
   bound, so a message's callback keeps the bounds at its own priority and below
   on its CPU from being proved until something proves its period and jitter.
   `check` writes the CPUs as one system with a stream from each such

@@ -130,8 +130,16 @@ id = "chain-response-time"
 lean = ["RlmProofs.Check.seriesCheck_sound", "RlmProofs.Check.latestCheck_sound", "RlmProofs.Check.earliestCheck_sound", "RlmProofs.Check.graphCheck_sound", "RlmProofs.Check.joinCheck_sound"]
 
 [[rule]]
+id = "concurrency-exceeds-executor"
+lean_none = "says a composable's `concurrency:` claims more than its single-threaded container runs; the paths are then analysed serialised, which the fixed-priority core's theorems cover, so the rule itself states no bound"
+
+[[rule]]
 id = "consistency-runtime"
 lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "dds-message-lost-runtime"
+lean_none = "relays the middleware's own count of lost messages (a DDS sample-lost status) when it grows; the middleware states the fact, and no bound of ros-contract's rests on it (it was `drop-rate-runtime`, named after a key removed in v0.3.48)"
 
 [[rule]]
 id = "deadline-runtime"
@@ -148,10 +156,6 @@ lean_none = "a log line saying this run could not judge the bound (a fact it nee
 [[rule]]
 id = "detection-unverified"
 lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
-
-[[rule]]
-id = "drop-rate-runtime"
-lean_none = "the key was removed in ros-contract v0.3.48 (`drop` became `max_outage`); only its name is kept, for the detection table"
 
 [[rule]]
 id = "endpoint-count-runtime"

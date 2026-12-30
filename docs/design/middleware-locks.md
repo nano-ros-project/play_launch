@@ -1,0 +1,426 @@
+# The middleware's locks in real-time processes
+
+Status: **design, for review** (#628). No product code yet.
+
+Owner of this document: what a run must make true. The certificate writer
+that states it (format 5 `lock_facts`, R10) is play 133's, after #613;
+section 4 is the interface the two of us agreed.
+
+## 0. The problem in one paragraph
+
+`just check-certified` (#620) bounds nothing in `examples/rt_av_demo` with
+the host terms as measured. The reason given for every callback is the
+same: the middleware's locks are plain mutexes with no stated protocol
+(`terms.middleware_locks.protocol: none`), so a thread that wants one can
+wait for a holder that any other thread preempts, without limit (#124).
+With the middleware's locks taken away (the counterfactual), all five
+callbacks are proved and ros-contract's checker accepts 5 of 5. So the
+middleware's locks are the one fact between the demo and a proved chain on
+the host as measured.
+
+This document says which locks a real-time thread really takes, what makes
+each provable, what the checker needs stated, how a run checks that it
+held, and how to get there. **Scope: Fast DDS 2.6 (Humble's default
+RMW).** Cyclone DDS comes later.
+
+## 1. Which locks a real-time thread takes: the census
+
+Measured, not inferred from names. `rt_av_demo` with `composed:=true`, the
+three safety containers on CPUs 4, 6 and 8 at SCHED_FIFO 38, 39 and 40
+(`bringup.system.composed.posix.yaml`), `--container-mode observable`,
+`--sched-apply warn`, `interception: { locks: cpu, locks_processes: all }`,
+90 s, on host118 (not PREEMPT_RT; see section 6). Two runs, identical but for
+the transport: Fast DDS's default (shared memory and UDP) and
+`FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. Source: `interception/locks.json` and
+`threads.json` of each run.
+
+### 1.1 Every thread of a real-time process is on one level and one CPU
+
+`threads.json`, both runs: each safety container has 12 threads (10 named
+`component_conta`, the executor and Fast DDS's own threads, which the
+kernel names after the process; `pl-locks`, the measuring thread; and
+`timer_alarm`), and **every one** is SCHED_FIFO at its container's priority
+on its container's CPU. The scheduling sweep (phase 38) applies the plan to
+every TID. This is the fact everything below rests on.
+
+### 1.2 Two kinds of lock, and only one is shared across levels
+
+| run | locks a real-time thread took | shared with a lower-priority thread | in shared memory | longest wait by a real-time thread on a shared lock |
+|---|---|---|---|---|
+| default transports | 898 | **44** | 44 | 312 us (`/safety/brake_box`, a lock in `/dev/shm/fastrtps_port*`) |
+| UDPv4 only | 818 | **0** | 0 | none |
+
+Every lock a real-time thread shared with a less urgent one was a Fast DDS
+shared-memory port mutex: one lock in a mapping several processes use,
+taken by the safety containers (on other CPUs, at other priorities) and by
+the best-effort `load_node` processes at SCHED_OTHER (the telemetry
+logger, 1387 holds, longest 36.8 us). No protocol on one CPU can describe
+that lock: its takers are on several CPUs and several levels, in several
+processes. With UDPv4 those locks are not taken at all.
+
+Every other lock is **process-private**: a mutex in one container's memory,
+taken only by that container's threads, which by 1.1 are all on one level
+and one CPU.
+
+### 1.3 How long the private locks are held
+
+Longest hold per phase (`locks.json` `phases`), wall time, with the number
+of holds that spent more than 20 us off the CPU after the slash:
+
+| container | library | locks | steady | graph change | startup |
+|---|---|---|---|---|---|
+| lidar_box, default | Fast DDS | 313 | 302.2 us / 0 | 373.8 us | 6374.8 us / 63 |
+| lidar_box, UDPv4 | Fast DDS | 257 | 352.0 us / 0 | 448.1 us | 1366.6 us / 0 |
+| detector_box, default | Fast DDS | 320 | 249.1 us / 0 | 339.6 us | 10510.0 us / 71 |
+| detector_box, UDPv4 | Fast DDS | 264 | 223.6 us / 0 | 337.1 us | 1532.7 us / 0 |
+| brake_box, default | Fast DDS | 301 | 349.0 us / 0 | 354.2 us | 10796.3 us / 98 |
+| brake_box, UDPv4 | Fast DDS | 245 | 383.3 us / 0 | 338.5 us | 1512.5 us / 0 |
+| each, either | rcl | 22 | 13 to 30 us / 0 | 11 to 20 us | 12.4 to 16.3 ms (node creation) |
+| each, either | rmw | 14 to 20 | none held | 3.4 to 22.3 us | 11.0 to 14.7 ms (node creation) |
+
+The steady-state Fast DDS sites are `StatelessWriter::unsent_changes_reset`
+and `ReceiverResource::OnDataReceived`. In steady state no hold went off
+the CPU in either run. At startup the default transports had 63 to 98 holds
+off the CPU per container, and UDPv4 had none. Startup and graph changes
+are a different phase (a phase's term holds only while no node, endpoint or
+participant appears or leaves, `locks.json`'s note), so a bound proved on
+the steady figures is stated as such (section 4).
+
+### 1.4 What this census does not show yet
+
+- **Nesting.** The interposer keeps a stack of the locks each thread holds
+  (`locks.c`, `depth`), but `locks.json` does not report a lock taken while
+  another is held. Section 3 needs it.
+- **Condition waits with another lock held.** `pthread_cond_wait` and
+  `pthread_cond_timedwait` are wrapped; a wait releases its own mutex, which
+  is fine, but a wait while holding a *different* mutex suspends inside that
+  section. Not reported yet.
+- **Locks interposition cannot see** (section 2.3).
+- **A PREEMPT_RT host.** On PREEMPT_RT a plain `pthread_mutex` is the same
+  futex, but the kernel's own locks become sleeping rt_mutexes, and the
+  study saw Fast DDS's holders sleep in steady state (#244) where this host
+  shows none. Every hold length here is host118's, not the target's.
+
+## 2. Per lock: remove it from the path, or prove it
+
+### 2.1 The shared-memory locks: remove them (option B)
+
+Take the shared-memory transport off the real-time processes:
+`FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. Measured on this demo, with the same
+two runs:
+
+| | chain p50 | chain p99 | chain max | CPU lidar / detector / brake box |
+|---|---|---|---|---|
+| default transports | 13.77 ms | 14.39 ms | 15.16 ms | 11.8 / 48.4 / 20.9 % |
+| UDPv4 | 13.61 ms | 13.98 ms | 15.43 ms | 11.7 / 48.4 / 20.4 % |
+
+(4217 and 4218 chains after the first 250, from the brake's `CHAIN`
+lines; CPU from each container's `metrics.csv`, the last two thirds of the
+run.) **The range measured is 33 to 38 bytes a message at 50 Hz** (the
+three safety topics' `mean_message_bytes` in `endpoint_stats.json`), and
+for that range the cost is within run-to-run noise. It does not carry to
+large messages: a point cloud over UDP is copied through the kernel and,
+past one datagram, fragmented and reassembled, where shared memory hands
+over a buffer.
+
+So the fact is stated **with the range it was measured for**, and the run
+judges every real-time topic against it:
+
+```yaml
+realization:
+  middleware:
+    transport: udpv4
+    measured_for: { max_message: 38B, max_rate: 50Hz, run: "host118 play_log/<run>" }
+```
+
+A real-time topic whose messages exceed `max_message` (from
+`endpoint_stats.json`, as Health reads it now) is a Health issue,
+`rt_transport_unmeasured`: the latency and CPU the plan assumed for the
+transport were not measured at that size. Past one UDP datagram it joins
+the existing D2 rule, `large_udp_message` (`health/host.rs`), which today
+warns only where UDP is certain (Cyclone DDS) because Fast DDS takes shared
+memory on one host; with the transport stated as `udpv4` it is certain for
+Fast DDS too, so the rule warns there as well. Measuring a larger size is a
+new run and a new `measured_for`, never an extrapolation.
+
+It is a configuration, so it is **stated**, not hidden in an environment
+variable: the platform file's `realization:` gains the transport the
+real-time nodes use (`realization.middleware: { transport: udpv4 }`, the
+exact key to settle with play 133), play_launch sets the environment for
+those processes from it, and the run checks it in `dds_report.txt` (the
+transports each participant opened) and in a premise (section 5). The
+existing `shm-priority-inversion` warning already names the fix; with the
+fact stated it becomes a check.
+
+What B gives up: shared memory's throughput for large messages on the real-time
+nodes only. Best-effort nodes keep their transport, so a mixed topic
+between a real-time and a best-effort node goes over UDP. Fast DDS matches
+transports by locator, so that works without configuration on the
+best-effort side.
+
+### 2.2 The private locks: one level, one CPU, so the existing `plain` (option A0)
+
+nros 241's answer (2026-12-30): formats 3 to 5 already judge
+`facts.lock_facts` with protocol `plain` **when every taker is on one
+level**, with `ceiling` and `inherit` for the other cases, proved sound
+(ros-contract #138). By 1.1, every taker of a private lock in a safety
+container is on one level and one CPU. So the private locks need **no
+interposer at all**: the protocol that runs is the one stated, a plain
+futex mutex among threads of equal SCHED_FIFO priority on one CPU, where a
+holder is never preempted by another taker (equal priorities do not preempt
+each other under SCHED_FIFO), only by more urgent work, which the analysis
+already charges.
+
+What must be true for that, and what checks each (section 5):
+
+1. Every taker is a thread of the container, at the container's priority,
+   on its CPU (`threads.json`, the sweep).
+2. No taker is in another process: no lock in a shared mapping (`locks.json`
+   `sharing.in_shared_memory` = 0; true under 2.1).
+3. **No section suspends**: no hold off the CPU (`holds_off_cpu` = 0 in the
+   phase the bound is for), no condition wait or blocking call with another
+   lock held (1.4, to be measured).
+4. **Nesting**, as the format requires (`nested: false` is what the checker
+   reads). Fast DDS very likely nests its locks (a writer's mutex around its history's, by its source); the census extension (section 5) measures it.
+   Whether nesting among same-level takers on one CPU is admissible under
+   `plain` (a nested section only makes the outer section longer, and no
+   taker can preempt the holder) is the open question to nros 241 in
+   section 3. If it is not, those locks stay NOT BOUNDED until a format
+   admits them; the design does not state `nested: false` for code that
+   nests.
+
+### 2.3 Where `plain` does not hold: a ceiling (option A), and what interposition cannot reach
+
+`plain` stops holding the moment a process mixes levels: a container whose
+composables run at different priorities (a ranked container is one thread
+today, but a pinned pool or `--container-mode isolated` with differing
+priorities is not), or a middleware thread deliberately given a priority of
+its own. For those, the protocol to realize is **`ceiling`, exactly as
+formats 3 to 5 state it**: immediate priority ceiling, the mutex set to
+`PTHREAD_PRIO_PROTECT` with `prioceiling` equal to the most urgent taker's
+SCHED_FIFO priority (`pthread_mutexattr_setprotocol`,
+`pthread_mutexattr_setprioceiling`, or `pthread_mutex_setprioceiling` on an
+existing mutex), one CPU, no suspension inside a section. That is what the
+checker proves; format 16's `fifo_suspend` (a ticket FIFO with the holder
+boosted above the cluster) is a different protocol and is **not** what an
+interposer setting `PTHREAD_PRIO_PROTECT` realizes, so it is never stated
+for it.
+
+The interposer would set the protocol when a mutex is first taken by a
+thread of a real-time process (glibc allows changing a mutex's ceiling
+while unlocked, and its protocol only at initialization, so the wrapper has
+to wrap `pthread_mutex_init` as well, and a statically initialized mutex,
+`PTHREAD_MUTEX_INITIALIZER`, has no init call to wrap: that is a gap).
+What interposition cannot reach, or must handle:
+
+- **Condition variables.** `pthread_cond_wait` releases and retakes its
+  mutex inside libc. With `PTHREAD_PRIO_PROTECT` glibc's condvar works,
+  but the wrapper must see both edges to measure, and a wait with another
+  mutex held is a suspension inside a section (refused).
+- **trylock and timedlock** paths: a `pthread_mutex_timedlock` that times out
+  is a waiter that gave up; it changes nothing for the holder, but it must
+  be counted as a wait, not a hold.
+- **Robust and process-shared mutexes** (Fast DDS's shared memory): several
+  processes, several CPUs. Not single-CPU; removed by 2.1 instead.
+- **glibc's internal `lll` locks** (malloc arenas, stdio, the dynamic
+  linker, `pthread_once`): they never pass through `pthread_mutex_*`, so no
+  interposer sees them, and no protocol can be set on them. Within one
+  single-level process they are still `plain` among equals, but they are
+  **not measured**: the design states them as unverified, and reduces them
+  (no `printf` on a real-time path, memory locked and preallocated, the
+  dynamic linker done before the first callback: `LD_BIND_NOW`).
+- **Futex-based locks of the middleware's own** (Fast DDS's
+  `TimedConditionVariable`, `std::atomic` spin loops): not mutexes. The
+  census (`locks.json`'s note: semaphores and futex waits are not measured)
+  does not see them; whether Fast DDS 2.6 has any on a real-time path is
+  read from its source before a ceiling is claimed there.
+
+Cost and risk of A, for when it is needed: glibc raises and restores the
+holder's priority with a system call on a `PTHREAD_PRIO_PROTECT` lock and
+unlock, where a plain futex makes none uncontended, so on the 2.4 to 4.0
+million holds per 90 s per container measured here, that is tens of
+microseconds of CPU per second per container, to be measured. Changing a
+library's internal mutexes' protocol can deadlock code that relies on
+recursive or error-checking types; the interposer keeps the type and changes
+only the protocol and ceiling.
+
+### 2.4 Holders that sleep (#244)
+
+A holder that leaves the CPU inside a section breaks `plain` and `ceiling`
+alike. What sends a holder off the CPU, and what removes it:
+
+| cause | removed by | left |
+|---|---|---|
+| a page fault (first touch, or memory paged out) | `realtime.lock_memory` (mlockall, `play_launch_memlock`) and touching memory at startup | faults on memory mapped after startup (a new endpoint) |
+| allocation (`malloc` taking an arena lock, `mmap`) | preallocation; a real-time allocator is out of scope | Fast DDS allocates on graph changes, so bounds are for the steady phase |
+| logging I/O (`printf` to a full pipe, `RCLCPP_*` to a file) | no logging on a real-time path; play_launch's console drain never blocks a writer (#0112) | the brake's `CHAIN` line is a `printf` on the real-time path; `just bound` already turns it off (`for_bound()`), since its first run was late by a `printf` that waited 692 ms for the disk |
+| a nested blocking call (a synchronous send, a full history with `KEEP_ALL`) | `KEEP_LAST`, asynchronous publishing where the middleware offers it | measured by 1.4's condition-wait record |
+
+Where a cause cannot be removed, the lock it is held under stays NOT
+BOUNDED, named with the cause. Host118 shows no hold off the CPU in steady
+state under either transport; the study's PREEMPT_RT laptop showed them
+(#244), so the PREEMPT_RT run (section 6) decides this.
+
+### 2.5 The middleware's threads are interference, and what bounds their work
+
+At the container's priority on its CPU (1.1), Fast DDS's receive, event and
+announcer threads delay every callback there: they are tasks of the CPU's
+case, not background. Two consequences.
+
+**A measured cost is an assumption.** Their cost and period come from a
+run. A bound that rests on them is "certified, assuming the measured
+budget" in the verdict's words, the same standing as a callback's measured
+budget (#620's MEASURED label), never "guaranteed". The certificate names
+the run they came from, and the premise of section 4 judges every later run
+against them.
+
+**Their work is not periodic, so it needs a stated bound.** What the
+middleware threads do in steady state:
+
+| work | driven by | what bounds it |
+|---|---|---|
+| receiving user data | the subscribed topics' publishers | the topics' rates, already in the contract (the receive thread runs once per sample delivered, plus the heartbeats below) |
+| heartbeats and acknowledgements (reliable QoS) | the number of matched reliable endpoints and the heartbeat period | matched endpoints × (1 / heartbeat period), from the endpoints this process created (`endpoints.tsv`) and Fast DDS's heartbeat period (default 3 s; stated where changed) |
+| participant announcements | the number of participants in the domain | participants × (1 / announcement period); Fast DDS announces every 3 s by default |
+| discovery of a new participant or endpoint | a node joining or leaving | **not periodic**: bounded only by a stated arrival curve of graph changes |
+
+So the terms state, per middleware thread, `cost` per job and an arrival
+curve, not a bare period:
+
+```yaml
+terms:
+  middleware_threads:
+    threads:
+      - name: "/safety/detector_box#<receive>"
+        cpu: 6
+        priority: 39
+        cost: <us>                                   # measured, run named
+        arrival: { rate: <Hz>, burst: <n> }          # from the rows above
+    participants: { max: 12 }                        # stated: the domain's ceiling
+    graph_changes: { max: 1, in: 10s }               # stated: discovery's arrival curve
+```
+
+The participant ceiling and the graph-change curve are **stated
+requirements of the deployment**, not measurements: a run cannot show how
+many participants a domain will ever hold. The census run had 11
+participants (ten processes and play_launch) and one graph change in
+steady state (`locks.json` `graph_changes`).
+
+**A participant joining mid-run is a covered phase, not an exclusion.**
+`locks.json` already splits holds into startup, steady state and graph
+change. A bound used while the system runs has to hold through graph
+changes, since a monitoring tool or a respawn can join at any time. So the
+blocking term for a lock is max(steady, graph_change), as `locks.json`'s
+note already says, and the middleware threads' cost includes their
+graph-change jobs at the stated arrival curve. Only **startup**, before
+the plan's first release, is outside the bound, and the premise says so.
+The premise of section 4 checks the stated curve: more participants than
+`participants.max`, or graph changes faster than stated, is a broken
+premise for that window, named, not a silent widening.
+
+## 3. What the checker needs stated
+
+Per CPU case (format 5), as agreed with play 133 (who writes it) and
+checked with nros 241:
+
+```yaml
+terms:
+  middleware_threads:
+    source: "<run>"
+    threads:                     # new: each middleware thread as a task (ros-contract #171)
+      - { name: "/safety/detector_box#<thread>", cpu: 6, priority: 39, cost: <us>, period: <ms>, jitter: <ms> }
+  middleware_locks:
+    source: "<run>"
+    protocol: plain              # or ceiling where a process mixes levels (2.3)
+    nested: false                # stated, never defaulted; only where true (2.2, item 4)
+    longest: 383us               # the premise monitor judges against it
+    locks:                       # new
+      - key: "<library>+<site>"  # stable per process: the call site locks.json groups by (#174)
+        takers:
+          - { thread: "/safety/detector_box", section: <us> }
+          - { thread: "/safety/detector_box#<thread>", section: <us> }
+        # ceiling: <priority>    only with protocol: ceiling
+```
+
+`terms:` is the `--host` file play_launch parses itself (`host_terms.rs`),
+so no ros-contract release is needed; it can move under `measured.<target>`
+later without changing the writer.
+
+Still open, each blocking a proof until answered:
+
+1. **Nested sections under `plain`** (nros 241): is `plain` with nesting
+   among one level's takers on one CPU admissible, as a longer section, or
+   must it be `nested: false`?
+2. **Naming the middleware's threads.** Fast DDS 2.6 does not name its
+   threads; the kernel shows them as the process (`component_conta`). A task
+   needs a stable name and a cost and period of its own. The interposer can
+   name a thread by the start routine `pthread_create` was given
+   (interposing `pthread_create` as `locks.c` interposes the mutex calls),
+   which gives Fast DDS's receive, event and announcer threads distinct
+   names; their costs and periods come from `callbacks.json`-style
+   per-thread accounting, which today covers only the executor (#171).
+3. **SCHED_OTHER takers.** Under 1.1 there are none in a real-time process;
+   if a process ever has one, the lock is refused, not certified.
+
+## 4. How a run checks that it held
+
+Each fact stated in section 3 is a premise the run judges, as the existing
+`middleware_locks` premise judges `longest` today:
+
+- **`premises.json`**, premise `middleware-locks-protocol`: over the window,
+  every real-time process's threads on one level and one CPU
+  (`threads.json`, read each second as now), no lock in shared memory taken
+  by a real-time thread (`locks.json` `sharing`), no hold off the CPU, no
+  nesting where `nested: false` was stated, and every section within its
+  stated length. Each reports held, broken or not observed, with the
+  phase.
+- **Health issues**: `rt_lock_shared` (a real-time thread took a lock in
+  shared memory: the transport fact did not hold), `rt_lock_off_cpu` (a
+  holder slept), `rt_lock_nested`, and the existing hold-exceeded check,
+  each naming the lock key and the thread.
+- **The transport** (2.1): `dds_report.txt` lists the transports each
+  participant opened; a real-time participant with shared memory open
+  under a stated `udpv4` is a broken premise.
+- The middleware threads' stated arrival (2.5): participants counted in
+  the domain (`discovery.json`, Health's `discovery_pressure` source) against
+  `participants.max`, and graph changes against their curve. A window that
+  breaks either is named.
+- The phases: a bound covers steady state **and** graph changes (2.5);
+  only startup is excluded, and the premise reports which phases each
+  window held through.
+- The transport's measured range (2.1): `rt_transport_unmeasured` and
+  `large_udp_message` for a real-time topic outside `measured_for`.
+
+## 5. Prototype plan
+
+On host118 (no PREEMPT_RT), in this order, each its own PR:
+
+1. **Census extension**: `locks.json` reports, per lock, the locks held
+   when it was taken (nesting) and condition waits with another lock held;
+   `pthread_create` interposed to name threads by start routine. Re-run the
+   census; this answers 2.2's item 4 and section 3's question 2 with data.
+2. **The transport as a stated fact** (2.1): the platform key, play_launch
+   setting it for real-time processes, the `dds_report` check and the
+   premise. rt_av_demo's composed platform file states it.
+3. **The writer** (play 133, R10): `lock_facts` from the grown terms.
+4. **The premise and Health checks** (section 4).
+5. `just check-certified` with the measured terms, the transport stated and
+   the locks as `plain`: from NOT BOUNDED to proved, or to the exact
+   remaining reason.
+
+Option A's interposer (2.3) is built only if a process that mixes levels
+needs it; rt_av_demo does not.
+
+## 6. What needs the PREEMPT_RT host (#618)
+
+- Every hold length in 1.3, and whether any holder sleeps in steady state
+  (#244 saw them on the laptop). Host118's zeros are not the target's.
+- The `lll` locks and futex waits (2.3), which only a kernel trace there can
+  show (`sched_switch` with the holder's stack, as the study did).
+- The cost of UDPv4 on the target's network stack, for the demo's messages
+  and for a larger one.
+- The run comparison: each certified bound against the observed response,
+  the chain's included.
+
+Until then the design's figures are host118's, named as such, and a bound
+proved from them is proved for host118's terms, not the laptop's.
