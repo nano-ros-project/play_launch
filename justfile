@@ -1023,6 +1023,8 @@ test-lean-rta:
     if [ -n "$exe" ]; then
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
+        # A third oracle (#34 (a)): ros-contract's simulator on those cases.
+        python3 ../../scripts/sim_oracle.py --cases "$cases"
         # What the differential with messages certifies as proved (#34).
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
             cargo test -p ros-launch-rt-engine --test differential_messages -- --nocapture
