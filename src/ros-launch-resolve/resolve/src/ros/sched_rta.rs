@@ -35,8 +35,9 @@ use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers, cert_line,
     certificate::{
-        self, BelowCase, Case, ClusterCase, PinnedBy, PoolAbove, PoolCase, PoolClaim, PoolFacts,
-        PoolHead, PoolJob, Premises, Producer, Stream, SystemCase,
+        self, BelowCase, Case, CaseExt, ClusterCase, PinnedBy, PoolAbove, PoolCase, PoolClaim,
+        PoolFacts, PoolHead, PoolJob, Premises, Producer, Stream, SystemCase, SystemCaseExt, at,
+        ix,
     },
     chains, cluster, pool, route, search,
 };
@@ -756,10 +757,13 @@ impl<'a> Builder<'a> {
                     // the longest delivery.
                     streams.push(Stream {
                         consumer: certificate::End {
-                            case: p,
-                            task: *task,
+                            case: certificate::at(p),
+                            task: certificate::at(*task),
                         },
-                        producer: certificate::End { case: q, task: j },
+                        producer: certificate::End {
+                            case: certificate::at(q),
+                            task: certificate::at(j),
+                        },
                         best: 0,
                         dmin: 0,
                         dmax: *transit,
@@ -782,7 +786,12 @@ impl<'a> Builder<'a> {
         // window here, a premise only (#206).
         let producers: BTreeSet<(usize, usize)> = streams
             .iter()
-            .map(|s| (s.producer.case, s.producer.task))
+            .map(|s| {
+                (
+                    certificate::ix(s.producer.case),
+                    certificate::ix(s.producer.task),
+                )
+            })
             .collect();
         let cases: Vec<Case> = parts
             .into_iter()
@@ -790,7 +799,8 @@ impl<'a> Builder<'a> {
             .map(|(q, p)| {
                 let mut claims = p.all;
                 for w in p.windows {
-                    if producers.contains(&(q, w.task)) && !claims.iter().any(|c| c.task == w.task)
+                    if producers.contains(&(q, certificate::ix(w.task)))
+                        && !claims.iter().any(|c| c.task == w.task)
                     {
                         claims.push(w);
                     }
@@ -803,9 +813,10 @@ impl<'a> Builder<'a> {
             name: "play_launch check".into(),
             version: crate::producer::DEFAULT_VERSION.into(),
         };
-        self.systems
-            .borrow_mut()
-            .push((SystemCase::new("system", producer, cases, streams), names));
+        self.systems.borrow_mut().push((
+            certificate::system_case("system", producer, cases, streams),
+            names,
+        ));
     }
 
     /// The dispatch lag Δ of this target's clusters: `measured.<target>.
@@ -1006,7 +1017,7 @@ impl<'a> Builder<'a> {
             version: crate::producer::DEFAULT_VERSION.into(),
         };
         let names = tasks.iter().map(|t| t.name.clone()).collect();
-        let case = ClusterCase::new(
+        let case = certificate::cluster_case(
             &id,
             producer,
             set.len() as u32,
@@ -3195,7 +3206,10 @@ impl<'a> Builder<'a> {
                 .collect();
             case.claims.retain(|c| {
                 matches!(
-                    (&verdicts.get(c.task).map(|v| &v.outcome), &found.verdicts[0][c.task].outcome),
+                    (
+                        &verdicts.get(certificate::ix(c.task)).map(|v| &v.outcome),
+                        &found.verdicts[0][certificate::ix(c.task)].outcome,
+                    ),
                     (Some(Outcome::Bounded(a)), Outcome::Bounded(b)) if a == b
                 )
             });
@@ -3268,9 +3282,11 @@ impl<'a> Builder<'a> {
                 return Err(format!("the cost of {}", cb.name));
             };
             let (a, releases, from) = match (cb.releases.as_slice(), given.releases.as_slice()) {
-                ([Release::Every(Fact::Known(a))], [Release::Every(_)]) => (*a, "proved", None),
+                ([Release::Every(Fact::Known(a))], [Release::Every(_)]) => {
+                    (*a, certificate::Releases::Proved, None)
+                }
                 ([Release::Every(Fact::Known(a))], [Release::After { callback, .. }]) => {
-                    (*a, "stream", Some(callback.clone()))
+                    (*a, certificate::Releases::Stream, Some(callback.clone()))
                 }
                 _ => {
                     return Err(format!(
@@ -3284,8 +3300,9 @@ impl<'a> Builder<'a> {
                 cost,
                 period: a.period,
                 jitter: a.jitter,
-                releases: releases.into(),
+                releases: Some(releases),
                 from,
+                burst: None,
             });
             names.push(cb.name.clone());
         }
@@ -3302,16 +3319,25 @@ impl<'a> Builder<'a> {
             }
             entries.push(PoolAbove {
                 name: a.name.clone(),
-                cpu: cpus[p.set[a.cpu]].unwrap_or_default(),
+                cpu: u64::from(cpus[p.set[a.cpu]].unwrap_or_default()),
                 cost: *cost,
                 period: arrival.period,
                 jitter: arrival.jitter,
-                priority: if a.equal { "equal" } else { "above" }.into(),
+                priority: if a.equal {
+                    certificate::Priority::Equal
+                } else {
+                    certificate::Priority::Above
+                },
                 r: a.equal.then_some(a.bound).flatten(),
                 // A load as the CPUs' cases state it: its stated work, by
                 // its stated period (format 5's `releases` absent).
-                releases: if a.from.is_some() { "stream" } else { "proved" }.into(),
+                releases: Some(if a.from.is_some() {
+                    certificate::Releases::Stream
+                } else {
+                    certificate::Releases::Proved
+                }),
                 from: a.from.clone(),
+                burst: None,
             });
         }
         let claim = pool_window(&jobs, &entries, handoff, wake).ok_or_else(|| {
@@ -3321,14 +3347,14 @@ impl<'a> Builder<'a> {
         let case = PoolCase {
             format: certificate::FORMAT_POOL,
             id,
-            producer: Producer {
+            producer: Some(Producer {
                 name: "play_launch check".into(),
                 version: crate::producer::DEFAULT_VERSION.into(),
-            },
+            }),
             facts: PoolFacts {
                 pool: PoolHead {
                     thread: name.clone(),
-                    set,
+                    set: set.iter().map(|&c| u64::from(c)).collect(),
                     wake,
                     handoff,
                     dispatch: "work-conserving".into(),
@@ -3338,13 +3364,13 @@ impl<'a> Builder<'a> {
                         distro: std::env::var("ROS_DISTRO").unwrap_or_else(|_| "unknown".into()),
                         test: PINNED_BY_TEST.into(),
                     },
-                    fifo: self.class_of(name) == Some("SCHED_FIFO"),
+                    fifo: Some(self.class_of(name) == Some("SCHED_FIFO")),
                     // The plan's set, which play_launch applies and audits
                     // (`sched_changed`), and its pins (#522).
-                    set_fixed: true,
-                    throttling: self.host.throttle().is_some(),
-                    confined: true,
-                    suspends: false,
+                    set_fixed: Some(true),
+                    throttling: Some(self.host.throttle().is_some()),
+                    confined: Some(true),
+                    suspends: Some(false),
                 },
                 jobs,
                 above: entries,
@@ -3419,7 +3445,12 @@ impl<'a> Builder<'a> {
                     after: None,
                 };
                 let mut charged = Vec::new();
-                for a in pool_case.facts.above.iter().filter(|a| a.cpu == cpu) {
+                for a in pool_case
+                    .facts
+                    .above
+                    .iter()
+                    .filter(|a| a.cpu == u64::from(cpu))
+                {
                     // An equal one runs within(C, T, R + J, L), at most what
                     // its jitter widened by its response less its cost gives.
                     let jitter = a.jitter + a.r.map_or(0, |r| r.saturating_sub(a.cost));
@@ -3711,10 +3742,10 @@ impl<'a> Builder<'a> {
                         .map(|c| c.name.as_str())
                         .collect();
                     for (task, name) in case.facts.tasks.iter_mut().zip(&names) {
-                        task.set_late = stateable.get(*name).copied();
+                        task.set_late = stateable.get(*name).cloned();
                     }
                     case.format = case.format.max(certificate::FORMAT_RELEASES);
-                    case.r_ends.get_or_insert("tail");
+                    case.r_ends.get_or_insert(certificate::REnds::Tail);
                     self.set_late.set(true);
                 }
                 if core.threads.iter().any(|t| {
@@ -3744,11 +3775,18 @@ impl<'a> Builder<'a> {
                 let windows: Vec<certificate::Claim> = case
                     .claims
                     .iter()
-                    .filter(|c| names.get(c.task).is_some_and(|n| shorter.contains(&**n)))
+                    .filter(|c| {
+                        names
+                            .get(ix(c.task))
+                            .is_some_and(|n| shorter.contains(&**n))
+                    })
                     .cloned()
                     .collect();
-                case.claims
-                    .retain(|c| names.get(c.task).is_none_or(|n| !shorter.contains(&**n)));
+                case.claims.retain(|c| {
+                    names
+                        .get(ix(c.task))
+                        .is_none_or(|n| !shorter.contains(&**n))
+                });
                 // #234, format 5: a callback a message releases is stated
                 // with unproved releases. A claim above every such one is a
                 // proof; the others go in a twin with the releases given, whose
@@ -4764,7 +4802,10 @@ fn route_of(
     let place = |names: &[Vec<String>], name: &str| {
         names.iter().enumerate().find_map(|(case, n)| {
             let task = n.iter().position(|x| x == name)?;
-            Some(certificate::End { case, task })
+            Some(certificate::End {
+                case: at(case),
+                task: at(task),
+            })
         })
     };
     let Some(Part::Task(first)) = parts.first() else {
@@ -4795,10 +4836,11 @@ fn route_of(
                 .ok_or_else(|| {
                     format!(
                         "no stream carries {}'s messages to {}",
-                        names[pair[0].case][pair[0].task], names[pair[1].case][pair[1].task]
+                        names[ix(pair[0].case)][ix(pair[0].task)],
+                        names[ix(pair[1].case)][ix(pair[1].task)]
                     )
                 })?;
-            streams.push(k);
+            streams.push(at(k));
         }
         let leg = certificate::RouteLeg {
             start: run[0],
@@ -4819,10 +4861,10 @@ fn route_of(
             }
             Part::Leg { from_out, bound_ms } => {
                 legs.push(certificate::Leg::Route(close(&mut run, system, names)?));
-                legs.push(certificate::Leg::External {
+                legs.push(certificate::Leg::External(certificate::ExternalLeg {
                     from_out: from_out.clone(),
                     bound: (bound_ms * MS).round() as Ns,
-                });
+                }));
             }
         }
     }
@@ -4835,16 +4877,16 @@ fn route_of(
             bound,
         };
         let total = system
-            .route_total(&route)
+            .route_total(route.start, &route.streams)
             .ok_or_else(|| "a task on it has no claim".to_string())?;
-        return Ok((s, system.add_route(route), false, total));
+        return Ok((s, system.push_route(route), false, total));
     }
     legs.push(certificate::Leg::Route(last));
     let c = certificate::Chain { legs, bound };
     let total = system
         .chain_total(&c)
         .ok_or_else(|| "a task on it has no claim".to_string())?;
-    Ok((s, system.add_chain(c), true, total))
+    Ok((s, system.push_chain(c), true, total))
 }
 
 /// Whether ros-contract's format 7 answers `found`'s route (#372): a latest
@@ -5132,6 +5174,11 @@ impl Responses {
         let mut out = String::new();
         let mut put = |c: &dyn CertLine| -> Result<(), cert_line::Refused> {
             out += &c.line()?;
+            // #31: each line reads back as the case that wrote it.
+            #[cfg(test)]
+            if let Err(e) = cert_line::round_trip(c) {
+                panic!("{e}");
+            }
             out.push('\n');
             Ok(())
         };
@@ -5162,58 +5209,7 @@ impl Responses {
                 put(case)?;
             }
         }
-        // #31: line for line what rt-engine's own serde writer wrote,
-        // JSON-equal, while that writer is kept for this.
-        #[cfg(test)]
-        self.same_as_old_writer(&out);
         Ok(out)
-    }
-
-    /// The certificates as rt-engine's own serde writer wrote them, before
-    /// ros-contract's certificate crate (#31), checked against `new` line
-    /// for line.
-    #[cfg(test)]
-    fn same_as_old_writer(&self, new: &str) {
-        let cases = self
-            .cases
-            .iter()
-            .map(|(c, _)| serde_json::to_value(c).unwrap());
-        let systems = self.systems.iter().flat_map(|(s, _)| {
-            std::iter::once(s.joint())
-                .chain(s.routes_copy())
-                .map(|s| serde_json::to_value(&s).unwrap())
-        });
-        let twins = self
-            .pool_twins
-            .iter()
-            .map(|(c, _)| serde_json::to_value(c).unwrap());
-        let pools = self
-            .pool_cases
-            .iter()
-            .map(|(c, _)| serde_json::to_value(c).unwrap());
-        let below = self
-            .below_cases
-            .iter()
-            .map(|(c, _)| serde_json::to_value(c).unwrap());
-        let clusters = self.clusters.iter().filter_map(|(_, c)| {
-            let (case, _, _) = c.as_ref().ok()?;
-            (!case.claims.is_empty()).then(|| serde_json::to_value(case).unwrap())
-        });
-        let old: Vec<serde_json::Value> = cases
-            .chain(systems)
-            .chain(twins)
-            .chain(pools)
-            .chain(below)
-            .chain(clusters)
-            .collect();
-        let new: Vec<serde_json::Value> = new
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(old.len(), new.len(), "as many lines");
-        for (o, n) in old.iter().zip(&new) {
-            assert_eq!(o, n, "the certificate crate writes it differently");
-        }
     }
 
     /// Every case, each with the callback of each task: those written alone,
@@ -5346,7 +5342,7 @@ impl Responses {
                 .iter()
                 .filter(|k| {
                     answers
-                        .get(&(case.id.clone(), k.task))
+                        .get(&(case.id.clone(), ix(k.task)))
                         .is_some_and(|a| a == "bounded")
                 })
                 .count();
@@ -5357,8 +5353,8 @@ impl Responses {
         let mut by_callback: BTreeMap<&str, String> = BTreeMap::new();
         for (case, names) in &self.cases {
             for claim in &case.claims {
-                let answer = said(&case.id, claim.task);
-                if let Some(n) = names.get(claim.task) {
+                let answer = said(&case.id, ix(claim.task));
+                if let Some(n) = names.get(ix(claim.task)) {
                     by_callback.insert(n, answer);
                 }
             }
@@ -5371,8 +5367,8 @@ impl Responses {
         for (system, names) in &self.systems {
             for (case, names) in system.cases.iter().zip(names) {
                 for claim in &case.claims {
-                    let answer = said(&case.id, claim.task);
-                    if let Some(n) = names.get(claim.task) {
+                    let answer = said(&case.id, ix(claim.task));
+                    if let Some(n) = names.get(ix(claim.task)) {
                         by_stream.insert(n, answer.clone());
                         by_callback.entry(n).or_insert(answer);
                     }
@@ -5387,8 +5383,8 @@ impl Responses {
                 };
                 let name = |e: &certificate::End| {
                     names
-                        .get(e.case)
-                        .and_then(|n| n.get(e.task))
+                        .get(ix(e.case))
+                        .and_then(|n| n.get(ix(e.task)))
                         .cloned()
                         .unwrap_or_default()
                 };
@@ -5421,7 +5417,7 @@ impl Responses {
         let mut pool = (0, 0);
         for (case, names) in &self.pool_twins {
             for claim in &case.claims {
-                let answer = said(&case.id, claim.task);
+                let answer = said(&case.id, ix(claim.task));
                 pool.1 += 1;
                 if answer == "bounded" {
                     pool.0 += 1;
@@ -5430,7 +5426,7 @@ impl Responses {
                 if is_not_checked(&answer) {
                     continue;
                 }
-                let name = names.get(claim.task).cloned().unwrap_or_default();
+                let name = names.get(ix(claim.task)).cloned().unwrap_or_default();
                 self.lean_rejected.push((
                     case.id.clone(),
                     format!(
@@ -5485,14 +5481,14 @@ impl Responses {
                 .claims
                 .iter()
                 .map(|c| {
-                    let a = said(&case.id, c.task);
-                    (c.task, a)
+                    let a = said(&case.id, ix(c.task));
+                    (ix(c.task), a)
                 })
                 .collect();
             if said.iter().all(|(_, a)| a == "bounded") {
                 below.0 += 1;
                 for c in &case.core.claims {
-                    if let Some(n) = names.get(c.task) {
+                    if let Some(n) = names.get(ix(c.task)) {
                         self.below_certified.insert(n.clone(), c.r);
                     }
                 }
@@ -5696,7 +5692,7 @@ impl Responses {
         for rc in &routes {
             let (system, names) = &self.systems[rc.system];
             let chain = &self.chains[rc.chain];
-            let name = |e: &certificate::End| names[e.case][e.task].clone();
+            let name = |e: &certificate::End| names[ix(e.case)][ix(e.task)].clone();
             let at = format!("event_chains.{}", chain.name);
             let kind = if rc.legs { "chain" } else { "route" };
             let line = answers.get(&(certificate::routes_id(&system.id), kind, rc.route));
@@ -5778,14 +5774,14 @@ impl Responses {
                     };
                     if let Some(e) = why.get("not_bounded") {
                         let end = certificate::End {
-                            case: e["case"].as_u64().unwrap_or_default() as usize,
-                            task: e["task"].as_u64().unwrap_or_default() as usize,
+                            case: e["case"].as_u64().unwrap_or_default(),
+                            task: e["task"].as_u64().unwrap_or_default(),
                         };
                         RouteVerdict::Unknown(in_segment(format!(
                             "the checker did not bound {}",
                             names
-                                .get(end.case)
-                                .and_then(|n| n.get(end.task))
+                                .get(ix(end.case))
+                                .and_then(|n| n.get(ix(end.task)))
                                 .cloned()
                                 .unwrap_or_default()
                         )))
@@ -6649,81 +6645,6 @@ fn value<T: serde::Serialize>(x: &T) -> serde_json::Value {
     serde_json::to_value(x).expect("an answer serializes")
 }
 
-/// The reader [`read_answers`] replaced, kept for the differential (#31).
-#[cfg(test)]
-fn read_answers_by_hand(text: &str) -> eyre::Result<CheckerRead> {
-    let mut answers = BTreeMap::new();
-    let mut assumed = Assumed::new();
-    let mut routes = RouteAnswers::new();
-    let mut joint = Joint::new();
-    let mut refused = Refused::new();
-    for line in text.lines() {
-        let v: serde_json::Value = serde_json::from_str(line)?;
-        // Format 13: a system's joint verdict, before its cases' answers.
-        if let Some(j) = v["joint"].as_str() {
-            let id = v["id"].as_str().unwrap_or_default().to_string();
-            joint.push((id, j.to_string()));
-            continue;
-        }
-        // Format 7: one line per route, after the streams'; format 10: one
-        // per chain, after the routes'.
-        for kind in ["route", "chain"] {
-            if let Some(k) = v[kind].as_u64() {
-                let id = v["id"].as_str().unwrap_or_default().to_string();
-                routes.insert((id, kind, k as usize), v.clone());
-            }
-        }
-        if v["route"].is_u64() || v["chain"].is_u64() {
-            continue;
-        }
-        // Format 6: what a stream that holds takes on trust.
-        if let (Some(k), Some(a)) = (v["stream"].as_u64(), v.get("assumed")) {
-            let id = v["id"].as_str().unwrap_or_default().to_string();
-            let ms = |key: &str| a[key].as_u64().map(|ns| format!("{} ms", ns as f64 / MS));
-            let mut words = format!(
-                "within {} to {} of being sent",
-                ms("dmin").unwrap_or_else(|| "?".into()),
-                ms("dmax").unwrap_or_else(|| "?".into())
-            );
-            if let Some(b) = ms("best") {
-                words += &format!(", and its sender ends no sooner than {b} after its release");
-            }
-            assumed.push((id, k as usize, words));
-            continue;
-        }
-        if let Some(e) = v.get("error") {
-            // That case alone (#609): the next line is still answered.
-            refused.push((
-                v["id"].as_str().map(String::from),
-                e.as_str().unwrap_or_default().to_string(),
-            ));
-            continue;
-        }
-        let id = v["id"].as_str().unwrap_or_default().to_string();
-        // Format 11: one line per job, keyed by the job's index.
-        let task = match v["job"].as_u64() {
-            Some(k) => k as usize,
-            None => v["task"].as_u64().unwrap_or(u64::MAX) as usize,
-        };
-        let answer = match &v["answer"] {
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Object(o) => o
-                .iter()
-                .map(|(k, why)| format!("{k}: {}", why.as_str().unwrap_or_default()))
-                .collect(),
-            other => other.to_string(),
-        };
-        answers.insert((id, task), answer);
-    }
-    Ok(CheckerRead {
-        answers,
-        assumed,
-        routes,
-        joint,
-        refused,
-    })
-}
-
 /// [`run_checker`] on one certificate.
 fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyre::Result<Checked> {
     use std::io::{Read, Write};
@@ -6797,19 +6718,6 @@ fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyr
         joint,
         refused,
     } = read;
-    // #31: what the hand reader made of the same lines, while it is kept.
-    #[cfg(test)]
-    assert_eq!(
-        read_answers_by_hand(&text)?,
-        CheckerRead {
-            answers: answers.clone(),
-            assumed: assumed.clone(),
-            routes: routes.clone(),
-            joint: joint.clone(),
-            refused: refused.clone(),
-        },
-        "ros-contract's answer reader reads {text} differently"
-    );
     // Exit 1 with refusals named is an answer; anything else is not.
     if !status.success() && (status.code() != Some(1) || refused.is_empty()) {
         eyre::bail!("it exited with {status}");
@@ -7067,7 +6975,7 @@ overrides:
     fn every_proof_has_its_claims(r: &Responses) {
         let claimed: BTreeSet<&str> = r
             .all_cases()
-            .flat_map(|(case, names)| case.claims.iter().filter_map(|c| names.get(c.task)))
+            .flat_map(|(case, names)| case.claims.iter().filter_map(|c| names.get(ix(c.task))))
             .map(String::as_str)
             .collect();
         for p in &r.paths {
@@ -7906,9 +7814,15 @@ topics:
             panic!("{:?}", r.clusters)
         };
         assert_eq!(case.facts.cluster.cpus, 2);
-        assert_eq!(case.facts.cluster.lag, 20_000);
+        assert_eq!(case.facts.cluster.lag, Some(20_000));
         assert!(
-            !case.facts.cluster.irq.is_empty(),
+            !case
+                .facts
+                .cluster
+                .irq
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty(),
             "the host's interrupts are sources"
         );
         assert_eq!(case.claims.len(), names.len(), "{case:?}");
@@ -7989,13 +7903,14 @@ interrupts:
             certs.contains("\"lag\":30000") && certs.contains("\"R\":40000"),
             "{certs}"
         );
-        assert_eq!(case.facts.cluster.lag, 30_000);
+        assert_eq!(case.facts.cluster.lag, Some(30_000));
         let irq: Vec<(Ns, Ns)> = case
             .facts
             .cluster
             .irq
             .iter()
-            .map(|s| (s.cost, s.response))
+            .flatten()
+            .map(|s| (s.cost, s.r))
             .collect();
         // eth0 with its stated response; tick at its handler's cost; nvme,
         // on CPUs 0 and 1, not counted.
@@ -8876,12 +8791,15 @@ topics:
         assert!(case.format >= certificate::FORMAT_RELEASES);
         let brake = names.iter().position(|n| n == "/brake/work").unwrap();
         let task = &case.facts.tasks[brake];
-        let set = task.set_late.expect("brake's timer states its section");
+        let set = task
+            .set_late
+            .clone()
+            .expect("brake's timer states its section");
         assert_eq!(set.section, 20_000);
         assert_eq!(task.jitter, set.base_jitter + 4_820_000);
         let steer = names.iter().position(|n| n == "/steer/work").unwrap();
         assert_eq!(
-            case.facts.tasks[steer].set_late.map(|s| s.section),
+            case.facts.tasks[steer].set_late.as_ref().map(|s| s.section),
             Some(20_000)
         );
         assert!(r.premises.contains(SET_LATE_PREMISE));
@@ -9134,15 +9052,14 @@ topics:
             "{}",
             case.format
         );
-        assert_eq!(case.r_ends, Some("callback"));
+        assert_eq!(case.r_ends, Some(certificate::REnds::Callback));
         assert_eq!(case.facts.tasks[lidar].cost, 2_000_000);
-        let tails: Vec<(usize, Ns)> = case
-            .facts
-            .tail_cost
-            .iter()
-            .flatten()
-            .map(|t| (t.task, t.cost))
-            .collect();
+        let tails: Vec<(usize, Ns)> = match &case.facts.tail_cost {
+            Some(certificate::TailCosts::PerTask(t)) => {
+                t.iter().map(|t| (ix(t.task), t.cost)).collect()
+            }
+            _ => Vec::new(),
+        };
         assert_eq!(tails, [(lidar, 50_000)]);
         let Some(exe) = real_checker("a_stated_tail_is_charged_and_certified") else {
             return;
@@ -10423,9 +10340,10 @@ overrides:
     /// one it accepts, in one plan, each on a CPU of its own. The first is not
     /// checked and no error, the second alone is rejected, the third is proved.
     #[test]
-    fn the_answer_reader_reads_each_kind_of_line_as_the_hand_reader_did() {
+    fn the_answer_reader_reads_each_kind_of_line() {
         // #31: one line of each kind the checker writes for play_launch's
-        // formats, read by ros-contract's certificate crate and by hand.
+        // formats, read by ros-contract's certificate crate, and what each
+        // gives (as the hand reader did, which this replaced).
         let text = [
             r#"{"id":"c","task":0,"answer":"bounded"}"#,
             r#"{"id":"c","task":1,"answer":{"unanalysable":"releases"}}"#,
@@ -10440,16 +10358,38 @@ overrides:
         ]
         .join("\n");
         let read = read_answers(&text).unwrap();
-        assert_eq!(read, read_answers_by_hand(&text).unwrap());
-        assert_eq!(read.answers[&("c".into(), 1)], "unanalysable: releases");
-        assert_eq!(read.answers[&("p".into(), 0)], "bounded");
-        assert_eq!(read.joint, [("s".to_string(), "not_shown".to_string())]);
-        assert_eq!(read.refused.len(), 2);
-        assert_eq!(read.routes.len(), 2);
-        // Stricter than by hand: a key no answer has, and format 8, which
-        // play_launch does not write, are errors, not guesses.
+        let lines: Vec<&str> = text.lines().collect();
+        let json = |k: usize| serde_json::from_str::<serde_json::Value>(lines[k]).unwrap();
+        let want = CheckerRead {
+            answers: [
+                (("c".into(), 0), "bounded".into()),
+                (("c".into(), 1), "unanalysable: releases".into()),
+                (("k".into(), 0), "lag_exceeds".into()),
+                (("p".into(), 0), "bounded".into()),
+            ]
+            .into(),
+            assumed: vec![(
+                "s".into(),
+                0,
+                "within 0 ms to 2 ms of being sent, and its sender ends no sooner than 1 ms \
+                 after its release"
+                    .into(),
+            )],
+            routes: [
+                (("s-routes".into(), "route", 0), json(6)),
+                (("s-routes".into(), "chain", 0), json(7)),
+            ]
+            .into(),
+            joint: vec![("s".into(), "not_shown".into())],
+            refused: vec![
+                (Some("x".into()), "unknown format 99".into()),
+                (None, "not JSON".into()),
+            ],
+        };
+        assert_eq!(read, want);
+        // A key no answer has, and format 8, which play_launch does not
+        // write, are errors, not guesses.
         let extra = r#"{"id":"c","task":0,"answer":"bounded","by":"hand"}"#;
-        assert!(read_answers_by_hand(extra).is_ok());
         assert!(read_answers(extra).is_err());
         let twca = r#"{"id":"t","task":0,"twca":"certified"}"#;
         assert!(read_answers(twca).is_err());
@@ -11063,7 +11003,7 @@ topics:
             .0
             .claims
             .iter_mut()
-            .find(|c| c.task == at)
+            .find(|c| ix(c.task) == at)
             .unwrap();
         claim.r -= 1;
         short.check_with_lean(&Checker::Found(exe));
@@ -11157,19 +11097,19 @@ overrides:
                 .facts
                 .tasks
                 .iter()
-                .filter(|t| t.releases == Some("stream"))
+                .filter(|t| t.releases == Some(certificate::Releases::Stream))
                 .count(),
             2
         );
         let claimed: Vec<&str> = proof
             .claims
             .iter()
-            .map(|c| names[0][c.task].as_str())
+            .map(|c| names[0][ix(c.task)].as_str())
             .collect();
         // detect's bound is shorter run by run than a window states, so it
         // has no claim (`Message::Unstated`).
         assert_eq!(claimed, ["/brake/obstacles", "/lidar/sample"]);
-        let sender = |s: &certificate::Stream| names[0][s.producer.task].as_str();
+        let sender = |s: &certificate::Stream| names[0][ix(s.producer.task)].as_str();
         let senders: Vec<&str> = system.streams.iter().map(sender).collect();
         assert_eq!(senders, ["/detect/scan", "/lidar/sample"]);
         assert!(
@@ -11263,12 +11203,12 @@ overrides:
             system.streams.iter().any(|s| s.producer
                 == certificate::End {
                     case: 0,
-                    task: lidar
+                    task: at(lidar)
                 }),
             "lidar produces detect's stream"
         );
         assert!(
-            system.cases[0].claims.iter().any(|c| c.task == lidar),
+            system.cases[0].claims.iter().any(|c| ix(c.task) == lidar),
             "the producer's window is claimed in the system line"
         );
         let certs = r.certificates().unwrap();
@@ -11332,17 +11272,23 @@ overrides:
         assert_eq!(r.routes.len(), 1, "{:?}", r.chains);
         let (system, names) = &r.systems[0];
         assert_eq!(system.format, certificate::FORMAT_ROUTES);
-        let route = &system.routes[0];
-        assert_eq!(names[route.start.case][route.start.task], "/detect/scan");
+        let route = &system.route_list()[0];
+        assert_eq!(
+            names[ix(route.start.case)][ix(route.start.task)],
+            "/detect/scan"
+        );
         let [k] = route.streams[..] else {
             panic!("{route:?}")
         };
         assert_eq!(
-            names[system.streams[k].consumer.case][system.streams[k].consumer.task],
+            names[ix(system.streams[ix(k)].consumer.case)][ix(system.streams[ix(k)].consumer.task)],
             "/brake/obstacles"
         );
         assert_eq!(route.bound, 60_000_000);
-        assert_eq!(system.route_total(route), Some(r.routes[0].total));
+        assert_eq!(
+            system.route_total(route.start, &route.streams),
+            Some(r.routes[0].total)
+        );
         assert!(r.certificates().unwrap().contains("\"routes\""));
         let Some(exe) = real_checker("a_stream_that_holds_proves_what_a_message_releases") else {
             return;
@@ -11389,7 +11335,7 @@ overrides:
         // warning and the chain is not certified.
         let mut tight = fresh();
         let total = tight.routes[0].total;
-        tight.systems[0].0.routes[0].bound = total - 1;
+        tight.systems[0].0.routes.as_mut().unwrap()[0].bound = total - 1;
         let tight = checked(tight);
         assert!(tight.lean_rejected.is_empty(), "{:?}", tight.lean_rejected);
         let stop = tight.chains.iter().find(|c| c.name == "stop").unwrap();
@@ -11407,8 +11353,8 @@ overrides:
         // Twin: a route stated against its stream (it starts at brake, whose
         // messages the stream does not carry): an error.
         let mut wrong = fresh();
-        let brake = wrong.systems[0].0.streams[k].consumer;
-        wrong.systems[0].0.routes[0].start = brake;
+        let brake = wrong.systems[0].0.streams[ix(k)].consumer;
+        wrong.systems[0].0.routes.as_mut().unwrap()[0].start = brake;
         wrong.check_with_lean(&Checker::Found(exe.clone()));
         assert!(
             wrong
@@ -11454,7 +11400,7 @@ overrides:
         let mut unbounded = fresh();
         let names = unbounded.systems[0].1.clone();
         for (case, names) in unbounded.systems[0].0.cases.iter_mut().zip(&names) {
-            case.claims.retain(|c| names[c.task] != "/lidar/sample");
+            case.claims.retain(|c| names[ix(c.task)] != "/lidar/sample");
         }
         let unbounded = checked(unbounded);
         for node in ["/detect", "/brake"] {
@@ -11517,7 +11463,7 @@ overrides:
         assert!(rc.legs);
         let (system, names) = &r.systems[rc.system];
         assert_eq!(system.format, certificate::FORMAT_CHAINS);
-        let chain = &system.chains[rc.route];
+        let chain = &system.chain_list()[rc.route];
         // #31: the format 13 line and its format 10 copy, through
         // ros-contract's certificate crate (checked in `certificates`).
         let certs = r.certificates().unwrap();
@@ -11527,14 +11473,14 @@ overrides:
         );
         let [
             certificate::Leg::Route(a),
-            certificate::Leg::External { from_out, bound },
+            certificate::Leg::External(certificate::ExternalLeg { from_out, bound }),
             certificate::Leg::Route(b),
         ] = &chain.legs[..]
         else {
             panic!("{chain:?}")
         };
-        assert_eq!(names[a.start.case][a.start.task], "/detect/scan");
-        assert_eq!(names[b.start.case][b.start.task], "/brake/relayed");
+        assert_eq!(names[ix(a.start.case)][ix(a.start.task)], "/detect/scan");
+        assert_eq!(names[ix(b.start.case)][ix(b.start.task)], "/brake/relayed");
         assert_eq!((from_out.as_str(), *bound), ("/relay", 7_000_000));
         assert_eq!(chain.bound, 60_000_000);
         let claimed = |e| system.claimed(e).unwrap();
@@ -11609,7 +11555,7 @@ overrides:
         // Its bound one nanosecond under the total: over it.
         let mut r = fresh();
         let k = r.routes[0].route;
-        r.systems[0].0.chains[k].bound = rc.total - 1;
+        r.systems[0].0.chains.as_mut().unwrap()[k].bound = rc.total - 1;
         r.check_with_lean(&Checker::Found(exe));
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert_eq!(stop.lean, Some(RouteVerdict::Exceeds { total: rc.total }));
@@ -11838,11 +11784,11 @@ overrides:
         let chain = r.chains.iter().find(|c| c.name == "stop").unwrap().clone();
         let mut systems = r.systems.clone();
         for (s, _) in &mut systems {
-            s.routes.clear();
+            s.routes = None;
         }
         let (_, _, _, total) = route_of(&chain, &r.paths, &mut systems).unwrap();
         assert_eq!(total, r.routes[0].total);
-        let want = systems[0].0.routes[0].clone();
+        let want = systems[0].0.route_list()[0].clone();
         // A path of the hop's node that is not the hop, listed first.
         let mut paths = r.paths.clone();
         let mut decoy = paths.iter().find(|p| p.node == "/detect").unwrap().clone();
@@ -11851,7 +11797,7 @@ overrides:
         paths.insert(0, decoy);
         // A stream into brake from another sender, listed first.
         let mut systems = r.systems.clone();
-        let into_brake = systems[0].0.streams[want.streams[0]];
+        let into_brake = systems[0].0.streams[ix(want.streams[0])].clone();
         let from_lidar = systems[0]
             .0
             .streams
@@ -11867,10 +11813,10 @@ overrides:
             },
         );
         for (s, _) in &mut systems {
-            s.routes.clear();
+            s.routes = None;
         }
         route_of(&chain, &paths, &mut systems).unwrap();
-        let got = &systems[0].0.routes[0];
+        let got = &systems[0].0.route_list()[0];
         assert_eq!(got.start, want.start);
         assert_eq!(got.streams, vec![want.streams[0] + 1]);
     }
@@ -11982,7 +11928,7 @@ overrides:
             .flat_map(|(s, names)| s.cases.iter_mut().zip(names.iter()));
         for (case, names) in alone.chain(systems) {
             for claim in &mut case.claims {
-                if names[claim.task].starts_with("/lidar/") {
+                if names[ix(claim.task)].starts_with("/lidar/") {
                     claim.r = 1;
                     tampered += 1;
                 }
@@ -13978,7 +13924,11 @@ overrides:
         assert_eq!(r.pool_twins.len(), 1, "{}", r.certificates().unwrap());
         let (case, names) = &r.pool_twins[0];
         assert!(case.id.ends_with("-serialised"), "{}", case.id);
-        let claimed: Vec<String> = case.claims.iter().map(|c| names[c.task].clone()).collect();
+        let claimed: Vec<String> = case
+            .claims
+            .iter()
+            .map(|c| names[ix(c.task)].clone())
+            .collect();
         assert!(
             !claimed.is_empty() && claimed.iter().all(|n| n.starts_with("/detect")),
             "{claimed:?}"

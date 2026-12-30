@@ -209,8 +209,8 @@ fn claimed(r: &Responses) -> Vec<(String, usize, String, bool)> {
         for k in &case.claims {
             out.push((
                 id.to_string(),
-                k.task,
-                names.get(k.task).cloned().unwrap_or_default(),
+                ix(k.task),
+                names.get(ix(k.task)).cloned().unwrap_or_default(),
                 system,
             ));
         }
@@ -347,12 +347,14 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
         for (_, c) in &r.clusters {
             let Ok((case, names, _)) = c else { continue };
             for k in &case.claims {
-                let a = answers.get(&(case.id.clone(), k.task)).map(String::as_str);
+                let a = answers
+                    .get(&(case.id.clone(), ix(k.task)))
+                    .map(String::as_str);
                 if a != Some("bounded") {
                     disagree.push(format!(
                         "seed {seed} ({}): cluster claim {} in {} answered {a:?}",
                         s.shape,
-                        names.get(k.task).cloned().unwrap_or_default(),
+                        names.get(ix(k.task)).cloned().unwrap_or_default(),
                         case.id
                     ));
                 }
@@ -434,7 +436,8 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
                 for (case, _) in &lower.cases {
                     for k in &case.claims {
                         lower_asked += 1;
-                        if a.get(&(case.id.clone(), k.task)).map(String::as_str) != Some("bounded")
+                        if a.get(&(case.id.clone(), ix(k.task))).map(String::as_str)
+                            != Some("bounded")
                         {
                             lower_refused += 1;
                         }
