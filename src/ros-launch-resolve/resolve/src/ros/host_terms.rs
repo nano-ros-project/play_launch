@@ -156,6 +156,9 @@ struct Terms {
     /// lock; and one that gets it goes back to waiting. Charged on every
     /// callback such an executor runs.
     executor_handoff: Option<Longest>,
+    /// The message size and rate the real-time processes' transport was
+    /// measured for (#628 P2; see the block below).
+    middleware_transport: Option<TransportRange>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -539,6 +542,7 @@ impl Host {
                     ("parameter_services", t.parameter_services.is_some()),
                     ("release_overhead", t.release_overhead.is_some()),
                     ("executor_handoff", t.executor_handoff.is_some()),
+                    ("middleware_transport", t.middleware_transport.is_some()),
                 ] {
                     if stated {
                         out.sources.from.insert(key, from.clone());
@@ -556,6 +560,15 @@ impl Host {
                 o.parameter_services = t.parameter_services.or(o.parameter_services.take());
                 o.release_overhead = t.release_overhead.or(o.release_overhead.take());
                 o.executor_handoff = t.executor_handoff.or(o.executor_handoff.take());
+                if let Some(r) = &t.middleware_transport {
+                    r.check().map_err(|why| {
+                        eyre::eyre!(
+                            "--host {}: terms.middleware_transport {why}",
+                            path.display()
+                        )
+                    })?;
+                }
+                o.middleware_transport = t.middleware_transport.or(o.middleware_transport.take());
             }
         }
         Ok(out)
@@ -856,6 +869,9 @@ impl Host {
             release_overhead: mine.release_overhead.or(theirs.release_overhead),
             // Only a `--host` file states it.
             executor_handoff: mine.executor_handoff,
+            // A `--host` file only, until the platform file's key
+            // (ros-contract v0.3.94) is folded in (#628 P2).
+            middleware_transport: mine.middleware_transport,
         };
     }
 
@@ -1666,6 +1682,151 @@ pub fn stated_lock_longest(
     Ok(Host::for_search(target, &file.measured)
         .lock_longest()
         .map(|(ns, source)| (ns, format!("{source} in {}", path.display()))))
+}
+
+// ---- The middleware transport's measured range (#628 P2) ----
+//
+// `terms.middleware_transport: { max_message, max_rate, run, source, n }`:
+// the largest message and the highest per-topic rate the real-time
+// processes' transport (the platform file's `realization.middleware`) was
+// measured for. The plan's figures for that transport hold only up to these;
+// a run flags a real-time topic past either (`rt_transport_unmeasured`). The
+// same key is `measured.<target>.middleware_transport` in the platform file
+// from ros-contract v0.3.94. Kept apart from the lock and thread terms above.
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransportRange {
+    /// A whole number with `B`, `KiB` or `MiB`, as ros-contract writes it.
+    max_message: String,
+    /// A rate with `Hz` or `kHz`.
+    max_rate: String,
+    run: String,
+    source: String,
+    n: Option<u64>,
+}
+
+/// The measured range, read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MiddlewareTransport {
+    pub max_message_bytes: u64,
+    pub max_rate_hz: f64,
+    pub run: String,
+}
+
+/// `38B`, `64 KiB`, `1MiB`: a whole number, an optional space, a binary unit.
+fn bytes(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let (num, unit) = t
+        .find(|c: char| !c.is_ascii_digit())
+        .map_or((t, ""), |i| t.split_at(i));
+    let unit = unit.strip_prefix(' ').unwrap_or(unit);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("`{text}` is not a whole number of bytes"))?;
+    let k = match unit {
+        "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        _ => return Err(format!("`{text}` needs a unit: B, KiB or MiB")),
+    };
+    n.checked_mul(k)
+        .ok_or_else(|| format!("`{text}` is too large"))
+}
+
+/// `50Hz`, `1.5 kHz`.
+fn hertz(text: &str) -> Result<f64, String> {
+    let t = text.trim();
+    let (num, k) = if let Some(n) = t.strip_suffix("kHz") {
+        (n, 1e3)
+    } else if let Some(n) = t.strip_suffix("Hz") {
+        (n, 1.0)
+    } else {
+        return Err(format!("`{text}` needs a unit: Hz or kHz"));
+    };
+    let v: f64 = num
+        .trim_end()
+        .parse()
+        .map_err(|_| format!("`{text}` is not a rate"))?;
+    if !(v > 0.0 && v.is_finite()) {
+        return Err(format!("`{text}` is not a positive rate"));
+    }
+    Ok(v * k)
+}
+
+impl TransportRange {
+    fn check(&self) -> Result<MiddlewareTransport, String> {
+        Ok(MiddlewareTransport {
+            max_message_bytes: bytes(&self.max_message).map_err(|e| format!("max_message: {e}"))?,
+            max_rate_hz: hertz(&self.max_rate).map_err(|e| format!("max_rate: {e}"))?,
+            run: if self.source == "measured" {
+                format!(
+                    "{}, n = {}",
+                    self.run,
+                    self.n.map_or("unstated".into(), |n| n.to_string())
+                )
+            } else {
+                format!("{} ({})", self.run, self.source)
+            },
+        })
+    }
+}
+
+impl Host {
+    /// The size and rate the real-time processes' transport was measured
+    /// for, where stated (#628 P2).
+    pub fn middleware_transport(&self) -> Option<MiddlewareTransport> {
+        self.terms.middleware_transport.as_ref()?.check().ok()
+    }
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn the_transports_measured_range_is_read_with_its_units() {
+        assert_eq!(bytes("38B"), Ok(38));
+        assert_eq!(bytes("64 KiB"), Ok(64 << 10));
+        assert_eq!(bytes("2MiB"), Ok(2 << 20));
+        assert!(bytes("38").is_err(), "a bare number");
+        assert!(bytes("1.5KiB").is_err(), "a fraction");
+        assert!(bytes("38 kB").is_err(), "a decimal unit");
+        assert_eq!(hertz("50Hz"), Ok(50.0));
+        assert_eq!(hertz("1.5 kHz"), Ok(1500.0));
+        assert!(hertz("50").is_err());
+        assert!(hertz("0Hz").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.yaml");
+        std::fs::write(
+            &file,
+            "terms:\n  middleware_transport: { max_message: 38B, max_rate: 50Hz, \
+             run: \"host118 r\", source: measured, n: 4218 }\n",
+        )
+        .unwrap();
+        let h = Host::read(&[&file]).unwrap();
+        assert_eq!(
+            h.middleware_transport(),
+            Some(MiddlewareTransport {
+                max_message_bytes: 38,
+                max_rate_hz: 50.0,
+                run: "host118 r, n = 4218".into(),
+            })
+        );
+        assert!(h.render_sources().contains("middleware_transport"));
+        std::fs::write(
+            &file,
+            "terms:\n  middleware_transport: { max_message: 38, max_rate: 50Hz, run: r, \
+             source: measured }\n",
+        )
+        .unwrap();
+        let e = Host::read(&[&file]).unwrap_err().to_string();
+        assert!(
+            e.contains("max_message") && e.contains("needs a unit"),
+            "{e}"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -254,6 +254,17 @@ pub fn sweep() -> Vec<Finding> {
     AUDIT.lock().unwrap().sweep()
 }
 
+/// Every planned process entered so far that still runs: its member and pid.
+pub fn planned_processes() -> Vec<(String, u32)> {
+    let audit = AUDIT.lock().unwrap();
+    audit
+        .planned
+        .iter()
+        .filter(|(pid, p)| proc_start_time(**pid) == Some(p.start_time))
+        .map(|(&pid, p)| (p.member.clone(), pid))
+        .collect()
+}
+
 /// The threads of every process entered so far that still runs, by member.
 pub fn threads() -> BTreeMap<String, Process> {
     let audit = AUDIT.lock().unwrap();
