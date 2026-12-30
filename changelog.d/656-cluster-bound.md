@@ -1,0 +1,1 @@
+- **Changed:** where a cluster's format 12 case is written, each path on it reports its task's claim as its bound (#653), with the dispatch lag named by its source. A lag under 1 ms also names #407's measured stalls of about 1 ms, which it does not cover. Until play_launch records a run's dispatch lag, a Certified cluster bound rests only on that assumption.
