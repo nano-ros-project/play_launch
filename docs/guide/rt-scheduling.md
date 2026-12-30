@@ -2253,8 +2253,13 @@ held a callback for 692 ms.
 
 - *proved*: the configuration is one ros-contract's response-time theorem covers
   (`SCHED_FIFO`, one CPU per node, one periodic callback per node, or
-  several periodic ones that play_launch's container runs by rank at a priority
-  no other thread has, and nothing on the CPU the theorem leaves out), with tied priorities run first-come. It is
+  several periodic ones that play_launch's container runs by rank, and nothing
+  on the CPU the theorem leaves out), with tied priorities run first-come. A
+  container that runs by rank may share its priority with threads that each
+  run one callback: its executor yields to them before each look under
+  `SCHED_FIFO`, so they are stated ranked ahead of its callbacks, and the
+  bound names that premise. Beside another thread that runs several callbacks,
+  or under `SCHED_RR`, it is bounded, not proved. It is
   proved once the theorem's checker accepts the bound's certificate and a
   run keeps the premises the plan cannot show. `check` writes each CPU's
   certificate (`--certificates <file>`, ros-contract's `rta-check` format) and has
@@ -2273,8 +2278,16 @@ held a callback for 692 ms.
   reason it is not proved: `SCHED_RR` among equals, real-time throttling that
   can engage, the fair server of 6.12 and later, a reservation, several CPUs,
   a lock charged as blocking, a node with its own `main()` and several
-  callbacks, or a callback released by a message whose releases are not
-  proved. The proof takes as given the releases of everything that can delay a
+  callbacks, a timer that can be set late by its period or more (a tick can
+  then be skipped), or a callback released by a message whose releases are
+  not proved. A timer set late by less than its period is proved: its case
+  states its executor's `sleep_setup` and the jitter it has besides, and
+  ros-contract's checker computes the lateness again and refuses a jitter
+  below it (ros-contract #220). The checker counts the more urgent work by
+  its stated jitters; where a message releases some of it, `check` may count
+  that load by its sender's runs and find the timer less late. Such a timer's
+  CPU writes no case, and its bounds say so, since the checker would not
+  accept the lateness stated. The proof takes as given the releases of everything that can delay a
   bound, so a message's callback keeps the bounds at its own priority and below
   on its CPU from being proved until something proves its period and jitter.
   `check` writes the CPUs as one system with a stream from each such
@@ -2355,10 +2368,18 @@ held a callback for 692 ms.
     than interrupts, a thread released by another's message, or a timer set
     up after the clock is read.
 
-  Δ is measured on Linux, so a certified cluster holds assuming that
-  figure. Until `measured.<target>.dispatch_lag` (ros-contract v0.3.87) is
-  read, no Δ is stated and every cluster says why. The cluster's bounds in
-  the table do not change either way.
+  Δ is `measured.<target>.dispatch_lag` (ros-contract v0.3.87). Measured
+  on Linux, it is printed as "measured: a figure of a run, not a
+  guarantee", and a certified cluster holds assuming that figure. Each
+  `measured.<target>.interrupts` row is a source:
+  - its `cpus`, where stated, decide whether it is counted: a row whose
+    CPUs miss the cluster is not, and one with none stated is counted on
+    every CPU;
+  - its `response`, where stated, is its `R`; otherwise `R` is its
+    handler's cost, under the premise that hard interrupts do not nest,
+    which the line names.
+
+  The cluster's bounds in the table do not change.
 
 With `--format json` each kind is an info finding, `response-kind`.
 

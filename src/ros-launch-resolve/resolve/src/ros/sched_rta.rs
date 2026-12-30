@@ -49,7 +49,8 @@ const MS: f64 = 1e6;
 
 /// A cluster's format 12 case with the thread of each task, or why none is
 /// written.
-type ClusterResult = Result<(ClusterCase, Vec<String>), String>;
+/// The last part is what the case assumes, in words for `--explain`.
+type ClusterResult = Result<(ClusterCase, Vec<String>, String), String>;
 
 /// A cluster's CPUs and its [`ClusterResult`].
 type ClusterEntry = (Vec<u32>, ClusterResult);
@@ -622,6 +623,14 @@ struct Builder<'a> {
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     /// As [`Responses::clusters`].
     clusters: std::cell::RefCell<Vec<ClusterEntry>>,
+    /// A case states a thread that runs by rank beside threads of its
+    /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
+    ranked_ties: std::cell::Cell<bool>,
+    /// Each late-set timer's release jitter besides its lateness (#220).
+    base_jitter: std::cell::RefCell<BTreeMap<String, Ns>>,
+    /// A case states a timer set late (#220), which rests on
+    /// [`SET_LATE_PREMISE`].
+    set_late: std::cell::Cell<bool>,
     /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
     pool_cases: std::cell::RefCell<Vec<(PoolCase, Vec<String>)>>,
     pool_unwritten: std::cell::RefCell<Vec<(String, String)>>,
@@ -744,12 +753,32 @@ impl<'a> Builder<'a> {
     /// The dispatch lag Δ of this target's clusters: `measured.<target>.
     /// dispatch_lag` from ros-contract v0.3.87, read once that is pinned.
     /// Until then none is stated, so no cluster's case is written.
-    fn dispatch_lag(&self) -> Option<Ns> {
+    fn dispatch_lag(&self) -> Option<(Ns, String)> {
         #[cfg(test)]
         if let Some(lag) = DISPATCH_LAG.with(|l| l.get()) {
-            return Some(lag);
+            return Some((
+                lag,
+                format!(
+                    "a dispatch lag of {} ms (measured, a test's)",
+                    lag as f64 / MS
+                ),
+            ));
         }
-        None
+        self.host.dispatch_lag().map(|d| {
+            (
+                d.lag,
+                format!(
+                    "a dispatch lag of {} ms ({}; {})",
+                    d.lag as f64 / MS,
+                    if d.measured {
+                        "measured: a figure of a run, not a guarantee"
+                    } else {
+                        "stated"
+                    },
+                    d.source
+                ),
+            )
+        })
     }
 
     /// The format 12 case of the cluster on `set` (ros-contract #151): the
@@ -808,18 +837,58 @@ impl<'a> Builder<'a> {
         }
         let irq_loads = self.host.interrupt_loads();
         let mut irq = Vec::new();
+        // Each source counted on the cluster, by what its row states: its
+        // CPUs (unstated: every CPU) and its response (unstated: its
+        // handler's cost, where hard interrupts do not nest).
+        let (mut affinity_unstated, mut nest_unstated, mut elsewhere) = (0, 0, 0);
         for l in &irq_loads {
             if let Fact::Known((c, a)) = l.work
                 && c > 0
             {
+                let row = self.host.irq_row(&l.name).cloned().unwrap_or_default();
+                match &row.cpus {
+                    None => affinity_unstated += 1,
+                    Some(cpus) if cpus.is_empty() => {
+                        why.push(format!("{} states no CPU (`cpus: []`)", l.name));
+                        continue;
+                    }
+                    Some(cpus) if !cpus.iter().any(|c| set.contains(c)) => {
+                        elsewhere += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+                if row.response.is_none() {
+                    nest_unstated += 1;
+                }
                 irq.push(cluster::IrqSource {
                     name: l.name.clone(),
                     cost: c,
                     period: a.period,
                     jitter: a.jitter,
-                    response: c,
+                    response: row.response.unwrap_or(c),
                 });
             }
+        }
+        let mut sources = format!("{} interrupt source(s)", irq.len());
+        let mut how = Vec::new();
+        if affinity_unstated > 0 {
+            how.push(format!(
+                "{affinity_unstated} with affinity unstated, counted on every CPU"
+            ));
+        }
+        if elsewhere > 0 {
+            how.push(format!(
+                "{elsewhere} more not counted, its CPUs outside the cluster"
+            ));
+        }
+        if nest_unstated > 0 {
+            how.push(format!(
+                "{nest_unstated} with no response stated: hard interrupts do not nest"
+            ));
+        }
+        if !how.is_empty() {
+            sources += &format!(" ({})", how.join("; "));
         }
         // What the analysis named, but for the placement (format 12's lag
         // covers it) and the interrupts (its sources). Named once, with the
@@ -884,10 +953,11 @@ impl<'a> Builder<'a> {
             producer,
             set.len() as u32,
             levels,
-            lag.expect("checked"),
+            lag.as_ref().expect("checked").0,
             irq,
         );
-        Ok((case, names))
+        let assumed = format!("{}, {sources}", lag.expect("checked").1);
+        Ok((case, names, assumed))
     }
 
     /// The real-time nodes whose stated execution times a bound of `node`
@@ -990,6 +1060,9 @@ impl<'a> Builder<'a> {
             systems: Default::default(),
             pool_twins: Default::default(),
             clusters: Default::default(),
+            ranked_ties: Default::default(),
+            base_jitter: Default::default(),
+            set_late: Default::default(),
             pool_cases: Default::default(),
             pool_unwritten: Default::default(),
             below_cases: Default::default(),
@@ -1143,15 +1216,19 @@ impl<'a> Builder<'a> {
                     t.name
                 ));
             }
-            let equal = core
+            // Beside threads of one callback each, a thread that runs by rank
+            // is stated with them ranked ahead (#234): its executor yields to
+            // them before each look. Beside another that runs several, no
+            // rank order states which runs first.
+            let ordered = t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank);
+            let several_equal = core
                 .threads
                 .iter()
-                .find(|o| o.name != t.name && o.priority == t.priority);
-            let ordered = t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank);
-            if let (true, Some(o)) = (ordered, equal) {
+                .find(|o| o.name != t.name && o.priority == t.priority && o.callbacks.len() > 1);
+            if let (true, Some(o)) = (ordered, several_equal) {
                 return Some(format!(
-                    "{} runs its callbacks by rank at the priority of {}, and no rank relates \
-                     the two",
+                    "{} runs its callbacks by rank at the priority of {}, which runs several, \
+                     and no rank relates the two",
                     t.name, o.name
                 ));
             }
@@ -1200,8 +1277,10 @@ impl<'a> Builder<'a> {
         };
         let by_timer = late.map(|name| {
             format!(
-                "the timer of {name} can be set late (`sleep_setup`), and no proof shows \
-                 yet that it is no later than calculated"
+                "the timer of {name} can be set late (`sleep_setup`) by its period or more, \
+                 so a tick can be skipped, or by more than the certificate's arithmetic shows \
+                 from the stated jitters, where the engine counts a message's load by its \
+                 sender's runs; no proof covers either (ros-contract #220)"
             )
         });
         let server = core.loads.iter().any(|l| l.name == FAIR_SERVER_NAME);
@@ -2780,6 +2859,22 @@ impl<'a> Builder<'a> {
             |(timed, _)| &mut timed.analysis,
         );
         let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        // Each late-set timer's jitter besides its lateness, from the cores
+        // before the timers were timed (#220).
+        {
+            let mut base_jitter = self.base_jitter.borrow_mut();
+            for cb in base
+                .iter()
+                .flat_map(|k| &k.threads)
+                .flat_map(|t| &t.callbacks)
+            {
+                if timed.late.contains_key(&cb.name)
+                    && let [Release::Every(Fact::Known(a))] = cb.releases.as_slice()
+                {
+                    base_jitter.insert(cb.name.clone(), a.jitter);
+                }
+            }
+        }
         self.pool_twins(&pools, &pool_verdicts, &settled.serialised);
         self.pool_cases(
             &pools,
@@ -3189,11 +3284,49 @@ impl<'a> Builder<'a> {
         let mut parts: Vec<Part> = Vec::new();
         for (c, core) in cores.iter().enumerate() {
             let stated = found.stated(core);
+            // Each late-set timer the case can state (#220): its section and
+            // the jitter it has besides, while its lateness stays below its
+            // period. One that reaches it (a skipped tick) keeps the CPU from
+            // a case, named.
+            let sections = self.timers();
+            let base_jitter = self.base_jitter.borrow().clone();
+            let mut stateable: BTreeMap<String, certificate::SetLate> = BTreeMap::new();
             let late = core
                 .threads
                 .iter()
                 .flat_map(|t| &t.callbacks)
-                .find(|cb| timed.late.contains_key(&cb.name))
+                .filter(|cb| timed.late.contains_key(&cb.name))
+                .find(|cb| {
+                    let l = timed.late[&cb.name];
+                    let fits = match (
+                        sections.get(&cb.name),
+                        base_jitter.get(&cb.name),
+                        cb.releases.as_slice(),
+                    ) {
+                        // The checker computes the lateness again from the
+                        // stated jitters of the more urgent work, where the
+                        // engine may count a message's load by its sender's
+                        // runs (P15) and find less: state it only where the
+                        // checker's count fits too.
+                        (Some(Fact::Known(s)), Some(&j0), [Release::Every(Fact::Known(a))]) => {
+                            let checker = lateness_as_stated(&stated, &cb.name, *s, a.period);
+                            (l < a.period
+                                && checker.is_some_and(|c| a.jitter >= j0.saturating_add(c)))
+                            .then_some(certificate::SetLate {
+                                section: *s,
+                                base_jitter: j0,
+                            })
+                        }
+                        _ => None,
+                    };
+                    match fits {
+                        Some(f) => {
+                            stateable.insert(cb.name.clone(), f);
+                            false
+                        }
+                        None => true,
+                    }
+                })
                 .map(|cb| cb.name.as_str());
             // The callbacks a message releases, which `stated` gave a period
             // and a jitter.
@@ -3283,6 +3416,30 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Ok(mut case) = made {
+                // Each late-set timer with its section (#220), format 5 on.
+                if !stateable.is_empty() {
+                    let names: Vec<&str> = core
+                        .threads
+                        .iter()
+                        .flat_map(|t| &t.callbacks)
+                        .map(|c| c.name.as_str())
+                        .collect();
+                    for (task, name) in case.facts.tasks.iter_mut().zip(&names) {
+                        task.set_late = stateable.get(*name).copied();
+                    }
+                    case.format = case.format.max(certificate::FORMAT_RELEASES);
+                    case.r_ends.get_or_insert("tail");
+                    self.set_late.set(true);
+                }
+                if core.threads.iter().any(|t| {
+                    t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank)
+                        && core
+                            .threads
+                            .iter()
+                            .any(|o| o.name != t.name && o.priority == t.priority)
+                }) {
+                    self.ranked_ties.set(true);
+                }
                 // `case` lists the callbacks first, in order.
                 let names: Vec<String> = core
                     .threads
@@ -3644,6 +3801,73 @@ fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> 
     None
 }
 
+/// What a thread that runs by rank beside one-callback threads of its
+/// priority rests on, where a case states them ranked ahead of its callbacks
+/// (#234): its executor yields before each look, so a ready thread of its
+/// priority runs before its next callback.
+pub(crate) const RANKED_TIE_PREMISE: &str = "a thread that runs its callbacks by rank beside \
+     threads of its priority, each running one callback, is stated with them ranked ahead: \
+     play_launch_container's RankedExecutor yields before each look under SCHED_FIFO, which a \
+     ready thread of that priority on its CPU then runs before its next callback (pinned by \
+     play_launch_container test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; \
+     a SCHED_RR tie is not stated, and none under SCHED_DEADLINE, where it does not yield)";
+
+/// How late `timer`'s executor can set it as ros-contract's checker computes
+/// it (#220): its read-to-sleep `section`, plus every more urgent callback
+/// and load on its CPU counted by its stated period and jitter, to a fixed
+/// point. `None` where a fact is not known or it reaches `period`.
+fn lateness_as_stated(core: &Core, timer: &str, section: Ns, period: Ns) -> Option<Ns> {
+    let mine = core
+        .threads
+        .iter()
+        .find(|t| t.callbacks.iter().any(|c| c.name == timer))?
+        .priority;
+    let mut urgent: Vec<(Ns, Ns, Ns)> = Vec::new();
+    for t in core.threads.iter().filter(|t| t.priority > mine) {
+        for cb in &t.callbacks {
+            let Fact::Known(cost) = cb.cost else {
+                return None;
+            };
+            for r in &cb.releases {
+                let Release::Every(Fact::Known(a)) = r else {
+                    return None;
+                };
+                urgent.push((cost.saturating_add(cb.tail), a.period, a.jitter));
+            }
+        }
+    }
+    for l in &core.loads {
+        if l.above.is_some_and(|p| p < mine) {
+            continue;
+        }
+        let Fact::Known((cost, a)) = &l.work else {
+            return None;
+        };
+        urgent.push((*cost, a.period, a.jitter));
+    }
+    let mut x = section;
+    loop {
+        let next = urgent.iter().fold(section, |sum, &(c, t, j)| {
+            sum.saturating_add(x.saturating_add(j).div_ceil(t.max(1)).saturating_mul(c))
+        });
+        if next >= period {
+            return None;
+        }
+        if next == x {
+            return Some(x);
+        }
+        x = next;
+    }
+}
+
+/// What a timer set late rests on, where its case states it (ros-contract
+/// #220, `set_late`): the checker computes the lateness again from the
+/// section and the more urgent tasks, and refuses a jitter below it.
+pub(crate) const SET_LATE_PREMISE: &str = "a timer its executor can set late is stated with its \
+     read-to-sleep section (`sleep_setup`): the executor arms the next release after a section \
+     of at most that, at the timer's priority, preempted only by more urgent work (ros-contract \
+     #220)";
+
 /// The test a pool case's `pinned_by` names (#572): CI replays the traces of
 /// the pinned play_launch_container's `test_fair_dispatch` against the
 /// rule's model, on each distribution it builds (`just test-cpp`).
@@ -3972,6 +4196,12 @@ pub(super) fn responses_of(
     attach_routes(&mut out);
     out.pool_twins = builder.pool_twins.take();
     out.clusters = builder.clusters.take();
+    if builder.ranked_ties.get() {
+        out.premises.insert(RANKED_TIE_PREMISE.to_string());
+    }
+    if builder.set_late.get() {
+        out.premises.insert(SET_LATE_PREMISE.to_string());
+    }
     out.pool_cases = builder.pool_cases.take();
     out.pool_unwritten = builder.pool_unwritten.take();
     out.below_cases = builder.below_cases.take();
@@ -4611,7 +4841,7 @@ impl Responses {
             .iter()
             .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
         let clusters = self.clusters.iter().filter_map(|(_, c)| {
-            let (case, _) = c.as_ref().ok()?;
+            let (case, _, _) = c.as_ref().ok()?;
             (!case.claims.is_empty())
                 .then(|| serde_json::to_string(case).expect("a cluster serializes") + "\n")
         });
@@ -4660,7 +4890,7 @@ impl Responses {
             && !self
                 .clusters
                 .iter()
-                .any(|(_, c)| c.as_ref().is_ok_and(|(k, _)| !k.claims.is_empty()))
+                .any(|(_, c)| c.as_ref().is_ok_and(|(k, _, _)| !k.claims.is_empty()))
         {
             return;
         }
@@ -4674,20 +4904,35 @@ impl Responses {
             }
             Checker::Found(exe) => exe,
         };
-        let (answers, assumed, route_answers, joint) = match run_checker(exe, &self.certificates())
-        {
-            Ok(a) => a,
-            Err(e) => {
-                self.lean_rejected
-                    .push(("rta-check".into(), format!("{}: {e}", exe.display())));
-                self.lower_proved("ros-contract's Lean checker could not be run");
-                return;
-            }
-        };
+        let (answers, assumed, route_answers, joint, refused) =
+            match run_checker(exe, &self.certificates()) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.lean_rejected
+                        .push(("rta-check".into(), format!("{}: {e}", exe.display())));
+                    self.lower_proved("ros-contract's Lean checker could not be run");
+                    return;
+                }
+            };
+        // A case the checker refused gives its claims no answer, so they are
+        // not accepted; the others are judged as usual (#609). A checker
+        // built from another ros-contract revision may not know the format:
+        // the message names the tag the cases are for.
+        for (id, why) in refused {
+            let id = id.unwrap_or_else(|| "rta-check".into());
+            self.lean_rejected.push((
+                id.clone(),
+                format!(
+                    "ros-contract's Lean checker refused case {id}: {why} (the cases are written \
+                     for ros-contract {}; a checker of another tag may not read them)",
+                    crate::producer::RLM_TAG
+                ),
+            ));
+        }
         self.joint = joint;
         // Each cluster's claims (format 12): bounded only all together.
         for (set, c) in &self.clusters {
-            let Ok((case, _)) = c else { continue };
+            let Ok((case, _, _)) = c else { continue };
             let bounded = case
                 .claims
                 .iter()
@@ -5715,14 +5960,8 @@ impl Responses {
                 Err(why) => out.push_str(&format!(
                     "  Cluster {set:?}: not written as ros-contract format 12: {why}.\n"
                 )),
-                Ok((case, _)) => {
-                    let cl = &case.facts.cluster;
-                    let premises = format!(
-                        "ASSUMED: a dispatch lag of {} ms (measured), {} interrupt source(s) \
-                         (affinity unstated, every source counted; hard interrupts do not nest)",
-                        cl.lag as f64 / MS,
-                        cl.irq.len()
-                    );
+                Ok((_, _, assumed)) => {
+                    let premises = format!("ASSUMED: {assumed}");
                     let verdict = match self.cluster_answers.get(set) {
                         Some((b, n)) if b == n && *n > 0 => format!(
                             "certified by ros-contract's checker, {n} of {n} claims bounded"
@@ -5782,7 +6021,19 @@ type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 /// Each system's joint verdict by system id, format 13.
 type Joint = Vec<(String, String)>;
 
-fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, RouteAnswers, Joint)> {
+/// Each case the checker refused to decode, by id (`None` where the line
+/// was unreadable), with its reason. The checker answers every other line.
+type Refused = Vec<(Option<String>, String)>;
+
+/// What [`run_checker`] read: each claim's answer, what streams assume, each
+/// route's line, each system's joint verdict, and the cases refused.
+type CheckerOut = (Answers, Assumed, RouteAnswers, Joint, Refused);
+
+/// Every line the checker wrote is read, whatever its exit status: it
+/// decodes each case alone, answers every case it can, and exits 1 when it
+/// refused any, naming each in an `error` line. Only a crash, a signal or an
+/// exit with no such line is "not checked" for everything.
+fn run_checker(exe: &Path, input: &str) -> eyre::Result<CheckerOut> {
     use std::io::Write;
     let mut child = std::process::Command::new(exe)
         .stdin(std::process::Stdio::piped())
@@ -5801,6 +6052,7 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
     let mut assumed = Assumed::new();
     let mut routes = RouteAnswers::new();
     let mut joint = Joint::new();
+    let mut refused = Refused::new();
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
         // Format 13: a system's joint verdict, before its cases' answers.
@@ -5836,13 +6088,12 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
             continue;
         }
         if let Some(e) = v.get("error") {
-            // A checker built from another ros-contract revision may not know
-            // the format: say which checker, and which tag the cases are for.
-            eyre::bail!(
-                "it refused a case: {e}; the cases are written for ros-contract {}, so build \
-                 rta-check at that tag (`lake build rta-check` in its proofs/ directory)",
-                crate::producer::RLM_TAG
-            );
+            // That case alone (#609): the next line is still answered.
+            refused.push((
+                v["id"].as_str().map(String::from),
+                e.as_str().unwrap_or_default().to_string(),
+            ));
+            continue;
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
         // Format 11: one line per job, keyed by the job's index.
@@ -5860,10 +6111,11 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
         };
         answers.insert((id, task), answer);
     }
-    if !out.status.success() {
+    // Exit 1 with refusals named is an answer; anything else is not.
+    if !out.status.success() && (out.status.code() != Some(1) || refused.is_empty()) {
         eyre::bail!("it exited with {}", out.status);
     }
-    Ok((answers, assumed, routes, joint))
+    Ok((answers, assumed, routes, joint, refused))
 }
 
 /// A chain's route verdict as `check --explain` prints it.
@@ -6944,7 +7196,7 @@ topics:
         assert!(w.contains("real-time throttling is not shown off"), "{w}");
 
         let mut r = with(Some(20_000), host(Some(""), -1));
-        let [(_, Ok((case, names)))] = &r.clusters[..] else {
+        let [(_, Ok((case, names, _)))] = &r.clusters[..] else {
             panic!("{:?}", r.clusters)
         };
         assert_eq!(case.facts.cluster.cpus, 2);
@@ -6969,11 +7221,89 @@ topics:
         assert!(
             text.contains(&format!(
                 "certified by ros-contract's checker, {n} of {n} claims bounded"
-            )) && text.contains("ASSUMED: a dispatch lag of 0.02 ms (measured)")
-                && text.contains("affinity unstated, every source counted"),
+            )) && text.contains("ASSUMED: a dispatch lag of 0.02 ms (measured")
+                && text.contains("1 with affinity unstated, counted on every CPU")
+                && text.contains("hard interrupts do not nest"),
             "{text}"
         );
         assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
+    }
+
+    /// ros-contract v0.3.87's keys: Δ from `measured.<target>.dispatch_lag`,
+    /// and each interrupt row's `cpus` and `response`. A row whose CPUs miss
+    /// the cluster is not counted; one with no CPUs stated is counted on
+    /// every CPU; a stated response is the source's `R`, else its handler's
+    /// cost under the stated premise that hard interrupts do not nest. A
+    /// measured Δ is printed as a figure of a run, never a guarantee.
+    #[test]
+    fn a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file() {
+        let plan = PLAN
+            .replace("priority: 30, core: 2,", "priority: 30, cpus: [2, 3],")
+            .replace("priority: 20, core: 2,", "priority: 20, core: 4,")
+            .replace("priority: 25, core: 2,", "priority: 25, core: 5,");
+        let model = hosts::model("6.8.0-rt", true, -1).replace(
+            "\"cpus_online\"",
+            "\"cpus_isolated\":{\"value\":\"\"},\"cpus_online\"",
+        );
+        // The platform's rows, not `--host`'s single interrupts term.
+        let terms: String = QUIET
+            .lines()
+            .filter(|l| !l.contains("interrupts:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let platform = "dispatch_lag: { max: 30us, source: measured, n: 100, run: \"msi run 7\" }
+interrupts:
+  - { name: eth0, handler: { max: 20us, source: measured, n: 50, run: r1 },
+      min_interarrival: { min: 1ms, source: stated, run: driver }, cpus: [2],
+      response: { max: 40us, source: stated, run: \"irq nesting off\" } }
+  - { name: nvme, handler: { max: 30us, source: measured, n: 50, run: r1 },
+      min_interarrival: { min: 2ms, source: stated, run: driver }, cpus: [0, 1] }
+  - { name: tick, handler: { max: 5us, source: measured, n: 50, run: r1 },
+      min_interarrival: { min: 1ms, source: stated, run: HZ } }
+";
+        let host = hosts::with_platform(&[&model, &terms], platform);
+        let lag = host.dispatch_lag().expect("read");
+        assert_eq!((lag.lag, lag.measured), (30_000, true));
+        let mut r = run_on(
+            LAUNCH,
+            CONTRACT,
+            &plan,
+            &host,
+            crate::ros::composable_processes::ComposableProcesses::from_mode(false),
+            false,
+        );
+        let [(_, Ok((case, _, assumed)))] = &r.clusters[..] else {
+            panic!("{:?}", r.clusters)
+        };
+        let (case, assumed) = (case.clone(), assumed.clone());
+        assert_eq!(case.facts.cluster.lag, 30_000);
+        let irq: Vec<(Ns, Ns)> = case
+            .facts
+            .cluster
+            .irq
+            .iter()
+            .map(|s| (s.cost, s.response))
+            .collect();
+        // eth0 with its stated response; tick at its handler's cost; nvme,
+        // on CPUs 0 and 1, not counted.
+        assert_eq!(irq, [(20_000, 40_000), (5_000, 5_000)], "{case:?}");
+        for want in [
+            "a dispatch lag of 0.03 ms (measured: a figure of a run, not a guarantee;",
+            "2 interrupt source(s) (1 with affinity unstated, counted on every CPU; 1 more not \
+             counted, its CPUs outside the cluster; 1 with no response stated: hard interrupts do \
+             not nest)",
+        ] {
+            assert!(assumed.contains(want), "{want}: {assumed}");
+        }
+        let Some(exe) =
+            real_checker("a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file")
+        else {
+            return;
+        };
+        let n = case.claims.len();
+        r.check_with_lean(&Checker::Found(exe));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        assert_eq!(r.cluster_answers.get(&vec![2, 3]), Some(&(n, n)));
     }
 
     /// #429: a reserved node's timer alarm costs its run and the threads below
@@ -7636,6 +7966,119 @@ overrides:
         );
     }
 
+    /// A system the generated-systems differential found (#34, seed 431): n0's
+    /// timer is set late by a 2 ms section on a CPU where two callbacks a
+    /// message releases are more urgent. The engine counts their load by their
+    /// senders' runs (P15) and finds n0 4.411 ms late; ros-contract's checker
+    /// counts the same work by its stated jitters and finds about 6.8 ms, and
+    /// refused the case at decode, which failed the checker's whole input.
+    /// The CPU writes no case now, and n0's bound names why.
+    #[test]
+    fn a_late_timer_is_stated_only_where_the_checker_s_count_fits() {
+        let launch = r#"<launch>
+  <node pkg="p" exec="n0" name="n0"/>
+  <node pkg="p" exec="n1" name="n1"/>
+  <node pkg="p" exec="n2" name="n2"/>
+  <node pkg="p" exec="n3" name="n3"/>
+</launch>"#;
+        let contract = r#"
+nodes:
+  n0:
+    pub: { t0: {} }
+    paths:
+      work: { trigger: { timer: { rate: 100Hz } }, output: [t0], max_latency: 10ms }
+  n1:
+    pub: { t1: {} }
+    paths:
+      work: { trigger: { timer: { rate: 50Hz } }, output: [t1], max_latency: 20ms }
+  n2:
+    sub: { t0: { link: local } }
+    pub: { t2: {} }
+    paths:
+      work: { trigger: { input: [t0] }, output: [t2], max_latency: 100ms }
+  n3:
+    sub: { t2: { link: local } }
+    pub: { t3: {} }
+    paths:
+      work: { trigger: { input: [t2] }, output: [t3], max_latency: 100ms }
+links:
+  local: { max_transport: 1ms }
+topics:
+  /t0: { type: std_msgs/msg/Header, sub: [n2/t0], pub: [n0/t0] }
+  /t1: { type: std_msgs/msg/Header, pub: [n1/t1] }
+  /t2: { type: std_msgs/msg/Header, sub: [n3/t2], pub: [n2/t2] }
+  /t3: { type: std_msgs/msg/Header, pub: [n3/t3] }
+"#;
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 1, max: 40 } }
+overrides:
+  n0: { sched_class: SCHED_FIFO, priority: 18, core: 3, budget: 1156us, sleep_setup: 2000us }
+  n1: { sched_class: SCHED_FIFO, priority: 23, core: 2, budget: 4445us, sleep_setup: 200us }
+  n2: { sched_class: SCHED_FIFO, priority: 22, core: 3, budget: 972us, sleep_setup: 0us }
+  n3: { sched_class: SCHED_FIFO, priority: 34, core: 3, budget: 1439us, sleep_setup: 0us }
+";
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let r = run_in(launch, contract, plan, &q, false, false);
+        let n0 = r.paths.iter().find(|p| p.node == "/n0").unwrap();
+        assert!(
+            matches!(&n0.kind, Kind::Bounded { why, .. } if why.contains("certificate's arithmetic")),
+            "{:?}",
+            n0.kind
+        );
+        let stated = |r: &Responses| {
+            r.cases
+                .iter()
+                .chain(
+                    r.systems
+                        .iter()
+                        .flat_map(|(s, n)| s.cases.iter().zip(n.iter()))
+                        .map(|(c, n)| (c.clone(), n.clone()))
+                        .collect::<Vec<_>>()
+                        .iter(),
+                )
+                .any(|(case, names)| {
+                    names
+                        .iter()
+                        .position(|n| n == "/n0/work")
+                        .is_some_and(|i| case.facts.tasks[i].set_late.is_some())
+                })
+        };
+        assert!(!stated(&r), "{}", r.certificates());
+        // n1, alone on its CPU, is still stated late and certified.
+        assert!(
+            r.certificates()
+                .contains("\"set_late\":{\"section\":200000")
+        );
+        let Some(exe) = real_checker("a_late_timer_is_stated_only_where_the_checker_s_count_fits")
+        else {
+            return;
+        };
+        let (answers, .., refused) =
+            run_checker(&exe, &r.certificates()).expect("the checker reads every case");
+        assert!(refused.is_empty(), "{refused:?}");
+        // A case the checker refuses sinks only itself: one with a section
+        // far past what its jitter covers, before the rest.
+        let bad = r
+            .certificates()
+            .lines()
+            .find(|l| l.contains("\"set_late\":{\"section\":200000"))
+            .expect("n1's case")
+            .replacen("\"section\":200000", "\"section\":9000000", 1)
+            .replacen("\"id\":\"", "\"id\":\"bad-", 1);
+        let input = format!("{bad}\n{}", r.certificates());
+        let (again, .., refused) = run_checker(&exe, &input).expect("the rest is answered");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0]
+                .0
+                .as_deref()
+                .is_some_and(|id| id.starts_with("bad-"))
+        );
+        assert_eq!(again, answers);
+    }
+
     /// #336: `brake` and `steer` as measured in #294, where `steer` can run
     /// while `brake`'s executor sets its timer.
     #[test]
@@ -7694,12 +8137,79 @@ topics:
             text.contains("a timer set late by more urgent work 4.82 ms"),
             "{text}"
         );
+        // ros-contract #220: brake's lateness, 4.82 ms, is below its period,
+        // so its case states the section and the jitter it has besides.
         assert!(
-            text.contains("the timer of /brake/work can be set late"),
+            !text.contains("the timer of /brake/work can be set late"),
             "{text}"
         );
-        assert!(r.cases.is_empty(), "no proof covers it yet");
+        assert_eq!(r.cases.len(), 1, "{}", r.certificates());
+        let (case, names) = &r.cases[0];
+        assert!(case.format >= certificate::FORMAT_RELEASES);
+        let brake = names.iter().position(|n| n == "/brake/work").unwrap();
+        let task = &case.facts.tasks[brake];
+        let set = task.set_late.expect("brake's timer states its section");
+        assert_eq!(set.section, 20_000);
+        assert_eq!(task.jitter, set.base_jitter + 4_820_000);
+        let steer = names.iter().position(|n| n == "/steer/work").unwrap();
+        assert_eq!(
+            case.facts.tasks[steer].set_late.map(|s| s.section),
+            Some(20_000)
+        );
+        assert!(r.premises.contains(SET_LATE_PREMISE));
+        assert!(!before.premises.contains(SET_LATE_PREMISE));
         assert!(late(&r), "14.42 ms is past the limit of 12 ms");
+        if let Some(exe) = real_checker("a_timer_can_be_set_late") {
+            let mut checked = r.clone();
+            checked.check_with_lean(&Checker::Found(exe.clone()));
+            assert!(
+                checked.lean_rejected.is_empty(),
+                "{:?}",
+                checked.lean_rejected
+            );
+            assert!(
+                matches!(kind(&checked, "/brake"), Kind::Proved { .. }),
+                "{:?}",
+                kind(&checked, "/brake")
+            );
+            // The section one nanosecond longer: its lateness passes the
+            // jitter stated, refused.
+            let mut longer = r.clone();
+            let t = &mut longer.cases[0].0.facts.tasks[brake];
+            t.set_late = Some(certificate::SetLate {
+                section: set.section + 1,
+                base_jitter: set.base_jitter,
+            });
+            longer.check_with_lean(&Checker::Found(exe));
+            assert!(
+                !longer.lean_rejected.is_empty(),
+                "one nanosecond over is refused"
+            );
+        }
+        // As late as its period or more, a tick can be skipped: no case,
+        // and the reason named.
+        let fast = contract.replace("rate: 77Hz", "rate: 200Hz");
+        let skipping = run(
+            launch,
+            &fast,
+            &plan(stated, "core: 2")
+                .replace(
+                    "budget: 4.8ms, sleep_setup: 20us }\n  brake",
+                    "budget: 6ms, sleep_setup: 20us }\n  brake",
+                )
+                .replace(
+                    "priority: 39, core: 2, budget: 4.8ms",
+                    "priority: 39, core: 2, budget: 1ms",
+                ),
+            &host,
+            false,
+        );
+        assert!(skipping.cases.is_empty(), "{}", skipping.certificates());
+        assert!(
+            matches!(kind(&skipping, "/brake"), Kind::Bounded { why, .. } if why.contains("by its period or more")),
+            "{:?}",
+            kind(&skipping, "/brake")
+        );
 
         // Not stated: named, for the node below it too, and left out of what
         // is known.
@@ -9219,6 +9729,134 @@ topics:
         run_with(BOX, TIMERS, plan, &q, processes, false)
     }
 
+    /// #234's survey, run by hand (`--ignored --nocapture`): random systems
+    /// with a ranked container (play_launch's `RankedExecutor`) of two to
+    /// four composables, each a timer or released by a message of a plain
+    /// node or of an earlier composable, a peer node above, beside or below
+    /// the container on its CPU, and timers that can be set late or not.
+    /// Prints, for every composable's path, what keeps it from a proof,
+    /// counted by reason.
+    #[test]
+    #[ignore]
+    fn survey_what_keeps_a_ranked_callback_unproved() {
+        let mut r = ros_launch_rt_engine::simulate::Random::new(234);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut systems = 0;
+        let q = quiet();
+        let host: Vec<&str> = q.iter().map(String::as_str).collect();
+        for _ in 0..400 {
+            let n = 2 + r.below(3) as usize;
+            let mut launch = String::from(
+                "<launch>\n  <node pkg=\"p\" exec=\"src\" name=\"src\"/>\n  <node pkg=\"p\" exec=\"peer\" name=\"peer\"/>\n  <node_container pkg=\"rclcpp_components\" exec=\"component_container\" name=\"box\" namespace=\"/\">\n",
+            );
+            let mut contract = String::from(
+                "nodes:\n  src:\n    pub: { s: {} }\n    paths: { tick: { trigger: { timer: { rate: 50Hz } }, output: [s], max_latency: 20ms } }\n  peer:\n    pub: { p: {} }\n    paths: { tick: { trigger: { timer: { rate: 100Hz } }, output: [p], max_latency: 10ms } }\n",
+            );
+            let mut topics = vec![("s".to_string(), "src/s".to_string(), Vec::<String>::new())];
+            topics.push(("p".into(), "peer/p".into(), vec![]));
+            let late = r.below(3) == 0;
+            let mut plan = String::from(
+                "target: posix\npriority_assignment: manual\nresources: { rt_priority_band: { min: 1, max: 40 } }\noverrides:\n",
+            );
+            for i in 0..n {
+                launch +=
+                    &format!("    <composable_node pkg=\"p\" plugin=\"p::C{i}\" name=\"c{i}\"/>\n");
+                // A timer, or a message of src, of peer or of an earlier one.
+                let pick = r.below(4 + i as u64);
+                let trigger = match pick {
+                    0 | 1 => format!(
+                        "{{ timer: {{ rate: {}Hz }} }}",
+                        [10, 20, 50][r.below(3) as usize]
+                    ),
+                    2 => {
+                        topics[0].2.push(format!("c{i}/s"));
+                        "{ input: [s] }".to_string()
+                    }
+                    3 => {
+                        topics[1].2.push(format!("c{i}/p"));
+                        "{ input: [p] }".to_string()
+                    }
+                    k => {
+                        let j = (k - 4) as usize;
+                        topics[2 + j].2.push(format!("c{i}/o{j}"));
+                        format!("{{ input: [o{j}] }}")
+                    }
+                };
+                let input = match pick {
+                    2 => "    sub: { s: { link: local } }\n".to_string(),
+                    3 => "    sub: { p: { link: local } }\n".to_string(),
+                    k if k >= 4 => format!("    sub: {{ o{}: {{ link: local }} }}\n", k - 4),
+                    _ => String::new(),
+                };
+                contract += &format!(
+                    "  c{i}:\n{input}    pub: {{ o{i}: {{}} }}\n    paths: {{ run: {{ trigger: {trigger}, output: [o{i}], max_latency: 100ms }} }}\n"
+                );
+                topics.push((format!("o{i}"), format!("c{i}/o{i}"), vec![]));
+                plan += &format!(
+                    "  c{i}: {{ budget: {}us, sleep_setup: {} }}\n",
+                    500 + 500 * r.below(4),
+                    if late { "100us" } else { "0us" }
+                );
+            }
+            launch += "  </node_container>\n</launch>\n";
+            contract += "links:\n  local: { max_transport: 100us }\ntopics:\n";
+            for (t, p, subs) in &topics {
+                let subs = if subs.is_empty() {
+                    String::new()
+                } else {
+                    format!(", sub: [{}]", subs.join(", "))
+                };
+                contract += &format!("  /{t}: {{ type: std_msgs/msg/Header, pub: [{p}]{subs} }}\n");
+            }
+            let peer = [30, 20, 10][r.below(3) as usize];
+            let src_cpu = [2, 3][r.below(2) as usize];
+            plan += &format!(
+                "  box: {{ sched_class: SCHED_FIFO, priority: 20, core: 2, sleep_setup: {} }}\n  peer: {{ sched_class: SCHED_FIFO, priority: {peer}, core: 2, budget: 500us, sleep_setup: 0us }}\n  src: {{ sched_class: SCHED_FIFO, priority: 35, core: {src_cpu}, budget: 1ms, sleep_setup: 0us }}\n",
+                if late { "100us" } else { "0us" }
+            );
+            let out = run_in(&launch, &contract, &plan, &host, false, false);
+            systems += 1;
+            for i in 0..n {
+                let node = format!("/c{i}");
+                let Some(p) = out.paths.iter().find(|p| p.node == node) else {
+                    *counts.entry("no path".into()).or_default() += 1;
+                    continue;
+                };
+                let key = match &p.kind {
+                    Kind::Proved { .. } => "proved".to_string(),
+                    Kind::NotBounded => format!("not bounded: {:?}", p.outcome)
+                        .chars()
+                        .take(120)
+                        .collect(),
+                    Kind::Bounded { why, .. } => {
+                        let why = why.as_str();
+                        if why.contains("no rank relates") {
+                            "bounded: ranked thread tied with another (RanksInTie)".into()
+                        } else if why.contains("set late") {
+                            "bounded: a timer can be set late (sleep_setup)".into()
+                        } else if why.contains("released by a message")
+                            || why.contains("is released when")
+                        {
+                            "bounded: released by a message".into()
+                        } else if why.contains("standard analysis") {
+                            "bounded: a pool's work".into()
+                        } else {
+                            format!("bounded: {}", why.chars().take(80).collect::<String>())
+                        }
+                    }
+                };
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+        let total: usize = counts.values().sum();
+        eprintln!("survey: {systems} systems, {total} composable paths");
+        let mut sorted: Vec<_> = counts.into_iter().collect();
+        sorted.sort_by_key(|e| std::cmp::Reverse(e.1));
+        for (k, v) in sorted {
+            eprintln!("{v:>5}  {k}");
+        }
+    }
+
     /// Realization map R8: composables that play_launch's container runs by
     /// rank. brake comes first and waits for a detect that is running.
     #[test]
@@ -9245,26 +9883,126 @@ topics:
         let names = &r.cases[0].1;
         assert_eq!(names.len(), 3, "{names:?}");
 
-        // At lidar's priority no rank relates the two threads.
-        let tied = ranked_plan(&plan.replace(
+        // #234: at lidar's priority, lidar's one callback is stated ranked
+        // ahead of the box's, since its executor yields before each look.
+        let tie_plan = plan.replace(
             "box: { sched_class: SCHED_FIFO, priority: 20",
             "box: { sched_class: SCHED_FIFO, priority: 30",
-        ));
-        match kind(&tied, "/brake") {
-            Kind::Bounded { row: "R8", why } => assert!(why.contains("no rank relates"), "{why}"),
-            k => panic!("{k:?}"),
+        );
+        let mut tied = ranked_plan(&tie_plan);
+        for node in ["/lidar", "/detect", "/brake"] {
+            assert!(
+                matches!(kind(&tied, node), Kind::Proved { .. }),
+                "{node}: {:?}",
+                kind(&tied, node)
+            );
         }
+        assert!(tied.premises.contains(RANKED_TIE_PREMISE));
+        assert!(
+            !r.premises.contains(RANKED_TIE_PREMISE),
+            "no tie, no premise"
+        );
+        let tasks = &tied.cases[0].0.facts.tasks;
+        let names = tied.cases[0].1.clone();
+        let rank_of = |n: &str| tasks[names.iter().position(|x| x.starts_with(n)).unwrap()].rank;
+        assert_eq!(rank_of("/lidar"), 0);
+        assert!(rank_of("/detect") >= 1 && rank_of("/brake") >= 1);
+        // Under SCHED_RR a slice can end mid-callback: not stated (R3).
+        let rr = ranked_plan(
+            &tie_plan
+                .replace(
+                    "box: { sched_class: SCHED_FIFO",
+                    "box: { sched_class: SCHED_RR",
+                )
+                .replace(
+                    "lidar: { sched_class: SCHED_FIFO",
+                    "lidar: { sched_class: SCHED_RR",
+                ),
+        );
+        assert!(
+            matches!(kind(&rr, "/brake"), Kind::Bounded { row: "R3", .. }),
+            "{:?}",
+            kind(&rr, "/brake")
+        );
 
         let Some(exe) = real_checker("composables_run_by_rank_are_proved") else {
             return;
         };
-        r.check_with_lean(&Checker::Found(exe));
+        r.check_with_lean(&Checker::Found(exe.clone()));
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         assert!(r.paths.iter().all(|p| p.lean));
+        // The tie: accepted, and refused one nanosecond lower.
+        let short = tied.clone();
+        tied.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(tied.lean_rejected.is_empty(), "{:?}", tied.lean_rejected);
+        assert!(tied.paths.iter().all(|p| p.lean));
+        let at = names.iter().position(|n| n.starts_with("/brake")).unwrap();
+        let mut short = short;
+        let claim = short.cases[0]
+            .0
+            .claims
+            .iter_mut()
+            .find(|c| c.task == at)
+            .unwrap();
+        claim.r -= 1;
+        short.check_with_lean(&Checker::Found(exe));
+        assert!(
+            !short.lean_rejected.is_empty(),
+            "one nanosecond lower is refused"
+        );
         eprintln!(
             "lean-ranked-plan: {}",
             r.lean.as_deref().unwrap_or_default()
         );
+    }
+
+    /// #234's control: two threads that both run by rank at one priority
+    /// take turns, which no rank order states, so neither is proved and the
+    /// reason names the other.
+    #[test]
+    fn two_ranked_threads_at_one_priority_are_not_proved() {
+        const TWO: &str = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+  <node_container pkg="rclcpp_components" exec="component_container" name="two" namespace="/">
+    <composable_node pkg="p" plugin="p::C" name="c"/>
+    <composable_node pkg="p" plugin="p::D" name="d"/>
+  </node_container>
+</launch>"#;
+        let mut contract = String::from("nodes:\n");
+        for (n, hz) in [("a", 50), ("b", 20), ("c", 50), ("d", 20)] {
+            contract += &format!(
+                "  {n}:\n    pub: {{ {n}o: {{}} }}\n    paths: {{ run: {{ trigger: {{ timer: {{ rate: {hz}Hz }} }}, output: [{n}o], max_latency: 50ms }} }}\n"
+            );
+        }
+        contract += "topics:\n";
+        for n in ["a", "b", "c", "d"] {
+            contract += &format!("  /{n}o: {{ type: std_msgs/msg/Header, pub: [{n}/{n}o] }}\n");
+        }
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 10, max: 40 } }
+overrides:
+  one: { sched_class: SCHED_FIFO, priority: 20, core: 2 }
+  two: { sched_class: SCHED_FIFO, priority: 20, core: 2 }
+  a: { budget: 1ms }
+  b: { budget: 2ms }
+  c: { budget: 1ms }
+  d: { budget: 2ms }
+";
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let r = run_in(TWO, &contract, plan, &q, false, false);
+        for n in ["/a", "/b", "/c", "/d"] {
+            assert!(
+                matches!(kind(&r, n), Kind::Bounded { why, .. } if why.contains("no rank relates")),
+                "{n}: {:?}",
+                kind(&r, n)
+            );
+        }
+        assert!(!r.premises.contains(RANKED_TIE_PREMISE));
     }
 
     /// #234: detect and brake are released by messages, on lidar's CPU.
@@ -11854,4 +12592,6 @@ overrides:
         );
         assert_eq!(figure(&r, "/brake"), Some(15.0));
     }
+
+    mod lean_differential;
 }
