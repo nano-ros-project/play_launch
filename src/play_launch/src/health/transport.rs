@@ -105,20 +105,7 @@ fn member_name(id: &str) -> &str {
 }
 
 /// `rt_transport_shm`: UDP was stated and a real-time process maps Fast
-/// DDS's shared memory. `rt_transport_unmeasured`: a topic a real-time
-/// process publishes or takes is past the size or rate the transport was
-/// measured for.
-pub(crate) fn conditions(
-    stated: &Stated,
-    read_back: &[ProcessTransport],
-    rows: &[LiveRow],
-) -> Vec<Condition> {
-    let mut out = shm_conditions(stated, read_back);
-    out.extend(unmeasured_conditions(stated, read_back, rows));
-    out
-}
-
-/// `rt_transport_shm`, from the read-back alone.
+/// DDS's shared memory. Judged from the read-back alone.
 pub(crate) fn shm_conditions(stated: &Stated, read_back: &[ProcessTransport]) -> Vec<Condition> {
     let mut out = Vec::new();
     if stated.transport == Some(Transport::Udpv4) {
@@ -152,7 +139,9 @@ pub(crate) fn shm_conditions(stated: &Stated, read_back: &[ProcessTransport]) ->
     out
 }
 
-/// `rt_transport_unmeasured`, from the interceptor's rows.
+/// `rt_transport_unmeasured`: a topic a real-time process publishes or
+/// takes is past the size or rate the transport was measured for. Judged
+/// from the interceptor's rows.
 pub(crate) fn unmeasured_conditions(
     stated: &Stated,
     read_back: &[ProcessTransport],
@@ -298,7 +287,8 @@ mod tests {
                 run: "r".into(),
             }),
         };
-        let c = conditions(&stated, &rt, &rows);
+        let mut c = shm_conditions(&stated, &rt);
+        c.extend(unmeasured_conditions(&stated, &rt, &rows));
         let keys: Vec<&str> = c.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(
             keys,
@@ -310,12 +300,13 @@ mod tests {
             "/scan is inside the range, /huge is no real-time process's"
         );
         // Nothing stated: nothing judged.
-        assert!(conditions(&Stated::default(), &rt, &rows).is_empty());
+        assert!(shm_conditions(&Stated::default(), &rt).is_empty());
+        assert!(unmeasured_conditions(&Stated::default(), &rt, &rows).is_empty());
         // Shared memory stated: mapping it is no finding.
         let shm = Stated {
             transport: Some(Transport::Shm),
             measured_for: None,
         };
-        assert!(conditions(&shm, &rt, &rows).is_empty());
+        assert!(shm_conditions(&shm, &rt).is_empty());
     }
 }

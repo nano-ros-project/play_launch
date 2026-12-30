@@ -953,6 +953,8 @@ pub const CONDITION_KINDS: &[&str] = &[
     "rt_host",
     "rt_host_changed",
     "rt_partition_lost",
+    "rt_transport_shm",
+    "rt_transport_unmeasured",
     "sched_changed",
     "sched_not_applied",
     "self_cost",

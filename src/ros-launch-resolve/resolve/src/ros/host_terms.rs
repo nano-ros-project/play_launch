@@ -1885,7 +1885,6 @@ mod transport_tests {
             .push(ros_launch_manifest_model::InputHash {
                 path: "b.system.posix.yaml".into(),
                 sha256: format!("{:x}", sha2::Sha256::digest(text.as_bytes())),
-                ..Default::default()
             });
         let (t, range, _) = stated_transport(&model, "posix", &[dir.path()])
             .unwrap()

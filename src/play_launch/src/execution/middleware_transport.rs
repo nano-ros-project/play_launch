@@ -119,9 +119,9 @@ fn hold(
     let mut other_rmw = Vec::new();
     for (name, env) in targets {
         match hold_one(env, inherited.as_deref()) {
-            Held::Held => held.push(name),
-            Held::Kept => kept.push(name),
-            Held::OtherRmw(rmw) => other_rmw.push(format!("{name} ({rmw})")),
+            Outcome::Held => held.push(name),
+            Outcome::Kept => kept.push(name),
+            Outcome::OtherRmw(rmw) => other_rmw.push(format!("{name} ({rmw})")),
         }
     }
     if !held.is_empty() {
@@ -147,24 +147,24 @@ fn hold(
 }
 
 #[derive(Debug, PartialEq)]
-enum Held {
+enum Outcome {
     Held,
     Kept,
     OtherRmw(String),
 }
 
-fn hold_one(env: &mut HashMap<String, String>, inherited: Option<&str>) -> Held {
+fn hold_one(env: &mut HashMap<String, String>, inherited: Option<&str>) -> Outcome {
     let rmw = env
         .get("RMW_IMPLEMENTATION")
         .cloned()
         .or(inherited.map(str::to_string));
     if !fast_dds(rmw.as_deref()) {
-        Held::OtherRmw(rmw.unwrap_or_default())
+        Outcome::OtherRmw(rmw.unwrap_or_default())
     } else if env.contains_key(ENV) {
-        Held::Kept
+        Outcome::Kept
     } else {
         env.insert(ENV.into(), "UDPv4".into());
-        Held::Held
+        Outcome::Held
     }
 }
 
@@ -175,15 +175,15 @@ mod tests {
     #[test]
     fn a_process_is_held_unless_it_sets_the_switch_or_runs_another_rmw() {
         let mut env = HashMap::new();
-        assert_eq!(hold_one(&mut env, None), Held::Held);
+        assert_eq!(hold_one(&mut env, None), Outcome::Held);
         assert_eq!(env.get(ENV).map(String::as_str), Some("UDPv4"));
         let mut own = HashMap::from([(ENV.to_string(), "DEFAULT".to_string())]);
-        assert_eq!(hold_one(&mut own, None), Held::Kept);
+        assert_eq!(hold_one(&mut own, None), Outcome::Kept);
         assert_eq!(own.get(ENV).map(String::as_str), Some("DEFAULT"));
         let mut cyclone = HashMap::new();
         assert_eq!(
             hold_one(&mut cyclone, Some("rmw_cyclonedds_cpp")),
-            Held::OtherRmw("rmw_cyclonedds_cpp".into())
+            Outcome::OtherRmw("rmw_cyclonedds_cpp".into())
         );
         assert!(cyclone.is_empty());
     }
