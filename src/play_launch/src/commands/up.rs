@@ -1590,21 +1590,6 @@ pub(crate) async fn play(
                         .collect();
                     let forks = forking.get(fqn.as_str()).copied().unwrap_or(false);
                     let setting = runtime_config.realtime.executor;
-                    if pinned_workers::refused_at_bottom(
-                        plan.for_fqn(&fqn),
-                        &args,
-                        forks,
-                        container_mode,
-                        setting,
-                    ) {
-                        warn!(
-                            "{fqn} runs at real-time priority 1, so its executor workers are \
-                             not pinned: the pinned executor runs each mutually exclusive \
-                             callback group of two or more callbacks one priority below its \
-                             workers (#572), and below 1 there is none. Give the container a \
-                             priority of 2 or more to pin its workers"
-                        );
-                    }
                     let Some(cpus) = pinned_workers::cpus_for(
                         plan.for_fqn(&fqn),
                         &args,
@@ -1620,6 +1605,12 @@ pub(crate) async fn play(
                         .cmdline
                         .env
                         .insert(pinned_workers::ENV.into(), value);
+                    // The fair dispatch keeps a group of two or more in the
+                    // pool (#572), as the analysis bounds it.
+                    ctx.node_context.cmdline.env.insert(
+                        pinned_workers::GROUPS_ENV.into(),
+                        pinned_workers::GROUPS_IN_POOL.into(),
+                    );
                     plan.pin_workers(&fqn);
                 }
             }

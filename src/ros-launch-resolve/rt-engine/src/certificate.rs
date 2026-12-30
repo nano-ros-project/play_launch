@@ -78,6 +78,89 @@ pub const FORMAT_ROUTES: u32 = 7;
 /// with no case.
 pub const FORMAT_CHAINS: u32 = 10;
 
+/// The format of a pool of workers on a set of CPUs (ros-contract #172,
+/// v0.3.83), bounded by its serialised core: a case of its own.
+pub const FORMAT_POOL: u32 = 11;
+
+/// A pool of an executor whose dispatch a test pins as work-conserving, as
+/// ros-contract's checker reads it (format 11): one bound `R` for every job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolCase {
+    pub format: u32,
+    pub id: String,
+    pub producer: Producer,
+    pub facts: PoolFacts,
+    pub claim: PoolClaim,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolFacts {
+    pub pool: PoolHead,
+    pub jobs: Vec<PoolJob>,
+    pub above: Vec<PoolAbove>,
+}
+
+/// The pool, its dispatch and what its run keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolHead {
+    pub thread: String,
+    pub set: Vec<u32>,
+    pub wake: Ns,
+    pub handoff: Ns,
+    pub dispatch: String,
+    pub pinned_by: PinnedBy,
+    pub fifo: bool,
+    pub set_fixed: bool,
+    pub throttling: bool,
+    pub confined: bool,
+    pub suspends: bool,
+}
+
+/// The executor and the test that pin its dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PinnedBy {
+    pub executor: String,
+    pub version: String,
+    pub distro: String,
+    pub test: String,
+}
+
+/// One callback of the pool. `releases` is `proved`, `stream` (with
+/// `from`, stated) or `unproved`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolJob {
+    pub task: String,
+    pub cost: Ns,
+    pub period: Ns,
+    pub jitter: Ns,
+    pub releases: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// Work of the set at the pool's priority (`equal`, with its own bound
+/// `R`) or above (`above`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolAbove {
+    pub name: String,
+    pub cpu: u32,
+    pub cost: Ns,
+    pub period: Ns,
+    pub jitter: Ns,
+    pub priority: String,
+    #[serde(rename = "R", skip_serializing_if = "Option::is_none")]
+    pub r: Option<Ns>,
+    pub releases: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PoolClaim {
+    #[serde(rename = "R")]
+    pub r: Ns,
+}
+
 /// A system: several cores' cases and the streams that release a callback on
 /// one by the messages of a callback on another (format 6). A consumer's
 /// releases are proved only through a stream that holds: its producer bounded,

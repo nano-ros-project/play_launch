@@ -34,7 +34,10 @@ use ros_launch_manifest_types::{CallMode, EffectiveTrigger};
 use ros_launch_rt_engine::{
     Arrival, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Share, Thread, Verdict,
     analyse_timers,
-    certificate::{self, Case, Premises, Producer, Stream, SystemCase},
+    certificate::{
+        self, Case, PinnedBy, PoolAbove, PoolCase, PoolClaim, PoolFacts, PoolHead, PoolJob,
+        Premises, Producer, Stream, SystemCase,
+    },
     chains, cluster, pool, route, search,
 };
 use std::{
@@ -386,6 +389,13 @@ pub struct Responses {
     pub pool_twins: Vec<(Case, Vec<String>)>,
     /// Of the claims of [`Self::pool_twins`]: accepted, and claimed.
     pub pool_arithmetic: (usize, usize),
+    /// Each pinned pool of play_launch_container's executor as a format 11
+    /// case (#572, ros-contract #172), with the callback of each job.
+    pub pool_cases: Vec<(PoolCase, Vec<String>)>,
+    /// A pinned pool whose case is not written, with why.
+    pub pool_unwritten: Vec<(String, String)>,
+    /// What the checker said of each pool case, by its thread.
+    pub pool_verdicts: Vec<(String, PoolVerdict)>,
     /// What [`Self::check_with_lean`] found, for the closing note.
     pub lean: Option<String>,
     /// Claims ros-contract's checker did not accept, and checker failures: errors.
@@ -580,6 +590,9 @@ struct Builder<'a> {
     systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
     /// As [`Responses::pool_twins`].
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
+    /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
+    pool_cases: std::cell::RefCell<Vec<(PoolCase, Vec<String>)>>,
+    pool_unwritten: std::cell::RefCell<Vec<(String, String)>>,
     shares: std::cell::RefCell<Vec<CpuShare>>,
     in_order: std::cell::Cell<bool>,
     /// The callbacks of a multi-threaded executor that it can starve (#572),
@@ -587,9 +600,10 @@ struct Builder<'a> {
     starvable: std::cell::RefCell<BTreeMap<String, String>>,
     /// Every callback of a multi-threaded executor.
     in_pool: std::cell::RefCell<BTreeSet<String>>,
-    /// Of [`Self::starvable`], those of a pinned pool (#572): its executor
-    /// runs them on a thread of their own below the workers.
-    below_pool: std::cell::RefCell<BTreeSet<String>>,
+    /// The callbacks of a pinned pool (#522), whose executor is
+    /// play_launch_container's: its dispatch keeps a callback of a mutually
+    /// exclusive group of two or more from starving (#572).
+    fair_pool: std::cell::RefCell<BTreeSet<String>>,
     /// The callbacks whose messages release each callback.
     released_by: std::cell::RefCell<BTreeMap<String, Vec<String>>>,
 }
@@ -772,31 +786,31 @@ impl<'a> Builder<'a> {
             cases: Default::default(),
             systems: Default::default(),
             pool_twins: Default::default(),
+            pool_cases: Default::default(),
+            pool_unwritten: Default::default(),
             shares: Default::default(),
             in_order: Default::default(),
             starvable: Default::default(),
             in_pool: Default::default(),
-            below_pool: Default::default(),
+            fair_pool: Default::default(),
             released_by: Default::default(),
         }
     }
 
     /// The policy of the thread named `executor`.
     /// Whether `executor` is a pinned pool (#522): play_launch's container
-    /// pins its workers one per CPU, and runs each mutually exclusive group
-    /// of two or more callbacks on a thread one priority below them (#572).
-    /// play_launch refuses the pins at a fixed priority of 1, where there is
-    /// no priority below, so such a container is a pool like any other, as
-    /// is one on a single CPU or not real-time, which it does not pin.
+    /// pins its workers one per CPU and dispatches by rclcpp#2702's rule,
+    /// which keeps every mutually exclusive group in the pool from starving
+    /// (#572). One on a single CPU, or not real-time, it does not pin: a
+    /// pool like any other.
     fn pinned_pool(&self, executor: &str) -> bool {
         // play_launch pins only a real-time container on several CPUs
         // (`pinned_workers::cpus_for`).
         self.containers.pinned(executor, self.index)
             && matches!(self.class_of(executor), Some("SCHED_FIFO" | "SCHED_RR"))
-            && self.place(executor).is_some_and(|p| {
-                p.cluster.as_ref().is_some_and(|c| c.len() > 1)
-                    && p.task.priority.level().is_some_and(|l| l > 1)
-            })
+            && self
+                .place(executor)
+                .is_some_and(|p| p.cluster.as_ref().is_some_and(|c| c.len() > 1))
     }
 
     fn class_of(&self, executor: &str) -> Option<&str> {
@@ -1786,13 +1800,17 @@ impl<'a> Builder<'a> {
                 self.in_pool
                     .borrow_mut()
                     .extend(mine.iter().map(|c| c.name.clone()));
-                let starvable = self.starvable_of(node, callbacks, &mine);
                 if self.pinned_pool(&self.executor(node)) {
-                    self.below_pool
+                    // Its dispatch passes over no callback of a free group
+                    // (play_launch_container#13, pinned by its
+                    // test_fair_dispatch).
+                    self.fair_pool
                         .borrow_mut()
-                        .extend(starvable.iter().map(|(c, _)| c.clone()));
+                        .extend(mine.iter().map(|c| c.name.clone()));
+                } else {
+                    let starvable = self.starvable_of(node, callbacks, &mine);
+                    self.starvable.borrow_mut().extend(starvable);
                 }
-                self.starvable.borrow_mut().extend(starvable);
             }
             entry.1.callbacks.extend(mine);
             entry.1.missing.extend(missing);
@@ -2554,7 +2572,14 @@ impl<'a> Builder<'a> {
             |(timed, _)| &mut timed.analysis,
         );
         let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
-        self.pool_twins(&pool_verdicts, &settled.serialised);
+        self.pool_twins(&pools, &pool_verdicts, &settled.serialised);
+        self.pool_cases(
+            &pools,
+            &cpus,
+            &pool_verdicts,
+            &settled.serialised,
+            &settled.above,
+        );
         self.solve_on(&cpus, timed, limited, pool_verdicts, &settled.fed)
     }
 
@@ -2602,11 +2627,17 @@ impl<'a> Builder<'a> {
     /// them. A claim is kept only where the core, analysed so,
     /// gives exactly the pool's bound; a pinned pool's lower bound, or one
     /// that settled no bound, is not the core's.
-    fn pool_twins(&self, verdicts: &[Vec<Verdict>], serialised: &[Core]) {
-        for (verdicts, core) in verdicts.iter().zip(serialised) {
+    fn pool_twins(&self, pools: &[pool::Pool], verdicts: &[Vec<Verdict>], serialised: &[Core]) {
+        for ((p, verdicts), core) in pools.iter().zip(verdicts).zip(serialised) {
             let Some(pool) = core.threads.first() else {
                 continue;
             };
+            // A pinned pool of play_launch_container's executor is stated as
+            // a pool case of its own (format 11), which the checker answers
+            // in full rather than as arithmetic.
+            if self.pinned_pool(&p.thread.name) {
+                continue;
+            }
             // One thread per callback at the pool's priority: tasks of one
             // level in different slots, which the checker serves in any
             // order, charging each the others as ranked ahead of it.
@@ -2656,6 +2687,155 @@ impl<'a> Builder<'a> {
                 self.pool_twins.borrow_mut().push((case, names));
             }
         }
+    }
+
+    /// Each pinned pool of play_launch_container's executor as ros-contract's
+    /// pool case (format 11, #572, ros-contract #172). Its dispatch is pinned
+    /// as work-conserving by a test that replays the container's traces
+    /// against the rule's model ([`PINNED_BY_TEST`]), so the case may state
+    /// it. One bound for every job: the largest of the pool's callbacks'
+    /// serialised bounds. A pool missing a fact the case needs is not written,
+    /// and says what.
+    fn pool_cases(
+        &self,
+        pools: &[pool::Pool],
+        cpus: &[Option<u32>],
+        verdicts: &[Vec<Verdict>],
+        serialised: &[Core],
+        above: &[Vec<pool::Above>],
+    ) {
+        for (k, p) in pools.iter().enumerate() {
+            if !self.pinned_pool(&p.thread.name) {
+                continue;
+            }
+            match self.pool_case(p, cpus, &verdicts[k], &serialised[k], &above[k]) {
+                Ok(case) => self.pool_cases.borrow_mut().push(case),
+                Err(why) => self
+                    .pool_unwritten
+                    .borrow_mut()
+                    .push((p.thread.name.clone(), why)),
+            }
+        }
+    }
+
+    fn pool_case(
+        &self,
+        p: &pool::Pool,
+        cpus: &[Option<u32>],
+        verdicts: &[Verdict],
+        serialised: &Core,
+        above: &[pool::Above],
+    ) -> Result<(PoolCase, Vec<String>), String> {
+        let name = &p.thread.name;
+        if let Some(m) = p.thread.missing.first() {
+            return Err(m.clone());
+        }
+        let wake = match &p.wake {
+            Fact::Known(w) => *w,
+            Fact::Missing(m) => return Err(m.clone()),
+        };
+        for v in verdicts {
+            if !matches!(v.outcome, Outcome::Bounded(_)) {
+                return Err(format!("a bound for {}", v.callback));
+            }
+        }
+        let set: Vec<u32> = p.set.iter().filter_map(|&i| cpus[i]).collect();
+        let handoff = p.thread.callbacks.iter().map(|c| c.tail).max().unwrap_or(0);
+        let mine = serialised
+            .threads
+            .first()
+            .ok_or_else(|| "its serialised core".to_string())?;
+        let mut jobs = Vec::new();
+        let mut names = Vec::new();
+        for (cb, given) in mine.callbacks.iter().zip(&p.thread.callbacks) {
+            let Fact::Known(cost) = cb.cost else {
+                return Err(format!("the cost of {}", cb.name));
+            };
+            let (a, releases, from) = match (cb.releases.as_slice(), given.releases.as_slice()) {
+                ([Release::Every(Fact::Known(a))], [Release::Every(_)]) => (*a, "proved", None),
+                ([Release::Every(Fact::Known(a))], [Release::After { callback, .. }]) => {
+                    (*a, "stream", Some(callback.clone()))
+                }
+                _ => {
+                    return Err(format!(
+                        "how often {} is released, as one period and jitter",
+                        cb.name
+                    ));
+                }
+            };
+            jobs.push(PoolJob {
+                task: cb.name.clone(),
+                cost,
+                period: a.period,
+                jitter: a.jitter,
+                releases: releases.into(),
+                from,
+            });
+            names.push(cb.name.clone());
+        }
+        let mut entries = Vec::new();
+        for a in above {
+            let Fact::Known((cost, arrival)) = &a.work else {
+                return Err(format!("the cost and releases of {}", a.name));
+            };
+            if a.equal && a.bound.is_none() {
+                return Err(format!(
+                    "a bound for {}, at {name}'s priority, which the pool can delay",
+                    a.name
+                ));
+            }
+            entries.push(PoolAbove {
+                name: a.name.clone(),
+                cpu: cpus[p.set[a.cpu]].unwrap_or_default(),
+                cost: *cost,
+                period: arrival.period,
+                jitter: arrival.jitter,
+                priority: if a.equal { "equal" } else { "above" }.into(),
+                r: a.equal.then_some(a.bound).flatten(),
+                // A load as the CPUs' cases state it: its stated work, by
+                // its stated period (format 5's `releases` absent).
+                releases: if a.from.is_some() { "stream" } else { "proved" }.into(),
+                from: a.from.clone(),
+            });
+        }
+        let claim = pool_window(&jobs, &entries, handoff, wake).ok_or_else(|| {
+            format!("a window of its serialised core that closes within {POOL_HORIZON_NS} ns")
+        })?;
+        let id = format!("{}-pool", name.trim_start_matches('/').replace('/', "-"));
+        let case = PoolCase {
+            format: certificate::FORMAT_POOL,
+            id,
+            producer: Producer {
+                name: "play_launch check".into(),
+                version: crate::producer::DEFAULT_VERSION.into(),
+            },
+            facts: PoolFacts {
+                pool: PoolHead {
+                    thread: name.clone(),
+                    set,
+                    wake,
+                    handoff,
+                    dispatch: "work-conserving".into(),
+                    pinned_by: PinnedBy {
+                        executor: "play_launch PinnedExecutor".into(),
+                        version: crate::producer::DEFAULT_VERSION.into(),
+                        distro: std::env::var("ROS_DISTRO").unwrap_or_else(|_| "unknown".into()),
+                        test: PINNED_BY_TEST.into(),
+                    },
+                    fifo: self.class_of(name) == Some("SCHED_FIFO"),
+                    // The plan's set, which play_launch applies and audits
+                    // (`sched_changed`), and its pins (#522).
+                    set_fixed: true,
+                    throttling: self.host.throttle().is_some(),
+                    confined: true,
+                    suspends: false,
+                },
+                jobs,
+                above: entries,
+            },
+            claim: PoolClaim { r: claim },
+        };
+        Ok((case, names))
     }
 
     fn solve_on(
@@ -2995,7 +3175,7 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
         return;
     }
     let starvable = builder.starvable.borrow();
-    let below = builder.below_pool.borrow();
+    let fair = builder.fair_pool.borrow();
     let released_by = builder.released_by.borrow();
     // Each callback, with the starvable callbacks its release rests on.
     let mut roots: BTreeMap<String, BTreeSet<String>> = starvable
@@ -3028,30 +3208,23 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
             .flatten()
             .collect();
         if rests.is_empty() {
-            if p.callbacks.iter().any(|c| in_pool.contains(c))
-                && let Kind::Bounded { why, .. } = &mut p.kind
-            {
-                why.push_str(&format!("; {POOL_ASSUMPTION}"));
+            if let Kind::Bounded { why, .. } = &mut p.kind {
+                if p.callbacks.iter().any(|c| fair.contains(c)) {
+                    why.push_str(&format!("; {FAIR_POOL}"));
+                } else if p.callbacks.iter().any(|c| in_pool.contains(c)) {
+                    why.push_str(&format!("; {POOL_ASSUMPTION}"));
+                }
             }
             continue;
         }
         let why: Vec<String> = rests
             .iter()
-            .map(|r| {
-                if below.contains(*r) {
-                    below_the_pool(r, &starvable[*r])
-                } else {
-                    work_conserving(r, &starvable[*r])
-                }
-            })
+            .map(|r| work_conserving(r, &starvable[*r]))
             .collect();
-        // A callback on the thread below the pool has no figure: the pool's
-        // is not its own.
-        let figure = |x| (!rests.iter().any(|r| below.contains(*r))).then_some(x);
         p.outcome = match std::mem::replace(&mut p.outcome, Outcome::Overloaded) {
             Outcome::Bounded(x) => Outcome::Unbounded {
                 missing: why,
-                known: figure(x),
+                known: Some(x),
             },
             Outcome::Unbounded { mut missing, known } => {
                 for w in why {
@@ -3059,10 +3232,7 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
                         missing.push(w);
                     }
                 }
-                Outcome::Unbounded {
-                    missing,
-                    known: known.and_then(figure),
-                }
+                Outcome::Unbounded { missing, known }
             }
             other => other,
         };
@@ -3088,24 +3258,75 @@ pub(crate) fn work_conserving(callback: &str, why: &str) -> String {
     )
 }
 
-/// How [`below_the_pool`] begins.
-pub(crate) const BELOW_POOL: &str = "a bound for a callback below a pinned pool: ";
+/// The longest window a pool case's bound is looked for in: 10 s.
+const POOL_HORIZON_NS: Ns = 10_000_000_000;
 
-/// The remedy for a callback that leaves the pool (#572).
-pub(crate) const KEEP_IN_POOL: &str = "To keep a callback in the pool, give it a callback group \
-     of its own (reentrant, or mutually exclusive with one callback) and state that in the \
-     contract's `concurrency:`";
-
-/// Why a callback of a pinned pool's mutually exclusive group of two or
-/// more, or one it releases, has no bound (#572): the container runs that
-/// group on a thread one priority below its workers, which is not analysed.
-pub(crate) fn below_the_pool(callback: &str, why: &str) -> String {
-    format!(
-        "{BELOW_POOL}{callback} runs on a thread of its own one priority below the pinned \
-         workers, since {why} and rclcpp's MultiThreadedExecutor could starve it there (Teper \
-         et al., IEEE TCAD 2024; #572). {KEEP_IN_POOL}"
-    )
+/// The least `R > 0` with `D(R) + I(R) + (3 N(R) + 1) wake <= R`, the
+/// check a pool case asks of its claim (ros-contract's `Rta.Pool.poolCheck`):
+/// `D` the jobs' releases in the window times their cost and hand-off, `N`
+/// their count, `I` the `above` entries' charge. An `equal` entry is charged
+/// `eta(T, J + R_e - C, L) C`, which bounds the checker's `within`; a burst
+/// is one release more per unit. `None` past the horizon.
+fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> Option<Ns> {
+    let eta = |t: Ns, j: Ns, l: Ns| l.saturating_add(j).div_ceil(t.max(1));
+    let at = |l: Ns| -> Ns {
+        let n: Ns = jobs.iter().map(|j| eta(j.period, j.jitter, l)).sum();
+        let d: Ns = jobs
+            .iter()
+            .map(|j| eta(j.period, j.jitter, l).saturating_mul(j.cost + handoff))
+            .sum();
+        let i: Ns = above
+            .iter()
+            .map(|a| {
+                let j = match a.r {
+                    Some(r) => a.jitter.saturating_add(r.saturating_sub(a.cost)),
+                    None => a.jitter,
+                };
+                eta(a.period, j, l).saturating_mul(a.cost)
+            })
+            .sum();
+        d.saturating_add(i)
+            .saturating_add((3 * n + 1).saturating_mul(wake))
+    };
+    let mut r: Ns = jobs.iter().map(|j| j.cost + handoff).max()?.max(1);
+    while r <= POOL_HORIZON_NS {
+        let next = at(r);
+        if next <= r {
+            return Some(r);
+        }
+        r = next;
+    }
+    None
 }
+
+/// The test a pool case's `pinned_by` names (#572): CI replays the traces of
+/// the pinned play_launch_container's `test_fair_dispatch` against the
+/// rule's model, on each distribution it builds (`just test-cpp`).
+pub(crate) const PINNED_BY_TEST: &str =
+    "play_launch rt-engine dispatch_replay over play_launch_container test_fair_dispatch";
+
+/// What ros-contract's checker said of a pool case (format 11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PoolVerdict {
+    /// Every job within `r` of its release, on the stated dispatch,
+    /// premises and streams.
+    Certified { r: Ns },
+    /// The arithmetic does not show the bound.
+    NotShown,
+    /// Something the case states is not one the check analyses.
+    Unknown(String),
+}
+
+/// What a certified pool case takes on trust (format 11's `assumed`).
+pub(crate) const POOL_CASE_ASSUMES: &str = "ASSUMED: its dispatch as play_launch_container's \
+     test_fair_dispatch pins it, the plan's SCHED_FIFO, fixed and confined set and no \
+     throttling, which the run's schedule audit reads back, and the releases its messages state";
+
+/// What a pinned pool's bound rests on (#572): its executor's dispatch,
+/// pinned as work-conserving by a test, which is no proof of the bound.
+pub(crate) const FAIR_POOL: &str = "on play_launch_container's dispatch, which passes over no \
+     callback of a free mutually exclusive group (rclcpp#2702's rule, pinned as work-conserving \
+     by its test_fair_dispatch; ros-contract #172)";
 
 fn no_cpu(executor: &str) -> String {
     format!(
@@ -3405,6 +3626,8 @@ pub(super) fn responses_of(
     out.systems = builder.systems.take();
     attach_routes(&mut out);
     out.pool_twins = builder.pool_twins.take();
+    out.pool_cases = builder.pool_cases.take();
+    out.pool_unwritten = builder.pool_unwritten.take();
     out.shares = builder.shares.take();
     out.in_order = builder.in_order.get();
     out.parameter_services = host.parameter_services().map(|(_, _, from)| from);
@@ -4036,7 +4259,15 @@ impl Responses {
             .pool_twins
             .iter()
             .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
-        cases.chain(systems).chain(pools).collect()
+        let pool_cases = self
+            .pool_cases
+            .iter()
+            .map(|(c, _)| serde_json::to_string(c).expect("a pool case serializes") + "\n");
+        cases
+            .chain(systems)
+            .chain(pools)
+            .chain(pool_cases)
+            .collect()
     }
 
     /// Every case, each with the callback of each task: those written alone,
@@ -4061,6 +4292,7 @@ impl Responses {
             .iter()
             .any(|p| matches!(p.kind, Kind::Proved { .. }) || p.message == Some(Message::Claimed))
             && self.pool_twins.is_empty()
+            && self.pool_cases.is_empty()
             && self.routes.is_empty()
         {
             return;
@@ -4178,6 +4410,46 @@ impl Responses {
             }
         }
         self.pool_arithmetic = pool;
+        // Each pool case: every job answered alike (format 11).
+        let mut certified = 0;
+        for (case, names) in &self.pool_cases {
+            let said: Vec<String> = (0..names.len())
+                .map(|k| {
+                    answers
+                        .get(&(case.id.clone(), k))
+                        .cloned()
+                        .unwrap_or_else(|| "no answer".into())
+                })
+                .collect();
+            let verdict = if said.iter().all(|a| a == "bounded") {
+                certified += 1;
+                PoolVerdict::Certified { r: case.claim.r }
+            } else if said.iter().any(|a| a == "not_shown") {
+                PoolVerdict::NotShown
+            } else {
+                PoolVerdict::Unknown(
+                    said.into_iter()
+                        .find(|a| a != "bounded")
+                        .unwrap_or_default(),
+                )
+            };
+            if let PoolVerdict::Certified { r } = verdict {
+                for p in &mut self.paths {
+                    if !p.callbacks.is_empty()
+                        && p.callbacks.iter().all(|c| names.contains(c))
+                        && let Kind::Bounded { why, .. } = &mut p.kind
+                    {
+                        why.push_str(&format!(
+                            "; certified within {} ms by ros-contract's checker for its pool \
+                             (format 11), never proved: {POOL_CASE_ASSUMES}",
+                            r as f64 / MS
+                        ));
+                    }
+                }
+            }
+            self.pool_verdicts
+                .push((case.facts.pool.thread.clone(), verdict));
+        }
         // Of proved bounds, and of those with a message on their CPU.
         let (mut accepted, mut claimed) = ([0, 0], [0, 0]);
         for p in &mut self.paths {
@@ -4236,6 +4508,26 @@ impl Responses {
                  has a bound (#572)",
                 pool.0, pool.1
             );
+        }
+        if !self.pool_cases.is_empty() || !self.pool_unwritten.is_empty() {
+            note += &format!(
+                ", and {certified} of {} pools of play_launch's pinned executor certified by its \
+                 pool case (format 11), never proved: {POOL_CASE_ASSUMES}",
+                self.pool_cases.len() + self.pool_unwritten.len()
+            );
+            for (thread, v) in &self.pool_verdicts {
+                match v {
+                    PoolVerdict::Certified { .. } => {}
+                    PoolVerdict::NotShown => {
+                        note +=
+                            &format!("; {thread}'s case: its arithmetic does not show the bound")
+                    }
+                    PoolVerdict::Unknown(why) => note += &format!("; {thread}'s case: {why}"),
+                }
+            }
+            for (thread, why) in &self.pool_unwritten {
+                note += &format!("; {thread}'s case is not written: it needs {why}");
+            }
         }
         note += &self.judge_routes(&route_answers);
         self.lean = Some(note);
@@ -4595,30 +4887,6 @@ impl Responses {
                         reasons()
                     ),
                 )),
-                // #572: a pinned pool runs the group below its workers.
-                Outcome::Unbounded { missing, .. }
-                    if missing.iter().any(|m| m.starts_with(BELOW_POOL)) =>
-                {
-                    let names: Vec<&str> = missing
-                        .iter()
-                        .filter_map(|m| m.strip_prefix(BELOW_POOL))
-                        .filter_map(|m| m.split(" runs on").next())
-                        .collect();
-                    out.push(warning(
-                        "response-time",
-                        at,
-                        format!(
-                            "{}/{} has no response time: it rests on the callback{} {}, which \
-                             runs on a thread one priority below its container's pinned \
-                             workers, since its mutually exclusive group holds two or more \
-                             callbacks (#572), and that thread is not analysed. {KEEP_IN_POOL}",
-                            p.node,
-                            p.path,
-                            if names.len() > 1 { "s" } else { "" },
-                            names.join(", "),
-                        ),
-                    ));
-                }
                 // #572: the figure is what it would be, not a least time, so
                 // it is never compared with max_latency.
                 Outcome::Unbounded { missing, known }
@@ -5054,7 +5322,11 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
             );
         }
         let id = v["id"].as_str().unwrap_or_default().to_string();
-        let task = v["task"].as_u64().unwrap_or(u64::MAX) as usize;
+        // Format 11: one line per job, keyed by the job's index.
+        let task = match v["job"].as_u64() {
+            Some(k) => k as usize,
+            None => v["task"].as_u64().unwrap_or(u64::MAX) as usize,
+        };
         let answer = match &v["answer"] {
             serde_json::Value::String(s) => s.clone(),
             serde_json::Value::Object(o) => o
@@ -10219,17 +10491,14 @@ overrides:
         }
     }
 
-    /// #572: play_launch's pinned container runs a mutually exclusive group
-    /// of two or more callbacks on a thread of its own, one priority below
-    /// its workers. `a` states no `concurrency:`, so its timer shares
-    /// rclcpp's default group with its parameter services: NOT BOUNDED for
-    /// that placement, with no figure (the pool's is not its own) and the
-    /// remedy named. `b` states `exclusive: []` and keeps its bound in the
-    /// pool. In rclcpp's own container `a` is withheld for starvation
-    /// instead. At priority 1 there is no priority below, so play_launch
-    /// does not pin the container and it is bounded as a stock pool.
+    /// #572: play_launch's pinned container dispatches by rclcpp#2702's
+    /// rule and keeps every group in its pool. `a` states no `concurrency:`,
+    /// so its timer shares rclcpp's default group with its parameter
+    /// services, and is bounded there all the same, resting on the dispatch;
+    /// so is `b`, with `exclusive: []`. In rclcpp's own container `a` is
+    /// withheld for starvation. A fixed priority of 1 pins too.
     #[test]
-    fn a_pinned_pool_runs_a_group_of_several_below_its_workers() {
+    fn a_pinned_pool_keeps_a_group_of_several_on_its_workers() {
         let launch = r#"<launch>
   <node_container pkg="rclcpp_components" exec="component_container_mt" name="box" namespace="/">
     <composable_node pkg="p" plugin="p::A" name="a"/>
@@ -10272,61 +10541,178 @@ overrides:
                 other => panic!("{n}: {other:?}"),
             };
         let pinned = run_in(launch, contract, &plan(20), &host, false, false);
-        assert_eq!(kind(&pinned, "/a"), Kind::NotBounded);
-        let why = missing(&pinned, "/a");
-        assert!(
-            why.starts_with(BELOW_POOL) && why.contains(KEEP_IN_POOL),
-            "{why}"
-        );
-        assert!(
-            !why.contains(WORK_CONSERVING),
-            "not starvable below the pool: {why}"
-        );
-        assert_eq!(figure(&pinned, "/a"), None, "no figure of its own");
-        assert!(
-            matches!(kind(&pinned, "/b"), Kind::Bounded { why, .. } if why.contains("pinned one per CPU")),
-            "{:?}",
-            kind(&pinned, "/b")
-        );
+        for n in ["/a", "/b"] {
+            assert!(
+                matches!(kind(&pinned, n), Kind::Bounded { why, .. }
+                    if why.contains("pinned one per CPU") && why.contains(FAIR_POOL)
+                        && !why.contains(POOL_ASSUMPTION)),
+                "{n}: {:?}",
+                kind(&pinned, n)
+            );
+        }
         let said = pinned.render();
-        assert!(
-            said.contains("one priority below the pinned workers"),
-            "{said}"
-        );
-        let warned: Vec<String> = pinned
-            .diagnostics()
-            .iter()
-            .map(|d| d.message.clone())
-            .filter(|m| m.starts_with("/a/tick has no response time"))
-            .collect();
-        assert!(
-            warned.len() == 1
-                && warned[0].contains("one priority below")
-                && warned[0].contains(KEEP_IN_POOL),
-            "{warned:?}"
-        );
-        // On one CPU no worker is pinned apart: not below a pinned pool (#34).
+        assert!(!said.contains("one priority below"), "{said}");
+        // On one CPU no worker is pinned apart (#34): not the pinned pool's
+        // dispatch, so a group of several stays starvable.
         let one = plan(20).replace("cpus: [2, 3]", "cpus: [2]");
         let single = run_in(launch, contract, &one, &host, false, false);
+        let why = missing(&single, "/a");
         assert!(
-            !missing(&single, "/a").contains(BELOW_POOL),
-            "{}",
-            missing(&single, "/a")
+            why.contains(WORK_CONSERVING) && !why.contains(FAIR_POOL),
+            "{why}"
         );
         // rclcpp's own container: starvable, as #577.
         let stock = run_in(launch, contract, &plan(20), &host, false, true);
         assert!(missing(&stock, "/a").contains(WORK_CONSERVING));
-        // Priority 1: not pinned, a stock pool.
-        let bottom = run_in(launch, contract, &plan(1), &host, false, false);
-        let why = missing(&bottom, "/a");
         assert!(
-            why.contains(WORK_CONSERVING) && !why.contains(BELOW_POOL),
-            "{why}"
-        );
-        assert!(
-            !matches!(kind(&bottom, "/b"), Kind::Bounded { why, .. } if why.contains("pinned one per CPU")),
+            matches!(kind(&stock, "/b"), Kind::Bounded { why, .. }
+                if why.contains(POOL_ASSUMPTION) && !why.contains(FAIR_POOL)),
             "{:?}",
-            kind(&bottom, "/b")
+            kind(&stock, "/b")
+        );
+        // Priority 1: pinned as well, no group runs below the workers now.
+        let bottom = run_in(launch, contract, &plan(1), &host, false, false);
+        assert!(
+            matches!(kind(&bottom, "/a"), Kind::Bounded { why, .. }
+                if why.contains("pinned one per CPU") && why.contains(FAIR_POOL)),
+            "{:?}",
+            kind(&bottom, "/a")
+        );
+    }
+
+    /// #572, ros-contract #172: a pinned pool of play_launch's executor is
+    /// written as a pool case (format 11): its dispatch stated
+    /// work-conserving and pinned by the replay test, its two composables'
+    /// timers as jobs, a more urgent thread on CPU 2 as `above`, and one
+    /// bound for every job. The real checker certifies it, and it stays
+    /// bounded, never proved. Controls: half the bound is not shown; rclcpp's
+    /// own container writes no pool case (its dispatch can starve); with no
+    /// hand-off stated, the case is not written and says what it needs.
+    #[test]
+    fn a_pinned_pool_is_written_as_a_pool_case_and_certified() {
+        let launch = r#"<launch>
+  <node pkg="p" exec="hi" name="hi"/>
+  <node_container pkg="rclcpp_components" exec="component_container_mt" name="box" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+</launch>"#;
+        let contract = r#"
+nodes:
+  hi:
+    pub: { h: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 100Hz } }, output: [h], max_latency: 5ms }
+  a:
+    pub: { x: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [x], max_latency: 20ms }
+  b:
+    concurrency: { exclusive: [] }
+    pub: { y: {} }
+    paths:
+      tick: { trigger: { timer: { rate: 50Hz } }, output: [y], max_latency: 20ms }
+topics:
+  /h: { type: std_msgs/msg/Header, pub: [hi/h] }
+  /x: { type: std_msgs/msg/Header, pub: [a/x] }
+  /y: { type: std_msgs/msg/Header, pub: [b/y] }
+"#;
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 1, max: 40 } }
+overrides:
+  hi: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 1ms, sleep_setup: 0us }
+  box: { sched_class: SCHED_FIFO, priority: 20, cpus: [2, 3], sleep_setup: 0us }
+  a: { budget: 4ms, sleep_setup: 0us }
+  b: { budget: 4ms, sleep_setup: 0us }
+";
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        let bare = run_in(launch, contract, plan, &host, false, false);
+        assert!(bare.pool_cases.is_empty());
+        assert!(
+            bare.pool_unwritten
+                .iter()
+                .any(|(t, why)| t == "/box" && why.contains("executor_handoff")),
+            "{:?}",
+            bare.pool_unwritten
+        );
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let r = run_in(launch, contract, plan, &host, false, false);
+        assert_eq!(r.pool_cases.len(), 1, "{:?}", r.pool_unwritten);
+        assert!(r.pool_twins.is_empty(), "no arithmetic twin beside it");
+        let (case, names) = &r.pool_cases[0];
+        let json = serde_json::to_value(case).unwrap();
+        assert_eq!(json["format"], 11);
+        let pool = &json["facts"]["pool"];
+        assert_eq!(pool["thread"], "/box");
+        assert_eq!(pool["set"], serde_json::json!([2, 3]));
+        assert_eq!(pool["dispatch"], "work-conserving");
+        assert_eq!(pool["pinned_by"]["test"], PINNED_BY_TEST);
+        assert_eq!(pool["handoff"], 100_000);
+        for premise in ["fifo", "set_fixed", "confined"] {
+            assert_eq!(pool[premise], true, "{premise}");
+        }
+        assert_eq!(pool["suspends"], false);
+        assert_eq!(names.len(), 2, "{names:?}");
+        let jobs = json["facts"]["jobs"].as_array().unwrap();
+        assert!(
+            jobs.iter()
+                .all(|j| j["releases"] == "proved" && j["period"] == 20_000_000),
+            "{jobs:?}"
+        );
+        let above = json["facts"]["above"].as_array().unwrap();
+        assert!(
+            above.iter().any(|a| a["name"] == "/hi/tick"
+                && a["cpu"] == 2
+                && a["priority"] == "above"
+                && a.get("R").is_none()),
+            "{above:?}"
+        );
+        let largest = ["/a", "/b"]
+            .into_iter()
+            .map(|n| figure(&r, n).unwrap())
+            .fold(0.0, f64::max);
+        // The serialised core's window, which the pinned figure is below.
+        assert!(
+            case.claim.r as f64 / MS >= largest,
+            "{} {largest}",
+            case.claim.r
+        );
+        // rclcpp's own container: its dispatch can starve, no pool case.
+        let stock = run_in(launch, contract, plan, &host, false, true);
+        assert!(stock.pool_cases.is_empty() && stock.pool_unwritten.is_empty());
+        let Some(exe) = real_checker("a_pinned_pool_is_written_as_a_pool_case_and_certified")
+        else {
+            return;
+        };
+        let mut checked = r.clone();
+        checked.check_with_lean(&Checker::Found(exe.clone()));
+        assert_eq!(
+            checked.pool_verdicts,
+            vec![(
+                "/box".to_string(),
+                PoolVerdict::Certified { r: case.claim.r }
+            )],
+            "{:?}",
+            checked.lean
+        );
+        for n in ["/a", "/b"] {
+            assert!(
+                matches!(kind(&checked, n), Kind::Bounded { why, .. }
+                    if why.contains("format 11") && why.contains(POOL_CASE_ASSUMES)),
+                "{n}: {:?}",
+                kind(&checked, n)
+            );
+        }
+        let note = checked.lean.clone().unwrap_or_default();
+        assert!(note.contains("1 of 1 pools"), "{note}");
+        let mut short = r.clone();
+        short.pool_cases[0].0.claim.r /= 2;
+        short.check_with_lean(&Checker::Found(exe));
+        assert_eq!(
+            short.pool_verdicts,
+            vec![("/box".to_string(), PoolVerdict::NotShown)]
         );
     }
 

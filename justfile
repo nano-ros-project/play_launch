@@ -783,8 +783,16 @@ test-cpp:
     source /opt/ros/{{ros_distro}}/setup.bash
     colcon build --packages-select play_launch_msgs play_launch_container \
         --base-paths src --cmake-args -DBUILD_TESTING=ON
-    colcon test --packages-select play_launch_container --base-paths src
+    # test_fair_dispatch writes each run's dispatch trace here, and the
+    # replay below checks it against the rule's model (#572): the test a pool
+    # case's `pinned_by` names, run against exactly the pinned container.
+    traces="$PWD/tmp/dispatch_traces/{{ros_distro}}"
+    rm -rf "$traces" && mkdir -p "$traces"
+    PLAY_LAUNCH_DISPATCH_TRACE_DIR="$traces" \
+        colcon test --packages-select play_launch_container --base-paths src
     colcon test-result --test-result-base build/play_launch_container --all
+    (cd src/ros-launch-resolve && PLAY_LAUNCH_DISPATCH_TRACE_DIR="$traces" \
+        cargo test -p ros-launch-rt-engine --test dispatch_replay -- --nocapture)
 
 # A guarded integration test that finds its fixture missing SKIPS and still
 # reports PASSED, so `test-all` and CI's integration shards both build them

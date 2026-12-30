@@ -161,6 +161,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod certificate;
 pub mod chains;
 pub mod cluster;
+pub mod dispatch;
 pub mod ftti;
 pub mod pool;
 pub mod simulate;
@@ -1718,6 +1719,12 @@ impl Analysis {
     /// jitter holds how late what sends the message can end and how long the
     /// message is on its way. That a run keeps it is not proved. A callback
     /// released by several streams, or with a fact missing, stays as it is.
+    /// The period and jitter a message releases `callback` with, as
+    /// [`Self::stated`] states it, where nothing about it is missing.
+    pub fn stated_release(&self, callback: &str) -> Option<Arrival> {
+        self.messages.get(callback).copied()
+    }
+
     pub fn stated(&self, core: &Core) -> Core {
         let mut core = core.clone();
         for c in core.threads.iter_mut().flat_map(|t| &mut t.callbacks) {
