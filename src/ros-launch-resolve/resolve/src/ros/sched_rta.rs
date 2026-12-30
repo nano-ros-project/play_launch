@@ -4887,8 +4887,9 @@ fn route_of(
         }
         None => 0,
     };
-    // Past the whole bound the link leaves 0, which no route fits.
-    let bound = ((chain.max_latency_ms * MS).round() as Ns).saturating_sub(entry);
+    // Rounded down, never past the bound stated. A link longer than the whole
+    // bound leaves 0, which no route fits.
+    let bound = ((chain.max_latency_ms * MS).floor() as Ns).saturating_sub(entry);
     if legs.is_empty() {
         let route = certificate::Route {
             start: last.start,
