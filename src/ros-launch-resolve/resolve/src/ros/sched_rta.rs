@@ -573,6 +573,10 @@ pub struct Responses {
     /// Each cluster's answers once checked, by its CPUs: the claims answered
     /// `bounded`, and those claimed.
     pub cluster_answers: BTreeMap<Vec<u32>, (usize, usize)>,
+    /// The callbacks a cluster's analysis bounds (format 12). Their bounds
+    /// carry no word of their own yet (#648): `--require certified` fails
+    /// closed on them.
+    pub cluster_callbacks: BTreeSet<String>,
     /// Of the claims of [`Self::pool_twins`]: accepted, and claimed.
     pub pool_arithmetic: (usize, usize),
     /// Each node that states `concurrency:` in a container that runs its
@@ -834,6 +838,8 @@ struct Builder<'a> {
     loose_concurrency: std::cell::RefCell<BTreeSet<(String, String)>>,
     /// As [`Responses::clusters`].
     clusters: std::cell::RefCell<Vec<ClusterEntry>>,
+    /// As [`Responses::cluster_callbacks`].
+    cluster_callbacks: std::cell::RefCell<BTreeSet<String>>,
     /// A case states a thread that runs by rank beside threads of its
     /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
     ranked_ties: std::cell::Cell<bool>,
@@ -1289,6 +1295,7 @@ impl<'a> Builder<'a> {
             pool_twins: Default::default(),
             loose_concurrency: Default::default(),
             clusters: Default::default(),
+            cluster_callbacks: Default::default(),
             ranked_ties: Default::default(),
             base_jitter: Default::default(),
             set_late: Default::default(),
@@ -1911,6 +1918,7 @@ impl<'a> Builder<'a> {
                     },
                 };
                 for cb in &t.callbacks {
+                    self.cluster_callbacks.borrow_mut().insert(cb.name.clone());
                     out.push((
                         cb.name.clone(),
                         Verdict {
@@ -4680,6 +4688,7 @@ pub(super) fn responses_of(
     out.pool_twins = builder.pool_twins.take();
     out.loose_concurrency = builder.loose_concurrency.take();
     out.clusters = builder.clusters.take();
+    out.cluster_callbacks = builder.cluster_callbacks.take();
     if builder.ranked_ties.get() {
         out.premises.insert(RANKED_TIE_PREMISE.to_string());
     }
@@ -8009,11 +8018,45 @@ topics:
         assert!(r.certificates().unwrap().contains("\"format\":12"));
         // No reported bound changes.
         assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
+        // #372, #648: a bound from the cluster carries no word yet, so
+        // `--require certified` fails closed on it, never passes by absence.
+        let from_cluster = |r: &Responses| -> Vec<String> {
+            r.paths
+                .iter()
+                .filter(|p| p.callbacks.iter().any(|c| r.cluster_callbacks.contains(c)))
+                .map(|p| format!("nodes.{}.paths.{}", p.node, p.path))
+                .collect()
+        };
+        let held = |r: &Responses| {
+            crate::ros::require::require_certified(
+                r,
+                &crate::ros::manifest_loader::ManifestIndex::default(),
+                &crate::ros::require::Selector::All,
+            )
+            .unwrap()
+        };
+        let clustered = from_cluster(&r);
+        assert!(!clustered.is_empty(), "the cluster bounds a path");
+        for at in &clustered {
+            let d = held(&r).into_iter().find(|d| &d.path == at).expect(at);
+            assert_eq!(d.rule_id, "bound-not-certified");
+            assert!(
+                d.message
+                    .contains("cluster verdicts carry no word yet (#648)"),
+                "{}",
+                d.message
+            );
+        }
         let Some(exe) = real_checker("a_cluster_is_written_as_format_12_only_on_its_premises")
         else {
             return;
         };
         r.check_with_lean(&Checker::Found(exe));
+        // Even with every claim of the cluster certified.
+        for at in &clustered {
+            let d = held(&r).into_iter().find(|d| &d.path == at).expect(at);
+            assert!(d.message.contains("(#648)"), "{}", d.message);
+        }
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         assert_eq!(r.cluster_answers.get(&vec![2, 3]), Some(&(n, n)));
         let text = r.render();

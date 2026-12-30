@@ -2492,6 +2492,9 @@ Certified`.
   naming the path, its word and why);
 - once where no checker judged the plan (`require-no-checker`), and where no
   scheduling plan was resolved.
+- for each bound from a format 12 cluster, whatever the cluster's answer:
+  those carry no word of their own yet (#648), so `--require` fails closed on
+  them.
 
 `--for` narrows which bounds it holds:
 - `--for hazard:<name>`: the nodes the hazard reaches, by the criticality
