@@ -29,7 +29,7 @@ lean = ["RlmProofs.Check.answer_congr_behind"]
 [[analysis]]
 id = "streams"
 title = "Messages between CPUs as streams (formats 6, 13)"
-code = ["certificate::SystemCase", "certificate::Stream"]
+code = ["certificate::system_case"]
 tests = ["a_stream_that_holds_proves_what_a_message_releases", "the_lean_checker_judges_a_cpu_with_messages"]
 lean = ["RlmProofs.Check.system_sound", "RlmProofs.Check.joint_sound"]
 

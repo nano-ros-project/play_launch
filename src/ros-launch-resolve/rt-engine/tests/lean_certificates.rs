@@ -13,19 +13,14 @@ mod common;
 use common::domain;
 use ros_launch_rt_engine::{
     analyse,
-    certificate::{Premises, Producer, case},
+    certificate::{CaseExt, Premises, Producer, REnds, case, ix},
 };
 use std::io::Write;
 
 /// The case's line as ros-contract's certificate crate writes it, `Err`
-/// where the crate refuses it or where it differs from this crate's own
-/// serde writer, JSON-equal (#31).
-fn line<T: ros_launch_rt_engine::cert_line::CertLine + serde::Serialize>(
-    c: &T,
-) -> Result<String, String> {
-    let l = c.line().map_err(|e| e.to_string())?;
-    ros_launch_rt_engine::certificate::same_as_old_writer(c, &l)?;
-    Ok(l)
+/// where the crate refuses it or reads it back as another case (#31).
+fn line<T: ros_launch_rt_engine::cert_line::CertLine>(c: &T) -> Result<String, String> {
+    ros_launch_rt_engine::cert_line::round_trip(c)
 }
 
 /// rlm's checker's answers, one per claim, in order.
@@ -437,7 +432,7 @@ fn claims_beside_messages_are_kept_exactly_where_the_lean_checker_accepts_them()
             };
             let out = all.clone().drop_unstated();
             dropped += out.len();
-            kept.extend(all.claims.iter().map(|c| !out.contains(&c.task)));
+            kept.extend(all.claims.iter().map(|c| !out.contains(&ix(c.task))));
             lines.push(line(&all).unwrap());
         }
     }
@@ -493,7 +488,7 @@ fn a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused()
             continue;
         };
         assert_eq!(c.format, 4);
-        assert_eq!(c.r_ends, Some("callback"));
+        assert_eq!(c.r_ends, Some(REnds::Callback));
         claims += c.claims.len();
         lines.push(line(&c).unwrap());
         // The same facts, the bounds found without the tail.
@@ -660,7 +655,7 @@ fn a_claim_above_every_message_is_judged_and_one_beside_a_message_is_not() {
         for c in &full.claims {
             let a = &answers[i];
             i += 1;
-            if level(c.task) < level(1) {
+            if level(ix(c.task)) < level(1) {
                 assert_eq!(a["answer"], "bounded", "{a}");
                 judged += 1;
             } else {

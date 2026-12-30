@@ -52,192 +52,51 @@
 //! what a stream that holds takes on trust: its `best`, `dmin` and `dmax`.
 
 use crate::{Arrival, Core, Dispatch, Fact, Ns, Outcome, Release, Verdict};
-#[cfg(any(test, feature = "old-writer"))]
-use serde::Serialize;
+
+// The case types are ros-contract's (`ros-launch-manifest-cert`, #31), under
+// the names this crate has always used. Their integers are unit-free; here
+// they are nanoseconds, and an index is a task's or a case's place.
+pub use ros_launch_manifest_cert::format::{
+    AboveLoad as PoolAbove, BelowCase, Chain, Check, Cluster, ClusterCase, ClusterClaim,
+    ClusterFacts, CoreCase as Case, CoreClaim as Claim, CoreFacts as Facts, CoreTask as Task,
+    ExternalLeg, Found, Leg, LockFacts, LockProtocol, Origin, PinnedBy, Policy, Pool as PoolHead,
+    PoolCase, PoolClaim, PoolFacts, PoolJob, Priority, Producer, REnds, Releases, Route,
+    RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts, Taker, TaskRef as End,
+    TaskTailCost as TailCost,
+};
 
 /// The case format this writes (`format` in rlm's document) where no
 /// callback states a tail.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u64 = 1;
 
 /// The case format where a callback states a tail (rlm #129).
-pub const FORMAT_TAIL: u32 = 4;
+pub const FORMAT_TAIL: u64 = 4;
 
 /// The case format where a task's releases are not proved (#234): format 4
 /// with `facts.tasks[m].releases`.
-pub const FORMAT_RELEASES: u32 = 5;
+pub const FORMAT_RELEASES: u64 = 5;
 
 /// The format of a system of cores (rlm #165): format 5 cases and the
 /// streams between them.
-pub const FORMAT_SYSTEM: u32 = 6;
-
-/// Whether the certificate crate's `line` for `case` says what this crate's
-/// own serde writer did, JSON-equal: the differential the move onto
-/// ros-contract's certificate crate rests on (#31). `Err` shows both.
-#[cfg(any(test, feature = "old-writer"))]
-pub fn same_as_old_writer<T: Serialize>(case: &T, line: &str) -> Result<(), String> {
-    let old = serde_json::to_value(case).map_err(|e| e.to_string())?;
-    let new: serde_json::Value =
-        serde_json::from_str(line).map_err(|e| format!("not JSON: {e}: {line}"))?;
-    if old == new {
-        Ok(())
-    } else {
-        Err(format!(
-            "the certificate crate writes it differently:\n old: {old}\n new: {line}"
-        ))
-    }
-}
+pub const FORMAT_SYSTEM: u64 = 6;
 
 /// The format of a system with routes (ros-contract #30, v0.3.81): format 6
 /// and chains of tasks joined by its streams, each with a bound.
-pub const FORMAT_ROUTES: u32 = 7;
-
-/// The format of a cluster under global fixed priority with its dispatch lag
-/// and interrupt sources (ros-contract #151, v0.3.83): format 9 plus
-/// `facts.cluster.irq`.
-pub const FORMAT_CLUSTER_IRQ: u32 = 12;
-
-/// A cluster of `cpus` identical CPUs under global fixed priority, with its
-/// dispatch lag and interrupt sources (format 12). Its claims hold jointly:
-/// `rta-check` answers each `bounded` only when every one passes
-/// `claimTestIrq` (`answer_irq_sound`), else names the claim at fault.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct ClusterCase {
-    pub format: u32,
-    pub id: String,
-    pub producer: Producer,
-    pub facts: ClusterFacts,
-    pub claims: Vec<ClusterClaim>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct ClusterFacts {
-    pub cluster: Cluster,
-    pub tasks: Vec<crate::cluster::LevelTask>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Cluster {
-    pub cpus: u32,
-    pub policy: &'static str,
-    /// The dispatch lag Δ: a stated premise, measured on Linux.
-    pub lag: Ns,
-    pub irq: Vec<crate::cluster::IrqSource>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct ClusterClaim {
-    pub task: usize,
-    #[cfg_attr(any(test, feature = "old-writer"), serde(rename = "R"))]
-    pub r: Ns,
-}
+pub const FORMAT_ROUTES: u64 = 7;
 
 /// The format of a system with chains (ros-contract #30, v0.3.82): format 7
 /// and routes joined by external legs, each a stated bound through a node
 /// with no case.
-pub const FORMAT_CHAINS: u32 = 10;
+pub const FORMAT_CHAINS: u64 = 10;
 
 /// The format of a pool of workers on a set of CPUs (ros-contract #172,
 /// v0.3.83), bounded by its serialised core: a case of its own.
-pub const FORMAT_POOL: u32 = 11;
+pub const FORMAT_POOL: u64 = 11;
 
-/// A pool of an executor whose dispatch a test pins as work-conserving, as
-/// ros-contract's checker reads it (format 11): one bound `R` for every job.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct PoolCase {
-    pub format: u32,
-    pub id: String,
-    pub producer: Producer,
-    pub facts: PoolFacts,
-    pub claim: PoolClaim,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct PoolFacts {
-    pub pool: PoolHead,
-    pub jobs: Vec<PoolJob>,
-    pub above: Vec<PoolAbove>,
-}
-
-/// The pool, its dispatch and what its run keeps.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct PoolHead {
-    pub thread: String,
-    pub set: Vec<u32>,
-    pub wake: Ns,
-    pub handoff: Ns,
-    pub dispatch: String,
-    pub pinned_by: PinnedBy,
-    pub fifo: bool,
-    pub set_fixed: bool,
-    pub throttling: bool,
-    pub confined: bool,
-    pub suspends: bool,
-}
-
-/// The executor and the test that pin its dispatch.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct PinnedBy {
-    pub executor: String,
-    pub version: String,
-    pub distro: String,
-    pub test: String,
-}
-
-/// One callback of the pool. `releases` is `proved`, `stream` (with
-/// `from`, stated) or `unproved`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct PoolJob {
-    pub task: String,
-    pub cost: Ns,
-    pub period: Ns,
-    pub jitter: Ns,
-    pub releases: String,
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    pub from: Option<String>,
-}
-
-/// Work of the set at the pool's priority (`equal`, with its own bound
-/// `R`) or above (`above`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct PoolAbove {
-    pub name: String,
-    pub cpu: u32,
-    pub cost: Ns,
-    pub period: Ns,
-    pub jitter: Ns,
-    pub priority: String,
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(rename = "R", skip_serializing_if = "Option::is_none")
-    )]
-    pub r: Option<Ns>,
-    pub releases: String,
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    pub from: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct PoolClaim {
-    #[cfg_attr(any(test, feature = "old-writer"), serde(rename = "R"))]
-    pub r: Ns,
-}
+/// The format of a cluster under global fixed priority with its dispatch lag
+/// and interrupt sources (ros-contract #151, v0.3.83): format 9 plus
+/// `facts.cluster.irq`.
+pub const FORMAT_CLUSTER_IRQ: u64 = 12;
 
 /// The format of a system judged jointly (ros-contract #206, v0.3.84): format
 /// 6 with every stream assumed. The checker answers each case with every
@@ -246,32 +105,184 @@ pub struct PoolClaim {
 /// `"not_shown"` and format 6's answers. It certifies a subscription fed by
 /// a timer on its own level and core, which format 6 refuses. No routes or
 /// chains: a format 13 line with either is a decode error.
-pub const FORMAT_JOINT: u32 = 13;
-
-/// The id of the format 7 or 10 copy of a system with routes or chains (see
-/// [`SystemCase::routes_copy`]).
-pub fn routes_id(system: &str) -> String {
-    format!("{system}-routes")
-}
+pub const FORMAT_JOINT: u64 = 13;
 
 /// The format of a core on one CPU of a pool's set, below the pool
 /// (ros-contract #208, v0.3.85): a pool case and a format 5 case of the
 /// threads below it.
-pub const FORMAT_BELOW: u32 = 14;
+pub const FORMAT_BELOW: u64 = 14;
 
-/// A core below a pool (format 14). The pool is charged on `cpu` as one task
-/// above the whole core: what of the pool's `above` and `equal` work is on
-/// `cpu`, and the pool's demand over a window `R - 1` longer, `R` its
-/// format 11 bound. The core's claims are answered only where the pool is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct BelowCase {
-    pub format: u32,
-    pub id: String,
-    pub producer: Producer,
-    pub cpu: u32,
-    pub pool: PoolCase,
-    pub core: Case,
+/// The id of the format 7 or 10 copy of a system with routes or chains (see
+/// [`SystemCaseExt::routes_copy`]).
+pub fn routes_id(system: &str) -> String {
+    format!("{system}-routes")
+}
+
+/// A case's or a task's place as the certificate states it.
+pub fn at(i: usize) -> u64 {
+    i as u64
+}
+
+/// A place the certificate states, as an index.
+pub fn ix(i: u64) -> usize {
+    usize::try_from(i).expect("a place in a case fits a usize")
+}
+
+/// The cluster of `tasks` on `cpus` CPUs with lag `lag` and sources `irq`
+/// (format 12), claiming each bound [`crate::cluster::global_fp_lag_irq`]
+/// finds. Its claims hold jointly: `rta-check` answers each `bounded` only
+/// when every one passes `claimTestIrq` (`answer_irq_sound`), else names the
+/// claim at fault.
+pub fn cluster_case(
+    id: &str,
+    producer: Producer,
+    cpus: u32,
+    tasks: Vec<crate::cluster::LevelTask>,
+    lag: Ns,
+    irq: Vec<crate::cluster::IrqSource>,
+) -> ClusterCase {
+    let claims = crate::cluster::global_fp_lag_irq(cpus, &tasks, lag, &irq)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(task, r)| {
+            Some(ClusterClaim {
+                task: at(task),
+                r: r?,
+                migrations: None,
+            })
+        })
+        .collect();
+    ClusterCase::new(
+        FORMAT_CLUSTER_IRQ,
+        id,
+        Some(producer),
+        Cluster {
+            cpus: u64::from(cpus),
+            policy: Policy::GlobalFixedPriority,
+            lag: Some(lag),
+            irq: Some(
+                irq.iter()
+                    .map(|s| ros_launch_manifest_cert::format::IrqSource {
+                        name: s.name.clone(),
+                        cost: s.cost,
+                        period: s.period,
+                        jitter: s.jitter,
+                        r: s.response,
+                        cpus: None,
+                    })
+                    .collect(),
+            ),
+            no_midrun_migration: None,
+            moves_on_events: None,
+            locks: None,
+            hold_resumes_on_event: None,
+        },
+        tasks
+            .iter()
+            .map(|t| {
+                ros_launch_manifest_cert::format::LevelTask::new(
+                    u64::from(t.level),
+                    t.cost,
+                    t.period,
+                    t.jitter,
+                )
+            })
+            .collect(),
+        claims,
+    )
+}
+
+/// The system of `cases`, each made a format 5 case, with `streams`
+/// (`consumer.task` of each is stated `"stream"`): format 6. A consumer's
+/// releases are proved only through a stream that holds: its producer
+/// bounded, one period, and the consumer's jitter at least the producer's
+/// plus the spread of its response and the delivery. ros-contract proves
+/// what a stream that holds gives every run that keeps it (`system_sound`).
+pub fn system_case(
+    id: &str,
+    producer: Producer,
+    cases: Vec<Case>,
+    streams: Vec<Stream>,
+) -> SystemCase {
+    let mut cases: Vec<Case> = cases.into_iter().map(CaseExt::into_format_5).collect();
+    for s in &streams {
+        cases[ix(s.consumer.case)].facts.tasks[ix(s.consumer.task)].releases =
+            Some(Releases::Stream);
+    }
+    SystemCase {
+        format: FORMAT_SYSTEM,
+        id: id.to_string(),
+        producer: Some(producer),
+        cases,
+        streams,
+        routes: None,
+        chains: None,
+    }
+}
+
+/// What play_launch adds to ros-contract's system case.
+pub trait SystemCaseExt {
+    /// Add `route`, which makes this a format 7 system; its index.
+    fn push_route(&mut self, route: Route) -> usize;
+    /// Add `chain`, which makes this a format 10 system; its index.
+    fn push_chain(&mut self, chain: Chain) -> usize;
+    /// Where the system has routes or chains, a copy for them alone, in its
+    /// own format (7, or 10 with chains): its id and its cases' ids are
+    /// suffixed, so its claims' answers never stand for the format 13
+    /// line's. A route or chain is certified as format 7 or 10 certifies
+    /// it, every stream on it holding as format 6 builds them.
+    fn routes_copy(&self) -> Option<SystemCase>;
+    /// Its routes, none where it has none.
+    fn route_list(&self) -> &[Route];
+    /// Its chains, none where it has none.
+    fn chain_list(&self) -> &[Chain];
+}
+
+impl SystemCaseExt for SystemCase {
+    fn push_route(&mut self, route: Route) -> usize {
+        self.format = self.format.max(FORMAT_ROUTES);
+        self.add_route(route);
+        self.route_list().len() - 1
+    }
+
+    fn push_chain(&mut self, chain: Chain) -> usize {
+        self.format = FORMAT_CHAINS;
+        self.add_chain(chain);
+        self.chain_list().len() - 1
+    }
+
+    fn routes_copy(&self) -> Option<SystemCase> {
+        if self.route_list().is_empty() && self.chain_list().is_empty() {
+            return None;
+        }
+        let mut copy = self.clone();
+        copy.id = routes_id(&self.id);
+        for c in &mut copy.cases {
+            c.id = routes_id(&c.id);
+        }
+        Some(copy)
+    }
+
+    fn route_list(&self) -> &[Route] {
+        self.routes.as_deref().unwrap_or_default()
+    }
+
+    fn chain_list(&self) -> &[Chain] {
+        self.chains.as_deref().unwrap_or_default()
+    }
+}
+
+/// The tasks with each one's tail charged to its cost: what the checker
+/// judges every job but the claimed one's finish by.
+fn charged(facts: &Facts) -> Vec<Task> {
+    let mut tasks = facts.tasks.clone();
+    if let Some(TailCosts::PerTask(tails)) = &facts.tail_cost {
+        for t in tails {
+            let k = ix(t.task);
+            tasks[k].cost = tasks[k].cost.saturating_add(t.cost);
+        }
+    }
+    tasks
 }
 
 /// `core`'s case below `pool` on `cpu` (format 14). `core` holds the threads
@@ -301,7 +312,9 @@ pub fn below_case(
     )?;
     let kept = case.facts.tasks.len() - charged;
     case.facts.tasks.truncate(kept);
-    case.facts.slot.truncate(kept);
+    if let Some(slot) = &mut case.facts.slot {
+        slot.truncate(kept);
+    }
     // The charge was the one most urgent level; what is left starts at 1.
     if case
         .facts
@@ -312,418 +325,23 @@ pub fn below_case(
         return Err(Unfit::Tail);
     }
     for t in &mut case.facts.tasks {
-        t.releases = Some("proved");
+        t.releases = Some(Releases::Proved);
     }
-    case.claims.retain(|c| c.task < kept);
-    if let Some(tails) = &mut case.facts.tail_cost {
-        tails.retain(|t| t.task < kept);
+    case.claims.retain(|c| ix(c.task) < kept);
+    if let Some(TailCosts::PerTask(tails)) = &mut case.facts.tail_cost {
+        tails.retain(|t| ix(t.task) < kept);
     }
     case.format = FORMAT_RELEASES;
-    case.check = "answer";
-    case.r_ends.get_or_insert("tail");
+    case.check = Check::Answer;
+    case.r_ends.get_or_insert(REnds::Tail);
     Ok(BelowCase {
         format: FORMAT_BELOW,
         id: id.to_string(),
-        producer,
-        cpu,
+        producer: Some(producer),
+        cpu: u64::from(cpu),
         pool,
         core: case,
     })
-}
-
-impl ClusterCase {
-    /// The case of `tasks` on `cpus` CPUs with lag `lag` and sources `irq`,
-    /// claiming each bound [`crate::cluster::global_fp_lag_irq`] finds.
-    pub fn new(
-        id: &str,
-        producer: Producer,
-        cpus: u32,
-        tasks: Vec<crate::cluster::LevelTask>,
-        lag: Ns,
-        irq: Vec<crate::cluster::IrqSource>,
-    ) -> Self {
-        let claims = crate::cluster::global_fp_lag_irq(cpus, &tasks, lag, &irq)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(task, r)| Some(ClusterClaim { task, r: r? }))
-            .collect();
-        ClusterCase {
-            format: FORMAT_CLUSTER_IRQ,
-            id: id.to_string(),
-            producer,
-            facts: ClusterFacts {
-                cluster: Cluster {
-                    cpus,
-                    policy: "global_fixed_priority",
-                    lag,
-                    irq,
-                },
-                tasks,
-            },
-            claims,
-        }
-    }
-}
-
-/// A system: several cores' cases and the streams that release a callback on
-/// one by the messages of a callback on another (format 6). A consumer's
-/// releases are proved only through a stream that holds: its producer bounded,
-/// one period, and the consumer's jitter at least the producer's plus the
-/// spread of its response and the delivery. ros-contract proves what a stream
-/// that holds gives every run that keeps it (`system_sound`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct SystemCase {
-    pub format: u32,
-    pub id: String,
-    pub producer: Producer,
-    pub cases: Vec<Case>,
-    pub streams: Vec<Stream>,
-    /// Format 7: each chain of tasks joined by `streams`, with its bound.
-    /// Absent in a format 6 line, where it is a decode error.
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Vec::is_empty")
-    )]
-    pub routes: Vec<Route>,
-    /// Format 10: routes joined by external legs, with a bound each.
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Vec::is_empty")
-    )]
-    pub chains: Vec<Chain>,
-}
-
-/// One chain of a system (format 10): routes and external legs, alternating,
-/// starting and ending with a route. The checker sums each route's total and
-/// each leg's stated bound. A leg is never checked: a chain certified
-/// through one is certified on its statement (`assumed.legs`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Chain {
-    pub legs: Vec<Leg>,
-    pub bound: Ns,
-}
-
-/// A leg of a [`Chain`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-#[cfg_attr(any(test, feature = "old-writer"), serde(rename_all = "snake_case"))]
-pub enum Leg {
-    Route(RouteLeg),
-    /// From the route before publishing on its output to the route after
-    /// taking that change from outside: transport in, the node with no case,
-    /// transport out. `from_out` is for the reader.
-    External {
-        from_out: String,
-        bound: Ns,
-    },
-}
-
-/// A route within a chain: a first task and the streams it crosses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct RouteLeg {
-    pub start: End,
-    pub streams: Vec<usize>,
-}
-
-/// One route of a system (format 7): its first task, the streams it crosses
-/// in order (each one's consumer is the next task), and its bound. The
-/// checker sums the first task's and each consumer's claimed `R` and each
-/// stream's `dmax`: `certified` where that is at most `bound`, every task is
-/// answered bounded and every stream holds (`route_check_sound`), assuming
-/// no message on the route is lost.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Route {
-    pub start: End,
-    pub streams: Vec<usize>,
-    pub bound: Ns,
-}
-
-/// A task of a system: its case's place in `cases` and its task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct End {
-    pub case: usize,
-    pub task: usize,
-}
-
-/// One stream of a system. `best`, `dmin` and `dmax` are stated and never
-/// checked: the checker names them as assumed for a stream that holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Stream {
-    pub consumer: End,
-    pub producer: End,
-    /// The producer's best case, 0 where none is stated.
-    pub best: Ns,
-    /// The least and the most time a message is on its way.
-    pub dmin: Ns,
-    pub dmax: Ns,
-}
-
-impl SystemCase {
-    /// The system of `cases`, each made a format 5 case, with `streams`
-    /// (`consumer.task` of each is stated `"stream"`).
-    pub fn new(id: &str, producer: Producer, cases: Vec<Case>, streams: Vec<Stream>) -> Self {
-        let mut cases: Vec<Case> = cases.into_iter().map(Case::as_format_5).collect();
-        for s in &streams {
-            cases[s.consumer.case].facts.tasks[s.consumer.task].releases = Some("stream");
-        }
-        SystemCase {
-            format: FORMAT_SYSTEM,
-            id: id.to_string(),
-            producer,
-            cases,
-            streams,
-            routes: Vec::new(),
-            chains: Vec::new(),
-        }
-    }
-
-    /// Add `chain`, which makes this a format 10 system; its index.
-    pub fn add_chain(&mut self, chain: Chain) -> usize {
-        self.format = FORMAT_CHAINS;
-        self.chains.push(chain);
-        self.chains.len() - 1
-    }
-
-    /// What the checker sums for `chain`: each route's total and each leg's
-    /// bound. `None` where a route has none.
-    pub fn chain_total(&self, chain: &Chain) -> Option<Ns> {
-        let mut total: Ns = 0;
-        for leg in &chain.legs {
-            let n = match leg {
-                Leg::Route(r) => self.route_total(&Route {
-                    start: r.start,
-                    streams: r.streams.clone(),
-                    bound: 0,
-                })?,
-                Leg::External { bound, .. } => *bound,
-            };
-            total = total.checked_add(n)?;
-        }
-        Some(total)
-    }
-
-    /// The system as format 13, judged jointly, without its routes and
-    /// chains, which format 13 does not take.
-    pub fn joint(&self) -> SystemCase {
-        SystemCase {
-            format: FORMAT_JOINT,
-            routes: Vec::new(),
-            chains: Vec::new(),
-            ..self.clone()
-        }
-    }
-
-    /// Where the system has routes or chains, a copy for them alone, in its
-    /// own format (7, or 10 with chains): its id and its cases' ids are
-    /// suffixed, so its claims' answers never stand for the format 13
-    /// line's. A route or chain is certified as format 7 or 10 certifies
-    /// it, every stream on it holding as format 6 builds them.
-    pub fn routes_copy(&self) -> Option<SystemCase> {
-        if self.routes.is_empty() && self.chains.is_empty() {
-            return None;
-        }
-        let mut copy = self.clone();
-        copy.id = routes_id(&self.id);
-        for c in &mut copy.cases {
-            c.id = routes_id(&c.id);
-        }
-        Some(copy)
-    }
-
-    /// Add `route`, which makes this a format 7 system; its index.
-    pub fn add_route(&mut self, route: Route) -> usize {
-        self.format = self.format.max(FORMAT_ROUTES);
-        self.routes.push(route);
-        self.routes.len() - 1
-    }
-
-    /// The claimed `R` of `end`, if its case claims one.
-    pub fn claimed(&self, end: End) -> Option<Ns> {
-        self.cases
-            .get(end.case)?
-            .claims
-            .iter()
-            .find(|c| c.task == end.task)
-            .map(|c| c.r)
-    }
-
-    /// What the checker sums for `route`: the claimed `R` of each task on it
-    /// and each stream's `dmax`. `None` where a task has no claim or a stream
-    /// does not exist, which the checker answers `unknown`.
-    pub fn route_total(&self, route: &Route) -> Option<Ns> {
-        let mut total = self.claimed(route.start)?;
-        for &k in &route.streams {
-            let s = self.streams.get(k)?;
-            total = total
-                .checked_add(s.dmax)?
-                .checked_add(self.claimed(s.consumer)?)?;
-        }
-        Some(total)
-    }
-}
-
-/// One case: one core and the claims to check on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Case {
-    pub format: u32,
-    pub id: String,
-    pub producer: Producer,
-    pub facts: Facts,
-    pub origin: &'static str,
-    pub check: &'static str,
-    /// Format 4: where `R` ends. Always `"callback"` here.
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    pub r_ends: Option<&'static str>,
-    pub claims: Vec<Claim>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Producer {
-    pub name: String,
-    pub version: String,
-}
-
-/// `CoreFacts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Facts {
-    pub tasks: Vec<Task>,
-    pub locks: bool,
-    pub tail: bool,
-    pub slot: Vec<u32>,
-    /// Format 4: each task's own tail, for the tasks that state one.
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    pub tail_cost: Option<Vec<TailCost>>,
-    /// The locks the tasks share, where `locks` is stated true
-    /// ([`Case::with_ceiling_lock`]).
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    pub lock_facts: Option<Vec<LockFacts>>,
-    /// Whether a lock can be taken inside another; stated with `lock_facts`.
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    pub nested: Option<bool>,
-}
-
-/// One lock (`facts.lock_facts`), under an immediate priority ceiling, or a
-/// plain mutex whose takers all have one level.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct LockFacts {
-    /// `"ceiling"` or `"plain"`.
-    pub protocol: &'static str,
-    /// The level a holder runs at: its most urgent taker's, which for a
-    /// plain lock is every taker's.
-    pub ceiling: u32,
-    pub takers: Vec<Taker>,
-}
-
-/// A task that takes a lock, and the longest it holds it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Taker {
-    pub task: usize,
-    pub section: Ns,
-}
-
-/// One task's tail (`facts.tail_cost`, format 4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct TailCost {
-    pub task: usize,
-    pub cost: Ns,
-}
-
-impl Facts {
-    /// The tasks with each one's tail charged to its cost: what the checker
-    /// judges every job but the claimed one's finish by.
-    fn charged(&self) -> Vec<Task> {
-        let mut tasks = self.tasks.clone();
-        for t in self.tail_cost.iter().flatten() {
-            tasks[t.task].cost = tasks[t.task].cost.saturating_add(t.cost);
-        }
-        tasks
-    }
-}
-
-/// `Rta.Task`, with the per-task premises of `CoreFacts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Task {
-    pub level: u32,
-    pub rank: u32,
-    pub threshold: u32,
-    pub cost: Ns,
-    pub period: Ns,
-    pub jitter: Ns,
-    pub budgeted: bool,
-    pub suspends: bool,
-    pub waits: bool,
-    pub bursts: bool,
-    /// Format 5: `"unproved"` where nothing proves that the task's releases
-    /// keep its `period` and `jitter` (a callback a message releases); absent
-    /// is proved. Format 6: `"stream"` where a stream of the system may
-    /// prove them.
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    pub releases: Option<&'static str>,
-    /// Format 5 on (ros-contract #220): a timer its executor can set late,
-    /// by the read-to-sleep section and the jitter it has besides. `jitter`
-    /// already holds the lateness; the checker computes it again and refuses
-    /// a jitter below `base_jitter` plus it.
-    #[cfg_attr(
-        any(test, feature = "old-writer"),
-        serde(skip_serializing_if = "Option::is_none")
-    )]
-    pub set_late: Option<SetLate>,
-}
-
-/// `facts.tasks[m].set_late` (ros-contract #220).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct SetLate {
-    pub section: Ns,
-    pub base_jitter: Ns,
-}
-
-/// One claim: task `task` responds within `R` of its actual release.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Claim {
-    pub task: usize,
-    #[cfg_attr(any(test, feature = "old-writer"), serde(rename = "R"))]
-    pub r: Ns,
-    pub found: Found,
-}
-
-/// `Found`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
-pub struct Found {
-    pub blocking: Ns,
-    pub length: Ns,
-    pub starts: Vec<Ns>,
-    pub ends: Vec<Ns>,
 }
 
 /// Why a core cannot be stated in the checker's model.
@@ -878,42 +496,49 @@ pub fn case(
     let mut urgencies: Vec<i64> = work.iter().map(|w| w.0).collect();
     urgencies.sort_unstable_by(|a, b| b.cmp(a));
     urgencies.dedup();
-    let level_of = |u: i64| urgencies.iter().position(|&x| x == u).unwrap() as u32;
+    let level_of = |u: i64| urgencies.iter().position(|&x| x == u).unwrap() as u64;
     let tasks: Vec<Task> = work
         .iter()
         .map(|&(u, rank, cost, a, _)| Task {
             level: level_of(u),
-            rank,
+            rank: u64::from(rank),
             threshold: level_of(u),
             cost,
             period: a.period,
             jitter: a.jitter,
-            budgeted: premises.budgeted,
-            suspends: premises.suspends,
-            waits: false,
-            bursts: false,
+            budgeted: Some(premises.budgeted),
+            suspends: Some(premises.suspends),
+            waits: Some(false),
+            bursts: Some(false),
             set_late: None,
             releases: None,
         })
         .collect();
-    let tail_cost: Option<Vec<TailCost>> = tails.iter().any(|&t| t > 0).then(|| {
-        tails
-            .iter()
-            .enumerate()
-            .filter(|&(_, &c)| c > 0)
-            .map(|(task, &cost)| TailCost { task, cost })
-            .collect()
+    let tail_cost: Option<TailCosts> = tails.iter().any(|&t| t > 0).then(|| {
+        TailCosts::PerTask(
+            tails
+                .iter()
+                .enumerate()
+                .filter(|&(_, &c)| c > 0)
+                .map(|(task, &cost)| TailCost {
+                    task: at(task),
+                    cost,
+                })
+                .collect(),
+        )
     });
+    let tailed = tail_cost.is_some();
     let facts = Facts {
-        slot: (0..tasks.len() as u32).collect(),
+        slot: Some((0..tasks.len() as u64).collect()),
         tasks,
-        locks: false,
-        tail: tail_cost.is_some(),
+        locks: Some(false),
+        tail: Some(tailed),
         tail_cost,
         lock_facts: None,
         nested: None,
+        tail_lock: None,
     };
-    let charged = facts.charged();
+    let charged = charged(&facts);
     let mut claims = Vec::new();
     for (i, (.., name)) in work.iter().enumerate() {
         let Some(name) = name else { continue };
@@ -932,25 +557,38 @@ pub fn case(
             busy(&charged, i, blocking).unwrap_or(r)
         };
         claims.push(Claim {
-            task: i,
+            task: at(i),
             r,
             found: found(&charged, i, blocking, length, facts.tasks[i].cost),
         });
     }
-    let tailed = facts.tail;
     Ok(Case {
         format: if tailed { FORMAT_TAIL } else { FORMAT },
         id: id.to_string(),
-        producer,
+        producer: Some(producer),
         facts,
-        origin: "actual",
-        check: "answer",
-        r_ends: tailed.then_some("callback"),
+        origin: Origin::Actual,
+        check: Check::Answer,
+        r_ends: tailed.then_some(REnds::Callback),
         claims,
     })
 }
 
-impl Case {
+/// What play_launch does to ros-contract's core case.
+pub trait CaseExt: Sized {
+    /// See [`split_releases`](CaseExt::split_releases) on [`Case`].
+    fn split_releases(self, unproved: &[usize]) -> (Case, Option<Case>);
+    /// See [`into_format_5`](CaseExt::into_format_5) on [`Case`].
+    fn into_format_5(self) -> Case;
+    /// See [`drop_unstated`](CaseExt::drop_unstated) on [`Case`].
+    fn drop_unstated(&mut self) -> Vec<usize>;
+    /// See [`with_ceiling_lock`](CaseExt::with_ceiling_lock) on [`Case`].
+    fn with_ceiling_lock(self, section: Ns, takers: &[usize]) -> Case;
+    /// See [`with_locks`](CaseExt::with_locks) on [`Case`].
+    fn with_locks(self, plain: bool, nested: bool, locks: &[Vec<(usize, Ns)>]) -> Case;
+}
+
+impl CaseExt for Case {
     /// Split the case where the tasks `unproved` are released by something
     /// no proof covers, a message (#234, rlm format 5).
     ///
@@ -964,7 +602,7 @@ impl Case {
     /// with the releases stated as given, in the format the case had, so
     /// that the checker still judges their arithmetic. Its answer is not a
     /// proof, and its id ends in `-given` to say so.
-    pub fn split_releases(mut self, unproved: &[usize]) -> (Case, Option<Case>) {
+    fn split_releases(mut self, unproved: &[usize]) -> (Case, Option<Case>) {
         if unproved.is_empty() {
             return (self, None);
         }
@@ -975,19 +613,49 @@ impl Case {
             .expect("not empty");
         let (kept, given): (Vec<Claim>, Vec<Claim>) = std::mem::take(&mut self.claims)
             .into_iter()
-            .partition(|c| self.facts.tasks[c.task].level < cut);
+            .partition(|c| self.facts.tasks[ix(c.task)].level < cut);
         let twin = (!given.is_empty()).then(|| Case {
             id: format!("{}-given", self.id),
             claims: given,
             ..self.clone()
         });
         for &m in unproved {
-            self.facts.tasks[m].releases = Some("unproved");
+            self.facts.tasks[m].releases = Some(Releases::Unproved);
         }
         self.format = FORMAT_RELEASES;
-        self.r_ends.get_or_insert("callback");
+        self.r_ends.get_or_insert(REnds::Callback);
         self.claims = kept;
         (self, twin)
+    }
+
+    /// The case as format 5, which every case of a system is: the releases
+    /// field read, and `R` to the end of the callback, which is the whole job
+    /// where no tail is stated.
+    fn into_format_5(mut self) -> Case {
+        self.format = FORMAT_RELEASES;
+        self.r_ends.get_or_insert(REnds::Callback);
+        self
+    }
+
+    /// Drop each claim that the checker's inequalities do not give, and return
+    /// the tasks of those dropped.
+    ///
+    /// For a core that [`crate::Analysis::stated`] changed. Where a callback
+    /// and what sends its message run in one busy period, the analysis counts
+    /// the message with its cause, and its window can be shorter than the one
+    /// a period and a jitter give. The bound holds; the certificate cannot
+    /// state why. On any other core a claim that fails is a defect of the
+    /// engine and must reach the checker, so this is not called there.
+    fn drop_unstated(&mut self) -> Vec<usize> {
+        let charged = charged(&self.facts);
+        let own = |i: usize| self.facts.tasks[i].cost;
+        let (kept, dropped) = std::mem::take(&mut self.claims)
+            .into_iter()
+            .partition::<Vec<_>, _>(|c| {
+                solves_up_to(&charged, ix(c.task), &c.found, c.r, own(ix(c.task)))
+            });
+        self.claims = kept;
+        dropped.into_iter().map(|c| ix(c.task)).collect()
     }
 
     /// State one lock under a priority ceiling, held at most `section`, never
@@ -999,7 +667,7 @@ impl Case {
     /// blocking is below it. That less urgent work is one more task, last,
     /// its releases unproved: it delays a claim only by the lock, and without
     /// it the least urgent claim would seem to have nobody to wait for.
-    pub fn with_ceiling_lock(mut self, section: Ns, takers: &[usize]) -> Case {
+    fn with_ceiling_lock(mut self, section: Ns, takers: &[usize]) -> Case {
         /// No claim reads it: the task is less urgent than each.
         const PERIOD: Ns = 1_000_000_000;
         let tasks = &mut self.facts.tasks;
@@ -1017,27 +685,30 @@ impl Case {
             cost: section,
             period: PERIOD.max(section),
             jitter: 0,
-            budgeted: false,
-            suspends: false,
-            waits: false,
-            bursts: false,
-            releases: Some("unproved"),
+            budgeted: Some(false),
+            suspends: Some(false),
+            waits: Some(false),
+            bursts: Some(false),
+            releases: Some(Releases::Unproved),
             set_late: None,
         });
-        self.facts.slot.push(below as u32);
-        self.facts.locks = true;
+        self.facts.slot.get_or_insert_with(Vec::new).push(at(below));
+        self.facts.locks = Some(true);
         self.facts.nested = Some(false);
         self.facts.lock_facts = Some(vec![LockFacts {
-            protocol: "ceiling",
+            protocol: LockProtocol::Ceiling,
             ceiling,
             takers: takers
                 .iter()
                 .copied()
                 .chain([below])
-                .map(|task| Taker { task, section })
+                .map(|task| Taker {
+                    task: at(task),
+                    section: Some(section),
+                })
                 .collect(),
         }]);
-        self.as_format_5()
+        self.into_format_5()
     }
 
     /// The case with each lock its tasks take stated, and whether one can be
@@ -1047,53 +718,32 @@ impl Case {
     /// a less urgent task's section; a plain lock whose takers have one level
     /// adds none. The checker judges both, and refuses a plain lock whose
     /// takers differ and a nested one under a ceiling.
-    pub fn with_locks(mut self, plain: bool, nested: bool, locks: &[Vec<(usize, Ns)>]) -> Case {
+    fn with_locks(mut self, plain: bool, nested: bool, locks: &[Vec<(usize, Ns)>]) -> Case {
         let tasks = &self.facts.tasks;
         let facts = locks
             .iter()
             .filter_map(|takers| {
                 Some(LockFacts {
-                    protocol: if plain { "plain" } else { "ceiling" },
+                    protocol: if plain {
+                        LockProtocol::Plain
+                    } else {
+                        LockProtocol::Ceiling
+                    },
                     ceiling: takers.iter().map(|&(t, _)| tasks[t].level).min()?,
                     takers: takers
                         .iter()
-                        .map(|&(task, section)| Taker { task, section })
+                        .map(|&(task, section)| Taker {
+                            task: at(task),
+                            section: Some(section),
+                        })
                         .collect(),
                 })
             })
             .collect();
-        self.facts.locks = true;
+        self.facts.locks = Some(true);
         self.facts.nested = Some(nested);
         self.facts.lock_facts = Some(facts);
-        self.as_format_5()
-    }
-
-    /// The case as format 5, which every case of a system is: the releases
-    /// field read, and `R` to the end of the callback, which is the whole job
-    /// where no tail is stated.
-    pub fn as_format_5(mut self) -> Case {
-        self.format = FORMAT_RELEASES;
-        self.r_ends.get_or_insert("callback");
-        self
-    }
-
-    /// Drop each claim that the checker's inequalities do not give, and return
-    /// the tasks of those dropped.
-    ///
-    /// For a core that [`crate::Analysis::stated`] changed. Where a callback
-    /// and what sends its message run in one busy period, the analysis counts
-    /// the message with its cause, and its window can be shorter than the one
-    /// a period and a jitter give. The bound holds; the certificate cannot
-    /// state why. On any other core a claim that fails is a defect of the
-    /// engine and must reach the checker, so this is not called there.
-    pub fn drop_unstated(&mut self) -> Vec<usize> {
-        let charged = self.facts.charged();
-        let own = |i: usize| self.facts.tasks[i].cost;
-        let (kept, dropped) = std::mem::take(&mut self.claims)
-            .into_iter()
-            .partition::<Vec<_>, _>(|c| solves_up_to(&charged, c.task, &c.found, c.r, own(c.task)));
-        self.claims = kept;
-        dropped.into_iter().map(|c| c.task).collect()
+        self.into_format_5()
     }
 }
 
@@ -1152,7 +802,7 @@ fn demand(t: &Task, window: Ns) -> Ns {
 /// The busy period of length `length` (the engine's window) and the least
 /// start and end of each of its jobs that meet `Rta.Solves`, or with a tail
 /// `SolvesUpTo`. `section` is what the core states as blocking. `tasks` are
-/// charged their tails ([`Facts::charged`]); `own` is task `i`'s callback
+/// charged their tails ([`charged`]); `own` is task `i`'s callback
 /// cost, all its job's finish asks for.
 fn found(tasks: &[Task], i: usize, section: Ns, length: Ns, own: Ns) -> Found {
     let me = &tasks[i];
@@ -1362,7 +1012,10 @@ mod tests {
         assert_eq!(case.facts.tasks[0].level, 0, "the more urgent thread");
         assert_eq!(case.facts.tasks[1].level, 1);
         for c in &case.claims {
-            assert!(solves(&case.facts.tasks, c.task, &c.found, c.r), "{c:?}");
+            assert!(
+                solves(&case.facts.tasks, ix(c.task), &c.found, c.r),
+                "{c:?}"
+            );
         }
         // The claim of the less urgent thread is the engine's window: its
         // own cost, the more urgent one's, and the blocking.
@@ -1424,10 +1077,10 @@ mod tests {
             cost,
             period: 20,
             jitter: 0,
-            budgeted: false,
-            suspends: false,
-            waits: false,
-            bursts: false,
+            budgeted: Some(false),
+            suspends: Some(false),
+            waits: Some(false),
+            bursts: Some(false),
             set_late: None,
             releases: None,
         };
@@ -1469,7 +1122,7 @@ mod tests {
                     let case = case(&core, &verdicts, "d", producer(), NONE).unwrap();
                     for c in &case.claims {
                         assert!(
-                            solves(&case.facts.tasks, c.task, &c.found, c.r),
+                            solves(&case.facts.tasks, ix(c.task), &c.found, c.r),
                             "{core:?}\n{c:?}"
                         );
                         checked += 1;
@@ -1484,7 +1137,7 @@ mod tests {
     /// consumer is stated `"stream"`, a task with no stream stays as it was,
     /// and every claim is kept.
     #[test]
-    fn a_system_states_its_cases_as_format_5_and_marks_each_consumer() {
+    fn a_system_states_its_cases_into_format_5_and_marks_each_consumer() {
         let core = Core {
             threads: vec![thread("a", 5, 1, 9, 0), thread("b", 3, 1, 9, 0)],
             ..Default::default()
@@ -1497,7 +1150,7 @@ mod tests {
         let (mut two, twin) = one.clone().split_releases(&[1]);
         assert!(twin.is_some(), "the claim below the message has a twin");
         two.claims = one.claims.clone();
-        let system = SystemCase::new(
+        let system = system_case(
             "system",
             producer(),
             vec![
@@ -1557,12 +1210,12 @@ mod tests {
             json["facts"]["tail_cost"],
             serde_json::json!([{ "task": 1, "cost": 2 }])
         );
-        let charged = c.facts.charged();
+        let charged = charged(&c.facts);
         for claim in &c.claims {
-            let own = c.facts.tasks[claim.task].cost;
+            let own = c.facts.tasks[ix(claim.task)].cost;
             assert!(solves_up_to(
                 &charged,
-                claim.task,
+                ix(claim.task),
                 &claim.found,
                 claim.r,
                 own
@@ -1683,16 +1336,19 @@ mod tests {
         };
         let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
         let case = case(&core, &verdicts, "ranked", producer(), NONE).unwrap();
-        let place: Vec<(u32, u32)> = case.facts.tasks.iter().map(|t| (t.level, t.rank)).collect();
+        let place: Vec<(u64, u64)> = case.facts.tasks.iter().map(|t| (t.level, t.rank)).collect();
         assert_eq!(place, [(1, 0), (1, 1), (1, 1), (1, 2), (0, 0)]);
-        assert_eq!(case.facts.slot, [0, 1, 2, 3, 4]);
+        assert_eq!(case.facts.slot.as_deref().unwrap(), [0, 1, 2, 3, 4]);
         let blocking: Vec<Ns> = case.claims.iter().map(|c| c.found.blocking).collect();
         assert_eq!(blocking, [7, 6, 6, 1, 1]);
         for c in &case.claims {
-            assert!(solves(&case.facts.tasks, c.task, &c.found, c.r), "{c:?}");
+            assert!(
+                solves(&case.facts.tasks, ix(c.task), &c.found, c.r),
+                "{c:?}"
+            );
             assert!(!solves(
                 &case.facts.tasks,
-                c.task,
+                ix(c.task),
                 &c.found,
                 c.found.ends[0] - 1
             ));
@@ -1720,10 +1376,10 @@ mod tests {
             NONE,
         )
         .unwrap();
-        let ranks: Vec<u32> = ok.facts.tasks.iter().map(|t| t.rank).collect();
+        let ranks: Vec<u64> = ok.facts.tasks.iter().map(|t| t.rank).collect();
         assert_eq!(ranks, [1, 2, 0], "box's after equal's");
         // #31: a ranked tie, as ros-contract's certificate crate writes it.
-        same_as_old_writer(&ok, &crate::cert_line::CertLine::line(&ok).unwrap()).unwrap();
+        crate::cert_line::round_trip(&ok).unwrap();
         assert!(
             ok.facts
                 .tasks
@@ -1745,7 +1401,7 @@ mod tests {
         )
         .unwrap();
         assert!(flat.facts.tasks.iter().all(|t| t.rank == 0));
-        same_as_old_writer(&flat, &crate::cert_line::CertLine::line(&flat).unwrap()).unwrap();
+        crate::cert_line::round_trip(&flat).unwrap();
     }
 
     /// Two threads at one priority are one level, each its own slot: the
@@ -1764,13 +1420,16 @@ mod tests {
         let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
         let case = case(&core, &verdicts, "tie", producer(), NONE).unwrap();
         // #31: a ranked tie, as ros-contract's certificate crate writes it.
-        same_as_old_writer(&case, &crate::cert_line::CertLine::line(&case).unwrap()).unwrap();
-        let levels: Vec<u32> = case.facts.tasks.iter().map(|t| t.level).collect();
+        crate::cert_line::round_trip(&case).unwrap();
+        let levels: Vec<u64> = case.facts.tasks.iter().map(|t| t.level).collect();
         assert_eq!(levels, [1, 1, 0]);
-        assert_eq!(case.facts.slot, [0, 1, 2]);
+        assert_eq!(case.facts.slot.as_deref().unwrap(), [0, 1, 2]);
         assert_eq!(case.claims.len(), 3);
         for c in &case.claims {
-            assert!(solves(&case.facts.tasks, c.task, &c.found, c.r), "{c:?}");
+            assert!(
+                solves(&case.facts.tasks, ix(c.task), &c.found, c.r),
+                "{c:?}"
+            );
         }
     }
 
@@ -1785,7 +1444,12 @@ mod tests {
             suspends: false,
         };
         let case = case(&core, &[], "p", producer(), p).unwrap();
-        assert!(case.facts.tasks.iter().all(|t| t.budgeted && !t.suspends));
+        assert!(
+            case.facts
+                .tasks
+                .iter()
+                .all(|t| t.budgeted == Some(true) && t.suspends == Some(false))
+        );
     }
 
     /// #161: a load of several windows. One thread's bound is always one
@@ -1820,7 +1484,12 @@ mod tests {
         let task = &c.facts.tasks[1];
         assert_eq!((task.cost, task.period), (3_882, 100_000));
         for claim in &c.claims {
-            assert!(solves(&c.facts.tasks, claim.task, &claim.found, claim.r));
+            assert!(solves(
+                &c.facts.tasks,
+                ix(claim.task),
+                &claim.found,
+                claim.r
+            ));
         }
         let two = Core {
             threads: vec![
@@ -1850,36 +1519,37 @@ mod tests {
             cost,
             period: 100,
             jitter: 0,
-            budgeted: false,
-            suspends: false,
-            waits: false,
-            bursts: false,
+            budgeted: Some(false),
+            suspends: Some(false),
+            waits: Some(false),
+            bursts: Some(false),
             set_late: None,
             releases: None,
         };
         let case = |id: &str, claims: Vec<(usize, Ns)>| Case {
             format: FORMAT_RELEASES,
             id: id.into(),
-            producer: Producer {
+            producer: Some(Producer {
                 name: "t".into(),
                 version: "0".into(),
-            },
+            }),
             facts: Facts {
                 tasks: vec![task(1), task(2)],
-                locks: false,
+                locks: Some(false),
+                tail: Some(false),
+                slot: Some(vec![0, 1]),
+                tail_cost: None,
                 lock_facts: None,
                 nested: None,
-                tail: false,
-                slot: vec![0, 1],
-                tail_cost: None,
+                tail_lock: None,
             },
-            origin: "actual",
-            check: "answer",
-            r_ends: Some("callback"),
+            origin: Origin::Actual,
+            check: Check::Answer,
+            r_ends: Some(REnds::Callback),
             claims: claims
                 .into_iter()
                 .map(|(task, r)| Claim {
-                    task,
+                    task: at(task),
                     r,
                     found: Found {
                         blocking: 0,
@@ -1898,7 +1568,7 @@ mod tests {
             dmin: 0,
             dmax,
         };
-        let mut sys = SystemCase::new(
+        let mut sys = system_case(
             "s",
             Producer {
                 name: "t".into(),
@@ -1921,22 +1591,14 @@ mod tests {
             bound: 100,
         };
         // 3 + 11 + 7.
-        assert_eq!(sys.route_total(&route(end(0, 0), vec![1])), Some(21));
-        assert_eq!(sys.route_total(&route(end(0, 0), vec![])), Some(3));
-        assert_eq!(
-            sys.route_total(&route(end(0, 1), vec![0])),
-            None,
-            "consumer unclaimed"
-        );
-        assert_eq!(
-            sys.route_total(&route(end(0, 0), vec![9])),
-            None,
-            "no such stream"
-        );
-        assert_eq!(sys.add_route(route(end(0, 0), vec![1])), 0);
-        assert_eq!(sys.add_route(route(end(0, 1), vec![])), 1);
+        assert_eq!(sys.route_total(end(0, 0), &[1]), Some(21));
+        assert_eq!(sys.route_total(end(0, 0), &[]), Some(3));
+        assert_eq!(sys.route_total(end(0, 1), &[0]), None, "consumer unclaimed");
+        assert_eq!(sys.route_total(end(0, 0), &[9]), None, "no such stream");
+        assert_eq!(sys.push_route(route(end(0, 0), vec![1])), 0);
+        assert_eq!(sys.push_route(route(end(0, 1), vec![])), 1);
         assert_eq!(sys.format, FORMAT_ROUTES);
-        assert_eq!(sys.routes.len(), 2);
+        assert_eq!(sys.route_list().len(), 2);
         // ros-contract #206: written as format 13 without its routes, which
         // go in a format 7 copy whose ids are its own, so the copy's claim
         // answers never stand for the joint line's.
@@ -1948,7 +1610,7 @@ mod tests {
         assert_eq!(copy.id, routes_id("s"));
         assert_eq!(copy.cases[0].id, "a-routes");
         assert_eq!(copy.routes, sys.routes);
-        sys.routes.clear();
+        sys.routes = None;
         assert!(sys.routes_copy().is_none(), "no routes, no copy");
     }
 }

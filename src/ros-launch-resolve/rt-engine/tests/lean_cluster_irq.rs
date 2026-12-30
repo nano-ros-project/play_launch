@@ -18,19 +18,14 @@
 
 use ros_launch_rt_engine::{
     Ns,
-    certificate::{ClusterCase, ClusterClaim, Producer},
+    certificate::{ClusterCase, ClusterClaim, Producer, at, cluster_case},
     cluster::{IrqSource, LevelTask, claim_test_irq, global_fp_lag_irq},
 };
 
 /// The case's line as ros-contract's certificate crate writes it, `Err`
-/// where the crate refuses it or where it differs from this crate's own
-/// serde writer, JSON-equal (#31).
-fn line<T: ros_launch_rt_engine::cert_line::CertLine + serde::Serialize>(
-    c: &T,
-) -> Result<String, String> {
-    let l = c.line().map_err(|e| e.to_string())?;
-    ros_launch_rt_engine::certificate::same_as_old_writer(c, &l)?;
-    Ok(l)
+/// where the crate refuses it or reads it back as another case (#31).
+fn line<T: ros_launch_rt_engine::cert_line::CertLine>(c: &T) -> Result<String, String> {
+    ros_launch_rt_engine::cert_line::round_trip(c)
 }
 
 const US: Ns = 1_000;
@@ -100,11 +95,17 @@ fn stated(
     irq: &[IrqSource],
     claims: &[Option<Ns>],
 ) -> ClusterCase {
-    let mut case = ClusterCase::new(&id, producer(), cpus, tasks.to_vec(), lag, irq.to_vec());
+    let mut case = cluster_case(&id, producer(), cpus, tasks.to_vec(), lag, irq.to_vec());
     case.claims = claims
         .iter()
         .enumerate()
-        .filter_map(|(task, r)| Some(ClusterClaim { task, r: (*r)? }))
+        .filter_map(|(task, r)| {
+            Some(ClusterClaim {
+                task: at(task),
+                r: (*r)?,
+                migrations: None,
+            })
+        })
         .collect();
     case
 }
@@ -186,7 +187,7 @@ fn a_cluster_with_lag_and_interrupts_is_certified_as_format_12() {
         if found.iter().all(Option::is_none) {
             continue;
         }
-        let case = ClusterCase::new(
+        let case = cluster_case(
             &format!("c{seed}"),
             producer(),
             cpus,

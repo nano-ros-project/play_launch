@@ -10,17 +10,8 @@ repository.workspace = true
 ros-launch-manifest-route = { workspace = true }
 ros-launch-manifest-cert = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, optional = true }
-
-[features]
-# This crate's own serde writer of the certificates, kept beside
-# ros-contract's certificate crate only for the differential that the move
-# onto that crate rests on (#31). Tests turn it on; nothing else does.
-old-writer = ["dep:serde_json"]
 
 [dev-dependencies]
-# Its own tests compare the two writers.
-ros-launch-rt-engine = { path = ".", features = ["old-writer"] }
 serde_json = { workspace = true }
 # Only to pin the silence charge to ros-contract's `detection_charge` (K59).
 ros-launch-manifest-types = { workspace = true }
