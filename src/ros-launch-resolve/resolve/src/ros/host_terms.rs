@@ -47,6 +47,30 @@ pub struct Host {
     /// Per CPU, why each real-time process's middleware locks are not
     /// analysable there (#124 C, [`super::lock_reasons`]).
     lock_reasons: BTreeMap<u32, Vec<String>>,
+    /// `measured.<target>.dispatch_lag` (ros-contract v0.3.87, #151): Δ.
+    dispatch_lag: Option<DispatchLag>,
+    /// Each platform interrupt row's affinity and response, by its load's
+    /// name (ros-contract v0.3.87).
+    irq_rows: BTreeMap<String, IrqRow>,
+}
+
+/// The dispatch lag Δ of a target's clusters, and where it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchLag {
+    pub lag: Ns,
+    /// Its `source` is `measured`: a figure of a run, never a guarantee.
+    pub measured: bool,
+    pub source: String,
+}
+
+/// What a platform interrupt row states besides its handler and rate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IrqRow {
+    /// The CPUs it can interrupt, as configured. `None`: every CPU.
+    pub cpus: Option<Vec<u32>>,
+    /// The longest from its arrival to its handler's end, other handlers
+    /// included. `None`: its handler's cost, where handlers do not nest.
+    pub response: Option<Ns>,
 }
 
 /// Where each stated term was read, and what was not used.
@@ -383,13 +407,40 @@ impl Host {
                 source: here("reservation_partition"),
             });
         }
+        self.dispatch_lag = p
+            .dispatch_lag
+            .as_ref()
+            .and_then(|t| match t.bound(Role::Cost) {
+                Some(lag) => Some(DispatchLag {
+                    lag: nanos(&lag),
+                    measured: t.source == hf::Source::Measured,
+                    source: src("dispatch_lag", t),
+                }),
+                None => {
+                    notes.push(format!("{} states no `max`", here("dispatch_lag")));
+                    None
+                }
+            });
         let mut interrupts = Vec::new();
+        self.irq_rows.clear();
         for row in &p.interrupts {
             let key = format!("interrupts.{}", row.name);
             let cost = row.handler.bound(Role::Cost);
             let gap = row.min_interarrival.bound(Role::Spacing);
+            let name = format!("interrupt {} ({})", row.name, src(&key, &row.handler));
+            self.irq_rows.insert(
+                name.clone(),
+                IrqRow {
+                    cpus: row.cpus.clone(),
+                    response: row
+                        .response
+                        .as_ref()
+                        .and_then(|t| t.bound(Role::Cost))
+                        .map(|d| nanos(&d)),
+                },
+            );
             interrupts.push(Load {
-                name: format!("interrupt {} ({})", row.name, src(&key, &row.handler)),
+                name,
                 above: None,
                 also: Vec::new(),
                 work: match (cost, gap) {
@@ -798,6 +849,17 @@ impl Host {
             }
         }
         Some(out)
+    }
+
+    /// The target's dispatch lag Δ, where the platform file states one.
+    pub fn dispatch_lag(&self) -> Option<&DispatchLag> {
+        self.dispatch_lag.as_ref()
+    }
+
+    /// The affinity and response of the platform interrupt row whose load is
+    /// `name`; `None` for a `--host` term, which states neither.
+    pub fn irq_row(&self, name: &str) -> Option<&IrqRow> {
+        self.irq_rows.get(name)
     }
 
     /// Whether real-time throttling is off (`sched_rt_runtime_us` = -1), as

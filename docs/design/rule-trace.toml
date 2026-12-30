@@ -1,0 +1,346 @@
+# The rule-trace table (#34 (c)). scripts/rule_trace.py checks it and writes
+# docs/design/rule-trace.md; `just gen-rule-trace` after a change.
+#
+# [[rule]]: one per rule id the response-time analysis or a run-time monitor
+# emits. `lean` lists the declarations of ros-contract's proofs it rests on;
+# `lean_none` says why there is none. Code and tests are found by the script.
+# A run-time monitor's declaration is ros-contract's definition of its key
+# (`RlmProofs.Keys`) or a monitor theorem (`RlmProofs.Monitor`): play_launch's
+# monitor is held to them by ros-contract's conformance traces
+# (`rlm_trace_conformance`), not by a proof of the Rust.
+#
+# [[analysis]]: one per method of the response-time engine, with its code,
+# tests and theorems written out.
+
+[[analysis]]
+id = "fixed-priority-core"
+title = "Fixed priority on one CPU (formats 1-5)"
+code = ["lib::analyse", "certificate::case"]
+tests = ["every_bounded_verdict_is_a_case_the_lean_checker_accepts", "one_callback_per_thread_is_the_textbook_busy_period", "no_simulated_response_exceeds_its_bound", "the_engine_is_never_below_the_proved_bound", "a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused"]
+lean = ["RlmProofs.Check.answer_sound", "RlmProofs.Check.answerAll_sound", "RlmProofs.Check.answerTail_sound", "RlmProofs.Check.answerOwnTailRel_sound"]
+
+[[analysis]]
+id = "ranked"
+title = "Callbacks run by rank in play_launch's container"
+code = ["certificate::case"]
+tests = ["ranked_callbacks_are_cases_the_lean_checker_accepts"]
+lean = ["RlmProofs.Check.answer_congr_behind"]
+
+[[analysis]]
+id = "streams"
+title = "Messages between CPUs as streams (formats 6, 13)"
+code = ["certificate::SystemCase", "certificate::Stream"]
+tests = ["a_stream_that_holds_proves_what_a_message_releases", "the_lean_checker_judges_a_cpu_with_messages"]
+lean = ["RlmProofs.Check.system_sound", "RlmProofs.Check.joint_sound"]
+
+[[analysis]]
+id = "holistic"
+title = "The fixed point between CPUs"
+code = ["pool::settle"]
+tests = ["the_wait_of_a_receiving_thread_is_inside_the_bound", "a_cycle_of_messages_ends_without_a_bound"]
+lean_none = "the engine's iteration between CPUs; a stream that holds is proved by system_sound, the iteration that finds the jitters is not"
+
+[[analysis]]
+id = "routes"
+title = "Event chains and routes (formats 7, 10)"
+code = ["chains::compose"]
+tests = ["a_route_takes_its_hops_own_callbacks_and_streams", "a_chain_on_one_cpu", "a_chain_charges_its_hops_not_its_stimulus"]
+lean = ["RlmProofs.Check.seriesCheck_sound", "RlmProofs.Check.graphCheck_sound", "RlmProofs.Check.joinCheck_sound"]
+
+[[analysis]]
+id = "cluster-fp"
+title = "Global fixed priority on several CPUs (formats 9, 12)"
+code = ["cluster::global_fp", "cluster::global_fp_lag_irq"]
+tests = ["no_simulated_global_response_exceeds_its_bound", "the_global_attack_notices_a_term_left_out", "a_cluster_with_lag_and_interrupts_is_certified_as_format_12"]
+lean = ["RlmProofs.Check.Global.answer_global_sound", "RlmProofs.Check.Global.answer_irq_sound"]
+
+[[analysis]]
+id = "cluster-edf"
+title = "Reservations (SCHED_DEADLINE) on a partition"
+code = ["cluster::global_edf"]
+tests = ["no_simulated_reservation_ends_after_its_bound", "reserved_nodes_end_by_their_deadline_when_the_partition_serves_them"]
+lean_none = "the density test and a reservation's deadline are the engine's; no certificate format states a reservation"
+
+[[analysis]]
+id = "pool-pinned"
+title = "play_launch's pinned pool (format 11)"
+code = ["pool::pinned"]
+tests = ["no_response_of_a_pinned_pool_passes_its_bound", "a_pinned_pool_is_written_as_a_pool_case_and_certified", "the_container_s_dispatch_replays_as_the_fair_rule"]
+lean_none = "the checker certifies the pool case's arithmetic only (bounded, never proved); the work-conserving dispatch it assumes is pinned by the container's dispatch replay, not proved (#572)"
+
+[[analysis]]
+id = "below-pool"
+title = "Threads below a pinned pool (format 14)"
+code = ["certificate::below_case"]
+tests = ["a_thread_below_a_pinned_pool_is_certified_with_the_pool_s_charge"]
+lean = ["RlmProofs.Check.pool_below_bounded", "RlmProofs.Check.pool_below_bounded_within"]
+
+[[analysis]]
+id = "pool-serialised"
+title = "A stock multi-threaded executor, serialised onto one CPU"
+code = ["pool::serialized"]
+tests = ["no_response_of_a_pool_exceeds_its_bound", "a_pool_on_several_cpus_is_serialised", "a_pool_s_serialised_core_has_its_arithmetic_checked"]
+lean_none = "the reduction of the pool to one serialised core is not proved (ros-contract #172); the serialised core's arithmetic is checked"
+
+[[analysis]]
+id = "late-timers"
+title = "Timers an executor sets late (`sleep_setup`)"
+code = ["lib::analyse_timers"]
+tests = ["no_timer_set_late_ends_after_its_bound", "the_attack_notices_how_late_a_timer_is_set", "a_timer_can_be_set_late"]
+lean_none = "a CPU with a timer set late writes no case until set_late (ros-contract v0.3.89, #605)"
+
+[[rule]]
+id = "arrival-curve-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "arrival-curve-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "availability-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "best-effort-share-unbounded"
+lean_none = "the share left to best-effort work is the engine's arithmetic, stated in no certificate"
+
+[[rule]]
+id = "best-effort-share-unread"
+lean_none = "says a fact the share needs was not read; it claims nothing"
+
+[[rule]]
+id = "best-effort-starved"
+lean_none = "compares real-time work on a CPU with the host's limit on it (sched_rt_runtime_us): arithmetic on stated facts, stated in no certificate"
+
+[[rule]]
+id = "chain-outage-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "chain-outage-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "chain-response-jitter"
+lean_none = "no certificate states a best case: the low end of the spread is the engine's arithmetic, tested against simulators"
+
+[[rule]]
+id = "chain-response-time"
+lean = ["RlmProofs.Check.seriesCheck_sound", "RlmProofs.Check.latestCheck_sound", "RlmProofs.Check.earliestCheck_sound", "RlmProofs.Check.graphCheck_sound", "RlmProofs.Check.joinCheck_sound"]
+
+[[rule]]
+id = "consistency-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "deadline-runtime"
+lean = ["RlmProofs.Keys.qosDeadlinePubB_iff", "RlmProofs.Keys.qosDeadlineSubB_iff"]
+
+[[rule]]
+id = "depends-on-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "depends-on-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "detection-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "drop-rate-runtime"
+lean_none = "the key was removed in ros-contract v0.3.48 (`drop` became `max_outage`); only its name is kept, for the detection table"
+
+[[rule]]
+id = "endpoint-count-runtime"
+lean = ["RlmProofs.Keys.endpointCountB_iff"]
+
+[[rule]]
+id = "endpoint-count-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "graph-deviation-runtime"
+lean_none = "an endpoint the contract does not declare: a structural check with no Lean model"
+
+[[rule]]
+id = "intra-process-handover-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "intra-process-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "latency-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "liveliness-runtime"
+lean_none = "reports the middleware's liveliness events; DDS liveliness has no Lean model"
+
+[[rule]]
+id = "loop-latency-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "lossless-runtime"
+lean = ["RlmProofs.Keys.losslessB_iff"]
+
+[[rule]]
+id = "lossless-unmonitored"
+lean_none = "says no loss monitor runs for this subscription; it claims nothing"
+
+[[rule]]
+id = "lossless-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "max-jitter-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "max-latency-runtime"
+lean = ["RlmProofs.Keys.maxLatencyB_iff", "RlmProofs.Monitor.late_take_flagged", "RlmProofs.Monitor.flagged_take_late"]
+
+[[rule]]
+id = "max-latency-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "max-rate-runtime"
+lean = ["RlmProofs.Keys.maxRatePubB_iff", "RlmProofs.Keys.maxRateSubB_iff"]
+
+[[rule]]
+id = "max-response-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "max-response-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "miss-consecutive-runtime"
+lean = ["RlmProofs.Keys.missB_iff", "RlmProofs.Monitor.miss_report_sound"]
+
+[[rule]]
+id = "miss-window-runtime"
+lean = ["RlmProofs.Keys.missB_iff", "RlmProofs.Monitor.miss_report_sound"]
+
+[[rule]]
+id = "on-timeout-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "on-timeout-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "outage-runtime"
+lean = ["RlmProofs.Keys.maxOutageB_iff", "RlmProofs.Monitor.outage_reported"]
+
+[[rule]]
+id = "outage-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "outages-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "outages-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "path-latency-runtime"
+lean = ["RlmProofs.Keys.pathLatencyB_iff"]
+
+[[rule]]
+id = "path-latency-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "path-miss-consecutive-runtime"
+lean = ["RlmProofs.Keys.missB_iff", "RlmProofs.Monitor.miss_report_sound"]
+
+[[rule]]
+id = "path-miss-window-runtime"
+lean = ["RlmProofs.Keys.missB_iff", "RlmProofs.Monitor.miss_report_sound"]
+
+[[rule]]
+id = "publish-age-runtime"
+lean = ["RlmProofs.Keys.maxPublishAgeB_iff"]
+
+[[rule]]
+id = "publish-age-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "qos-match-runtime"
+lean_none = "judges the middleware's own incompatible-QoS events; ros-contract's QoS compatibility is a static rule with no Lean model"
+
+[[rule]]
+id = "rate-hierarchy-runtime"
+lean_none = "ros-contract's Lean model has no definition of this key yet"
+
+[[rule]]
+id = "rate-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "reaction-within-runtime"
+lean = ["RlmProofs.Keys.reactionWithinB_iff"]
+
+[[rule]]
+id = "recovery-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "response-certificate-rejected"
+lean = ["RlmProofs.Check.answer_sound"]
+
+[[rule]]
+id = "response-jitter"
+lean_none = "no certificate states a best case: the low end of the spread is the engine's arithmetic, tested against simulators"
+
+[[rule]]
+id = "response-kind"
+lean_none = "names which kind a bound is (proved, bounded, not bounded): a classification of the verdicts above, not a claim of its own"
+
+[[rule]]
+id = "response-time"
+lean = ["RlmProofs.Check.answer_sound", "RlmProofs.Check.answerAll_sound", "RlmProofs.Check.answerOwnTailRel_sound", "RlmProofs.Check.system_sound", "RlmProofs.Check.joint_sound", "RlmProofs.Check.pool_below_bounded", "RlmProofs.Check.Global.answer_global_sound", "RlmProofs.Check.Global.answer_irq_sound"]
+
+[[rule]]
+id = "rt-throttle-engages"
+lean_none = "compares real-time work on a CPU with the host's limit on it (sched_rt_runtime_us): arithmetic on stated facts, stated in no certificate"
+
+[[rule]]
+id = "source-latency-external-runtime"
+lean = ["RlmProofs.Keys.sourceLatencyB_iff"]
+
+[[rule]]
+id = "source-latency-runtime"
+lean = ["RlmProofs.Keys.sourceLatencyB_iff"]
+
+[[rule]]
+id = "source-latency-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "sub-rate-runtime"
+lean = ["RlmProofs.Keys.minRateSubB_iff", "RlmProofs.Monitor.minRateSub_reported"]
+
+[[rule]]
+id = "sub-rate-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"
+
+[[rule]]
+id = "transport-runtime"
+lean = ["RlmProofs.Keys.maxTransportB_iff"]
+
+[[rule]]
+id = "transport-unverified"
+lean_none = "a log line saying this run could not judge the bound (a fact it needs is missing); it claims nothing, so there is nothing to prove"

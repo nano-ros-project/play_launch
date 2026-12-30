@@ -49,7 +49,8 @@ const MS: f64 = 1e6;
 
 /// A cluster's format 12 case with the thread of each task, or why none is
 /// written.
-type ClusterResult = Result<(ClusterCase, Vec<String>), String>;
+/// The last part is what the case assumes, in words for `--explain`.
+type ClusterResult = Result<(ClusterCase, Vec<String>, String), String>;
 
 /// A cluster's CPUs and its [`ClusterResult`].
 type ClusterEntry = (Vec<u32>, ClusterResult);
@@ -752,12 +753,32 @@ impl<'a> Builder<'a> {
     /// The dispatch lag Δ of this target's clusters: `measured.<target>.
     /// dispatch_lag` from ros-contract v0.3.87, read once that is pinned.
     /// Until then none is stated, so no cluster's case is written.
-    fn dispatch_lag(&self) -> Option<Ns> {
+    fn dispatch_lag(&self) -> Option<(Ns, String)> {
         #[cfg(test)]
         if let Some(lag) = DISPATCH_LAG.with(|l| l.get()) {
-            return Some(lag);
+            return Some((
+                lag,
+                format!(
+                    "a dispatch lag of {} ms (measured, a test's)",
+                    lag as f64 / MS
+                ),
+            ));
         }
-        None
+        self.host.dispatch_lag().map(|d| {
+            (
+                d.lag,
+                format!(
+                    "a dispatch lag of {} ms ({}; {})",
+                    d.lag as f64 / MS,
+                    if d.measured {
+                        "measured: a figure of a run, not a guarantee"
+                    } else {
+                        "stated"
+                    },
+                    d.source
+                ),
+            )
+        })
     }
 
     /// The format 12 case of the cluster on `set` (ros-contract #151): the
@@ -816,18 +837,58 @@ impl<'a> Builder<'a> {
         }
         let irq_loads = self.host.interrupt_loads();
         let mut irq = Vec::new();
+        // Each source counted on the cluster, by what its row states: its
+        // CPUs (unstated: every CPU) and its response (unstated: its
+        // handler's cost, where hard interrupts do not nest).
+        let (mut affinity_unstated, mut nest_unstated, mut elsewhere) = (0, 0, 0);
         for l in &irq_loads {
             if let Fact::Known((c, a)) = l.work
                 && c > 0
             {
+                let row = self.host.irq_row(&l.name).cloned().unwrap_or_default();
+                match &row.cpus {
+                    None => affinity_unstated += 1,
+                    Some(cpus) if cpus.is_empty() => {
+                        why.push(format!("{} states no CPU (`cpus: []`)", l.name));
+                        continue;
+                    }
+                    Some(cpus) if !cpus.iter().any(|c| set.contains(c)) => {
+                        elsewhere += 1;
+                        continue;
+                    }
+                    Some(_) => {}
+                }
+                if row.response.is_none() {
+                    nest_unstated += 1;
+                }
                 irq.push(cluster::IrqSource {
                     name: l.name.clone(),
                     cost: c,
                     period: a.period,
                     jitter: a.jitter,
-                    response: c,
+                    response: row.response.unwrap_or(c),
                 });
             }
+        }
+        let mut sources = format!("{} interrupt source(s)", irq.len());
+        let mut how = Vec::new();
+        if affinity_unstated > 0 {
+            how.push(format!(
+                "{affinity_unstated} with affinity unstated, counted on every CPU"
+            ));
+        }
+        if elsewhere > 0 {
+            how.push(format!(
+                "{elsewhere} more not counted, its CPUs outside the cluster"
+            ));
+        }
+        if nest_unstated > 0 {
+            how.push(format!(
+                "{nest_unstated} with no response stated: hard interrupts do not nest"
+            ));
+        }
+        if !how.is_empty() {
+            sources += &format!(" ({})", how.join("; "));
         }
         // What the analysis named, but for the placement (format 12's lag
         // covers it) and the interrupts (its sources). Named once, with the
@@ -892,10 +953,11 @@ impl<'a> Builder<'a> {
             producer,
             set.len() as u32,
             levels,
-            lag.expect("checked"),
+            lag.as_ref().expect("checked").0,
             irq,
         );
-        Ok((case, names))
+        let assumed = format!("{}, {sources}", lag.expect("checked").1);
+        Ok((case, names, assumed))
     }
 
     /// The real-time nodes whose stated execution times a bound of `node`
@@ -4779,7 +4841,7 @@ impl Responses {
             .iter()
             .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
         let clusters = self.clusters.iter().filter_map(|(_, c)| {
-            let (case, _) = c.as_ref().ok()?;
+            let (case, _, _) = c.as_ref().ok()?;
             (!case.claims.is_empty())
                 .then(|| serde_json::to_string(case).expect("a cluster serializes") + "\n")
         });
@@ -4828,7 +4890,7 @@ impl Responses {
             && !self
                 .clusters
                 .iter()
-                .any(|(_, c)| c.as_ref().is_ok_and(|(k, _)| !k.claims.is_empty()))
+                .any(|(_, c)| c.as_ref().is_ok_and(|(k, _, _)| !k.claims.is_empty()))
         {
             return;
         }
@@ -4870,7 +4932,7 @@ impl Responses {
         self.joint = joint;
         // Each cluster's claims (format 12): bounded only all together.
         for (set, c) in &self.clusters {
-            let Ok((case, _)) = c else { continue };
+            let Ok((case, _, _)) = c else { continue };
             let bounded = case
                 .claims
                 .iter()
@@ -5898,14 +5960,8 @@ impl Responses {
                 Err(why) => out.push_str(&format!(
                     "  Cluster {set:?}: not written as ros-contract format 12: {why}.\n"
                 )),
-                Ok((case, _)) => {
-                    let cl = &case.facts.cluster;
-                    let premises = format!(
-                        "ASSUMED: a dispatch lag of {} ms (measured), {} interrupt source(s) \
-                         (affinity unstated, every source counted; hard interrupts do not nest)",
-                        cl.lag as f64 / MS,
-                        cl.irq.len()
-                    );
+                Ok((_, _, assumed)) => {
+                    let premises = format!("ASSUMED: {assumed}");
                     let verdict = match self.cluster_answers.get(set) {
                         Some((b, n)) if b == n && *n > 0 => format!(
                             "certified by ros-contract's checker, {n} of {n} claims bounded"
@@ -7118,7 +7174,7 @@ topics:
         assert!(w.contains("real-time throttling is not shown off"), "{w}");
 
         let mut r = with(Some(20_000), host(Some(""), -1));
-        let [(_, Ok((case, names)))] = &r.clusters[..] else {
+        let [(_, Ok((case, names, _)))] = &r.clusters[..] else {
             panic!("{:?}", r.clusters)
         };
         assert_eq!(case.facts.cluster.cpus, 2);
@@ -7143,11 +7199,89 @@ topics:
         assert!(
             text.contains(&format!(
                 "certified by ros-contract's checker, {n} of {n} claims bounded"
-            )) && text.contains("ASSUMED: a dispatch lag of 0.02 ms (measured)")
-                && text.contains("affinity unstated, every source counted"),
+            )) && text.contains("ASSUMED: a dispatch lag of 0.02 ms (measured")
+                && text.contains("1 with affinity unstated, counted on every CPU")
+                && text.contains("hard interrupts do not nest"),
             "{text}"
         );
         assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
+    }
+
+    /// ros-contract v0.3.87's keys: Δ from `measured.<target>.dispatch_lag`,
+    /// and each interrupt row's `cpus` and `response`. A row whose CPUs miss
+    /// the cluster is not counted; one with no CPUs stated is counted on
+    /// every CPU; a stated response is the source's `R`, else its handler's
+    /// cost under the stated premise that hard interrupts do not nest. A
+    /// measured Δ is printed as a figure of a run, never a guarantee.
+    #[test]
+    fn a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file() {
+        let plan = PLAN
+            .replace("priority: 30, core: 2,", "priority: 30, cpus: [2, 3],")
+            .replace("priority: 20, core: 2,", "priority: 20, core: 4,")
+            .replace("priority: 25, core: 2,", "priority: 25, core: 5,");
+        let model = hosts::model("6.8.0-rt", true, -1).replace(
+            "\"cpus_online\"",
+            "\"cpus_isolated\":{\"value\":\"\"},\"cpus_online\"",
+        );
+        // The platform's rows, not `--host`'s single interrupts term.
+        let terms: String = QUIET
+            .lines()
+            .filter(|l| !l.contains("interrupts:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let platform = "dispatch_lag: { max: 30us, source: measured, n: 100, run: \"msi run 7\" }
+interrupts:
+  - { name: eth0, handler: { max: 20us, source: measured, n: 50, run: r1 },
+      min_interarrival: { min: 1ms, source: stated, run: driver }, cpus: [2],
+      response: { max: 40us, source: stated, run: \"irq nesting off\" } }
+  - { name: nvme, handler: { max: 30us, source: measured, n: 50, run: r1 },
+      min_interarrival: { min: 2ms, source: stated, run: driver }, cpus: [0, 1] }
+  - { name: tick, handler: { max: 5us, source: measured, n: 50, run: r1 },
+      min_interarrival: { min: 1ms, source: stated, run: HZ } }
+";
+        let host = hosts::with_platform(&[&model, &terms], platform);
+        let lag = host.dispatch_lag().expect("read");
+        assert_eq!((lag.lag, lag.measured), (30_000, true));
+        let mut r = run_on(
+            LAUNCH,
+            CONTRACT,
+            &plan,
+            &host,
+            crate::ros::composable_processes::ComposableProcesses::from_mode(false),
+            false,
+        );
+        let [(_, Ok((case, _, assumed)))] = &r.clusters[..] else {
+            panic!("{:?}", r.clusters)
+        };
+        let (case, assumed) = (case.clone(), assumed.clone());
+        assert_eq!(case.facts.cluster.lag, 30_000);
+        let irq: Vec<(Ns, Ns)> = case
+            .facts
+            .cluster
+            .irq
+            .iter()
+            .map(|s| (s.cost, s.response))
+            .collect();
+        // eth0 with its stated response; tick at its handler's cost; nvme,
+        // on CPUs 0 and 1, not counted.
+        assert_eq!(irq, [(20_000, 40_000), (5_000, 5_000)], "{case:?}");
+        for want in [
+            "a dispatch lag of 0.03 ms (measured: a figure of a run, not a guarantee;",
+            "2 interrupt source(s) (1 with affinity unstated, counted on every CPU; 1 more not \
+             counted, its CPUs outside the cluster; 1 with no response stated: hard interrupts do \
+             not nest)",
+        ] {
+            assert!(assumed.contains(want), "{want}: {assumed}");
+        }
+        let Some(exe) =
+            real_checker("a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file")
+        else {
+            return;
+        };
+        let n = case.claims.len();
+        r.check_with_lean(&Checker::Found(exe));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        assert_eq!(r.cluster_answers.get(&vec![2, 3]), Some(&(n, n)));
     }
 
     /// #429: a reserved node's timer alarm costs its run and the threads below

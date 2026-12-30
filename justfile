@@ -1032,13 +1032,13 @@ test-lean-rta:
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
             cargo test -p ros-launch-rt-engine --test lean_cluster_irq -- --nocapture
         # A plan's own certificates, through `check`'s path.
-        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_timer_feeding_its_own_level_is_judged_jointly the_engine_and_the_lean_checker_agree_on_generated_systems
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file a_timer_feeding_its_own_level_is_judged_jointly the_engine_and_the_lean_checker_agree_on_generated_systems
     else
         echo "SKIP: lean-rta: no rta-check of the pinned ros-contract (see above); cases written to $cases, not checked"
         env -u RTA_CHECK RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         env -u RTA_CHECK -u RLM_PROOFS \
-            cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_timer_feeding_its_own_level_is_judged_jointly
+            cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file a_timer_feeding_its_own_level_is_judged_jointly
     fi
 
 # #34 (a): the engine against ros-contract's Lean checker on `systems`
@@ -1082,8 +1082,11 @@ mutants-engine jobs="6":
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
     cd src/ros-launch-resolve
+    # nextest in release: the engine's suite takes 19 minutes under a debug
+    # `cargo test` and under a minute this way, so a run is hours, not days.
     TMPDIR="$scratch" cargo mutants -p ros-launch-rt-engine \
         -f rt-engine/src/lib.rs -f rt-engine/src/cluster.rs -f rt-engine/src/pool.rs \
+        --test-tool nextest --profile release \
         -j {{jobs}} -o "$out"
     echo "missed mutants: $out/mutants.out/missed.txt"
 
@@ -1624,6 +1627,7 @@ check:
 
     step "phase 98: no retired word in user-facing text" just check-terms
     step "guarantees ledgers: ros-contract's pointers here, and the Linux ledger and page" just check-guarantees
+    step "rule trace: each analysis rule and monitor traced to its code, tests and Lean theorem" just check-rule-trace
     step "changelog: entries go in changelog.d/, not CHANGELOG.md" just check-changelog
     step_tool "Claude Code hooks: each in both directions, and registered" jq ./scripts/hooks/test.sh
 
@@ -1714,6 +1718,18 @@ check-guarantees:
 # Regenerate docs/guide/guarantees.md from the guarantees ledgers.
 gen-guarantees:
     python3 scripts/linux_guarantees.py
+
+# #34 (c): fail when a rule the response-time analysis or a run-time monitor
+# emits is missing from docs/design/rule-trace.toml (or the table names one
+# nothing emits, a Lean declaration the pinned ros-contract lacks, a symbol or
+# a test that does not exist), or when docs/design/rule-trace.md is stale.
+check-rule-trace:
+    python3 scripts/rule_trace.py --self-test
+    python3 scripts/rule_trace.py --check
+
+# Regenerate docs/design/rule-trace.md from docs/design/rule-trace.toml.
+gen-rule-trace:
+    python3 scripts/rule_trace.py
 
 # Phase 98 N5: fail when a word phase 98 retired (rung, ladder,
 # severity_levels, scope path, an old rule id, ...) reaches the guides, the
