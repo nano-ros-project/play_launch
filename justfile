@@ -1054,6 +1054,14 @@ lean-differential systems="2000" seed="1":
     cd src/ros-launch-resolve
     LEAN_DIFF_SYSTEMS={{systems}} LEAN_DIFF_SEED={{seed}} RTA_CHECK="$exe" \
         cargo test --release -p ros-launch-resolve --lib the_engine_and_the_lean_checker_agree_on_generated_systems -- --nocapture
+# #34 (b): the engine's single-CPU claims against MAST, an independent
+# analyser (GPL-2.0-or-later, Universidad de Cantabria). Developer-only and
+# not gating: MAST is never linked, vendored or shipped. It reads the cases
+# `just test-lean-rta` writes; MAST is looked for at `$MAST_ANALYSIS`, else
+# `external/mast/x/mast-bin-linux-1-7-0-0/mast_analysis` (download the Linux
+# binary from https://mast.unican.es/ into external/mast/).
+mast-differential:
+    python3 scripts/mast_oracle.py --cases tmp/rta_check_cases.jsonl
 
 # Every submodule pin is on its tracking branch on the remote (CI runs it).
 check-submodule-pins:
