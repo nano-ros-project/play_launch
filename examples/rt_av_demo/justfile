@@ -427,10 +427,12 @@ fault:
     # until then it says `fdti-unverified` and derives nothing (#583). The
     # run is still checked against the oracle above and the live observer
     # below; only the comparison with the derivation waits for those facts.
-    d = re.search(r"\[fault-reaction-time\].*?detection ([\d.]+)ms .*?\+ reaction ([\d.]+)ms", derived)
+    # The reaction is the route plus the plant's settle, which no message
+    # shows, so the run is compared with detection + route.
+    d = re.search(r"\[fault-reaction-time\].*?detection ([\d.]+)ms .*?= ([\d.]+)ms \+ settle ([\d.]+)ms", derived)
     if d:
-        fdti, route_d = map(float, d.groups())
-        print(f"derived: FDTI {fdti:.0f} + reaction {route_d:.0f} — observed {observed:.2f} is within {fdti + route_d:.0f} + noise: {'yes' if observed <= fdti + route_d + 40 else 'NO'}")
+        fdti, route_d, settle = map(float, d.groups())
+        print(f"derived: FDTI {fdti:.0f} + route {route_d:.0f} (+ settle {settle:.0f}) — observed {observed:.2f} is within {fdti + route_d:.0f} + noise: {'yes' if observed <= fdti + route_d + 40 else 'NO'}")
         if observed > fdti + route_d + 40:
             sys.exit("DERIVATION MISMATCH: the run reacted slower than the contract derives")
     elif "[fdti-unverified]" in derived:
