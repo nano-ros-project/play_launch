@@ -1,4 +1,4 @@
-- **Fixed: a chain's certified total counts the link into its first task**
+- **Fixed:** a chain's certified total counts the link into its first task
   (#649). An event chain counts from the publication of its input, and
   ros-contract's route from its first task's take of it. Where a node of the
   scope publishes that input, `check --explain --lean` left the link between
