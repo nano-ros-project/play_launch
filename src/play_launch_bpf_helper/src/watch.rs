@@ -1,6 +1,6 @@
 //! Loads `watch.bpf.c`, gives up the capabilities, and reads the totals.
 
-use crate::protocol::{CpuUsage, ThreadUsage};
+use crate::protocol::{CpuUsage, Sleep, ThreadUsage};
 use aya::{Btf, Ebpf, include_bytes_aligned, maps::Map, programs::BtfTracePoint};
 use std::{
     collections::BTreeSet,
@@ -49,14 +49,40 @@ struct Cpu {
     slots: [Slot; SLOTS],
 }
 
+/// `SLEEPS` in watch.bpf.c.
+const SLEEPS: usize = 256;
+
+/// `struct sleep` in watch.bpf.c.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SleepRecord {
+    tid: u32,
+    why: u32,
+    ns: u64,
+}
+
+/// `struct sleeps` in watch.bpf.c.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Sleeps {
+    head: u64,
+    ring: [SleepRecord; SLEEPS],
+}
+
 // watch.bpf.c asserts the same numbers.
 const _: () = assert!(size_of::<Slot>() == 40 && size_of::<Cpu>() == 72 + 40 * SLOTS);
+const _: () = assert!(size_of::<Sleeps>() == 8 + 16 * SLEEPS);
 
 pub struct Watch {
     cpus: Vec<u32>,
     table: *const Cpu,
     planned: &'static [AtomicU64],
     now_planned: BTreeSet<u32>,
+    sleeps: *const Sleeps,
+    /// Per watched CPU, the sleeps taken so far; and when the last reading
+    /// was.
+    taken: Vec<u64>,
+    last_read: u64,
     /// Holds the program attached.
     _bpf: Ebpf,
 }
@@ -91,6 +117,7 @@ impl Watch {
         })?;
         let table = map(&mut bpf, "cpus", CPUS * size_of::<Cpu>())? as *mut Cpu;
         let planned = map(&mut bpf, "planned", PLANNED_WORDS * 8)? as *const AtomicU64;
+        let sleeps = map(&mut bpf, "sleeps", CPUS * size_of::<Sleeps>())? as *const Sleeps;
         for &cpu in cpus {
             // SAFETY: `cpu` is within the map, and nothing is attached yet.
             unsafe { (&raw mut (*table.add(cpu as usize)).watched).write_volatile(1) };
@@ -107,7 +134,11 @@ impl Watch {
             .attach()
             .map_err(|e| text("cannot attach", &with_causes(&e)))?;
         drop_capabilities()?;
+        let started = now();
         Ok(Self {
+            sleeps,
+            taken: vec![0; cpus.len()],
+            last_read: started,
             cpus: cpus.to_vec(),
             table,
             // SAFETY: the mapping lives until the process ends.
@@ -132,11 +163,30 @@ impl Watch {
         self.now_planned = next;
     }
 
-    pub fn read(&self) -> Vec<CpuUsage> {
-        self.cpus
-            .iter()
-            .map(|&c| usage(c, &self.stable(c), now()))
+    pub fn read(&mut self) -> Vec<CpuUsage> {
+        let since = self.last_read;
+        let at = now();
+        self.last_read = at;
+        (0..self.cpus.len())
+            .map(|i| {
+                let c = self.cpus[i];
+                let mut u = usage(c, &self.stable(c), at);
+                (u.sleeps, u.sleeps_overwritten) = self.new_sleeps(i);
+                (u.since_ns, u.read_ns) = (since, at);
+                u
+            })
             .collect()
+    }
+
+    /// The sleeps written on watched CPU `i` since the last call, and how
+    /// many of them were written over first (#636).
+    fn new_sleeps(&mut self, i: usize) -> (Vec<Sleep>, u64) {
+        // SAFETY: the CPU was checked in `start`; the mapping lives as long
+        // as `self`.
+        let at = unsafe { self.sleeps.add(self.cpus[i] as usize) };
+        let (out, overwritten, head) = unsafe { take_sleeps(at, self.taken[i]) };
+        self.taken[i] = head;
+        (out, overwritten)
     }
 
     /// A copy no switch fell into, so a run is not counted both as ended and
@@ -156,6 +206,40 @@ impl Watch {
             at.read_volatile()
         }
     }
+}
+
+/// The records of `at` from the `from`th on, the number written over before
+/// they were copied, and the count to start from next time. The program
+/// writes record `head` and then advances `head`, so the slot of record
+/// `head - SLEEPS` may be mid-write: a record is taken only if `head` was
+/// still less than a whole ring past it once it was copied.
+///
+/// # Safety
+/// `at` points to a `Sleeps` the program may be writing to.
+unsafe fn take_sleeps(at: *const Sleeps, from: u64) -> (Vec<Sleep>, u64, u64) {
+    // SAFETY: the caller's; every field is a plain integer.
+    let head = unsafe { (&raw const (*at).head).read_volatile() };
+    // Record `head` may be being written over the slot of `head - SLEEPS`.
+    let first = from.max((head + 1).saturating_sub(SLEEPS as u64));
+    let mut out: Vec<(u64, Sleep)> = (first..head)
+        .map(|n| {
+            // SAFETY: as above.
+            let e = unsafe { (&raw const (*at).ring[n as usize % SLEEPS]).read_volatile() };
+            (
+                n,
+                Sleep {
+                    tid: e.tid,
+                    why: e.why,
+                    ns: e.ns,
+                },
+            )
+        })
+        .collect();
+    // SAFETY: as above.
+    let after = unsafe { (&raw const (*at).head).read_volatile() };
+    out.retain(|(n, _)| n + SLEEPS as u64 > after);
+    let overwritten = head.saturating_sub(from) - out.len() as u64;
+    (out.into_iter().map(|(_, s)| s).collect(), overwritten, head)
 }
 
 /// `c` with the run that is still going on added: a thread that never leaves
@@ -181,6 +265,7 @@ fn usage(cpu: u32, c: &Cpu, now: u64) -> CpuUsage {
                 longest_ns: s.max_ns,
             })
             .collect(),
+        ..Default::default()
     };
     if c.displaced_since != 0 {
         out.displaced_ns += now.saturating_sub(c.displaced_since);
@@ -301,6 +386,39 @@ mod tests {
     fn cpu() -> Cpu {
         // SAFETY: all fields are integers.
         unsafe { std::mem::zeroed() }
+    }
+
+    /// #636: every record written since the last reading is taken, and the
+    /// ones the ring had already written over are counted, never dropped in
+    /// silence.
+    #[test]
+    fn sleeps_are_taken_once_and_an_overwrite_is_counted() {
+        // SAFETY: all fields are integers.
+        let mut r: Box<Sleeps> = Box::new(unsafe { std::mem::zeroed() });
+        let write = |r: &mut Sleeps, n: u64| {
+            r.ring[n as usize % SLEEPS] = SleepRecord {
+                tid: n as u32,
+                why: 3,
+                ns: n,
+            };
+            r.head = n + 1;
+        };
+        for n in 0..10 {
+            write(&mut r, n);
+        }
+        let (got, lost, next) = unsafe { take_sleeps(&*r, 0) };
+        assert_eq!((got.len(), lost, next), (10, 0, 10));
+        assert_eq!(got[9].tid, 9);
+        let (got, lost, _) = unsafe { take_sleeps(&*r, next) };
+        assert_eq!((got.len(), lost), (0, 0), "nothing new");
+        for n in 10..(10 + SLEEPS as u64 + 40) {
+            write(&mut r, n);
+        }
+        let (got, lost, next) = unsafe { take_sleeps(&*r, 10) };
+        // The oldest slot may be being written: 255 taken, 41 counted.
+        assert_eq!((got.len() as u64, lost), (SLEEPS as u64 - 1, 41));
+        assert_eq!(got[0].tid, 51, "the oldest safely in the ring");
+        assert_eq!(next, 10 + SLEEPS as u64 + 40);
     }
 
     #[test]

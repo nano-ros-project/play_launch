@@ -87,6 +87,132 @@ pub enum Finding {
 
 static FINDINGS: Mutex<Vec<Finding>> = Mutex::new(Vec::new());
 
+/// Why a planned thread slept inside a section it blocked in (#636), as the
+/// watch saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SleptFor {
+    /// Direct reclaim: the task carried `PF_MEMALLOC` as it switched out.
+    Reclaim,
+    /// Its process's `mmap_lock` had a writer and waiters as it switched
+    /// out: observed in one racy read of the lock word, not proved.
+    MmapLock,
+    /// Another uninterruptible sleep (I/O, a kernel lock).
+    Uninterruptible,
+    /// No uncommon sleep was recorded in a window the watch fully covered:
+    /// an interruptible one (a futex, a condition variable, a timed sleep).
+    Interruptible,
+    /// The window is not fully covered: the watch did not run then, a
+    /// reading lost records, or the window falls outside the readings.
+    Unknown,
+    /// The thread was not of a planned process as any reading listed them:
+    /// the watch records no other thread's sleeps.
+    NotPlanned,
+}
+
+/// The sleeps the watch recorded and the windows its readings fully cover.
+#[derive(Default)]
+struct SleepBook {
+    /// (from, to, complete): each reading's window, in order.
+    readings: Vec<(u64, u64, bool)>,
+    /// (tid, why, when).
+    sleeps: Vec<(u32, u32, u64)>,
+    /// Threads of planned processes, as each reading listed them.
+    planned_tids: BTreeSet<u32>,
+    /// Records before this were let go to bound memory: nothing before it
+    /// is covered.
+    trimmed_before: u64,
+}
+
+/// Sleeps kept for matching; past this the oldest half is let go.
+const SLEEPS_KEPT: usize = 200_000;
+
+static SLEEP_BOOK: Mutex<SleepBook> = Mutex::new(SleepBook {
+    readings: Vec::new(),
+    sleeps: Vec::new(),
+    planned_tids: BTreeSet::new(),
+    trimmed_before: 0,
+});
+
+impl SleepBook {
+    fn add(&mut self, usage: &[CpuUsage], planned_tids: impl IntoIterator<Item = u32>) {
+        let Some(first) = usage.first() else {
+            return;
+        };
+        if first.read_ns == 0 {
+            // A helper older than #636 records no sleeps.
+            return;
+        }
+        let complete = usage.iter().all(|u| u.sleeps_overwritten == 0);
+        self.readings
+            .push((first.since_ns, first.read_ns, complete));
+        for u in usage {
+            self.sleeps
+                .extend(u.sleeps.iter().map(|s| (s.tid, s.why, s.ns)));
+        }
+        self.planned_tids.extend(planned_tids);
+        if self.sleeps.len() > SLEEPS_KEPT {
+            self.sleeps.sort_unstable_by_key(|s| s.2);
+            let cut = self.sleeps.len() / 2;
+            self.trimmed_before = self.sleeps[cut].2;
+            self.sleeps.drain(..cut);
+        }
+    }
+
+    fn slept_for(&self, tid: u32, from: u64, to: u64) -> SleptFor {
+        if !self.planned_tids.contains(&tid) {
+            return SleptFor::NotPlanned;
+        }
+        if from < self.trimmed_before {
+            return SleptFor::Unknown;
+        }
+        // The readings that overlap the window must follow one another, be
+        // complete, and reach from before it to after it.
+        let over: Vec<&(u64, u64, bool)> = self
+            .readings
+            .iter()
+            .filter(|r| r.1 >= from && r.0 <= to)
+            .collect();
+        let covered = !over.is_empty()
+            && over[0].0 <= from
+            && over[over.len() - 1].1 >= to
+            && over.iter().all(|r| r.2)
+            && over.windows(2).all(|w| w[0].1 == w[1].0);
+        if !covered {
+            return SleptFor::Unknown;
+        }
+        self.sleeps
+            .iter()
+            .filter(|s| s.0 == tid && s.2 >= from && s.2 <= to)
+            .map(|s| match s.1 {
+                1 => SleptFor::Reclaim,
+                2 => SleptFor::MmapLock,
+                _ => SleptFor::Uninterruptible,
+            })
+            .min()
+            .unwrap_or(SleptFor::Interruptible)
+    }
+}
+
+/// Why thread `tid` slept between `from` and `to` (`CLOCK_MONOTONIC`), as
+/// far as the watch can tell (#636).
+pub fn slept_for(tid: u32, from: u64, to: u64) -> SleptFor {
+    SLEEP_BOOK.lock().unwrap().slept_for(tid, from, to)
+}
+
+/// The threads of these processes, from `/proc`.
+fn threads_of(processes: &[u32]) -> Vec<u32> {
+    processes
+        .iter()
+        .flat_map(|p| {
+            std::fs::read_dir(format!("/proc/{p}/task"))
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        })
+        .collect()
+}
+
 /// What the last reading found, for the Health page.
 pub fn findings() -> Vec<Finding> {
     FINDINGS.lock().unwrap().clone()
@@ -215,6 +341,7 @@ pub async fn start(cpus: &BTreeSet<u32>, log_dir: PathBuf) -> Result<(), NotStar
                     return;
                 }
             };
+            SLEEP_BOOK.lock().unwrap().add(&usage, threads_of(&planned));
             judge.observe(Instant::now(), &planned, usage, &thread_name);
             *FINDINGS.lock().unwrap() = judge.findings(Instant::now());
             let file = log_dir.join(FILE_NAME);
@@ -524,6 +651,38 @@ mod tests {
     }
     fn named(_: &ThreadUsage) -> Option<String> {
         Some("irq/7-can0".into())
+    }
+
+    #[test]
+    fn a_blocked_hold_reads_unknown_unless_its_window_is_covered() {
+        let reading =
+            |since: u64, read: u64, overwritten: u64, sleeps: Vec<protocol::Sleep>| CpuUsage {
+                since_ns: since,
+                read_ns: read,
+                sleeps_overwritten: overwritten,
+                sleeps,
+                ..Default::default()
+            };
+        let sleep = |tid, why, ns| protocol::Sleep { tid, why, ns };
+        let mut b = SleepBook::default();
+        b.add(
+            &[reading(0, 100, 0, vec![sleep(7, 3, 20), sleep(7, 1, 30)])],
+            [7, 8],
+        );
+        b.add(&[reading(100, 200, 0, vec![sleep(7, 2, 150)])], [7, 8]);
+        b.add(&[reading(200, 300, 4, vec![])], [7, 8]);
+        // Reclaim outranks another uninterruptible sleep in one window.
+        assert_eq!(b.slept_for(7, 10, 40), SleptFor::Reclaim);
+        assert_eq!(b.slept_for(7, 10, 25), SleptFor::Uninterruptible);
+        assert_eq!(b.slept_for(7, 140, 160), SleptFor::MmapLock);
+        // Nothing recorded in a covered window, across two readings.
+        assert_eq!(b.slept_for(8, 90, 110), SleptFor::Interruptible);
+        // A reading that lost records proves nothing.
+        assert_eq!(b.slept_for(8, 210, 220), SleptFor::Unknown);
+        assert_eq!(b.slept_for(8, 190, 210), SleptFor::Unknown);
+        // After the last reading, or a thread not known to be planned.
+        assert_eq!(b.slept_for(8, 310, 320), SleptFor::Unknown);
+        assert_eq!(b.slept_for(9, 10, 20), SleptFor::NotPlanned);
     }
 
     #[test]

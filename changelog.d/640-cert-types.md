@@ -1,0 +1,1 @@
+- **Changed:** play_launch builds its `rta-check` certificates on ros-contract's own case types (`ros-launch-manifest-cert`). It no longer keeps a copy of them, a second writer or a second answer reader. Every line is checked to read back as the case that wrote it (#31).

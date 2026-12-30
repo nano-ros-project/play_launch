@@ -231,6 +231,29 @@ pub(super) struct LockBook {
     nest: HashMap<(usize, u64), Nest>,
     /// (ring, thread id): the site of the function that created it (#628).
     starts: BTreeMap<(usize, i32), u32>,
+    /// Holds a holder blocked in, with their times (#636): (ring, lock,
+    /// thread, from, to).
+    blocked: Vec<(usize, u64, i32, u64, u64)>,
+    /// Blocked holds overwritten in their process before they were read.
+    blocked_overwritten: u64,
+}
+
+/// What became of the blocked holds (#636): how many could be matched with
+/// what their holder slept for, and how many could not.
+#[derive(Debug, Default, Serialize)]
+struct BlockedHolds {
+    /// Listed with their times.
+    listed: u64,
+    /// Their thread was planned and their window fully covered by the CPU
+    /// watch's readings.
+    covered: u64,
+    /// Their thread was planned and the window was not fully covered.
+    uncovered: u64,
+    /// Their thread was not planned: the watch records no sleeps of it.
+    not_planned: u64,
+    /// Overwritten in their process before play_launch read them.
+    overwritten: u64,
+    by_cause: BTreeMap<crate::execution::cpu_watch::SleptFor, u64>,
 }
 
 pub(super) fn library(lib: u8) -> &'static str {
@@ -329,10 +352,14 @@ struct NestRow {
     phases: BTreeMap<Phase, NestCount>,
 }
 
-#[derive(Debug, Default, Clone, Copy, Serialize)]
+#[derive(Debug, Default, Clone, Serialize)]
 struct NestCount {
     nested: u64,
     cond_waits_holding: u64,
+    /// Of the blocked holds, what the holder slept for, where the CPU
+    /// watch could tell (#636); `unknown` where it could not.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    blocked_by: BTreeMap<crate::execution::cpu_watch::SleptFor, u64>,
     /// Holds off the CPU in which the holder blocked (gave up the CPU
     /// itself), and those in which it was preempted (#628).
     off_cpu_blocked: u64,
@@ -365,6 +392,9 @@ struct File {
     steady_suspects: usize,
     /// Which threads held the middleware locks a real-time thread held.
     sharing: super::lock_users::Sharing,
+    /// What the holders that blocked slept for (#636).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_holds: Option<BlockedHolds>,
     processes: Vec<ProcessRow>,
 }
 
@@ -394,6 +424,15 @@ impl LockBook {
             }
             EventKind::ThreadStart => {
                 self.starts.insert((ring, e.handle as i32), e.tid);
+                return;
+            }
+            EventKind::LockBlocked => {
+                if e._pad[2] == 1 {
+                    self.blocked_overwritten += e.topic_hash;
+                } else {
+                    self.blocked
+                        .push((ring, e.handle, e.stamp_sec, e.topic_hash, e.monotonic_ns));
+                }
                 return;
             }
             _ => {}
@@ -584,6 +623,7 @@ impl LockBook {
             graph_changes: self.phases.graph_changes(),
             steady_suspects: self.steady_suspects(),
             sharing: self.users.sharing(&|r, l| self.lib_of(r, l), member),
+            blocked_holds: self.blocked_holds(),
             processes,
         }
     }
@@ -706,9 +746,61 @@ impl LockBook {
                 outer_site: (n.outer != 0)
                     .then(|| self.lock_site(ring, n.outer))
                     .flatten(),
-                phases: n.phases.clone(),
+                phases: {
+                    let mut phases = n.phases.clone();
+                    for (phase, why) in self.causes(ring, lock) {
+                        *phases
+                            .entry(phase)
+                            .or_default()
+                            .blocked_by
+                            .entry(why)
+                            .or_default() += 1;
+                    }
+                    phases
+                },
             })
             .collect()
+    }
+
+    /// The blocked holds of one lock: each one's phase and what its holder
+    /// slept for (#636).
+    fn causes(
+        &self,
+        ring: usize,
+        lock: u64,
+    ) -> Vec<(Phase, crate::execution::cpu_watch::SleptFor)> {
+        self.blocked
+            .iter()
+            .filter(|b| b.0 == ring && b.1 == lock)
+            .map(|&(_, _, tid, from, to)| {
+                (
+                    self.phases.of(from, to),
+                    crate::execution::cpu_watch::slept_for(tid as u32, from, to),
+                )
+            })
+            .collect()
+    }
+
+    fn blocked_holds(&self) -> Option<BlockedHolds> {
+        use crate::execution::cpu_watch::{SleptFor, slept_for};
+        if self.blocked.is_empty() && self.blocked_overwritten == 0 {
+            return None;
+        }
+        let mut out = BlockedHolds {
+            listed: self.blocked.len() as u64,
+            overwritten: self.blocked_overwritten,
+            ..Default::default()
+        };
+        for &(_, _, tid, from, to) in &self.blocked {
+            let why = slept_for(tid as u32, from, to);
+            match why {
+                SleptFor::Unknown => out.uncovered += 1,
+                SleptFor::NotPlanned => out.not_planned += 1,
+                _ => out.covered += 1,
+            }
+            *out.by_cause.entry(why).or_default() += 1;
+        }
+        Some(out)
     }
 
     /// The longest counted holds, per process (`LocksNow`).

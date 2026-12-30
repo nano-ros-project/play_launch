@@ -505,6 +505,9 @@ const GUIDE_IPFRAG_HIGH_THRESH: u64 = 128 << 20;
 pub(crate) fn large_message_conditions(
     rows: &[crate::interception::live::LiveRow],
     h: Option<&HostFacts>,
+    // The platform file states UDP only for the real-time processes (#628
+    // P2): then Fast DDS sends it over UDP for certain too.
+    udp_stated: bool,
 ) -> Vec<Condition> {
     use crate::interception::endpoint_stats::Direction;
     use std::collections::{BTreeMap, BTreeSet};
@@ -539,6 +542,7 @@ pub(crate) fn large_message_conditions(
         }
     }
     let cyclone = h.is_some_and(|h| h.rmw.contains("cyclonedds"));
+    let udp_certain = cyclone || udp_stated;
     let below_guide = h.is_some_and(|h| {
         h.ipfrag_time_s.is_some_and(|t| t > GUIDE_IPFRAG_TIME_S)
             || h.ipfrag_high_thresh
@@ -564,7 +568,7 @@ pub(crate) fn large_message_conditions(
         out.push(Condition {
             key: format!("large_udp_message:{topic}"),
             kind: "large_udp_message",
-            severity: if cyclone && below_guide {
+            severity: if udp_certain && below_guide {
                 Severity::Warning
             } else {
                 Severity::Info
@@ -586,7 +590,10 @@ pub(crate) fn large_message_conditions(
                  net.ipv4.ipfrag_high_thresh ({ipfrag_high} here) is full every new \
                  fragment is dropped, so whole messages vanish. Autoware's DDS guide sets \
                  ipfrag_time={GUIDE_IPFRAG_TIME_S} and ipfrag_high_thresh={GUIDE_IPFRAG_HIGH_THRESH}. {}",
-                if cyclone {
+                if udp_stated {
+                    "The platform file states UDP only for the real-time processes \
+                     (`realization.middleware.transport: udpv4`), so it goes over UDP"
+                } else if cyclone {
                     "Cyclone DDS sends it over UDP unless its shared memory is configured"
                 } else {
                     "Fast DDS's shared-memory transport (on by default) carries it within \

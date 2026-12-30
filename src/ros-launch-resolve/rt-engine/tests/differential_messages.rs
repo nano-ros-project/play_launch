@@ -45,20 +45,15 @@ use common::proved::{Task, formula, solve};
 
 use ros_launch_rt_engine::{
     Analysis, Arrival, Callback, Core, Dispatch, Fact, Ns, Outcome, Release, Thread, analyse,
-    certificate::{Case, Premises, Producer, case},
+    certificate::{Case, CaseExt, Premises, Producer, case, ix},
     simulate::Random,
 };
 use std::collections::BTreeSet;
 
 /// The case's line as ros-contract's certificate crate writes it, `Err`
-/// where the crate refuses it or where it differs from this crate's own
-/// serde writer, JSON-equal (#31).
-fn line<T: ros_launch_rt_engine::cert_line::CertLine + serde::Serialize>(
-    c: &T,
-) -> Result<String, String> {
-    let l = c.line().map_err(|e| e.to_string())?;
-    ros_launch_rt_engine::certificate::same_as_old_writer(c, &l)?;
-    Ok(l)
+/// where the crate refuses it or reads it back as another case (#31).
+fn line<T: ros_launch_rt_engine::cert_line::CertLine>(c: &T) -> Result<String, String> {
+    ros_launch_rt_engine::cert_line::round_trip(c)
 }
 
 /// One callback of a generated system.
@@ -411,7 +406,7 @@ fn engine(cbs: &[Cb]) -> Engine {
         }
         let (proof, _given) = all.split_releases(&messages);
         for claim in &proof.claims {
-            proved.push((index(&names[claim.task]), claim.r));
+            proved.push((index(&names[ix(claim.task)]), claim.r));
         }
         if !proof.claims.is_empty() {
             cases.push(proof);

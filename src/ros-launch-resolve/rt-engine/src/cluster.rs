@@ -1454,7 +1454,6 @@ mod tests {
 /// IRQ line, or one per-CPU source such as a CPU's local tick, in at most one
 /// CPU's handler at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct IrqSource {
     pub name: String,
     /// The handler, its entry and exit, and the softirq work run at its exit.
@@ -1464,7 +1463,6 @@ pub struct IrqSource {
     pub jitter: Ns,
     /// Its response bound from its actual release: `cost` where interrupts
     /// do not nest.
-    #[cfg_attr(any(test, feature = "old-writer"), serde(rename = "R"))]
     pub response: Ns,
 }
 
@@ -1489,7 +1487,6 @@ impl IrqSource {
 /// A thread of a cluster as ros-contract's format 9 and 12 state it:
 /// `level` smaller is more urgent, equal levels delay each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct LevelTask {
     pub level: u32,
     pub cost: Ns,

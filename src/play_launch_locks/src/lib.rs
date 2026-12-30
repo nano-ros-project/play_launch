@@ -61,6 +61,14 @@ unsafe extern "C" {
     pub fn pl_locks_yields_holding() -> u64;
     pub fn pl_real_sched_yield() -> libc::c_int;
     pub fn pl_locks_nest_take(i: usize, out: *mut NestRow) -> libc::c_int;
+    pub fn pl_locks_blocked_take(
+        n: u64,
+        lock: *mut u64,
+        site: *mut u32,
+        tid: *mut i32,
+        from: *mut u64,
+        to: *mut u64,
+    ) -> libc::c_int;
     pub fn pl_locks_start_take(i: usize, tid: *mut i32, site: *mut u32) -> libc::c_int;
     pub fn pl_real_pthread_create(
         t: *mut libc::pthread_t,
@@ -577,6 +585,23 @@ mod tests {
         }
         let z = nest(addr(&sleeper));
         assert_eq!((z.off_blocked, z.off_preempted), (1, 0), "{z:?}");
+        // #636: and it is listed with its thread and times.
+        let me = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let (mut n, mut found) = (0, None);
+        loop {
+            let (mut lock, mut site, mut tid, mut from, mut to) = (0, 0, 0, 0, 0);
+            match unsafe {
+                pl_locks_blocked_take(n, &mut lock, &mut site, &mut tid, &mut from, &mut to)
+            } {
+                0 => break,
+                1 if lock == addr(&sleeper) => found = Some((tid, from, to)),
+                _ => {}
+            }
+            n += 1;
+        }
+        let (tid, from, to) = found.expect("the blocked hold is listed");
+        assert_eq!(tid, me);
+        assert!(to - from >= 2_000_000, "it slept 2 ms: {from}..{to}");
         unsafe { pl_locks_enable(0) };
 
         // #628: a thread is named after the function that created it, and
@@ -636,14 +661,38 @@ mod tests {
             assert_eq!(libc::pthread_join(t, &mut ret), 0);
             assert_eq!(ret as usize, 7, "the start routine's value");
             // An attribute pthread refuses: the same error as pthread's own.
+            // An empty CPU set: the kernel refuses an affinity naming no CPU
+            // with EINVAL on every host, so the thread is never started. (A
+            // huge stack is not refused everywhere: an aarch64 host with a
+            // larger address space created it, and a guard larger than the
+            // stack is added to it by glibc, not refused.) A thread created
+            // all the same is joined, so the assertion fails rather than
+            // leaks it.
             let mut a: libc::pthread_attr_t = std::mem::zeroed();
             libc::pthread_attr_init(&mut a);
-            libc::pthread_attr_setstacksize(&mut a, 1 << 46);
-            let ours = libc::pthread_create(&mut t, &a, back, std::ptr::null_mut());
-            let theirs = pl_real_pthread_create(&mut t, &a, back, std::ptr::null_mut());
+            let none: libc::cpu_set_t = std::mem::zeroed();
+            libc::pthread_attr_setaffinity_np(&mut a, std::mem::size_of_val(&none), &none);
+            let join = |rc: i32, t: libc::pthread_t| {
+                if rc == 0 {
+                    libc::pthread_join(t, std::ptr::null_mut());
+                }
+                rc
+            };
+            let ours = join(
+                libc::pthread_create(&mut t, &a, back, std::ptr::null_mut()),
+                t,
+            );
+            let theirs = join(
+                pl_real_pthread_create(&mut t, &a, back, std::ptr::null_mut()),
+                t,
+            );
             libc::pthread_attr_destroy(&mut a);
-            assert!(ours != 0, "a 64 TiB stack is refused");
-            assert_eq!(ours, theirs);
+            assert_eq!(ours, theirs, "the same answer as pthread's own");
+            assert_eq!(
+                ours,
+                libc::EINVAL,
+                "a guard larger than the stack is refused"
+            );
         }
     }
 }

@@ -103,6 +103,20 @@ struct pl_lock_slot {
 
 static struct pl_lock_slot slots[PL_SLOTS];
 
+// The holds the holder blocked in, with their times (#636), so the reader can
+// find what the kernel recorded the thread sleeping for between them. A ring:
+// blocked holds are rare, and an overwritten one is counted.
+#define PL_BLOCKED 1024
+struct pl_blocked {
+    _Atomic uint64_t seq; // 1 + its place in the order written, 0 while being written
+    uintptr_t lock;
+    uint64_t from, to;    // CLOCK_MONOTONIC, what bpf_ktime_get_ns reads
+    int32_t tid;
+    uint16_t site;
+};
+static struct pl_blocked blocked[PL_BLOCKED];
+static _Atomic uint64_t blocked_next;
+
 // Who holds and who waits for each middleware lock (#124 B, step 1): per
 // (lock, its generation, thread), the holds and the waits, and since the
 // table was last read the longest of each in wall time. The reader asks the
@@ -540,8 +554,19 @@ static void given_as(const void *lock, uint8_t *lib_out, uint16_t *site_out) {
             struct rusage u;
             if ((atomic_load_explicit(&on, memory_order_relaxed) & 8) &&
                 getrusage(RUSAGE_THREAD, &u) == 0) {
-                if ((uint32_t)u.ru_nvcsw != h.vcsw)
+                if ((uint32_t)u.ru_nvcsw != h.vcsw) {
                     atomic_fetch_add_explicit(&s->off_blocked, 1, memory_order_relaxed);
+                    uint64_t n = atomic_fetch_add_explicit(&blocked_next, 1, memory_order_relaxed);
+                    struct pl_blocked *b = &blocked[n % PL_BLOCKED];
+                    atomic_store_explicit(&b->seq, 0, memory_order_relaxed);
+                    atomic_thread_fence(memory_order_release);
+                    b->lock = (uintptr_t)lock;
+                    b->from = h.wall;
+                    b->to = h.wall + wall;
+                    b->tid = (int32_t)syscall(SYS_gettid);
+                    b->site = h.site;
+                    atomic_store_explicit(&b->seq, n + 1, memory_order_release);
+                }
                 else if ((uint32_t)u.ru_nivcsw != h.ivcsw)
                     atomic_fetch_add_explicit(&s->off_preempted, 1, memory_order_relaxed);
             }
@@ -1185,4 +1210,24 @@ int pl_locks_start_take(size_t i, int32_t *tid, uint32_t *site) {
 
 int pl_real_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *), void *arg) {
     return REAL(r_create, "pthread_create")(t, a, fn, arg);
+}
+
+// The `n`th blocked hold (from 0), when still in the ring: its lock, site,
+// thread and times. Returns 1 with it, 0 past the last written, -1 while it
+// is being written (read it again later), -2 when it was overwritten.
+int pl_locks_blocked_take(uint64_t n, uint64_t *lock, uint32_t *site, int32_t *tid,
+                          uint64_t *from, uint64_t *to) {
+    uint64_t next = atomic_load_explicit(&blocked_next, memory_order_acquire);
+    if (n >= next) return 0;
+    if (next - n > PL_BLOCKED) return -2;
+    struct pl_blocked *b = &blocked[n % PL_BLOCKED];
+    if (atomic_load_explicit(&b->seq, memory_order_acquire) != n + 1) return -1;
+    *lock = b->lock;
+    *site = b->site;
+    *tid = b->tid;
+    *from = b->from;
+    *to = b->to;
+    atomic_thread_fence(memory_order_acquire);
+    if (atomic_load_explicit(&b->seq, memory_order_relaxed) == n + 1) return 1;
+    return atomic_load_explicit(&blocked_next, memory_order_relaxed) - n > PL_BLOCKED ? -2 : -1;
 }
