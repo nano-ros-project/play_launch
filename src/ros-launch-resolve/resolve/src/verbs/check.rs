@@ -112,6 +112,9 @@ pub struct CheckInputs {
     pub host: Vec<PathBuf>,
     /// rlm's Lean checker (`--lean`): its `proofs/` directory or `rta-check`.
     pub lean: Option<PathBuf>,
+    /// How many seconds it may take on each certificate (`--lean-timeout`);
+    /// 0 is no limit (#612).
+    pub lean_timeout: u64,
     /// Where to write the response-time certificates (`--certificates`).
     pub certificates: Option<PathBuf>,
 }
@@ -528,9 +531,10 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             std::fs::write(f, responses.certificates())
                 .map_err(|e| eyre::eyre!("--certificates {}: {e}", f.display()))?;
         }
-        responses.check_with_lean(&crate::ros::sched_rta::find_checker(
-            inputs.lean.as_deref(),
-        )?);
+        responses.check_with_lean_within(
+            &crate::ros::sched_rta::find_checker(inputs.lean.as_deref())?,
+            (inputs.lean_timeout > 0).then(|| std::time::Duration::from_secs(inputs.lean_timeout)),
+        );
         if inputs.explain {
             let table = responses.render();
             if !table.is_empty() {

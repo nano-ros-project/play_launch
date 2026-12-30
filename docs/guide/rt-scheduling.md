@@ -2272,7 +2272,10 @@ held a callback for 692 ms.
   yet proved (R1)`: the word "proved" never stands alone for a bound Lean
   did not judge. A claim the checker does not accept is an error,
   `response-certificate-rejected`, naming the path, and the bound is
-  bounded, not proved. The claim is the busy window; the wake-up of the
+  bounded, not proved. A certificate the checker cannot finish in 30 s
+  (`--lean-timeout <seconds>`, 0 for no limit) reads `not checked (checker
+  timed out after 30 s)`: its bounds are bounded, not proved, and it is no
+  error. The claim is the busy window; the wake-up of the
   job's own thread, added after, is outside the certificate.
 - *bounded, not proved*: sound by standard response-time analysis, with the
   reason it is not proved: `SCHED_RR` among equals, real-time throttling that
