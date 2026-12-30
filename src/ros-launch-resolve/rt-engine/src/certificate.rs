@@ -201,6 +201,21 @@ pub struct PoolClaim {
     pub r: Ns,
 }
 
+/// The format of a system judged jointly (ros-contract #206, v0.3.84): format
+/// 6 with every stream assumed. The checker answers each case with every
+/// stream's releases and checks each hop and that the stream graph is
+/// acyclic: `{"joint": "holds"}`, sound by `joint_sound_rules`, or
+/// `"not_shown"` and format 6's answers. It certifies a subscription fed by
+/// a timer on its own level and core, which format 6 refuses. No routes or
+/// chains: a format 13 line with either is a decode error.
+pub const FORMAT_JOINT: u32 = 13;
+
+/// The id of the format 7 or 10 copy of a system with routes or chains (see
+/// [`SystemCase::routes_copy`]).
+pub fn routes_id(system: &str) -> String {
+    format!("{system}-routes")
+}
+
 /// The format of a core on one CPU of a pool's set, below the pool
 /// (ros-contract #208, v0.3.85): a pool case and a format 5 case of the
 /// threads below it.
@@ -439,6 +454,34 @@ impl SystemCase {
             total = total.checked_add(n)?;
         }
         Some(total)
+    }
+
+    /// The system as format 13, judged jointly, without its routes and
+    /// chains, which format 13 does not take.
+    pub fn joint(&self) -> SystemCase {
+        SystemCase {
+            format: FORMAT_JOINT,
+            routes: Vec::new(),
+            chains: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Where the system has routes or chains, a copy for them alone, in its
+    /// own format (7, or 10 with chains): its id and its cases' ids are
+    /// suffixed, so its claims' answers never stand for the format 13
+    /// line's. A route or chain is certified as format 7 or 10 certifies
+    /// it, every stream on it holding as format 6 builds them.
+    pub fn routes_copy(&self) -> Option<SystemCase> {
+        if self.routes.is_empty() && self.chains.is_empty() {
+            return None;
+        }
+        let mut copy = self.clone();
+        copy.id = routes_id(&self.id);
+        for c in &mut copy.cases {
+            c.id = routes_id(&c.id);
+        }
+        Some(copy)
     }
 
     /// Add `route`, which makes this a format 7 system; its index.
@@ -1701,5 +1744,18 @@ mod tests {
         assert_eq!(sys.add_route(route(end(0, 1), vec![])), 1);
         assert_eq!(sys.format, FORMAT_ROUTES);
         assert_eq!(sys.routes.len(), 2);
+        // ros-contract #206: written as format 13 without its routes, which
+        // go in a format 7 copy whose ids are its own, so the copy's claim
+        // answers never stand for the joint line's.
+        let joint = serde_json::to_value(sys.joint()).unwrap();
+        assert_eq!(joint["format"], FORMAT_JOINT);
+        assert!(joint.get("routes").is_none(), "format 13 takes no routes");
+        let copy = sys.routes_copy().unwrap();
+        assert_eq!(copy.format, FORMAT_ROUTES);
+        assert_eq!(copy.id, routes_id("s"));
+        assert_eq!(copy.cases[0].id, "a-routes");
+        assert_eq!(copy.routes, sys.routes);
+        sys.routes.clear();
+        assert!(sys.routes_copy().is_none(), "no routes, no copy");
     }
 }
