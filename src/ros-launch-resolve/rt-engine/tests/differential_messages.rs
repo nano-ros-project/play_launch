@@ -50,6 +50,17 @@ use ros_launch_rt_engine::{
 };
 use std::collections::BTreeSet;
 
+/// The case's line as ros-contract's certificate crate writes it, `Err`
+/// where the crate refuses it or where it differs from this crate's own
+/// serde writer, JSON-equal (#31).
+fn line<T: ros_launch_rt_engine::cert_line::CertLine + serde::Serialize>(
+    c: &T,
+) -> Result<String, String> {
+    let l = c.line().map_err(|e| e.to_string())?;
+    ros_launch_rt_engine::certificate::same_as_old_writer(c, &l)?;
+    Ok(l)
+}
+
 /// One callback of a generated system.
 #[derive(Debug, Clone)]
 struct Cb {
@@ -580,7 +591,7 @@ fn a_bound_below_the_proved_one_is_never_proved() {
                 }
             }
         }
-        lines.extend(e.cases.iter().map(|c| serde_json::to_string(c).unwrap()));
+        lines.extend(e.cases.iter().map(|c| line(c).unwrap()));
     }
     println!("{t:?}");
     assert!(

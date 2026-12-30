@@ -525,7 +525,10 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
         // The certificate of every proved bound, judged by rlm's Lean
         // checker where one is found.
         if let Some(f) = &inputs.certificates {
-            std::fs::write(f, responses.certificates())
+            let lines = responses
+                .certificates()
+                .map_err(|e| eyre::eyre!("--certificates {}: {e}", f.display()))?;
+            std::fs::write(f, lines)
                 .map_err(|e| eyre::eyre!("--certificates {}: {e}", f.display()))?;
         }
         responses.check_with_lean(&crate::ros::sched_rta::find_checker(

@@ -1168,6 +1168,7 @@ dependencies = [
  "ros-launch-manifest-cert",
  "ros-launch-manifest-route",
  "ros-launch-manifest-types",
+ "ros-launch-rt-engine",
  "serde",
  "serde_json",
 ]

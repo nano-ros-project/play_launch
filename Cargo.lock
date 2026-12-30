@@ -2251,7 +2251,6 @@ dependencies = [
  "ros-launch-manifest-cert",
  "ros-launch-manifest-route",
  "serde",
- "serde_json",
 ]
 
 [[package]]

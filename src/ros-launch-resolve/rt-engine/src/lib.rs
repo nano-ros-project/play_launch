@@ -158,6 +158,7 @@
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+pub mod cert_line;
 pub mod certificate;
 pub mod chains;
 pub mod cluster;
