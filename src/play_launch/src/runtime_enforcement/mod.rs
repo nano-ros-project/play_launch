@@ -1373,6 +1373,8 @@ impl RuleEngine {
                 | EventKind::LockMapping
                 | EventKind::LockWait
                 | EventKind::LockHolder
+                | EventKind::LockNest
+                | EventKind::ThreadStart
         ) {
             return;
         }
@@ -1875,6 +1877,8 @@ impl RuleEngine {
             | EventKind::LockMapping
             | EventKind::LockWait
             | EventKind::LockHolder
+            | EventKind::LockNest
+            | EventKind::ThreadStart
             | EventKind::FirstSpin
             | EventKind::ServiceClientInit
             | EventKind::ServiceServerInit

@@ -60,6 +60,24 @@ unsafe extern "C" {
     pub fn pl_real_mutex_unlock(m: *mut libc::pthread_mutex_t) -> libc::c_int;
     pub fn pl_locks_yields_holding() -> u64;
     pub fn pl_real_sched_yield() -> libc::c_int;
+    pub fn pl_locks_nest_take(i: usize, out: *mut NestRow) -> libc::c_int;
+    pub fn pl_locks_start_take(i: usize, tid: *mut i32, site: *mut u32) -> libc::c_int;
+    pub fn pl_real_pthread_create(
+        t: *mut libc::pthread_t,
+        a: *const libc::pthread_attr_t,
+        f: extern "C" fn(*mut libc::c_void) -> *mut libc::c_void,
+        arg: *mut libc::c_void,
+    ) -> libc::c_int;
+}
+
+/// One lock's nesting, as `pl_locks_nest_take` fills it (#628).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct NestRow {
+    pub lock: u64,
+    pub nested: u64,
+    pub outer: u64,
+    pub cond_inside: u64,
 }
 
 #[cfg(test)]
@@ -483,5 +501,137 @@ mod tests {
         );
         assert!(off - direct < 50.0, "{off} vs {direct}");
         assert!(holding - direct < 100.0, "{holding} vs {direct}");
+
+        // #628: a middleware lock taken while another is held is nested,
+        // with the outer one named; a condition wait made while another lock
+        // is held is counted on that lock, and a wait on the only lock held
+        // is not.
+        unsafe { pl_locks_enable(1 | 2) };
+        let nest = |at: u64| {
+            let (mut i, mut row) = (0, NestRow::default());
+            while unsafe { pl_locks_nest_take(i, &mut row) } != 0 {
+                i += 1;
+                if row.lock == at {
+                    return row;
+                }
+            }
+            NestRow::default()
+        };
+        let wait_1ms = |c: *mut libc::pthread_cond_t, m: *mut libc::pthread_mutex_t| unsafe {
+            let mut t: libc::timespec = std::mem::zeroed();
+            libc::clock_gettime(libc::CLOCK_REALTIME, &mut t);
+            t.tv_nsec += 1_000_000;
+            if t.tv_nsec >= 1_000_000_000 {
+                t.tv_sec += 1;
+                t.tv_nsec -= 1_000_000_000;
+            }
+            libc::pthread_cond_timedwait(c, m, &t);
+        };
+        let mut outer: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        let mut inner: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        let mut alone: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        let mut waited: libc::pthread_mutex_t = libc::PTHREAD_MUTEX_INITIALIZER;
+        let mut cv: libc::pthread_cond_t = libc::PTHREAD_COND_INITIALIZER;
+        let addr = |m: &libc::pthread_mutex_t| m as *const _ as u64;
+        unsafe {
+            libc::pthread_mutex_lock(&mut alone);
+            libc::pthread_mutex_unlock(&mut alone);
+            libc::pthread_mutex_lock(&mut outer);
+            libc::pthread_mutex_lock(&mut inner);
+            libc::pthread_mutex_unlock(&mut inner);
+            libc::pthread_mutex_lock(&mut waited);
+        }
+        wait_1ms(&mut cv, &mut waited);
+        unsafe {
+            libc::pthread_mutex_unlock(&mut waited);
+            libc::pthread_mutex_unlock(&mut outer);
+            // The only lock held: a wait on it suspends no other section.
+            libc::pthread_mutex_lock(&mut waited);
+        }
+        wait_1ms(&mut cv, &mut waited);
+        unsafe { libc::pthread_mutex_unlock(&mut waited) };
+        let (o, i, a, w) = (
+            nest(addr(&outer)),
+            nest(addr(&inner)),
+            nest(addr(&alone)),
+            nest(addr(&waited)),
+        );
+        assert_eq!((i.nested, i.outer), (1, addr(&outer)), "{i:?}");
+        assert_eq!(a.nested, 0, "{a:?}");
+        assert_eq!(o.nested, 0, "{o:?}");
+        assert_eq!(o.cond_inside, 1, "the wait under `outer`: {o:?}");
+        assert_eq!(
+            w.nested, 2,
+            "taken under `outer`, and again on its return: {w:?}"
+        );
+        assert_eq!(w.cond_inside, 0, "a wait on a lock is not inside it: {w:?}");
+        unsafe { pl_locks_enable(0) };
+
+        // #628: a thread is named after the function that created it, and
+        // only when it has no name of its own; the call returns what
+        // pthread's does.
+        let comm = || {
+            std::fs::read_to_string("/proc/thread-self/comm")
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let mine = comm();
+        let (unnamed, unnamed_tid) =
+            std::thread::spawn(move || (comm(), unsafe { libc::syscall(libc::SYS_gettid) as i32 }))
+                .join()
+                .unwrap();
+        assert!(
+            !unnamed.is_empty() && unnamed != mine,
+            "named after its creator: {unnamed:?}"
+        );
+        assert!(unnamed.len() <= 15, "{unnamed:?}");
+        let named = std::thread::Builder::new()
+            .name("keepme".into())
+            .spawn(comm)
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(named, "keepme", "a name its creator gave wins");
+        let started = {
+            let (mut i, mut tid, mut site) = (0, 0, 0);
+            let mut out = Vec::new();
+            while unsafe { pl_locks_start_take(i, &mut tid, &mut site) } != 0 {
+                i += 1;
+                out.push((tid, site));
+            }
+            out
+        };
+        let (_, site) = started
+            .iter()
+            .find(|(t, _)| *t == unnamed_tid)
+            .copied()
+            .expect("the unnamed thread is listed");
+        assert!(
+            !unsafe { pl_locks_site(site) }.is_null(),
+            "with its creator's site"
+        );
+        extern "C" fn back(arg: *mut libc::c_void) -> *mut libc::c_void {
+            arg
+        }
+        unsafe {
+            let mut t: libc::pthread_t = std::mem::zeroed();
+            let mut ret: *mut libc::c_void = std::ptr::null_mut();
+            assert_eq!(
+                libc::pthread_create(&mut t, std::ptr::null(), back, 7 as _),
+                0
+            );
+            assert_eq!(libc::pthread_join(t, &mut ret), 0);
+            assert_eq!(ret as usize, 7, "the start routine's value");
+            // An attribute pthread refuses: the same error as pthread's own.
+            let mut a: libc::pthread_attr_t = std::mem::zeroed();
+            libc::pthread_attr_init(&mut a);
+            libc::pthread_attr_setstacksize(&mut a, 1 << 46);
+            let ours = libc::pthread_create(&mut t, &a, back, std::ptr::null_mut());
+            let theirs = pl_real_pthread_create(&mut t, &a, back, std::ptr::null_mut());
+            libc::pthread_attr_destroy(&mut a);
+            assert!(ours != 0, "a 64 TiB stack is refused");
+            assert_eq!(ours, theirs);
+        }
     }
 }
