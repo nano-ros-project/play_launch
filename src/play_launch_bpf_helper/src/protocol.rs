@@ -36,6 +36,32 @@ pub struct CpuUsage {
     #[serde(default)]
     pub unnamed_longest_ns: u64,
     pub real_time: Vec<ThreadUsage>,
+    /// The uncommon sleeps of planned threads since the last reading (#636):
+    /// those in direct reclaim, on a written `mmap_lock`, or otherwise
+    /// uninterruptible. An interruptible sleep is not listed.
+    #[serde(default)]
+    pub sleeps: Vec<Sleep>,
+    /// Sleeps written over before this reading took them: above 0, an
+    /// absent record in `[since_ns, read_ns]` proves nothing.
+    #[serde(default)]
+    pub sleeps_overwritten: u64,
+    /// The window this reading's `sleeps` cover, `CLOCK_MONOTONIC`: from the
+    /// last reading (or the start) to this one.
+    #[serde(default)]
+    pub since_ns: u64,
+    #[serde(default)]
+    pub read_ns: u64,
+}
+
+/// A planned thread gave up the CPU for an uncommon reason (#636).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sleep {
+    pub tid: u32,
+    /// 1 direct reclaim, 2 waiting for a written `mmap_lock`, 3 another
+    /// uninterruptible sleep (`watch.bpf.c`).
+    pub why: u32,
+    /// When, `CLOCK_MONOTONIC`.
+    pub ns: u64,
 }
 
 /// A real-time thread the plan does not have.

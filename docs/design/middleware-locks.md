@@ -127,12 +127,77 @@ Measured with the census extension (#628 P1): composed rt_av_demo, UDPv4,
   the build's ordinary threads were balanced onto CPUs 4, 6 and 8 while the
   nodes idled, but they preempted no holder; every wait for a lock was on
   the waiter's own level. What is left is a sleep in the kernel inside the
-  section: most likely an allocation that entered direct reclaim, or a page
-  fault waiting for the process's `mmap_lock`, under the build's memory
-  pressure. Telling which needs the kernel stack of that switch, which no
-  tool here records yet (#636: the BPF helper records the switching-out
-  stack of a planned thread whose voluntary switch the lock census
-  marks).
+  section.
+
+  **What the holder slept for (#636).** The CPU watch's `sched_switch`
+  program now classifies each switch a planned thread makes itself into an
+  uninterruptible sleep: `reclaim` (the task carries `PF_MEMALLOC`, which
+  direct reclaim and memory-cgroup reclaim set for their whole duration,
+  checked against kernel 5.15's source), `mmap_lock` (its process's
+  `mmap_lock` had a writer and waiters, read once as the switch happens: an
+  observation, not a proof), or `uninterruptible` (any other). An
+  interruptible sleep is not recorded. play_launch matches each blocked
+  hold's window against the records (`locks.json` `blocked_holds`, and
+  `blocked_by` per lock and phase). A hold with no record in a window the
+  watch fully covered reads `interruptible`. Any doubt reads `unknown`: a
+  reading that lost records, a window outside the readings, or a thread not
+  known to be planned (counted apart as `not_planned`, since the watch
+  records only planned threads).
+
+  Three loaded runs (composed rt_av_demo, build loop beside it, memory
+  locked; host118):
+  - **Every blocked hold of the safety containers was covered**: 4 of 4
+    (`uncovered` 0, no record overwritten).
+  - **The three in steady state were `uninterruptible`.** None was reclaim,
+    none `mmap_lock`. Two were at the receive thread's
+    `ReceiverResource::OnDataReceived` and one at `WaitSetImpl::wait`. The
+    fourth, at startup (`rmw_create_service`), was interruptible.
+  - The best-effort nodes' 1,800 to 2,250 blocked holds a run are
+    `not_planned`, as they must be.
+
+  So the build's memory pressure is not the cause. The holder sleeps
+  uninterruptibly in the kernel for something else: an I/O wait, or a
+  kernel lock such as a socket's (`lock_sock`, which a send from inside
+  the receive path can wait on). Telling those apart needs one more field
+  (`in_iowait`), or the kernel stack, which this design keeps from the
+  user (`kptr_restrict`). Either way the section suspends, so a hold like
+  this breaks `no_suspension` for its window. The premise has to report
+  it, and a bound holds only for windows without one.
+  #637 is the follow-up that tells the two apart.
+
+  This verdict is host118's (not PREEMPT_RT). On PREEMPT_RT, spinlocks
+  and most kernel locks become sleeping rt-mutexes, so an uninterruptible
+  sleep inside a section may be more common there, not less. The host
+  where it counts is #618's, and the classification has to be repeated
+  there.
+
+  Where the classification can be wrong:
+  - **`reclaim` too often:** `PF_MEMALLOC` is also set by a few other
+    paths, such as a socket marked `SOCK_MEMALLOC` (swap over the network)
+    and kswapd itself. A ROS node runs none of them.
+  - **`mmap_lock` either way:** the lock word is read once, on one CPU,
+    while another may change it. A writer that just let go reads as no
+    `mmap_lock` (the wait then counts as `uninterruptible`). A writer that
+    just took it while this task slept for something else reads as
+    `mmap_lock`. On PREEMPT_RT the lock has no `count`, so the read is left
+    out and such a wait counts as `uninterruptible`.
+  - **`interruptible`:** this is an absence, so it is only claimed where
+    the window lies inside contiguous readings that lost nothing and the
+    thread was listed as planned. A thread that began and ended between two
+    readings is `not_planned`, not interruptible.
+  - **Not exercised by these runs:** the `reclaim` and `mmap_lock` classes
+    were not seen in a live run here; only the unit tests and the
+    uninterruptible records above exercise the path.
+
+  **Cost:** the program grew from 3062 to 3103 instruction slots (limit
+  4096). The common path gains one test of the switch's state. The
+  classification runs only for a planned thread entering an uninterruptible
+  sleep. With `scripts/bpf_switch_cost/` (ordinary threads, warm cache,
+  main's helper and this one alternated over 15 rounds, host118) the medians
+  were 115 ns (main) and 150 ns (this) on the watched CPU, and 67 and 46 ns
+  on another. The spread between rounds was 100 to 280 ns, so no difference
+  was resolved. The classifying path itself was not timed: the bench's
+  pipe sleeps are interruptible.
 
   The split costs one `getrusage(RUSAGE_THREAD)` per hold when the lock is
   taken, and one more at unlock only for a hold that was off the CPU:

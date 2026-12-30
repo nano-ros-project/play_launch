@@ -18,18 +18,52 @@ typedef unsigned long long u64;
 
 #define BPF_MAP_TYPE_ARRAY 2
 #define BPF_F_MMAPABLE (1U << 10)
+/* __builtin_preserve_field_info's kind: whether the running kernel has it. */
+#define BPF_FIELD_EXISTS 2
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static u64 (*bpf_ktime_get_ns)(void) = (void *)5;
 static u32 (*bpf_get_smp_processor_id)(void) = (void *)8;
 
 /* Fields are found by name in the running kernel's BTF. */
+typedef struct {
+	long long counter;
+} atomic_long_t;
+
+struct rw_semaphore {
+	atomic_long_t count;
+} __attribute__((preserve_access_index));
+
+struct mm_struct {
+	struct rw_semaphore mmap_lock;
+} __attribute__((preserve_access_index));
+
 struct task_struct {
 	int pid;
 	int tgid;
 	int prio;
 	unsigned int __state;
+	unsigned int flags;
+	struct mm_struct *mm;
 } __attribute__((preserve_access_index));
+
+/* include/linux/sched.h: in direct reclaim (and kswapd), the same value from
+ * 2.6 to 6.x. */
+#define PF_MEMALLOC 0x00000800
+/* include/linux/sched.h; TASK_KILLABLE has it too. */
+#define TASK_UNINTERRUPTIBLE 0x0002
+/* kernel/locking/rwsem.c: a writer holds it; someone waits for it. */
+#define RWSEM_WRITER_LOCKED (1UL << 0)
+#define RWSEM_FLAG_WAITERS (1UL << 1)
+
+/* Why a planned real-time thread gave up the CPU (#636), for the sleeps a
+ * plain lock's section must not have. An interruptible sleep (a futex, a
+ * condition variable, a timed sleep, a socket) is not recorded: the reader
+ * takes a blocked hold with no record in its window, on a CPU whose record
+ * was complete, as one. */
+#define SLEPT_RECLAIM 1  /* PF_MEMALLOC: direct reclaim */
+#define SLEPT_MMAP_LOCK 2 /* its mm's mmap_lock had a writer and waiters */
+#define SLEPT_UNINTERRUPTIBLE 3 /* any other uninterruptible sleep (I/O...) */
 
 /* Below this a priority is real-time or deadline (MAX_RT_PRIO). */
 #define FIRST_ORDINARY_PRIO 100
@@ -77,9 +111,24 @@ struct cpu {
 	struct slot slots[SLOTS];
 };
 
+/* The uncommon sleeps of planned threads, per CPU (#636). `head` counts
+ * every record written; the reader tells an overwrite from it. */
+#define SLEEPS 256
+struct sleep {
+	u32 tid;
+	u32 why;
+	u64 ns;
+};
+
+struct sleeps {
+	u64 head;
+	struct sleep ring[SLEEPS];
+};
+
 /* src/watch.rs asserts the same numbers. */
 _Static_assert(sizeof(struct slot) == 40, "struct slot changed");
 _Static_assert(sizeof(struct cpu) == 72 + 40 * SLOTS, "struct cpu changed");
+_Static_assert(sizeof(struct sleeps) == 8 + 16 * SLEEPS, "struct sleeps changed");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -88,6 +137,14 @@ struct {
 	__type(key, u32);
 	__type(value, struct cpu);
 } cpus SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__uint(map_flags, BPF_F_MMAPABLE);
+	__type(key, u32);
+	__type(value, struct sleeps);
+} sleeps SEC(".maps");
 
 /* One bit per process id the kernel can give (PID_MAX_LIMIT is 2^22). */
 struct {
@@ -211,6 +268,36 @@ int watch(u64 *ctx)
 	    (preempted || !prev->__state) && is_planned(prev->tgid)) {
 		c->displaced++;
 		c->displaced_since = now;
+	}
+
+	/* A planned thread that gave up the CPU itself: why, when uncommon. The
+	 * mmap_lock word is read as the switch happens, a snapshot that another
+	 * CPU may change at once. */
+	if (!preempted && (prev->__state & TASK_UNINTERRUPTIBLE) && prev->pid &&
+	    is_planned(prev->tgid)) {
+		struct sleeps *r = bpf_map_lookup_elem(&sleeps, &id);
+		struct mm_struct *mm = prev->mm;
+		long long lock = 0;
+
+		/* PREEMPT_RT's rw_semaphore is an rwbase_rt with no `count`: there
+		 * the field is absent, the read is left out, and such a sleep counts
+		 * as another uninterruptible one. */
+		if (mm && __builtin_preserve_field_info(mm->mmap_lock.count, BPF_FIELD_EXISTS))
+			lock = mm->mmap_lock.count.counter;
+		u32 why = SLEPT_UNINTERRUPTIBLE;
+
+		if (prev->flags & PF_MEMALLOC)
+			why = SLEPT_RECLAIM;
+		else if ((lock & RWSEM_WRITER_LOCKED) && (lock & RWSEM_FLAG_WAITERS))
+			why = SLEPT_MMAP_LOCK;
+		if (r) {
+			struct sleep *e = &r->ring[r->head & (SLEEPS - 1)];
+
+			e->tid = prev->pid;
+			e->why = why;
+			e->ns = now;
+			r->head++;
+		}
 	}
 
 	c->tid = next->pid && !is_planned(next->tgid) ? next->pid : 0;
