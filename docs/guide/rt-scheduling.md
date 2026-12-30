@@ -2294,10 +2294,24 @@ held a callback for 692 ms.
   every message-released one is proved over them either way. A bound that
   counts a message together with what sends it is left out of the
   certificate, and the line says so.
+- From ros-contract v0.3.84 the system is written as format 13, which
+  judges its streams jointly: every stream is assumed, each CPU is answered
+  with those releases, and the checker checks every hop and that the streams
+  form no loop without a timer. Where that holds, a stream whose sender's
+  bound rests on its own callback's releases holds too, such as a timer and
+  the subscription it feeds on one level of one CPU, which format 6 refuses.
+  A sender whose own reported bound is shorter run by run is claimed there
+  at its window, as the hop's premise only. Under the table, `--explain`
+  says whether the streams of the system hold jointly or were answered as
+  format 6, one by one. Today they are not shown to: a callback's stated
+  jitter rests on its sender's run-by-run response, below the window the
+  checker certifies, so the hop fails, and the answers are format 6's.
 - An *event chain* whose route runs through such a system is written as a
   route of it too (ros-contract's format 7): its first charged callback,
   then the stream to each next one, with `max_latency` as the bound. The
   checker sums the hops' accepted bounds and each stream's `max_transport`;
+  format 13 takes no routes or chains, so they go in a copy of the system
+  in format 7 (or 10, with chains), whose claims' answers are not read;
   the chain's line then reads `route: certified by ros-contract's checker at
   <total> ms, ASSUMED: no message on it is lost (<sender> to <callback>,
   ...)`, naming each stream the checker takes as lossless, and `proved` where every

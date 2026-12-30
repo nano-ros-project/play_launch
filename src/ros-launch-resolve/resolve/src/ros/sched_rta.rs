@@ -394,6 +394,9 @@ pub struct Responses {
     pub routes: Vec<RouteCase>,
     /// What each stream that holds takes on trust, as the checker names it.
     pub streams_assumed: Vec<String>,
+    /// Each system's joint verdict (format 13, ros-contract #206): `holds`,
+    /// or `not_shown`, where the system is answered as format 6.
+    pub joint: Vec<(String, String)>,
     /// Each multi-threaded executor's serialised core as a case (#35,
     /// ros-contract #172), with the callback of each task. Its claims are the
     /// executor's callbacks whose bound the core gives; the checker judges
@@ -646,6 +649,10 @@ struct Builder<'a> {
 struct Part {
     case: Case,
     all: Vec<certificate::Claim>,
+    /// The window claims of callbacks whose run-by-run bound is shorter,
+    /// which `all` leaves out: one is a stream's producer's premise in a
+    /// system judged jointly (format 13), never a bound reported.
+    windows: Vec<certificate::Claim>,
     names: Vec<String>,
     senders: Vec<(usize, String, Ns)>,
 }
@@ -703,11 +710,26 @@ impl<'a> Builder<'a> {
             return;
         }
         let names: Vec<Vec<String>> = parts.iter().map(|p| p.names.clone()).collect();
+        // Format 13 checks each hop with its producer's claimed `R`: a
+        // producer whose bound is reported run by run is claimed at its
+        // window here, a premise only (#206).
+        let producers: BTreeSet<(usize, usize)> = streams
+            .iter()
+            .map(|s| (s.producer.case, s.producer.task))
+            .collect();
         let cases: Vec<Case> = parts
             .into_iter()
-            .map(|p| Case {
-                claims: p.all,
-                ..p.case
+            .enumerate()
+            .map(|(q, p)| {
+                let mut claims = p.all;
+                for w in p.windows {
+                    if producers.contains(&(q, w.task)) && !claims.iter().any(|c| c.task == w.task)
+                    {
+                        claims.push(w);
+                    }
+                }
+                claims.sort_by_key(|c| c.task);
+                Case { claims, ..p.case }
             })
             .collect();
         let producer = Producer {
@@ -3276,6 +3298,12 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
+                let windows: Vec<certificate::Claim> = case
+                    .claims
+                    .iter()
+                    .filter(|c| names.get(c.task).is_some_and(|n| shorter.contains(&**n)))
+                    .cloned()
+                    .collect();
                 case.claims
                     .retain(|c| names.get(c.task).is_none_or(|n| !shorter.contains(&**n)));
                 // #234, format 5: a callback a message releases is stated
@@ -3313,6 +3341,7 @@ impl<'a> Builder<'a> {
                 parts.push(Part {
                     case,
                     all,
+                    windows,
                     names: names.clone(),
                     senders,
                 });
@@ -4570,10 +4599,13 @@ impl Responses {
             .cases
             .iter()
             .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
-        let systems = self
-            .systems
-            .iter()
-            .map(|(s, _)| serde_json::to_string(s).expect("a system serializes") + "\n");
+        // Each system judged jointly (format 13), and its routes in a format
+        // 7 copy, since format 13 takes none.
+        let systems = self.systems.iter().flat_map(|(s, _)| {
+            std::iter::once(s.joint())
+                .chain(s.routes_copy())
+                .map(|s| serde_json::to_string(&s).expect("a system serializes") + "\n")
+        });
         let pools = self
             .pool_twins
             .iter()
@@ -4642,7 +4674,8 @@ impl Responses {
             }
             Checker::Found(exe) => exe,
         };
-        let (answers, assumed, route_answers) = match run_checker(exe, &self.certificates()) {
+        let (answers, assumed, route_answers, joint) = match run_checker(exe, &self.certificates())
+        {
             Ok(a) => a,
             Err(e) => {
                 self.lean_rejected
@@ -4651,6 +4684,7 @@ impl Responses {
                 return;
             }
         };
+        self.joint = joint;
         // Each cluster's claims (format 12): bounded only all together.
         for (set, c) in &self.clusters {
             let Ok((case, _)) = c else { continue };
@@ -4992,7 +5026,7 @@ impl Responses {
             let name = |e: &certificate::End| names[e.case][e.task].clone();
             let at = format!("event_chains.{}", chain.name);
             let kind = if rc.legs { "chain" } else { "route" };
-            let line = answers.get(&(system.id.clone(), kind, rc.route));
+            let line = answers.get(&(certificate::routes_id(&system.id), kind, rc.route));
             let total = line.and_then(|v| v["total"].as_u64());
             let verdict = match line.map(|v| &v["answer"]) {
                 None => {
@@ -5707,6 +5741,21 @@ impl Responses {
         for a in &self.streams_assumed {
             out.push_str(&format!("  ASSUMED: {a}.\n"));
         }
+        // Format 13 (ros-contract #206): whether the streams were shown to
+        // hold together, or each only as format 6 builds them.
+        for (id, j) in &self.joint {
+            out.push_str(&match j.as_str() {
+                "holds" => format!(
+                    "  The streams of {id} hold jointly (ros-contract format 13): each claim \
+                     answered bounded holds in every run that keeps the stated releases and every \
+                     stream's link.\n"
+                ),
+                _ => format!(
+                    "  The streams of {id} were not shown to hold jointly ({j}): its claims are \
+                     answered as format 6 builds the streams, one by one.\n"
+                ),
+            });
+        }
         if let Some(l) = &self.lean {
             out.push_str(&format!("  {l}.\n"));
         }
@@ -5730,7 +5779,10 @@ type Answers = BTreeMap<(String, usize), String>;
 /// `"chain"`, its index): formats 7 and 10.
 type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 
-fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, RouteAnswers)> {
+/// Each system's joint verdict by system id, format 13.
+type Joint = Vec<(String, String)>;
+
+fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, RouteAnswers, Joint)> {
     use std::io::Write;
     let mut child = std::process::Command::new(exe)
         .stdin(std::process::Stdio::piped())
@@ -5748,8 +5800,15 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
     let mut answers = BTreeMap::new();
     let mut assumed = Assumed::new();
     let mut routes = RouteAnswers::new();
+    let mut joint = Joint::new();
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
+        // Format 13: a system's joint verdict, before its cases' answers.
+        if let Some(j) = v["joint"].as_str() {
+            let id = v["id"].as_str().unwrap_or_default().to_string();
+            joint.push((id, j.to_string()));
+            continue;
+        }
         // Format 7: one line per route, after the streams'; format 10: one
         // per chain, after the routes'.
         for kind in ["route", "chain"] {
@@ -5804,7 +5863,7 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
     if !out.status.success() {
         eyre::bail!("it exited with {}", out.status);
     }
-    Ok((answers, assumed, routes))
+    Ok((answers, assumed, routes, joint))
 }
 
 /// A chain's route verdict as `check --explain` prints it.
@@ -9294,6 +9353,69 @@ topics:
         assert!(r.paths.iter().all(|p| !p.lean));
     }
 
+    /// ros-contract #206, format 13: lidar's timer feeds detect on its own
+    /// level and core. The system is written as format 13, and lidar, the
+    /// stream's producer, is claimed at its window there as the hop's
+    /// premise, though its reported bound is the shorter run-by-run one. The
+    /// joint check is not shown: detect's stated jitter rests on lidar's
+    /// run-by-run response, below its window, so the hop fails. The answers
+    /// are format 6's, and `--explain` says so. No bound changes.
+    #[test]
+    fn a_timer_feeding_its_own_level_is_judged_jointly() {
+        let one = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 30, core: 2,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let mut r = on_quiet(CONTRACT, &one);
+        let before: Vec<Kind> = ["/lidar", "/detect", "/brake"]
+            .iter()
+            .map(|n| kind(&r, n))
+            .collect();
+        let (system, names) = &r.systems[0];
+        let lidar = names[0].iter().position(|n| n == "/lidar/sample").unwrap();
+        assert!(
+            system.streams.iter().any(|s| s.producer
+                == certificate::End {
+                    case: 0,
+                    task: lidar
+                }),
+            "lidar produces detect's stream"
+        );
+        assert!(
+            system.cases[0].claims.iter().any(|c| c.task == lidar),
+            "the producer's window is claimed in the system line"
+        );
+        let certs = r.certificates();
+        assert!(certs.contains("\"format\":13"), "{certs}");
+        // The chain stop's route goes in the format 7 copy.
+        assert!(
+            certs.contains("\"format\":7,\"id\":\"system-routes\""),
+            "{certs}"
+        );
+        let Some(exe) = real_checker("a_timer_feeding_its_own_level_is_judged_jointly") else {
+            return;
+        };
+        r.check_with_lean(&Checker::Found(exe));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        assert_eq!(r.joint, [("system".to_string(), "not_shown".to_string())]);
+        assert!(
+            r.render()
+                .contains("were not shown to hold jointly (not_shown)"),
+            "{}",
+            r.render()
+        );
+        let after: Vec<Kind> = ["/lidar", "/detect", "/brake"]
+            .iter()
+            .map(|n| kind(&r, n))
+            .collect();
+        assert_eq!(before, after, "no bound changes");
+    }
+
     /// #234, format 6: detect on a CPU of its own is released by lidar's
     /// messages, brake on a third by detect's. Each stream holds, so both are
     /// proved, and what each takes on trust is named. Each twin is refused:
@@ -9581,7 +9703,7 @@ topics:
         }
         let mut a = RouteAnswers::new();
         a.insert(
-            ("system".to_string(), "chain", 0),
+            (certificate::routes_id("system"), "chain", 0),
             serde_json::json!({"id": "system", "chain": 0, "answer": "certified",
                 "total": rc.total, "assumed": {"lossless": [], "legs": [{"from_out": "/relay", "bound": 7_000_000}]}}),
         );
@@ -9674,13 +9796,13 @@ topics:
         let fresh = || on_quiet(CONTRACT, &apart);
         let answer = |r: &mut Responses, line: serde_json::Value| {
             let mut a = RouteAnswers::new();
-            a.insert(("system".to_string(), "route", 0), line);
+            a.insert((certificate::routes_id("system"), "route", 0), line);
             let note = r.judge_routes(&a);
             let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
             (note, stop.lean.clone())
         };
         let total = fresh().routes[0].total;
-        let certified = serde_json::json!({"id": "system", "route": 0, "answer": "certified",
+        let certified = serde_json::json!({"id": "system-routes", "route": 0, "answer": "certified",
             "total": total, "assumed": {"lossless": [1]}});
         // Certified, not proved: no hop's certificate was checked.
         let mut r = fresh();
@@ -9744,7 +9866,7 @@ topics:
         let mut r = fresh();
         let (note, v) = answer(
             &mut r,
-            serde_json::json!({"id": "system", "route": 0,
+            serde_json::json!({"id": "system-routes", "route": 0,
             "answer": "exceeds", "total": total}),
         );
         assert_eq!(v, Some(RouteVerdict::Exceeds { total }));
@@ -9760,7 +9882,7 @@ topics:
             .total_ms = 70.0;
         answer(
             &mut r,
-            serde_json::json!({"id": "system", "route": 0,
+            serde_json::json!({"id": "system-routes", "route": 0,
             "answer": "exceeds", "total": total}),
         );
         let said: Vec<String> = r
@@ -9775,7 +9897,7 @@ topics:
         let mut r = fresh();
         answer(
             &mut r,
-            serde_json::json!({"id": "system", "route": 0,
+            serde_json::json!({"id": "system-routes", "route": 0,
             "answer": "certified", "total": total + 1}),
         );
         assert!(
@@ -9791,7 +9913,7 @@ topics:
             let mut r = fresh();
             let (_, v) = answer(
                 &mut r,
-                serde_json::json!({"id": "system", "route": 0,
+                serde_json::json!({"id": "system-routes", "route": 0,
                 "answer": odd, "total": total}),
             );
             assert!(matches!(v, Some(RouteVerdict::Unknown(_))), "{v:?}");
