@@ -5006,7 +5006,8 @@ impl Responses {
             assumed,
             routes: route_answers,
             joint,
-            timed_out,
+            unchecked,
+            unreadable,
             refused,
         } = match run_checker(exe, &input, limit) {
             Ok(a) => a,
@@ -5032,21 +5033,34 @@ impl Responses {
                 ),
             ));
         }
+        // A certificate whose answer does not read: one error, naming it
+        // (#31). Its claims read as not checked, below.
+        for (id, why) in unreadable {
+            self.lean_rejected.push((
+                id.clone(),
+                format!(
+                    "ros-contract's answer reader could not read the checker's answer to \
+                     certificate {id}: {why} (the cases are written for ros-contract {})",
+                    crate::producer::RLM_TAG
+                ),
+            ));
+        }
         self.joint = joint;
-        let not_checked = not_checked(limit);
         // What the checker said of a claim. One it had no time for is not
         // refused.
         let said = |id: &str, task: usize| -> String {
             match answers.get(&(id.to_string(), task)) {
                 Some(a) => a.clone(),
-                None if timed_out.contains(id) => not_checked.clone(),
-                None => "no answer".into(),
+                None => match unchecked.get(id) {
+                    Some(words) => words.clone(),
+                    None => "no answer".into(),
+                },
             }
         };
         // Each cluster's claims (format 12): bounded only all together.
         for (set, c) in &self.clusters {
             let Ok((case, _, _)) = c else { continue };
-            if timed_out.contains(&case.id) {
+            if unchecked.contains_key(&case.id) {
                 continue;
             }
             let bounded = case
@@ -5135,7 +5149,7 @@ impl Responses {
                     pool.0 += 1;
                     continue;
                 }
-                if answer == not_checked {
+                if is_not_checked(&answer) {
                     continue;
                 }
                 let name = names.get(claim.task).cloned().unwrap_or_default();
@@ -5275,11 +5289,18 @@ impl Responses {
                 accepted[of] += answered.len();
                 continue;
             }
-            // Not refused: the checker had no time for it (#612).
+            // Not refused: the checker had no time for it (#612), or its
+            // answer does not read (#31).
             if answered
                 .iter()
-                .all(|(_, a)| a.is_some_and(|a| *a == "bounded" || *a == not_checked))
+                .all(|(_, a)| a.is_some_and(|a| *a == "bounded" || is_not_checked(a)))
             {
+                let not_checked = answered
+                    .iter()
+                    .filter_map(|(_, a)| *a)
+                    .find(|a| is_not_checked(a))
+                    .cloned()
+                    .unwrap_or_default();
                 let why = match &p.kind {
                     Kind::Bounded { why, .. } => {
                         format!("{why}; its certificate was {not_checked}")
@@ -5357,13 +5378,14 @@ impl Responses {
                 note += &format!("; {core} is not written: {why}");
             }
         }
-        if !timed_out.is_empty() {
-            note += &format!(
-                ", and these certificates were {not_checked}: {}",
-                timed_out.iter().cloned().collect::<Vec<_>>().join(", ")
-            );
+        let mut by_words: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (id, words) in &unchecked {
+            by_words.entry(words).or_default().push(id);
         }
-        note += &self.judge_routes(&route_answers, &timed_out, &not_checked);
+        for (words, ids) in by_words {
+            note += &format!(", and these certificates were {words}: {}", ids.join(", "));
+        }
+        note += &self.judge_routes(&route_answers, &unchecked);
         self.lean = Some(note);
     }
 
@@ -5383,13 +5405,13 @@ impl Responses {
     /// and names it. A chain is proved only where its route is certified and
     /// every hop's bound is proved.
     ///
-    /// A route in a certificate the checker had no time for (`timed_out`) is
-    /// not answered, and no error.
+    /// A route in a certificate the checker did not check (`unchecked`: no
+    /// time for it, or an answer that does not read) is not answered, and no
+    /// error of its own.
     fn judge_routes(
         &mut self,
         answers: &RouteAnswers,
-        timed_out: &BTreeSet<String>,
-        not_checked: &str,
+        unchecked: &BTreeMap<String, String>,
     ) -> String {
         let mut count = [0usize; 4]; // certified, exceeds, unknown, not written
         let routes = std::mem::take(&mut self.routes);
@@ -5402,8 +5424,8 @@ impl Responses {
             let line = answers.get(&(certificate::routes_id(&system.id), kind, rc.route));
             let total = line.and_then(|v| v["total"].as_u64());
             let verdict = match line.map(|v| &v["answer"]) {
-                None if timed_out.contains(&certificate::routes_id(&system.id)) => {
-                    RouteVerdict::Unknown(not_checked.into())
+                None if unchecked.contains_key(&certificate::routes_id(&system.id)) => {
+                    RouteVerdict::Unknown(unchecked[&certificate::routes_id(&system.id)].clone())
                 }
                 None => {
                     self.lean_rejected.push((
@@ -6175,9 +6197,20 @@ struct Checked {
     assumed: Assumed,
     routes: RouteAnswers,
     joint: Joint,
-    /// The ids of the certificates it had no time for, and of their cases.
-    timed_out: BTreeSet<String>,
+    /// The ids of the certificates it did not check, and of their cases,
+    /// each with the words for why: no time for it (#612), or an answer
+    /// ros-contract's reader cannot read (#31).
+    unchecked: BTreeMap<String, String>,
+    /// One error per certificate whose answer could not be read: its id and
+    /// what the reader said.
+    unreadable: Vec<(String, String)>,
     refused: Refused,
+}
+
+/// Whether a claim's answer is that its certificate was not checked: no
+/// time for it (#612), or an answer that does not read (#31).
+fn is_not_checked(answer: &str) -> bool {
+    answer.starts_with("not checked (")
 }
 
 /// The words for a certificate the checker had no time for (#612).
@@ -6227,7 +6260,8 @@ fn run_checker(
         all.assumed.extend(one.assumed);
         all.routes.extend(one.routes);
         all.joint.extend(one.joint);
-        all.timed_out.extend(one.timed_out);
+        all.unchecked.extend(one.unchecked);
+        all.unreadable.extend(one.unreadable);
         all.refused.extend(one.refused);
     }
     Ok(all)
@@ -6444,8 +6478,12 @@ fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyr
             // Our own child, not yet waited for, so its pid is still its.
             child.kill()?;
             child.wait()?;
+            let words = not_checked(limit);
             return Ok(Checked {
-                timed_out: ids_of(line)?,
+                unchecked: ids_of(line)?
+                    .into_iter()
+                    .map(|id| (id, words.clone()))
+                    .collect(),
                 ..Checked::default()
             });
         }
@@ -6458,13 +6496,29 @@ fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyr
         .join()
         .map_err(|_| eyre::eyre!("writing to it panicked"))??;
     let text = String::from_utf8_lossy(&out);
+    // An answer that does not read leaves this certificate alone not
+    // checked, as one past the time limit is: a word a later checker adds
+    // takes nothing from the others.
+    let read = match read_answers(&text) {
+        Ok(read) => read,
+        Err(e) => {
+            let ids = ids_of(line)?;
+            let words = format!("not checked (unreadable answer: {e})");
+            let first = ids.iter().next().cloned().unwrap_or_default();
+            return Ok(Checked {
+                unchecked: ids.into_iter().map(|id| (id, words.clone())).collect(),
+                unreadable: vec![(first, e.to_string())],
+                ..Checked::default()
+            });
+        }
+    };
     let CheckerRead {
         answers,
         assumed,
         routes,
         joint,
         refused,
-    } = read_answers(&text)?;
+    } = read;
     // #31: what the hand reader made of the same lines, while it is kept.
     #[cfg(test)]
     assert_eq!(
@@ -6487,8 +6541,8 @@ fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyr
         assumed,
         routes,
         joint,
-        timed_out: BTreeSet::new(),
         refused,
+        ..Checked::default()
     })
 }
 
@@ -9996,6 +10050,37 @@ overrides:
         exe
     }
 
+    /// #31: one certificate whose answer ros-contract's reader cannot read
+    /// (a word no checker writes) beside one it answers `bounded`. Only the
+    /// first is not checked, with one error naming it; the other is answered
+    /// as usual.
+    #[test]
+    fn an_unreadable_answer_leaves_only_its_certificate_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("rta-check-odd");
+        std::fs::write(
+            &exe,
+            "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+             json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
+             c['claims']:\n            a = 'maybe' if c['id'] == 'odd' else 'bounded'\n            \
+             print(json.dumps({'id': c['id'], 'task': k['task'], 'answer': a}))\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&exe);
+        let line = |id: &str| format!("{{\"id\":\"{id}\",\"claims\":[{{\"task\":0}}]}}\n");
+        let got = run_checker(&exe, &(line("good") + &line("odd")), Some(SHORT)).unwrap();
+        assert_eq!(got.answers[&("good".into(), 0)], "bounded");
+        assert!(!got.answers.contains_key(&("odd".into(), 0)));
+        let words = &got.unchecked["odd"];
+        assert!(is_not_checked(words), "{words}");
+        assert!(words.contains("unreadable answer"), "{words}");
+        assert!(!got.unchecked.contains_key("good"));
+        assert_eq!(got.unreadable.len(), 1, "{:?}", got.unreadable);
+        assert_eq!(got.unreadable[0].0, "odd");
+    }
+
     /// Long enough for a stub to start on a busy host.
     const SHORT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -10051,7 +10136,7 @@ overrides:
         let answered: Vec<&str> = got.answers.keys().map(|(id, _)| id.as_str()).collect();
         assert_eq!(answered, ["first", "last"]);
         assert_eq!(
-            got.timed_out.iter().map(String::as_str).collect::<Vec<_>>(),
+            got.unchecked.keys().map(String::as_str).collect::<Vec<_>>(),
             ["inner", "slow"]
         );
     }
@@ -10251,11 +10336,11 @@ overrides:
         let began = std::time::Instant::now();
         let got = run_checker(&exe, &format!("{line}\n"), Some(SHORT)).unwrap();
         assert!(began.elapsed() < 6 * SHORT, "{:?}", began.elapsed());
-        eprintln!("timed out: {:?}, answers: {:?}", got.timed_out, got.answers);
-        if got.timed_out.is_empty() {
+        eprintln!("timed out: {:?}, answers: {:?}", got.unchecked, got.answers);
+        if got.unchecked.is_empty() {
             assert_eq!(got.answers.len(), 5, "{:?}", got.answers);
         } else {
-            assert!(got.timed_out.contains("c") && got.answers.is_empty());
+            assert!(got.unchecked.contains_key("c") && got.answers.is_empty());
         }
     }
 
@@ -11233,7 +11318,7 @@ overrides:
                 "total": rc.total, "assumed": {"lossless": [], "legs": [{"from_out": "/relay", "bound": 7_000_000}]}}),
         );
         r.routes = vec![rc];
-        r.judge_routes(&a, &BTreeSet::new(), "");
+        r.judge_routes(&a, &BTreeMap::new());
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
             matches!(
@@ -11322,7 +11407,7 @@ overrides:
         let answer = |r: &mut Responses, line: serde_json::Value| {
             let mut a = RouteAnswers::new();
             a.insert((certificate::routes_id("system"), "route", 0), line);
-            let note = r.judge_routes(&a, &BTreeSet::new(), "");
+            let note = r.judge_routes(&a, &BTreeMap::new());
             let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
             (note, stop.lean.clone())
         };
@@ -11454,10 +11539,7 @@ overrides:
         let mut r = fresh();
         r.routes.clear();
         r.chains.clear();
-        assert_eq!(
-            r.judge_routes(&RouteAnswers::new(), &BTreeSet::new(), ""),
-            ""
-        );
+        assert_eq!(r.judge_routes(&RouteAnswers::new(), &BTreeMap::new()), "");
     }
 
     /// #372, #34: a hop's callback is found by its own node and path, and a
