@@ -12117,13 +12117,16 @@ overrides:
         let (case, names) = (&system.cases[0], &names[0]);
         assert_eq!(case.format, certificate::FORMAT_RELEASES);
         let locks = case.facts.lock_facts.as_ref().expect("the lock is stated");
-        assert!(case.facts.locks && case.facts.nested == Some(false));
+        assert!(case.facts.locks == Some(true) && case.facts.nested == Some(false));
         // Less urgent work holds it too: the last task, of no callback.
         let below = case.facts.tasks.len() - 1;
         assert!(below >= names.len());
-        assert_eq!(case.facts.tasks[below].releases, Some("unproved"));
-        assert!(locks[0].takers.iter().any(|t| t.task == below));
-        assert!((0..names.len()).all(|n| locks[0].takers.iter().any(|t| t.task == n)));
+        assert_eq!(
+            case.facts.tasks[below].releases,
+            Some(certificate::Releases::Unproved)
+        );
+        assert!(locks[0].takers.iter().any(|t| ix(t.task) == below));
+        assert!((0..names.len()).all(|n| locks[0].takers.iter().any(|t| ix(t.task) == n)));
 
         // #437: a run shows how long a lock was held, not its protocol.
         let premises = r#"{"format":1,"run":{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000},
@@ -12194,7 +12197,7 @@ overrides:
         // The blocking charged is the section: a nanosecond more is refused.
         let longer = checked(&|case| {
             for t in &mut case.facts.lock_facts.as_mut().unwrap()[0].takers {
-                t.section += 1;
+                t.section = t.section.map(|s| s + 1);
             }
         });
         assert!(!longer.lean_rejected.is_empty());
@@ -12311,7 +12314,7 @@ overrides:
         }
         for (b, nested) in [(&r, false), (&inside, true)] {
             let facts = &b.systems[0].0.cases[0].facts;
-            assert!(facts.locks && facts.nested == Some(nested));
+            assert!(facts.locks == Some(true) && facts.nested == Some(nested));
         }
         // Three levels, each process and its lock on one of them: proved too.
         // A process's thread on another level than its executor is not.
@@ -12409,7 +12412,7 @@ overrides:
             let moved = checked(&|case| {
                 case.facts.nested = Some(inside);
                 let t = case.facts.lock_facts.as_ref().unwrap()[0].takers[0].task;
-                case.facts.tasks[t].level += 1;
+                case.facts.tasks[ix(t)].level += 1;
             });
             assert!(!moved.lean_rejected.is_empty(), "{inside}");
         }
@@ -12417,7 +12420,7 @@ overrides:
             checked(&|case| {
                 case.facts.nested = Some(nested);
                 for l in case.facts.lock_facts.as_mut().unwrap() {
-                    l.protocol = "ceiling";
+                    l.protocol = certificate::LockProtocol::Ceiling;
                 }
             })
         };
@@ -12537,7 +12540,9 @@ overrides:
         // Every section one nanosecond longer is past the blocking charged.
         let longer = checked(&|case| {
             for l in case.facts.lock_facts.as_mut().unwrap() {
-                l.takers.iter_mut().for_each(|t| t.section += 1);
+                l.takers
+                    .iter_mut()
+                    .for_each(|t| t.section = t.section.map(|s| s + 1));
             }
         });
         assert!(!longer.lean_rejected.is_empty());
