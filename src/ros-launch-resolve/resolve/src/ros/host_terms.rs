@@ -1746,7 +1746,13 @@ pub fn stated_transport(
     let Some(path) = resolved_platform_file(model, target, bases)? else {
         return Ok(None);
     };
-    let file = ros_launch_manifest_sched::parse_platform_file(&path)
+    stated_transport_in(&path, target).map(Some)
+}
+
+/// What the platform file at `path` states about the real-time processes'
+/// middleware for `target`, for a verb with no model (`run`).
+pub fn stated_transport_in(path: &Path, target: &str) -> Result<StatedTransport, String> {
+    let file = ros_launch_manifest_sched::parse_platform_file(path)
         .map_err(|e| format!("{} could not be read: {e}", path.display()))?;
     let transport = file
         .realization
@@ -1759,7 +1765,7 @@ pub fn stated_transport(
         .get(target)
         .and_then(|t| t.middleware_transport.as_ref())
         .map(transport_range);
-    Ok(Some((transport, range, path.display().to_string())))
+    Ok((transport, range, path.display().to_string()))
 }
 
 /// The platform file for `target` among the model's `meta.inputs`, as

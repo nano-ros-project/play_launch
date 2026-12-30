@@ -155,3 +155,73 @@ fn real_time_nodes_on_udp_exchange_messages_with_peers_on_shared_memory() {
         "a message longer than the 8 B measured is reported:\n{health}"
     );
 }
+
+/// `run` (one node, no model) applies the platform file's transport too.
+/// It has no Health and no DDS report, so the test reads the node's
+/// mappings itself: held to UDP, it maps no Fast DDS shared memory; the same
+/// run without the key maps it (the control, so the check can fail).
+#[test]
+fn run_holds_a_real_time_node_to_udp_as_launch_does() {
+    if !fixtures::host_can_apply_rt_sched() {
+        eprintln!("SKIP: middleware_transport (run): needs `just setcap`");
+        return;
+    }
+    let shm_files = |stated: bool| {
+        let env = fixtures::install_env();
+        let work = tempfile::TempDir::new().unwrap();
+        let cpu = fixtures::usable_cpus()[0];
+        let sched = work.path().join("one.system.posix.yaml");
+        let mut text = format!(
+            "target: posix\npriority_assignment: manual\noverrides:\n  \
+             talker: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu} }}\n"
+        );
+        if stated {
+            text.push_str("realization:\n  middleware:\n    transport: udpv4\n");
+        }
+        std::fs::write(&sched, text).unwrap();
+        let mut cmd = fixtures::play_launch_cmd(&env);
+        cmd.current_dir(work.path())
+            .args(["run", "--disable-all", "--sched-apply", "warn", "--sched"])
+            .arg(&sched)
+            .args(["demo_nodes_cpp", "talker"])
+            .env_remove("FASTRTPS_DEFAULT_PROFILES_FILE")
+            .env("RMW_IMPLEMENTATION", "rmw_fastrtps_cpp")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch run");
+        let pid_file = work.path().join("play_log/latest/node/talker/pid");
+        let start = std::time::Instant::now();
+        let maps = loop {
+            let maps = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|p| std::fs::read_to_string(format!("/proc/{}/maps", p.trim())).ok())
+                .filter(|m| m.contains("libfastrtps"));
+            if let Some(m) = maps {
+                // Fast DDS maps its shared memory as it starts its participant.
+                std::thread::sleep(Duration::from_secs(2));
+                let p = std::fs::read_to_string(&pid_file).unwrap();
+                break std::fs::read_to_string(format!("/proc/{}/maps", p.trim())).unwrap_or(m);
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the talker did not start"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        // SAFETY: signals the play_launch this test started.
+        unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
+        let _ = proc.wait_with_timeout(Duration::from_secs(30));
+        maps.lines()
+            .filter(|l| l.contains("/dev/shm/fastrtps_"))
+            .count()
+    };
+    assert_eq!(
+        shm_files(true),
+        0,
+        "held to UDP, the talker maps no shared memory"
+    );
+    assert!(
+        shm_files(false) > 0,
+        "the control maps Fast DDS's shared memory"
+    );
+}

@@ -61,30 +61,13 @@ pub fn apply(
     containers: &mut [NodeContainerContext],
     composables: &[ComposableNodeContext],
 ) {
-    if stated.transport != Some(Transport::Udpv4) {
-        return;
-    }
     let real_time: BTreeSet<&str> = plan.real_time_nodes().map(|(fqn, _)| fqn).collect();
-    let inherited = std::env::var("RMW_IMPLEMENTATION").ok();
-    let mut held = Vec::new();
-    let mut kept = Vec::new();
-    let mut other_rmw = Vec::new();
-    let mut hold = |name: &str, env: &mut HashMap<String, String>| {
-        let rmw = env.get("RMW_IMPLEMENTATION").cloned().or(inherited.clone());
-        if !fast_dds(rmw.as_deref()) {
-            other_rmw.push(format!("{name} ({})", rmw.unwrap_or_default()));
-        } else if env.contains_key(ENV) {
-            kept.push(name.to_string());
-        } else {
-            env.insert(ENV.into(), "UDPv4".into());
-            held.push(name.to_string());
-        }
-    };
+    let mut targets: Vec<(String, &mut HashMap<String, String>)> = Vec::new();
     for ctx in nodes {
         if let Some(fqn) = ctx.model_fqn.clone()
             && real_time.contains(fqn.as_str())
         {
-            hold(&fqn, &mut ctx.cmdline.env);
+            targets.push((fqn, &mut ctx.cmdline.env));
         }
     }
     for ctx in containers {
@@ -99,7 +82,46 @@ pub fn apply(
                         .is_some_and(|m| real_time.contains(m))
             });
         if has_one {
-            hold(&fqn, &mut ctx.node_context.cmdline.env);
+            targets.push((fqn, &mut ctx.node_context.cmdline.env));
+        }
+    }
+    hold(stated, source, targets);
+}
+
+/// The real-time processes as `run` names them (it has no model): each
+/// node whose name the plan schedules as real-time.
+pub fn apply_named<'a>(
+    stated: &transport::Stated,
+    source: &str,
+    plan: &SchedPlan,
+    nodes: impl IntoIterator<Item = (String, &'a mut HashMap<String, String>)>,
+) {
+    let real_time: BTreeSet<&str> = plan.real_time_nodes().map(|(fqn, _)| fqn).collect();
+    let targets = nodes
+        .into_iter()
+        .filter(|(fqn, _)| real_time.contains(fqn.as_str()))
+        .collect();
+    hold(stated, source, targets);
+}
+
+/// Sets the switch on each target under `udpv4`, and says what it did.
+fn hold(
+    stated: &transport::Stated,
+    source: &str,
+    targets: Vec<(String, &mut HashMap<String, String>)>,
+) {
+    if stated.transport != Some(Transport::Udpv4) {
+        return;
+    }
+    let inherited = std::env::var("RMW_IMPLEMENTATION").ok();
+    let mut held = Vec::new();
+    let mut kept = Vec::new();
+    let mut other_rmw = Vec::new();
+    for (name, env) in targets {
+        match hold_one(env, inherited.as_deref()) {
+            Held::Held => held.push(name),
+            Held::Kept => kept.push(name),
+            Held::OtherRmw(rmw) => other_rmw.push(format!("{name} ({rmw})")),
         }
     }
     if !held.is_empty() {
@@ -124,9 +146,47 @@ pub fn apply(
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Held {
+    Held,
+    Kept,
+    OtherRmw(String),
+}
+
+fn hold_one(env: &mut HashMap<String, String>, inherited: Option<&str>) -> Held {
+    let rmw = env
+        .get("RMW_IMPLEMENTATION")
+        .cloned()
+        .or(inherited.map(str::to_string));
+    if !fast_dds(rmw.as_deref()) {
+        Held::OtherRmw(rmw.unwrap_or_default())
+    } else if env.contains_key(ENV) {
+        Held::Kept
+    } else {
+        env.insert(ENV.into(), "UDPv4".into());
+        Held::Held
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_is_held_unless_it_sets_the_switch_or_runs_another_rmw() {
+        let mut env = HashMap::new();
+        assert_eq!(hold_one(&mut env, None), Held::Held);
+        assert_eq!(env.get(ENV).map(String::as_str), Some("UDPv4"));
+        let mut own = HashMap::from([(ENV.to_string(), "DEFAULT".to_string())]);
+        assert_eq!(hold_one(&mut own, None), Held::Kept);
+        assert_eq!(own.get(ENV).map(String::as_str), Some("DEFAULT"));
+        let mut cyclone = HashMap::new();
+        assert_eq!(
+            hold_one(&mut cyclone, Some("rmw_cyclonedds_cpp")),
+            Held::OtherRmw("rmw_cyclonedds_cpp".into())
+        );
+        assert!(cyclone.is_empty());
+    }
 
     #[test]
     fn only_fast_dds_is_configured() {
