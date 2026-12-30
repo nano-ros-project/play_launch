@@ -187,6 +187,7 @@ pub struct BelowCase {
 /// loads are left out of the case, since the checker charges the pool
 /// itself, at level 0 (`Unfit::Tail` where a level of the core would not be
 /// below it). A core with tails keeps them (v0.3.86).
+#[allow(clippy::too_many_arguments)] // the pool case and its CPU are the format's two halves
 pub fn below_case(
     core: &Core,
     verdicts: &[Verdict],
