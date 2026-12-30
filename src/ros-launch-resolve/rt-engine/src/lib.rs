@@ -164,6 +164,7 @@ pub mod chains;
 pub mod cluster;
 pub mod dispatch;
 pub mod ftti;
+pub mod joint;
 pub mod pool;
 pub mod simulate;
 
