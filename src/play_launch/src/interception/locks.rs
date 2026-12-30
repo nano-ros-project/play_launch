@@ -137,6 +137,14 @@ pub struct ProcessHold {
     pub yields_holding: Option<u64>,
     /// What `single_level_locks` reads of the process's threads (#124 B).
     pub levels: Levels,
+    /// Of the middleware's locks, counted as `off_cpu` is (#628 P3): takes
+    /// made while another lock was held, condition waits made while one
+    /// was held, and holds off the CPU in which the holder blocked or was
+    /// preempted (the last two only with `interception.locks: cpu`).
+    pub nested: u64,
+    pub cond_waits_holding: u64,
+    pub off_cpu_blocked: u64,
+    pub off_cpu_preempted: u64,
 }
 
 /// The middleware's libraries (`library`): Fast DDS, Cyclone DDS, rmw,
@@ -829,6 +837,15 @@ impl LockBook {
                         most.add(t);
                     }
                 }
+                let nest = |f: &dyn Fn(&NestCount) -> u64| -> u64 {
+                    self.nest
+                        .iter()
+                        .filter(|((r, _), n)| *r == ring && middleware(n.lib))
+                        .flat_map(|(_, n)| n.phases.iter())
+                        .filter(|(p, _)| counted(p))
+                        .map(|(_, c)| f(c))
+                        .sum()
+                };
                 ProcessHold {
                     member: member(ring),
                     largest_ns: (most.holds > 0).then_some(most.max_wall),
@@ -852,6 +869,10 @@ impl LockBook {
                         c.saturating_sub(self.yields_startup.get(&ring).copied().unwrap_or(0))
                     }),
                     levels: self.users.levels(ring),
+                    nested: nest(&|c| c.nested),
+                    cond_waits_holding: nest(&|c| c.cond_waits_holding),
+                    off_cpu_blocked: nest(&|c| c.off_cpu_blocked),
+                    off_cpu_preempted: nest(&|c| c.off_cpu_preempted),
                 }
             })
             .collect();

@@ -682,6 +682,9 @@ pub struct Responses {
     /// Some figure counts a callback's runs one by one, so those that are not
     /// proved rest on [`RUN_ORDER`]: what is released by it is later or sooner.
     pub in_order: bool,
+    /// What the `--host` terms state that a run's [`SINGLE_LEVEL_PREMISE`]
+    /// records without judging (#628 P3).
+    pub run_facts: super::host_terms::RunFacts,
 }
 
 /// What the real-time work of one CPU leaves of a period for best-effort
@@ -743,6 +746,192 @@ struct RunPremise {
     /// `callback_costs` only: each real-time node's own status.
     #[serde(default)]
     nodes: Option<BTreeMap<String, RunNode>>,
+    /// `single_level_locks` only (#628 P3): each process's parts, the
+    /// run's own, and when each graph change was seen.
+    #[serde(default)]
+    processes: Option<BTreeMap<String, Vec<RunPart>>>,
+    #[serde(default)]
+    run_parts: Option<Vec<RunPart>>,
+    #[serde(default)]
+    graph_changes_unix_ms: Option<Vec<i64>>,
+    /// The longest time between the run's readings, ms: a change's time is
+    /// its reading's.
+    #[serde(default)]
+    reading_interval_ms: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RunPart {
+    part: String,
+    status: String,
+    #[serde(default)]
+    count: Option<u64>,
+}
+
+#[cfg(test)]
+mod single_level_tests {
+    use super::*;
+
+    fn premise(json: &str) -> RunPremise {
+        serde_json::from_str(json).unwrap()
+    }
+
+    const RECORDED: &str = r#"{"premise":"single_level_locks","status":"not_judged",
+        "detail":"d","processes":{"/lidar":[{"part":"nesting","status":"not_judged",
+        "detail":"d","count":NESTED}]},
+        "run_parts":[{"part":"participants","status":"not_judged","detail":"d","count":11},
+        {"part":"graph_changes","status":"not_judged","detail":"d","count":2}],
+        "graph_changes_unix_ms":[1000,TIME],"reading_interval_ms":5000}"#;
+
+    /// #628 P3: what the run records without judging is judged here against
+    /// the `--host` terms, and an unstated fact never passes.
+    #[test]
+    fn the_stated_parts_of_a_runs_single_level_premise_are_judged_against_the_terms() {
+        let run = |nested: u64, second: i64| {
+            premise(
+                &RECORDED
+                    .replace("NESTED", &nested.to_string())
+                    .replace("TIME", &second.to_string()),
+            )
+        };
+        let stated = super::super::host_terms::RunFacts {
+            nested: Some(false),
+            participants: Some(12),
+            graph_changes: Some((1, 10_000_000_000)),
+        };
+        // Two graph changes 20 s apart, one allowed in any 10 s, read 5 s
+        // apart: held.
+        assert_eq!(judge_single_level(&run(0, 21_000), &stated), None);
+        let why = |q: &RunPremise, s: &super::super::host_terms::RunFacts| {
+            judge_single_level(q, s).unwrap_or_default()
+        };
+        // Two inside 10 s.
+        let w = why(&run(0, 6_000), &stated);
+        assert!(w.contains("2 graph changes read 5.0 s apart"), "{w}");
+        // Read just over 10 s apart: their readings may hide that they were
+        // closer, so it fails; one reading interval further, it holds.
+        let w = why(&run(0, 11_001), &stated);
+        assert!(w.contains("read 10.0 s apart"), "{w}");
+        assert_eq!(judge_single_level(&run(0, 16_000), &stated), None);
+        // No interval recorded: not held.
+        let mut bare = run(0, 21_000);
+        bare.reading_interval_ms = None;
+        assert!(why(&bare, &stated).contains("no reading interval"));
+        // Nested takes where `nested: false` is stated, or nothing is.
+        let w = why(&run(3, 21_000), &stated);
+        assert!(
+            w.contains("3 middleware lock take(s) inside another"),
+            "{w}"
+        );
+        let free = super::super::host_terms::RunFacts {
+            nested: Some(true),
+            ..stated
+        };
+        assert_eq!(judge_single_level(&run(3, 21_000), &free), None);
+        // More participants than stated.
+        let few = super::super::host_terms::RunFacts {
+            participants: Some(10),
+            ..stated
+        };
+        assert!(
+            why(&run(0, 21_000), &few)
+                .contains("11 participants in the domain, past the stated 10")
+        );
+        // Nothing stated: not held, naming each key.
+        let w = why(&run(0, 21_000), &Default::default());
+        assert!(w.contains("participants is not stated"), "{w}");
+        assert!(w.contains("graph_changes is not stated"), "{w}");
+        // A part the run judged and that failed is reported as the run did.
+        let failed = premise(
+            r#"{"premise":"single_level_locks","status":"failed","detail":"not held by /lidar"}"#,
+        );
+        assert!(why(&failed, &stated).contains("failed (not held by /lidar)"));
+    }
+}
+
+/// A part of [`SINGLE_LEVEL_PREMISE`] the run recorded without judging.
+const NOT_JUDGED: &str = "not_judged";
+
+/// Judge the parts of a run's [`SINGLE_LEVEL_PREMISE`] that rest on stated
+/// facts (#628 P3): `None` where they hold, else why not.
+fn judge_single_level(q: &RunPremise, stated: &super::host_terms::RunFacts) -> Option<String> {
+    // The parts the run judged itself must have held.
+    if q.status != "held" && q.status != NOT_JUDGED {
+        return Some(format!(
+            "{SINGLE_LEVEL_PREMISE} {} ({})",
+            q.status, q.detail
+        ));
+    }
+    let Some(run_parts) = &q.run_parts else {
+        return Some(format!(
+            "{SINGLE_LEVEL_PREMISE}: the run recorded no nesting, participants or graph \
+             changes (it is older than #628 P3)"
+        ));
+    };
+    let mut why = Vec::new();
+    let nested: u64 = q
+        .processes
+        .iter()
+        .flat_map(|ps| ps.values())
+        .flatten()
+        .filter(|p| p.part == "nesting")
+        .filter_map(|p| p.count)
+        .sum();
+    match stated.nested {
+        _ if nested == 0 => {}
+        Some(true) => {}
+        Some(false) => why.push(format!(
+            "{nested} middleware lock take(s) inside another, where \
+             terms.middleware_locks.nested is false"
+        )),
+        None => why.push(format!(
+            "{nested} middleware lock take(s) inside another, and \
+             terms.middleware_locks.nested is not stated"
+        )),
+    }
+    let count = |name: &str| {
+        run_parts
+            .iter()
+            .find(|p| p.part == name && p.status == NOT_JUDGED)
+            .and_then(|p| p.count)
+    };
+    match (count("participants"), stated.participants) {
+        (None, _) => why.push("the domain's participants were not read".into()),
+        (Some(_), None) => why.push("terms.middleware_threads.participants is not stated".into()),
+        (Some(n), Some(max)) if n > u64::from(max) => why.push(format!(
+            "{n} participants in the domain, past the stated {max}"
+        )),
+        _ => {}
+    }
+    match stated.graph_changes {
+        None => why.push("terms.middleware_threads.graph_changes is not stated".into()),
+        Some((max, within)) => match q.reading_interval_ms {
+            None => why.push("the run recorded no reading interval for its graph changes".into()),
+            Some(interval) => {
+                let times = q.graph_changes_unix_ms.clone().unwrap_or_default();
+                // More than `max` changes inside any span of `within`. Each
+                // time is its reading's, so changes up to one reading
+                // interval apart may have been closer: the span is widened
+                // by it, erring toward failing.
+                let within_ms = (within / 1_000_000) as i64;
+                let past = times
+                    .windows(max as usize + 1)
+                    .find(|w| w.last().unwrap() - w.first().unwrap() < within_ms + interval.max(0));
+                if let Some(w) = past {
+                    why.push(format!(
+                        "{} graph changes read {:.1} s apart from unix ms {}, which may be \
+                         within the stated {max} in {:.1} s (readings {:.1} s apart)",
+                        w.len(),
+                        (w.last().unwrap() - w.first().unwrap()) as f64 / 1e3,
+                        w.first().unwrap(),
+                        within as f64 / 1e9,
+                        interval as f64 / 1e3
+                    ));
+                }
+            }
+        },
+    }
+    (!why.is_empty()).then(|| format!("{SINGLE_LEVEL_PREMISE} failed ({})", why.join("; ")))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4681,6 +4870,7 @@ pub(super) fn responses_of(
     let verdicts = builder.solve();
     let mut out = Responses {
         lock_longest: host.lock_longest().map(|(ns, _)| ns),
+        run_facts: host.run_facts(),
         ..Responses::default()
     };
     for (&node, callbacks) in &builder.callbacks {
@@ -5307,10 +5497,21 @@ impl Responses {
                             && q.premise != RUN_ORDER
                             && q.premise != LOCK_PREMISE
                             && q.premise != COSTS_PREMISE
-                            && (self.plain_lock || q.premise != SINGLE_LEVEL_PREMISE)
+                            && q.premise != SINGLE_LEVEL_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
+                // The parts that rest on stated facts are judged here,
+                // against what these terms state (#628 P3).
+                if self.plain_lock
+                    && let Some(q) = p
+                        .premises
+                        .iter()
+                        .find(|q| q.premise == SINGLE_LEVEL_PREMISE)
+                    && let Some(why) = judge_single_level(q, &self.run_facts)
+                {
+                    not_held.push(why);
+                }
                 let mut missing: Vec<&str> = RUN_PREMISES
                     .into_iter()
                     .filter(|n| !p.premises.iter().any(|q| q.premise == *n))
@@ -13216,13 +13417,26 @@ overrides:
             let text = premises.replace("LEVEL", level);
             std::fs::write(dir.path().join("premises.json"), text).unwrap();
             let mut b = ok.clone();
+            b.run_facts = super::super::host_terms::RunFacts {
+                nested: Some(false),
+                participants: Some(12),
+                graph_changes: Some((1, 10_000_000_000)),
+            };
             b.against_run(dir.path());
             b
         };
         let level_is =
             |s: &str| format!(r#"{{"premise":"single_level_locks","status":"{s}","detail":"d"}},"#);
-        assert!(against(&level_is("held")).backed_by.is_some());
+        // #628 P3: the run judged its own parts, and recorded the stated
+        // ones for this check to judge.
+        let recorded = r#"{"premise":"single_level_locks","status":"not_judged","detail":"d",
+            "processes":{"/lidar":[{"part":"nesting","status":"not_judged","detail":"d","count":0}]},
+            "run_parts":[{"part":"participants","status":"not_judged","detail":"d","count":11},
+            {"part":"graph_changes","status":"not_judged","detail":"d","count":1}],
+            "graph_changes_unix_ms":[1798000100000],"reading_interval_ms":5000},"#;
+        assert!(against(recorded).backed_by.is_some());
         for (text, says) in [
+            (level_is("held"), "it is older than #628 P3"),
             (String::new(), "single_level_locks not recorded"),
             (level_is("failed"), "single_level_locks failed (d)"),
             (level_is("unknown"), "single_level_locks unknown (d)"),
