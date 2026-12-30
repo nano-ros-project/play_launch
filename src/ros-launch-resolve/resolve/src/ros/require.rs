@@ -153,28 +153,6 @@ pub fn require_certified(
         if selected.as_ref().is_some_and(|s| !s.contains(&p.node)) {
             continue;
         }
-        // A bound from a cluster carries no word of its own yet: never
-        // passed by its absence (#648).
-        if p.callbacks
-            .iter()
-            .any(|c| responses.cluster_callbacks.contains(c))
-        {
-            out.push(Diagnostic {
-                rule_id: "bound-not-certified".into(),
-                severity: Severity::Error,
-                message: format!(
-                    "{}/{} is bounded through a format 12 cluster, and cluster verdicts carry no \
-                     word yet (#648), so --require certified holds {} to Certified and it is not{}",
-                    p.node,
-                    p.path,
-                    selector.words(),
-                    why_selected(&p.node)
-                ),
-                path: format!("nodes.{}.paths.{}", p.node, p.path),
-                span: None,
-            });
-            continue;
-        }
         let word = p.word();
         if word.is_certified() {
             continue;
