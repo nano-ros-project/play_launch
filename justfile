@@ -1032,13 +1032,13 @@ test-lean-rta:
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
             cargo test -p ros-launch-rt-engine --test lean_cluster_irq -- --nocapture
         # A plan's own certificates, through `check`'s path.
-        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises the_engine_and_the_lean_checker_agree_on_generated_systems
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_timer_feeding_its_own_level_is_judged_jointly the_engine_and_the_lean_checker_agree_on_generated_systems
     else
         echo "SKIP: lean-rta: no rta-check of the pinned ros-contract (see above); cases written to $cases, not checked"
         env -u RTA_CHECK RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         env -u RTA_CHECK -u RLM_PROOFS \
-            cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises
+            cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_timer_feeding_its_own_level_is_judged_jointly
     fi
 
 # #34 (a): the engine against ros-contract's Lean checker on `systems`
