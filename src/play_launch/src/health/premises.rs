@@ -114,6 +114,12 @@ pub struct Premise {
     /// `AUDIT_PERIOD`), for `check --against` to judge the stated curve.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub graph_changes_unix_ms: Option<Vec<u64>>,
+    /// `single_level_locks` only: the longest time between two readings,
+    /// ms, never less than `AUDIT_PERIOD`. A graph change's time is its
+    /// reading's, so two changes may have been this much closer than their
+    /// times say; `check --against` widens the stated curve's `in` by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reading_interval_ms: Option<u64>,
     /// `single_level_locks` only: the run window by window (#628 P3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<PremiseWindow>>,
@@ -282,6 +288,7 @@ fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
         processes: None,
         run_parts: None,
         graph_changes_unix_ms: None,
+        reading_interval_ms: None,
         windows: None,
     }
 }
@@ -806,6 +813,8 @@ pub struct Windows {
     last_end_ms: Option<u64>,
     windows: Vec<PremiseWindow>,
     graph_changes_unix_ms: Vec<u64>,
+    /// The longest time between two readings so far, ms.
+    longest_gap_ms: u64,
 }
 
 /// Windows kept in the file; past this the oldest are merged into one.
@@ -823,6 +832,7 @@ impl Windows {
         };
         let start_ms = self.last_end_ms.unwrap_or(end_ms);
         self.last_end_ms = Some(end_ms);
+        self.longest_gap_ms = self.longest_gap_ms.max(end_ms.saturating_sub(start_ms));
         let now = locks.now.as_ref();
         let started = now.is_some_and(|n| n.startup_completed);
         let graph_changes = now.map_or(0, |n| n.graph_changes as u64);
@@ -935,6 +945,10 @@ impl Windows {
         }
         p.windows = Some(self.windows.clone());
         p.graph_changes_unix_ms = Some(self.graph_changes_unix_ms.clone());
+        p.reading_interval_ms = Some(
+            self.longest_gap_ms
+                .max(crate::execution::sched_audit::AUDIT_PERIOD.as_millis() as u64),
+        );
     }
 }
 
@@ -2094,6 +2108,7 @@ mod tests {
         assert!(ws.iter().all(|w| w.stated == NEEDS_HOST));
         assert_eq!(ws[1].participants_max, Some(11));
         assert_eq!(p.graph_changes_unix_ms, Some(vec![21_000]));
+        assert_eq!(p.reading_interval_ms, Some(5_000), "readings 5 s apart");
         // The premise over the run stays failed: a window broke it.
         assert_eq!(p.status, Status::Failed);
     }

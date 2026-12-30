@@ -530,6 +530,10 @@ struct RunPremise {
     run_parts: Option<Vec<RunPart>>,
     #[serde(default)]
     graph_changes_unix_ms: Option<Vec<i64>>,
+    /// The longest time between the run's readings, ms: a change's time is
+    /// its reading's.
+    #[serde(default)]
+    reading_interval_ms: Option<i64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -553,7 +557,7 @@ mod single_level_tests {
         "detail":"d","count":NESTED}]},
         "run_parts":[{"part":"participants","status":"not_judged","detail":"d","count":11},
         {"part":"graph_changes","status":"not_judged","detail":"d","count":2}],
-        "graph_changes_unix_ms":[1000,TIME]}"#;
+        "graph_changes_unix_ms":[1000,TIME],"reading_interval_ms":5000}"#;
 
     /// #628 P3: what the run records without judging is judged here against
     /// the `--host` terms, and an unstated fact never passes.
@@ -571,14 +575,24 @@ mod single_level_tests {
             participants: Some(12),
             graph_changes: Some((1, 10_000_000_000)),
         };
-        // Two graph changes 20 s apart, one allowed in any 10 s: held.
+        // Two graph changes 20 s apart, one allowed in any 10 s, read 5 s
+        // apart: held.
         assert_eq!(judge_single_level(&run(0, 21_000), &stated), None);
         let why = |q: &RunPremise, s: &super::super::host_terms::RunFacts| {
             judge_single_level(q, s).unwrap_or_default()
         };
         // Two inside 10 s.
         let w = why(&run(0, 6_000), &stated);
-        assert!(w.contains("2 graph changes within 5.0 s"), "{w}");
+        assert!(w.contains("2 graph changes read 5.0 s apart"), "{w}");
+        // Read just over 10 s apart: their readings may hide that they were
+        // closer, so it fails; one reading interval further, it holds.
+        let w = why(&run(0, 11_001), &stated);
+        assert!(w.contains("read 10.0 s apart"), "{w}");
+        assert_eq!(judge_single_level(&run(0, 16_000), &stated), None);
+        // No interval recorded: not held.
+        let mut bare = run(0, 21_000);
+        bare.reading_interval_ms = None;
+        assert!(why(&bare, &stated).contains("no reading interval"));
         // Nested takes where `nested: false` is stated, or nothing is.
         let w = why(&run(3, 21_000), &stated);
         assert!(
@@ -667,25 +681,31 @@ fn judge_single_level(q: &RunPremise, stated: &super::host_terms::RunFacts) -> O
     }
     match stated.graph_changes {
         None => why.push("terms.middleware_threads.graph_changes is not stated".into()),
-        Some((max, within)) => {
-            let times = q.graph_changes_unix_ms.clone().unwrap_or_default();
-            // More than `max` changes inside any span of `within`; each time
-            // is the reading's, so two changes a reading apart may be closer.
-            let within_ms = (within / 1_000_000) as i64;
-            let past = times
-                .windows(max as usize + 1)
-                .find(|w| w.last().unwrap() - w.first().unwrap() < within_ms.max(1));
-            if let Some(w) = past {
-                why.push(format!(
-                    "{} graph changes within {:.1} s from unix ms {}, past the stated {max} in \
-                     {:.1} s",
-                    w.len(),
-                    (w.last().unwrap() - w.first().unwrap()) as f64 / 1e3,
-                    w.first().unwrap(),
-                    within as f64 / 1e9
-                ));
+        Some((max, within)) => match q.reading_interval_ms {
+            None => why.push("the run recorded no reading interval for its graph changes".into()),
+            Some(interval) => {
+                let times = q.graph_changes_unix_ms.clone().unwrap_or_default();
+                // More than `max` changes inside any span of `within`. Each
+                // time is its reading's, so changes up to one reading
+                // interval apart may have been closer: the span is widened
+                // by it, erring toward failing.
+                let within_ms = (within / 1_000_000) as i64;
+                let past = times
+                    .windows(max as usize + 1)
+                    .find(|w| w.last().unwrap() - w.first().unwrap() < within_ms + interval.max(0));
+                if let Some(w) = past {
+                    why.push(format!(
+                        "{} graph changes read {:.1} s apart from unix ms {}, which may be \
+                         within the stated {max} in {:.1} s (readings {:.1} s apart)",
+                        w.len(),
+                        (w.last().unwrap() - w.first().unwrap()) as f64 / 1e3,
+                        w.first().unwrap(),
+                        within as f64 / 1e9,
+                        interval as f64 / 1e3
+                    ));
+                }
             }
-        }
+        },
     }
     (!why.is_empty()).then(|| format!("{SINGLE_LEVEL_PREMISE} failed ({})", why.join("; ")))
 }
@@ -12576,7 +12596,7 @@ overrides:
             "processes":{"/lidar":[{"part":"nesting","status":"not_judged","detail":"d","count":0}]},
             "run_parts":[{"part":"participants","status":"not_judged","detail":"d","count":11},
             {"part":"graph_changes","status":"not_judged","detail":"d","count":1}],
-            "graph_changes_unix_ms":[1798000100000]},"#;
+            "graph_changes_unix_ms":[1798000100000],"reading_interval_ms":5000},"#;
         assert!(against(recorded).backed_by.is_some());
         for (text, says) in [
             (level_is("held"), "it is older than #628 P3"),

@@ -562,7 +562,10 @@ backs a bound proved with plain locks only where:
 - the run's own parts held;
 - nesting is absent or `nested: true` is stated;
 - the participants are within the stated `max`;
-- no `max + 1` graph changes fall within `in`.
+- no `max + 1` graph changes fall within `in` widened by the run's
+  reading interval (`reading_interval_ms`, the longest gap between two
+  readings). A change's time is its reading's, so changes read just over
+  `in` apart may have been within it: the check errs toward failing.
 
 An unstated fact fails the premise and is named. A run older than this
 change, which recorded none of the three, backs nothing.
