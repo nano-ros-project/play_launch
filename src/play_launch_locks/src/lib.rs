@@ -661,14 +661,38 @@ mod tests {
             assert_eq!(libc::pthread_join(t, &mut ret), 0);
             assert_eq!(ret as usize, 7, "the start routine's value");
             // An attribute pthread refuses: the same error as pthread's own.
+            // An empty CPU set: the kernel refuses an affinity naming no CPU
+            // with EINVAL on every host, so the thread is never started. (A
+            // huge stack is not refused everywhere: an aarch64 host with a
+            // larger address space created it, and a guard larger than the
+            // stack is added to it by glibc, not refused.) A thread created
+            // all the same is joined, so the assertion fails rather than
+            // leaks it.
             let mut a: libc::pthread_attr_t = std::mem::zeroed();
             libc::pthread_attr_init(&mut a);
-            libc::pthread_attr_setstacksize(&mut a, 1 << 46);
-            let ours = libc::pthread_create(&mut t, &a, back, std::ptr::null_mut());
-            let theirs = pl_real_pthread_create(&mut t, &a, back, std::ptr::null_mut());
+            let none: libc::cpu_set_t = std::mem::zeroed();
+            libc::pthread_attr_setaffinity_np(&mut a, std::mem::size_of_val(&none), &none);
+            let mut join = |rc: i32, t: libc::pthread_t| {
+                if rc == 0 {
+                    libc::pthread_join(t, std::ptr::null_mut());
+                }
+                rc
+            };
+            let ours = join(
+                libc::pthread_create(&mut t, &a, back, std::ptr::null_mut()),
+                t,
+            );
+            let theirs = join(
+                pl_real_pthread_create(&mut t, &a, back, std::ptr::null_mut()),
+                t,
+            );
             libc::pthread_attr_destroy(&mut a);
-            assert!(ours != 0, "a 64 TiB stack is refused");
-            assert_eq!(ours, theirs);
+            assert_eq!(ours, theirs, "the same answer as pthread's own");
+            assert_eq!(
+                ours,
+                libc::EINVAL,
+                "a guard larger than the stack is refused"
+            );
         }
     }
 }
