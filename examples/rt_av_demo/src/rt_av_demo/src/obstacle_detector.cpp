@@ -15,8 +15,8 @@
 class ObstacleDetector : public rclcpp::Node
 {
 public:
-  ObstacleDetector()
-  : Node("obstacle_detector")
+  explicit ObstacleDetector(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
+  : Node("obstacle_detector", options)
   {
     burn_ms_ = this->declare_parameter<double>("burn_ms", 8.0);
     burn_jitter_ms_ = this->declare_parameter<double>("burn_jitter_ms", 0.0);
@@ -104,6 +104,13 @@ private:
   rclcpp::Subscription<rt_av_demo::msg::Stamped>::SharedPtr sub_;
 };
 
+// Built twice (CMakeLists.txt): as this executable, a process of its own,
+// and as a component a container loads (`composed:=true`), whose executor
+// can run the node's callbacks by rank and so be certified.
+#ifdef RT_AV_DEMO_COMPONENT
+#include <rclcpp_components/register_node_macro.hpp>
+RCLCPP_COMPONENTS_REGISTER_NODE(ObstacleDetector)
+#else
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
@@ -111,3 +118,4 @@ int main(int argc, char ** argv)
   rclcpp::shutdown();
   return 0;
 }
+#endif
