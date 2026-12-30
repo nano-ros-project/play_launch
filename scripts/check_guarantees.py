@@ -59,7 +59,7 @@ IMPL = re.compile(r"^\s*impl(?:<[^>]*>)?\s+(?:[A-Za-z_:<>, ]+\s+for\s+)?([A-Za-z
 def strip_test_modules(text: str) -> str:
     """Drop every `#[cfg(test)] mod name { ... }` block, braces counted."""
     out, i = [], 0
-    pat = re.compile(r"#\[cfg\(test\)\]\s*(?:pub\s+)?mod\s+\w+\s*\{")
+    pat = re.compile(r"#\[cfg\(test\)\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
     while True:
         m = pat.search(text, i)
         if not m:
@@ -212,6 +212,8 @@ def self_test(files: dict[Path, str]) -> None:
         assert resolve(e, files) is not None, f"self-test: {e} should not resolve"
     stripped = strip_test_modules('a\n#[cfg(test)]\nfn one() {}\nb\n#[cfg(test)]\nmod t { fn x() { "z" } }\nc')
     assert "fn one" in stripped and '"z"' not in stripped and stripped.endswith("c"), stripped
+    stripped = strip_test_modules('a\n#[cfg(test)]\npub(crate) mod tests { fn x() { "z" } }\nc')
+    assert '"z"' not in stripped and stripped.endswith("c"), stripped
 
 
 def main() -> int:
