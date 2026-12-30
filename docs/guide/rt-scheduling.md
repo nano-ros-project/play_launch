@@ -2300,6 +2300,18 @@ held a callback for 692 ms.
   format 7: <why>`: an earliest route, a clock or a wait on it (a timer
   hop, a sampled read), a cache, a `sync:` path, or a callback on a CPU
   no stream joins.
+- A chain that passes through a node with no real-time schedule (a node
+  `check` gives no response time) is written as a chain of routes
+  (ros-contract's format 10): the run of hops before it, an *external leg*
+  through it, and the run after. The leg's bound is stated, not analysed:
+  the link's `max_transport` into the node, each of its paths'
+  `max_latency`, and the link out. Such a chain reads `route: certified,
+  with stated legs, ... never proved`, since nothing checks the leg, and
+  the closing note lists every stated leg beside every stream assumed
+  lossless. A chain that starts or ends at such a node, or whose node
+  states no `max_latency`, is not written. The release of the hop after the
+  leg still needs its own fact (an `arrival_curve` on its subscription), or
+  that hop has no bound.
 - `NOT BOUNDED`: a fact is missing, as above.
 
 With `--format json` each kind is an info finding, `response-kind`.

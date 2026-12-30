@@ -304,8 +304,22 @@ pub struct ChainResponse {
     /// Whether ros-contract's format 7 can answer the route (#372): `Err`
     /// names what it does not carry.
     pub shape: Result<(), String>,
+    /// The route's vertices in order, as format 10 needs them (#372).
+    pub walk: Vec<Step>,
     /// What ros-contract's checker said of the route, once asked.
     pub lean: Option<RouteVerdict>,
+}
+
+/// One vertex of a chain's route: what a format 10 leg through it states.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub node: String,
+    pub path: Option<String>,
+    pub stimulus: bool,
+    /// The path's declared `max_latency`, ms.
+    pub declared_ms: Option<f64>,
+    /// The link's `max_transport` from the vertex before, ms.
+    pub transport_in_ms: Option<f64>,
 }
 
 /// What became of a chain's route on its way to ros-contract's checker
@@ -315,12 +329,15 @@ pub enum RouteVerdict {
     /// Not written, and why.
     NotWritten(String),
     /// Certified at `total` ns. `lossless` names each stream the checker
-    /// lists as assumed to lose no message (`assumed.lossless`). The chain is
-    /// proved where every hop's bound is proved too.
+    /// lists as assumed to lose no message (`assumed.lossless`), `legs` each
+    /// external leg it took as stated (`assumed.legs`, format 10). The chain
+    /// is proved where every hop's bound is proved too and it has no leg: a
+    /// leg is stated, never checked.
     Certified {
         total: Ns,
         proved: bool,
         lossless: Vec<String>,
+        legs: Vec<String>,
     },
     /// The sum of the claimed bounds and stated deliveries is over the
     /// chain's bound.
@@ -335,7 +352,10 @@ pub enum RouteVerdict {
 pub struct RouteCase {
     pub chain: usize,
     pub system: usize,
+    /// Its index among the system's routes, or its chains where `legs`.
     pub route: usize,
+    /// Written as a format 10 chain, through external legs.
+    pub legs: bool,
     pub total: Ns,
 }
 
@@ -3716,6 +3736,33 @@ fn chains(
         };
         let found = composed.found;
         let shape = route_shape(&g, &found, &composed.missing);
+        let walk: Vec<Step> = {
+            let mut prev: Option<usize> = None;
+            found
+                .vertices
+                .iter()
+                .filter_map(|(node, path)| {
+                    let v = g
+                        .vertices
+                        .iter()
+                        .position(|x| &x.node == node && &x.path == path)?;
+                    let transport_in_ms = prev.and_then(|p| {
+                        g.edges
+                            .iter()
+                            .find(|e| e.from == p && e.to == v)
+                            .and_then(|e| e.transport_ms)
+                    });
+                    prev = Some(v);
+                    Some(Step {
+                        node: node.clone(),
+                        path: path.clone(),
+                        stimulus: g.vertices[v].stimulus,
+                        declared_ms: g.vertices[v].exec_ms,
+                        transport_in_ms,
+                    })
+                })
+                .collect()
+        };
         let mut route: Vec<String> = Vec::new();
         for (node, _) in &found.vertices {
             if route.last() != Some(node) {
@@ -3739,6 +3786,7 @@ fn chains(
             max_jitter_ms: sp.path.max_jitter.as_ref().and_then(|b| b.ms()),
             assumes: Vec::new(),
             shape,
+            walk,
             lean: None,
         });
     }
@@ -3757,10 +3805,11 @@ fn attach_routes(out: &mut Responses) {
         }
         let written = route_of(chain, &out.paths, &mut out.systems);
         match written {
-            Ok((system, route, total)) => out.routes.push(RouteCase {
+            Ok((system, route, legs, total)) => out.routes.push(RouteCase {
                 chain: c,
                 system,
                 route,
+                legs,
                 total,
             }),
             Err(why) => chain.lean = Some(RouteVerdict::NotWritten(why)),
@@ -3768,37 +3817,88 @@ fn attach_routes(out: &mut Responses) {
     }
 }
 
-/// `chain`'s route in one of `systems`: (system, route, the total the checker
-/// is to find).
+/// `chain`'s route in one of `systems`: (system, its index, whether it is a
+/// format 10 chain, the total the checker is to find).
+///
+/// A hop the analysis bounds is a task. A run of hops it does not (a node that
+/// is not real-time) between two such tasks is an external leg (format 10),
+/// whose stated bound is the transport into it, each of its paths' declared
+/// `max_latency`, the transports between them, and the transport out. A route
+/// must start and end at a task.
 fn route_of(
     chain: &ChainResponse,
     paths: &[PathResponse],
     systems: &mut [(SystemCase, Vec<Vec<String>>)],
-) -> Result<(usize, usize, Ns), String> {
-    // Each hop's one callback.
-    let mut callbacks = Vec::new();
-    for (node, path) in &chain.hops {
-        let p = paths
-            .iter()
-            .find(|p| &p.node == node && &p.path == path)
-            .ok_or_else(|| format!("{node}/{path} has no response time"))?;
-        match p.callbacks.as_slice() {
-            [one] => callbacks.push(one.clone()),
-            _ => {
-                return Err(format!(
-                    "{node}/{path} is not one callback, so not one task"
-                ));
+) -> Result<(usize, usize, bool, Ns), String> {
+    enum Part {
+        Task(String),
+        Leg { from_out: String, bound_ms: f64 },
+    }
+    let mut parts: Vec<Part> = Vec::new();
+    for step in chain.walk.iter().filter(|s| !s.stimulus) {
+        let path = step.path.as_deref().unwrap_or_default();
+        let analysed = paths.iter().find(|p| p.node == step.node && p.path == path);
+        match analysed {
+            Some(p) => {
+                let [one] = p.callbacks.as_slice() else {
+                    return Err(format!(
+                        "{}/{path} is not one callback, so not one task",
+                        step.node
+                    ));
+                };
+                if let Some(Part::Leg { bound_ms, .. }) = parts.last_mut() {
+                    *bound_ms += step.transport_in_ms.ok_or_else(|| {
+                        format!("the link into {} states no `max_transport`", step.node)
+                    })?;
+                }
+                parts.push(Part::Task(one.clone()));
+            }
+            None => {
+                let own = step.declared_ms.ok_or_else(|| {
+                    format!(
+                        "{}/{path} has no response time and no `max_latency`",
+                        step.node
+                    )
+                })?;
+                let into = step.transport_in_ms.ok_or_else(|| {
+                    format!("the link into {} states no `max_transport`", step.node)
+                })?;
+                match parts.last_mut() {
+                    Some(Part::Leg { from_out, bound_ms }) => {
+                        *from_out += &format!(" -> {}", step.node);
+                        *bound_ms += into + own;
+                    }
+                    Some(Part::Task(_)) => parts.push(Part::Leg {
+                        from_out: step.node.clone(),
+                        bound_ms: into + own,
+                    }),
+                    None => {
+                        return Err(format!(
+                            "it starts at {}, which is not real-time, and a route starts at a task",
+                            step.node
+                        ));
+                    }
+                }
             }
         }
     }
-    let Some(first) = callbacks.first() else {
-        return Err("it has no hop that is charged".into());
-    };
+    match parts.last() {
+        None => return Err("it has no hop that is charged".into()),
+        Some(Part::Leg { from_out, .. }) => {
+            return Err(format!(
+                "it ends at {from_out}, which is not real-time, and a route ends at a task"
+            ));
+        }
+        Some(Part::Task(_)) => {}
+    }
     let place = |names: &[Vec<String>], name: &str| {
         names.iter().enumerate().find_map(|(case, n)| {
             let task = n.iter().position(|x| x == name)?;
             Some(certificate::End { case, task })
         })
+    };
+    let Some(Part::Task(first)) = parts.first() else {
+        unreachable!("parts starts with a task")
     };
     let Some(s) = systems
         .iter()
@@ -3809,39 +3909,72 @@ fn route_of(
         ));
     };
     let (system, names) = &mut systems[s];
-    let mut ends = Vec::new();
-    for name in &callbacks {
-        let end = place(names, name)
-            .ok_or_else(|| format!("{name} is not in the system its route starts in"))?;
-        if system.claimed(end).is_none() {
-            return Err(format!("{name} has no claim to check"));
+    // Each run of tasks is a route leg; each leg between them is external.
+    let mut legs: Vec<certificate::Leg> = Vec::new();
+    let mut run: Vec<certificate::End> = Vec::new();
+    let close = |run: &mut Vec<certificate::End>,
+                 system: &SystemCase,
+                 names: &[Vec<String>]|
+     -> Result<certificate::RouteLeg, String> {
+        let mut streams = Vec::new();
+        for pair in run.windows(2) {
+            let k = system
+                .streams
+                .iter()
+                .position(|st| st.producer == pair[0] && st.consumer == pair[1])
+                .ok_or_else(|| {
+                    format!(
+                        "no stream carries {}'s messages to {}",
+                        names[pair[0].case][pair[0].task], names[pair[1].case][pair[1].task]
+                    )
+                })?;
+            streams.push(k);
         }
-        ends.push(end);
-    }
-    let mut streams = Vec::new();
-    for pair in ends.windows(2) {
-        let k = system
-            .streams
-            .iter()
-            .position(|st| st.producer == pair[0] && st.consumer == pair[1])
-            .ok_or_else(|| {
-                format!(
-                    "no stream carries {}'s messages to {}",
-                    names[pair[0].case][pair[0].task], names[pair[1].case][pair[1].task]
-                )
-            })?;
-        streams.push(k);
-    }
-    let route = certificate::Route {
-        start: ends[0],
-        streams,
-        bound: (chain.max_latency_ms * MS).round() as Ns,
+        let leg = certificate::RouteLeg {
+            start: run[0],
+            streams,
+        };
+        run.clear();
+        Ok(leg)
     };
+    for part in &parts {
+        match part {
+            Part::Task(name) => {
+                let end = place(names, name)
+                    .ok_or_else(|| format!("{name} is not in the system its route starts in"))?;
+                if system.claimed(end).is_none() {
+                    return Err(format!("{name} has no claim to check"));
+                }
+                run.push(end);
+            }
+            Part::Leg { from_out, bound_ms } => {
+                legs.push(certificate::Leg::Route(close(&mut run, system, names)?));
+                legs.push(certificate::Leg::External {
+                    from_out: from_out.clone(),
+                    bound: (bound_ms * MS).round() as Ns,
+                });
+            }
+        }
+    }
+    let last = close(&mut run, system, names)?;
+    let bound = (chain.max_latency_ms * MS).round() as Ns;
+    if legs.is_empty() {
+        let route = certificate::Route {
+            start: last.start,
+            streams: last.streams,
+            bound,
+        };
+        let total = system
+            .route_total(&route)
+            .ok_or_else(|| "a task on it has no claim".to_string())?;
+        return Ok((s, system.add_route(route), false, total));
+    }
+    legs.push(certificate::Leg::Route(last));
+    let c = certificate::Chain { legs, bound };
     let total = system
-        .route_total(&route)
+        .chain_total(&c)
         .ok_or_else(|| "a task on it has no claim".to_string())?;
-    let k = system.add_route(route);
-    Ok((s, k, total))
+    Ok((s, system.add_chain(c), true, total))
 }
 
 /// Whether ros-contract's format 7 answers `found`'s route (#372): a latest
@@ -3852,7 +3985,20 @@ fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> R
     if g.route != route::Route::Latest {
         return Err("an earliest route, which format 7 does not answer".into());
     }
-    if !missing.is_empty() {
+    // A node that is not real-time is a fact missing from the total, and
+    // an external leg of format 10 where its path states a `max_latency`:
+    // that is the leg's stated bound. Any other missing fact is not.
+    let stated: BTreeSet<String> = found
+        .vertices
+        .iter()
+        .filter(|(node, path)| {
+            g.vertices
+                .iter()
+                .any(|v| &v.node == node && &v.path == path && !v.stimulus && v.exec_ms.is_some())
+        })
+        .map(|(node, _)| chains::not_real_time(node))
+        .collect();
+    if missing.iter().any(|m| !stated.contains(m)) {
         return Err("its total is not a bound".into());
     }
     if found.sampling_cost_ms > 0.0 || !found.assumed.is_empty() || !found.unknown_reads.is_empty()
@@ -4410,7 +4556,8 @@ impl Responses {
             let chain = &self.chains[rc.chain];
             let name = |e: &certificate::End| names[e.case][e.task].clone();
             let at = format!("event_chains.{}", chain.name);
-            let line = answers.get(&(system.id.clone(), rc.route));
+            let kind = if rc.legs { "chain" } else { "route" };
+            let line = answers.get(&(system.id.clone(), kind, rc.route));
             let total = line.and_then(|v| v["total"].as_u64());
             let verdict = match line.map(|v| &v["answer"]) {
                 None => {
@@ -4445,17 +4592,39 @@ impl Responses {
                         .filter_map(|k| system.streams.get(k.as_u64()? as usize))
                         .map(|s| format!("{} to {}", name(&s.producer), name(&s.consumer)))
                         .collect();
+                    let legs = line
+                        .and_then(|v| v["assumed"]["legs"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .map(|l| {
+                            format!(
+                                "{} within {:.3} ms",
+                                l["from_out"].as_str().unwrap_or("?"),
+                                l["bound"].as_u64().unwrap_or_default() as f64 / MS
+                            )
+                        })
+                        .collect();
                     RouteVerdict::Certified {
                         total: rc.total,
                         proved: false,
                         lossless,
+                        legs,
                     }
                 }
                 Some(serde_json::Value::String(a)) if a == "exceeds" => {
                     RouteVerdict::Exceeds { total: rc.total }
                 }
                 Some(serde_json::Value::Object(o)) if o.contains_key("unknown") => {
-                    let why = &o["unknown"];
+                    // Format 10 names the route at fault: `{segment, why}`.
+                    let segment = o["unknown"]["segment"].as_u64();
+                    let why = match segment {
+                        Some(_) => &o["unknown"]["why"],
+                        None => &o["unknown"],
+                    };
+                    let in_segment = |w: String| match segment {
+                        Some(i) => format!("{w} (in its route {i})"),
+                        None => w,
+                    };
                     let stream = |k: &serde_json::Value| {
                         k.as_u64()
                             .and_then(|k| system.streams.get(k as usize))
@@ -4467,16 +4636,19 @@ impl Responses {
                             case: e["case"].as_u64().unwrap_or_default() as usize,
                             task: e["task"].as_u64().unwrap_or_default() as usize,
                         };
-                        RouteVerdict::Unknown(format!(
+                        RouteVerdict::Unknown(in_segment(format!(
                             "the checker did not bound {}",
                             names
                                 .get(end.case)
                                 .and_then(|n| n.get(end.task))
                                 .cloned()
                                 .unwrap_or_default()
-                        ))
+                        )))
                     } else if let Some(k) = why.get("not_held") {
-                        RouteVerdict::Unknown(format!("the stream {} does not hold", stream(k)))
+                        RouteVerdict::Unknown(in_segment(format!(
+                            "the stream {} does not hold",
+                            stream(k)
+                        )))
                     } else {
                         self.lean_rejected.push((
                             at,
@@ -4503,20 +4675,28 @@ impl Responses {
             };
             let verdict = match verdict {
                 RouteVerdict::Certified {
-                    total, lossless, ..
+                    total,
+                    lossless,
+                    legs,
+                    ..
                 } => {
-                    let proved = chain.hops.iter().all(|(n, p)| {
-                        self.paths.iter().any(|x| {
-                            &x.node == n
-                                && &x.path == p
-                                && x.lean
-                                && matches!(x.kind, Kind::Proved { .. })
-                        })
-                    });
+                    // A stated leg is never checked, so a chain through one
+                    // is never proved.
+                    let proved = legs.is_empty()
+                        && !rc.legs
+                        && chain.hops.iter().all(|(n, p)| {
+                            self.paths.iter().any(|x| {
+                                &x.node == n
+                                    && &x.path == p
+                                    && x.lean
+                                    && matches!(x.kind, Kind::Proved { .. })
+                            })
+                        });
                     RouteVerdict::Certified {
                         total,
                         proved,
                         lossless,
+                        legs,
                     }
                 }
                 v => v,
@@ -4537,11 +4717,42 @@ impl Responses {
         if count.iter().all(|&n| n == 0) {
             return String::new();
         }
-        format!(
-            "; of the event chains' routes (format 7), {} certified, {} over their bound, {} \
-             not answered, and {} not written",
+        let mut note = format!(
+            "; of the event chains' routes (formats 7 and 10), {} certified, {} over their \
+             bound, {} not answered, and {} not written",
             count[0], count[1], count[2], count[3]
-        )
+        );
+        // What the certified routes take on trust, together: no message lost
+        // on a stream, and each stated leg (#372).
+        let (mut lossless, mut legs) = (BTreeSet::new(), BTreeSet::new());
+        for c in &self.chains {
+            if let Some(RouteVerdict::Certified {
+                lossless: l,
+                legs: g,
+                ..
+            }) = &c.lean
+            {
+                lossless.extend(l.iter().cloned());
+                legs.extend(g.iter().cloned());
+            }
+        }
+        if !lossless.is_empty() || !legs.is_empty() {
+            note += "; they assume";
+            if !lossless.is_empty() {
+                note += &format!(
+                    " no message lost from {}",
+                    lossless.into_iter().collect::<Vec<_>>().join(", ")
+                );
+            }
+            if !legs.is_empty() {
+                note += &format!(
+                    "{} that each stated leg holds, which is never checked: {}",
+                    if note.ends_with("assume") { "" } else { " and" },
+                    legs.into_iter().collect::<Vec<_>>().join(", ")
+                );
+            }
+        }
+        note
     }
 
     fn lower_proved(&mut self, why: &str) {
@@ -5051,8 +5262,9 @@ type Assumed = Vec<(String, usize, String)>;
 /// Each claim's answer by (case id, task).
 type Answers = BTreeMap<(String, usize), String>;
 
-/// Each route's answer line by (system id, route), format 7.
-type RouteAnswers = BTreeMap<(String, usize), serde_json::Value>;
+/// Each route's or chain's answer line by (system id, `"route"` or
+/// `"chain"`, its index): formats 7 and 10.
+type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 
 fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, RouteAnswers)> {
     use std::io::Write;
@@ -5074,10 +5286,15 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
     let mut routes = RouteAnswers::new();
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
-        // Format 7: one line per route, after the streams'.
-        if let Some(k) = v["route"].as_u64() {
-            let id = v["id"].as_str().unwrap_or_default().to_string();
-            routes.insert((id, k as usize), v);
+        // Format 7: one line per route, after the streams'; format 10: one
+        // per chain, after the routes'.
+        for kind in ["route", "chain"] {
+            if let Some(k) = v[kind].as_u64() {
+                let id = v["id"].as_str().unwrap_or_default().to_string();
+                routes.insert((id, kind, k as usize), v.clone());
+            }
+        }
+        if v["route"].is_u64() || v["chain"].is_u64() {
             continue;
         }
         // Format 6: what a stream that holds takes on trust.
@@ -5132,8 +5349,20 @@ fn route_words(v: &RouteVerdict) -> String {
         RouteVerdict::NotWritten(why) => format!("not checked by format 7: {why}"),
         RouteVerdict::Certified {
             total,
+            proved: _,
+            lossless: _,
+            legs,
+        } if !legs.is_empty() => format!(
+            "certified, with stated legs, by ros-contract's checker at {:.3} ms; never proved: \
+             ASSUMED: each stated leg holds ({}) and no message on it is lost",
+            *total as f64 / MS,
+            legs.join(", ")
+        ),
+        RouteVerdict::Certified {
+            total,
             proved,
             lossless,
+            legs: _,
         } => format!(
             "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}",
             *total as f64 / MS,
@@ -8580,8 +8809,8 @@ topics:
         // The route is certified, and proved, since every hop is.
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, lossless })
-                if *total == r.routes[0].total && lossless == &["/detect/scan to /brake/obstacles"]),
+            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, lossless, legs })
+                if legs.is_empty() && *total == r.routes[0].total && lossless == &["/detect/scan to /brake/obstacles"]),
             "{:?}",
             stop.lean
         );
@@ -8682,6 +8911,143 @@ topics:
         );
     }
 
+    /// #372, format 10: the chain `stop` passes through `relay`, which is not
+    /// real-time: detect, then a leg through relay stated as the link in,
+    /// relay's `max_latency` and the link out (1 + 5 + 1 ms), then brake.
+    #[test]
+    fn a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg() {
+        let launch = LAUNCH.replace(
+            "</launch>",
+            "  <node pkg=\"p\" exec=\"relay\" name=\"relay\"/>\n</launch>",
+        );
+        let contract = CONTRACT
+            .replace(
+                "    sub: { obstacles: { link: local } }\n",
+                "    sub: { relayed: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }\n",
+            )
+            .replace(
+                "      brake: { trigger: { input: [obstacles] }, output: [cmd], max_latency: 15ms }\n",
+                "      brake: { trigger: { input: [relayed] }, output: [cmd], max_latency: 15ms }\n  \
+                 relay:\n    sub: { obstacles: { link: local } }\n    pub: { relayed: {} }\n    paths:\n      \
+                 relay: { trigger: { input: [obstacles] }, output: [relayed], max_latency: 5ms }\n",
+            )
+            .replace(
+                "  /obstacles: { type: std_msgs/msg/Header, pub: [detect/obstacles], sub: [brake/obstacles] }\n",
+                "  /obstacles: { type: std_msgs/msg/Header, pub: [detect/obstacles], sub: [relay/obstacles] }\n  \
+                 /relayed: { type: std_msgs/msg/Header, pub: [relay/relayed], sub: [brake/relayed] }\n",
+            );
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let fresh = || run(&launch, &contract, &apart, &q, false);
+        let r = fresh();
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert_eq!(stop.lean, None, "written: {:?}", stop.lean);
+        let [rc] = r.routes[..] else {
+            panic!("{:?}", r.routes)
+        };
+        assert!(rc.legs);
+        let (system, names) = &r.systems[rc.system];
+        assert_eq!(system.format, certificate::FORMAT_CHAINS);
+        let chain = &system.chains[rc.route];
+        let [
+            certificate::Leg::Route(a),
+            certificate::Leg::External { from_out, bound },
+            certificate::Leg::Route(b),
+        ] = &chain.legs[..]
+        else {
+            panic!("{chain:?}")
+        };
+        assert_eq!(names[a.start.case][a.start.task], "/detect/scan");
+        assert_eq!(names[b.start.case][b.start.task], "/brake/relayed");
+        assert_eq!((from_out.as_str(), *bound), ("/relay", 7_000_000));
+        assert_eq!(chain.bound, 60_000_000);
+        let claimed = |e| system.claimed(e).unwrap();
+        assert_eq!(rc.total, claimed(a.start) + 7_000_000 + claimed(b.start));
+        // A chain that ends at relay has no route to end with.
+        let to_relay = contract.replace(
+            "output: [/cmd], max_latency: 60ms",
+            "output: [/relayed], max_latency: 60ms",
+        );
+        let r2 = run(&launch, &to_relay, &apart, &q, false);
+        let stop = r2.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.lean, Some(RouteVerdict::NotWritten(w)) if w.contains("ends at /relay")),
+            "{:?}",
+            stop.lean
+        );
+        let Some(exe) =
+            real_checker("a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg")
+        else {
+            return;
+        };
+        // Certified with its stated leg, and never proved.
+        let mut r = fresh();
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert_eq!(
+            stop.lean,
+            Some(RouteVerdict::Certified {
+                total: rc.total,
+                proved: false,
+                lossless: Vec::new(),
+                legs: vec!["/relay within 7.000 ms".into()],
+            })
+        );
+        let table = r.render();
+        assert!(
+            table.contains("route: certified, with stated legs"),
+            "{table}"
+        );
+        let note = r.lean.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("1 certified")
+                && note.contains("each stated leg holds")
+                && note.contains("/relay within 7.000 ms"),
+            "{note}"
+        );
+        // Even with every hop proved, a stated leg keeps it unproved.
+        let mut r = fresh();
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        for p in &mut r.paths {
+            p.lean = true;
+            p.kind = Kind::Proved { row: "R1" };
+        }
+        let mut a = RouteAnswers::new();
+        a.insert(
+            ("system".to_string(), "chain", 0),
+            serde_json::json!({"id": "system", "chain": 0, "answer": "certified",
+                "total": rc.total, "assumed": {"lossless": [], "legs": [{"from_out": "/relay", "bound": 7_000_000}]}}),
+        );
+        r.routes = vec![rc];
+        r.judge_routes(&a);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(
+                stop.lean,
+                Some(RouteVerdict::Certified { proved: false, .. })
+            ),
+            "{:?}",
+            stop.lean
+        );
+        // Its bound one nanosecond under the total: over it.
+        let mut r = fresh();
+        let k = r.routes[0].route;
+        r.systems[0].0.chains[k].bound = rc.total - 1;
+        r.check_with_lean(&Checker::Found(exe));
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert_eq!(stop.lean, Some(RouteVerdict::Exceeds { total: rc.total }));
+    }
+
     /// #572, #34: a callback whose release rests on a starvable one through
     /// two messages is withheld too: detect (starvable, with watch in its
     /// group) releases brake, which releases act. `act` is named before
@@ -8751,7 +9117,7 @@ topics:
         let fresh = || on_quiet(CONTRACT, &apart);
         let answer = |r: &mut Responses, line: serde_json::Value| {
             let mut a = RouteAnswers::new();
-            a.insert(("system".to_string(), 0), line);
+            a.insert(("system".to_string(), "route", 0), line);
             let note = r.judge_routes(&a);
             let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
             (note, stop.lean.clone())
@@ -8907,7 +9273,7 @@ topics:
         for (s, _) in &mut systems {
             s.routes.clear();
         }
-        let (_, _, total) = route_of(&chain, &r.paths, &mut systems).unwrap();
+        let (_, _, _, total) = route_of(&chain, &r.paths, &mut systems).unwrap();
         assert_eq!(total, r.routes[0].total);
         let want = systems[0].0.routes[0].clone();
         // A path of the hop's node that is not the hop, listed first.
