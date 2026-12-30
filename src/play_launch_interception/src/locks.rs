@@ -58,7 +58,12 @@ struct Library {
     nest: Option<unsafe extern "C" fn(usize, *mut NestRow) -> libc::c_int>,
     /// The threads named at their creation (#628).
     starts: Option<unsafe extern "C" fn(usize, *mut i32, *mut u32) -> libc::c_int>,
+    /// The holds a holder blocked in, with their times (#636).
+    blocked: Option<BlockedFn>,
 }
+
+type BlockedFn =
+    unsafe extern "C" fn(u64, *mut u64, *mut u32, *mut i32, *mut u64, *mut u64) -> libc::c_int;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -150,6 +155,10 @@ fn find() -> Option<Library> {
                     >(f)
                 })
             },
+            blocked: {
+                let f = sym(b"pl_locks_blocked_take\0");
+                (!f.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, BlockedFn>(f))
+            },
             starts: {
                 let f = sym(b"pl_locks_start_take\0");
                 (!f.is_null()).then(|| {
@@ -240,6 +249,8 @@ struct Reported {
     nest: HashMap<u64, [u64; 4]>,
     /// Threads named at creation already reported, by their place.
     starts: usize,
+    /// Blocked holds already reported, by their place (#636).
+    blocked: u64,
 }
 
 /// Called once, when the process's ring opens.
@@ -273,6 +284,7 @@ pub(crate) fn enable(sink: &Sink) {
         holder_waits: HashMap::new(),
         nest: HashMap::new(),
         starts: 0,
+        blocked: 0,
     });
     // SAFETY: stores a flag the wrappers read.
     unsafe { (library.enable)(mode) };
@@ -336,6 +348,9 @@ fn flush() {
         }
         if let Some(starts) = library.starts {
             thread_starts(starts, library, reported, &mut events);
+        }
+        if let Some(take) = library.blocked {
+            blocked_holds(take, library, reported, &mut events);
         }
         // Read after the table, so no hold in it ended later.
         now = monotonic_ns();
@@ -853,6 +868,74 @@ fn thread_starts(
             stamp_nanosec: 0,
             monotonic_ns: monotonic_ns(),
             tid: site,
+            payload_bytes: 0,
+            recv_ns: 0,
+        });
+    }
+}
+
+/// One `LockBlocked` per blocked hold written since the last call, and one
+/// counting those overwritten before they were read (#636).
+fn blocked_holds(
+    take: BlockedFn,
+    library: &Library,
+    reported: &mut Reported,
+    events: &mut Vec<InterceptionEvent>,
+) {
+    let mut overwritten = 0u64;
+    loop {
+        let (mut lock, mut site, mut tid, mut from, mut to) = (0, 0, 0, 0, 0);
+        // SAFETY: plain out-parameters for the C side to fill.
+        match unsafe {
+            take(
+                reported.blocked,
+                &mut lock,
+                &mut site,
+                &mut tid,
+                &mut from,
+                &mut to,
+            )
+        } {
+            1 => {}
+            -2 => {
+                overwritten += 1;
+                reported.blocked += 1;
+                continue;
+            }
+            // None left, or one being written: read it next time.
+            _ => break,
+        }
+        reported.blocked += 1;
+        if site != 0 && reported.sites.insert(site) {
+            // SAFETY: reads an address from the library's table.
+            let name = site_name(unsafe { (library.site)(site) });
+            site_events(site, &name, events);
+        }
+        events.push(InterceptionEvent {
+            kind: EventKind::LockBlocked,
+            _pad: [0; 3],
+            handle: lock,
+            topic_hash: from,
+            cpu_ns: 0,
+            stamp_sec: tid,
+            stamp_nanosec: site,
+            monotonic_ns: to,
+            tid: 0,
+            payload_bytes: 0,
+            recv_ns: 0,
+        });
+    }
+    if overwritten > 0 {
+        events.push(InterceptionEvent {
+            kind: EventKind::LockBlocked,
+            _pad: [0, 0, 1],
+            handle: 0,
+            topic_hash: overwritten,
+            cpu_ns: 0,
+            stamp_sec: 0,
+            stamp_nanosec: 0,
+            monotonic_ns: 0,
+            tid: 0,
             payload_bytes: 0,
             recv_ns: 0,
         });

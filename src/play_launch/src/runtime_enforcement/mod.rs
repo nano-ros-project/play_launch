@@ -1375,6 +1375,7 @@ impl RuleEngine {
                 | EventKind::LockHolder
                 | EventKind::LockNest
                 | EventKind::ThreadStart
+                | EventKind::LockBlocked
         ) {
             return;
         }
@@ -1879,6 +1880,7 @@ impl RuleEngine {
             | EventKind::LockHolder
             | EventKind::LockNest
             | EventKind::ThreadStart
+            | EventKind::LockBlocked
             | EventKind::FirstSpin
             | EventKind::ServiceClientInit
             | EventKind::ServiceServerInit

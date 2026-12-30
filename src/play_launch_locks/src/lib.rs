@@ -61,6 +61,14 @@ unsafe extern "C" {
     pub fn pl_locks_yields_holding() -> u64;
     pub fn pl_real_sched_yield() -> libc::c_int;
     pub fn pl_locks_nest_take(i: usize, out: *mut NestRow) -> libc::c_int;
+    pub fn pl_locks_blocked_take(
+        n: u64,
+        lock: *mut u64,
+        site: *mut u32,
+        tid: *mut i32,
+        from: *mut u64,
+        to: *mut u64,
+    ) -> libc::c_int;
     pub fn pl_locks_start_take(i: usize, tid: *mut i32, site: *mut u32) -> libc::c_int;
     pub fn pl_real_pthread_create(
         t: *mut libc::pthread_t,
@@ -577,6 +585,23 @@ mod tests {
         }
         let z = nest(addr(&sleeper));
         assert_eq!((z.off_blocked, z.off_preempted), (1, 0), "{z:?}");
+        // #636: and it is listed with its thread and times.
+        let me = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        let (mut n, mut found) = (0, None);
+        loop {
+            let (mut lock, mut site, mut tid, mut from, mut to) = (0, 0, 0, 0, 0);
+            match unsafe {
+                pl_locks_blocked_take(n, &mut lock, &mut site, &mut tid, &mut from, &mut to)
+            } {
+                0 => break,
+                1 if lock == addr(&sleeper) => found = Some((tid, from, to)),
+                _ => {}
+            }
+            n += 1;
+        }
+        let (tid, from, to) = found.expect("the blocked hold is listed");
+        assert_eq!(tid, me);
+        assert!(to - from >= 2_000_000, "it slept 2 ms: {from}..{to}");
         unsafe { pl_locks_enable(0) };
 
         // #628: a thread is named after the function that created it, and

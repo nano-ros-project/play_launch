@@ -219,6 +219,12 @@ pub enum EventKind {
     /// (#628), once: `handle` = its thread id, `tid` = the creating
     /// function's site (`LockSite`).
     ThreadStart = 45,
+    /// A hold its holder blocked in (#636), once: `handle` = the lock,
+    /// `topic_hash` = when it was taken and `monotonic_ns` = when let go
+    /// (`CLOCK_MONOTONIC`), `stamp_sec` = the thread id, `stamp_nanosec` =
+    /// the site (`LockSite`). With `_pad[2] == 1` instead, `topic_hash` such
+    /// holds were overwritten before they were read, since the last.
+    LockBlocked = 46,
 }
 
 /// Interception event (64 bytes, matches play_launch_interception::event::InterceptionEvent).
@@ -1392,7 +1398,8 @@ fn process_event(
         | EventKind::LockWait
         | EventKind::LockHolder
         | EventKind::LockNest
-        | EventKind::ThreadStart => {
+        | EventKind::ThreadStart
+        | EventKind::LockBlocked => {
             // Totalled by `locks::LockBook`.
         }
         EventKind::FirstSpin => {
