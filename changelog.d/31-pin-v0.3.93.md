@@ -1,0 +1,1 @@
+- **Changed:** ros-contract is pinned at v0.3.93. Its checker reads format 17 (from v0.3.92), and it admits `nested: true` for a lock with a single-level plain protocol. play_launch's writer does not use either yet.
