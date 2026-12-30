@@ -2253,8 +2253,13 @@ held a callback for 692 ms.
 
 - *proved*: the configuration is one ros-contract's response-time theorem covers
   (`SCHED_FIFO`, one CPU per node, one periodic callback per node, or
-  several periodic ones that play_launch's container runs by rank at a priority
-  no other thread has, and nothing on the CPU the theorem leaves out), with tied priorities run first-come. It is
+  several periodic ones that play_launch's container runs by rank, and nothing
+  on the CPU the theorem leaves out), with tied priorities run first-come. A
+  container that runs by rank may share its priority with threads that each
+  run one callback: its executor yields to them before each look under
+  `SCHED_FIFO`, so they are stated ranked ahead of its callbacks, and the
+  bound names that premise. Beside another thread that runs several callbacks,
+  or under `SCHED_RR`, it is bounded, not proved. It is
   proved once the theorem's checker accepts the bound's certificate and a
   run keeps the premises the plan cannot show. `check` writes each CPU's
   certificate (`--certificates <file>`, ros-contract's `rta-check` format) and has
@@ -2273,8 +2278,12 @@ held a callback for 692 ms.
   reason it is not proved: `SCHED_RR` among equals, real-time throttling that
   can engage, the fair server of 6.12 and later, a reservation, several CPUs,
   a lock charged as blocking, a node with its own `main()` and several
-  callbacks, or a callback released by a message whose releases are not
-  proved. The proof takes as given the releases of everything that can delay a
+  callbacks, a timer that can be set late by its period or more (a tick can
+  then be skipped), or a callback released by a message whose releases are
+  not proved. A timer set late by less than its period is proved: its case
+  states its executor's `sleep_setup` and the jitter it has besides, and
+  ros-contract's checker computes the lateness again and refuses a jitter
+  below it (ros-contract #220). The proof takes as given the releases of everything that can delay a
   bound, so a message's callback keeps the bounds at its own priority and below
   on its CPU from being proved until something proves its period and jitter.
   `check` writes the CPUs as one system with a stream from each such
@@ -2294,10 +2303,24 @@ held a callback for 692 ms.
   every message-released one is proved over them either way. A bound that
   counts a message together with what sends it is left out of the
   certificate, and the line says so.
+- From ros-contract v0.3.84 the system is written as format 13, which
+  judges its streams jointly: every stream is assumed, each CPU is answered
+  with those releases, and the checker checks every hop and that the streams
+  form no loop without a timer. Where that holds, a stream whose sender's
+  bound rests on its own callback's releases holds too, such as a timer and
+  the subscription it feeds on one level of one CPU, which format 6 refuses.
+  A sender whose own reported bound is shorter run by run is claimed there
+  at its window, as the hop's premise only. Under the table, `--explain`
+  says whether the streams of the system hold jointly or were answered as
+  format 6, one by one. Today they are not shown to: a callback's stated
+  jitter rests on its sender's run-by-run response, below the window the
+  checker certifies, so the hop fails, and the answers are format 6's.
 - An *event chain* whose route runs through such a system is written as a
   route of it too (ros-contract's format 7): its first charged callback,
   then the stream to each next one, with `max_latency` as the bound. The
   checker sums the hops' accepted bounds and each stream's `max_transport`;
+  format 13 takes no routes or chains, so they go in a copy of the system
+  in format 7 (or 10, with chains), whose claims' answers are not read;
   the chain's line then reads `route: certified by ros-contract's checker at
   <total> ms, ASSUMED: no message on it is lost (<sender> to <callback>,
   ...)`, naming each stream the checker takes as lossless, and `proved` where every

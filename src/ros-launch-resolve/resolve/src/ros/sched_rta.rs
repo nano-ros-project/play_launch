@@ -395,6 +395,9 @@ pub struct Responses {
     pub routes: Vec<RouteCase>,
     /// What each stream that holds takes on trust, as the checker names it.
     pub streams_assumed: Vec<String>,
+    /// Each system's joint verdict (format 13, ros-contract #206): `holds`,
+    /// or `not_shown`, where the system is answered as format 6.
+    pub joint: Vec<(String, String)>,
     /// Each multi-threaded executor's serialised core as a case (#35,
     /// ros-contract #172), with the callback of each task. Its claims are the
     /// executor's callbacks whose bound the core gives; the checker judges
@@ -620,6 +623,14 @@ struct Builder<'a> {
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     /// As [`Responses::clusters`].
     clusters: std::cell::RefCell<Vec<ClusterEntry>>,
+    /// A case states a thread that runs by rank beside threads of its
+    /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
+    ranked_ties: std::cell::Cell<bool>,
+    /// Each late-set timer's release jitter besides its lateness (#220).
+    base_jitter: std::cell::RefCell<BTreeMap<String, Ns>>,
+    /// A case states a timer set late (#220), which rests on
+    /// [`SET_LATE_PREMISE`].
+    set_late: std::cell::Cell<bool>,
     /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
     pool_cases: std::cell::RefCell<Vec<(PoolCase, Vec<String>)>>,
     pool_unwritten: std::cell::RefCell<Vec<(String, String)>>,
@@ -647,6 +658,10 @@ struct Builder<'a> {
 struct Part {
     case: Case,
     all: Vec<certificate::Claim>,
+    /// The window claims of callbacks whose run-by-run bound is shorter,
+    /// which `all` leaves out: one is a stream's producer's premise in a
+    /// system judged jointly (format 13), never a bound reported.
+    windows: Vec<certificate::Claim>,
     names: Vec<String>,
     senders: Vec<(usize, String, Ns)>,
 }
@@ -704,11 +719,26 @@ impl<'a> Builder<'a> {
             return;
         }
         let names: Vec<Vec<String>> = parts.iter().map(|p| p.names.clone()).collect();
+        // Format 13 checks each hop with its producer's claimed `R`: a
+        // producer whose bound is reported run by run is claimed at its
+        // window here, a premise only (#206).
+        let producers: BTreeSet<(usize, usize)> = streams
+            .iter()
+            .map(|s| (s.producer.case, s.producer.task))
+            .collect();
         let cases: Vec<Case> = parts
             .into_iter()
-            .map(|p| Case {
-                claims: p.all,
-                ..p.case
+            .enumerate()
+            .map(|(q, p)| {
+                let mut claims = p.all;
+                for w in p.windows {
+                    if producers.contains(&(q, w.task)) && !claims.iter().any(|c| c.task == w.task)
+                    {
+                        claims.push(w);
+                    }
+                }
+                claims.sort_by_key(|c| c.task);
+                Case { claims, ..p.case }
             })
             .collect();
         let producer = Producer {
@@ -1030,6 +1060,9 @@ impl<'a> Builder<'a> {
             systems: Default::default(),
             pool_twins: Default::default(),
             clusters: Default::default(),
+            ranked_ties: Default::default(),
+            base_jitter: Default::default(),
+            set_late: Default::default(),
             pool_cases: Default::default(),
             pool_unwritten: Default::default(),
             below_cases: Default::default(),
@@ -1183,15 +1216,19 @@ impl<'a> Builder<'a> {
                     t.name
                 ));
             }
-            let equal = core
+            // Beside threads of one callback each, a thread that runs by rank
+            // is stated with them ranked ahead (#234): its executor yields to
+            // them before each look. Beside another that runs several, no
+            // rank order states which runs first.
+            let ordered = t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank);
+            let several_equal = core
                 .threads
                 .iter()
-                .find(|o| o.name != t.name && o.priority == t.priority);
-            let ordered = t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank);
-            if let (true, Some(o)) = (ordered, equal) {
+                .find(|o| o.name != t.name && o.priority == t.priority && o.callbacks.len() > 1);
+            if let (true, Some(o)) = (ordered, several_equal) {
                 return Some(format!(
-                    "{} runs its callbacks by rank at the priority of {}, and no rank relates \
-                     the two",
+                    "{} runs its callbacks by rank at the priority of {}, which runs several, \
+                     and no rank relates the two",
                     t.name, o.name
                 ));
             }
@@ -1240,8 +1277,8 @@ impl<'a> Builder<'a> {
         };
         let by_timer = late.map(|name| {
             format!(
-                "the timer of {name} can be set late (`sleep_setup`), and no proof shows \
-                 yet that it is no later than calculated"
+                "the timer of {name} can be set late (`sleep_setup`) by its period or more, \
+                 so a tick can be skipped, which no proof covers (ros-contract #220)"
             )
         });
         let server = core.loads.iter().any(|l| l.name == FAIR_SERVER_NAME);
@@ -2820,6 +2857,22 @@ impl<'a> Builder<'a> {
             |(timed, _)| &mut timed.analysis,
         );
         let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        // Each late-set timer's jitter besides its lateness, from the cores
+        // before the timers were timed (#220).
+        {
+            let mut base_jitter = self.base_jitter.borrow_mut();
+            for cb in base
+                .iter()
+                .flat_map(|k| &k.threads)
+                .flat_map(|t| &t.callbacks)
+            {
+                if timed.late.contains_key(&cb.name)
+                    && let [Release::Every(Fact::Known(a))] = cb.releases.as_slice()
+                {
+                    base_jitter.insert(cb.name.clone(), a.jitter);
+                }
+            }
+        }
         self.pool_twins(&pools, &pool_verdicts, &settled.serialised);
         self.pool_cases(
             &pools,
@@ -3229,11 +3282,42 @@ impl<'a> Builder<'a> {
         let mut parts: Vec<Part> = Vec::new();
         for (c, core) in cores.iter().enumerate() {
             let stated = found.stated(core);
+            // Each late-set timer the case can state (#220): its section and
+            // the jitter it has besides, while its lateness stays below its
+            // period. One that reaches it (a skipped tick) keeps the CPU from
+            // a case, named.
+            let sections = self.timers();
+            let base_jitter = self.base_jitter.borrow().clone();
+            let mut stateable: BTreeMap<String, certificate::SetLate> = BTreeMap::new();
             let late = core
                 .threads
                 .iter()
                 .flat_map(|t| &t.callbacks)
-                .find(|cb| timed.late.contains_key(&cb.name))
+                .filter(|cb| timed.late.contains_key(&cb.name))
+                .find(|cb| {
+                    let l = timed.late[&cb.name];
+                    let fits = match (
+                        sections.get(&cb.name),
+                        base_jitter.get(&cb.name),
+                        cb.releases.as_slice(),
+                    ) {
+                        (Some(Fact::Known(s)), Some(&j0), [Release::Every(Fact::Known(a))]) => (l
+                            < a.period
+                            && a.jitter >= j0.saturating_add(l))
+                        .then_some(certificate::SetLate {
+                            section: *s,
+                            base_jitter: j0,
+                        }),
+                        _ => None,
+                    };
+                    match fits {
+                        Some(f) => {
+                            stateable.insert(cb.name.clone(), f);
+                            false
+                        }
+                        None => true,
+                    }
+                })
                 .map(|cb| cb.name.as_str());
             // The callbacks a message releases, which `stated` gave a period
             // and a jitter.
@@ -3323,6 +3407,30 @@ impl<'a> Builder<'a> {
                 }
             }
             if let Ok(mut case) = made {
+                // Each late-set timer with its section (#220), format 5 on.
+                if !stateable.is_empty() {
+                    let names: Vec<&str> = core
+                        .threads
+                        .iter()
+                        .flat_map(|t| &t.callbacks)
+                        .map(|c| c.name.as_str())
+                        .collect();
+                    for (task, name) in case.facts.tasks.iter_mut().zip(&names) {
+                        task.set_late = stateable.get(*name).copied();
+                    }
+                    case.format = case.format.max(certificate::FORMAT_RELEASES);
+                    case.r_ends.get_or_insert("tail");
+                    self.set_late.set(true);
+                }
+                if core.threads.iter().any(|t| {
+                    t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank)
+                        && core
+                            .threads
+                            .iter()
+                            .any(|o| o.name != t.name && o.priority == t.priority)
+                }) {
+                    self.ranked_ties.set(true);
+                }
                 // `case` lists the callbacks first, in order.
                 let names: Vec<String> = core
                     .threads
@@ -3338,6 +3446,12 @@ impl<'a> Builder<'a> {
                         }
                     }
                 }
+                let windows: Vec<certificate::Claim> = case
+                    .claims
+                    .iter()
+                    .filter(|c| names.get(c.task).is_some_and(|n| shorter.contains(&**n)))
+                    .cloned()
+                    .collect();
                 case.claims
                     .retain(|c| names.get(c.task).is_none_or(|n| !shorter.contains(&**n)));
                 // #234, format 5: a callback a message releases is stated
@@ -3375,6 +3489,7 @@ impl<'a> Builder<'a> {
                 parts.push(Part {
                     case,
                     all,
+                    windows,
                     names: names.clone(),
                     senders,
                 });
@@ -3676,6 +3791,25 @@ fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> 
     }
     None
 }
+
+/// What a thread that runs by rank beside one-callback threads of its
+/// priority rests on, where a case states them ranked ahead of its callbacks
+/// (#234): its executor yields before each look, so a ready thread of its
+/// priority runs before its next callback.
+pub(crate) const RANKED_TIE_PREMISE: &str = "a thread that runs its callbacks by rank beside \
+     threads of its priority, each running one callback, is stated with them ranked ahead: \
+     play_launch_container's RankedExecutor yields before each look under SCHED_FIFO, which a \
+     ready thread of that priority on its CPU then runs before its next callback (pinned by \
+     play_launch_container test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; \
+     a SCHED_RR tie is not stated, and none under SCHED_DEADLINE, where it does not yield)";
+
+/// What a timer set late rests on, where its case states it (ros-contract
+/// #220, `set_late`): the checker computes the lateness again from the
+/// section and the more urgent tasks, and refuses a jitter below it.
+pub(crate) const SET_LATE_PREMISE: &str = "a timer its executor can set late is stated with its \
+     read-to-sleep section (`sleep_setup`): the executor arms the next release after a section \
+     of at most that, at the timer's priority, preempted only by more urgent work (ros-contract \
+     #220)";
 
 /// The test a pool case's `pinned_by` names (#572): CI replays the traces of
 /// the pinned play_launch_container's `test_fair_dispatch` against the
@@ -4005,6 +4139,12 @@ pub(super) fn responses_of(
     attach_routes(&mut out);
     out.pool_twins = builder.pool_twins.take();
     out.clusters = builder.clusters.take();
+    if builder.ranked_ties.get() {
+        out.premises.insert(RANKED_TIE_PREMISE.to_string());
+    }
+    if builder.set_late.get() {
+        out.premises.insert(SET_LATE_PREMISE.to_string());
+    }
     out.pool_cases = builder.pool_cases.take();
     out.pool_unwritten = builder.pool_unwritten.take();
     out.below_cases = builder.below_cases.take();
@@ -4632,10 +4772,13 @@ impl Responses {
             .cases
             .iter()
             .map(|(c, _)| serde_json::to_string(c).expect("a case serializes") + "\n");
-        let systems = self
-            .systems
-            .iter()
-            .map(|(s, _)| serde_json::to_string(s).expect("a system serializes") + "\n");
+        // Each system judged jointly (format 13), and its routes in a format
+        // 7 copy, since format 13 takes none.
+        let systems = self.systems.iter().flat_map(|(s, _)| {
+            std::iter::once(s.joint())
+                .chain(s.routes_copy())
+                .map(|s| serde_json::to_string(&s).expect("a system serializes") + "\n")
+        });
         let pools = self
             .pool_twins
             .iter()
@@ -4704,7 +4847,8 @@ impl Responses {
             }
             Checker::Found(exe) => exe,
         };
-        let (answers, assumed, route_answers) = match run_checker(exe, &self.certificates()) {
+        let (answers, assumed, route_answers, joint) = match run_checker(exe, &self.certificates())
+        {
             Ok(a) => a,
             Err(e) => {
                 self.lean_rejected
@@ -4713,6 +4857,7 @@ impl Responses {
                 return;
             }
         };
+        self.joint = joint;
         // Each cluster's claims (format 12): bounded only all together.
         for (set, c) in &self.clusters {
             let Ok((case, _, _)) = c else { continue };
@@ -5054,7 +5199,7 @@ impl Responses {
             let name = |e: &certificate::End| names[e.case][e.task].clone();
             let at = format!("event_chains.{}", chain.name);
             let kind = if rc.legs { "chain" } else { "route" };
-            let line = answers.get(&(system.id.clone(), kind, rc.route));
+            let line = answers.get(&(certificate::routes_id(&system.id), kind, rc.route));
             let total = line.and_then(|v| v["total"].as_u64());
             let verdict = match line.map(|v| &v["answer"]) {
                 None => {
@@ -5763,6 +5908,21 @@ impl Responses {
         for a in &self.streams_assumed {
             out.push_str(&format!("  ASSUMED: {a}.\n"));
         }
+        // Format 13 (ros-contract #206): whether the streams were shown to
+        // hold together, or each only as format 6 builds them.
+        for (id, j) in &self.joint {
+            out.push_str(&match j.as_str() {
+                "holds" => format!(
+                    "  The streams of {id} hold jointly (ros-contract format 13): each claim \
+                     answered bounded holds in every run that keeps the stated releases and every \
+                     stream's link.\n"
+                ),
+                _ => format!(
+                    "  The streams of {id} were not shown to hold jointly ({j}): its claims are \
+                     answered as format 6 builds the streams, one by one.\n"
+                ),
+            });
+        }
         if let Some(l) = &self.lean {
             out.push_str(&format!("  {l}.\n"));
         }
@@ -5786,7 +5946,10 @@ type Answers = BTreeMap<(String, usize), String>;
 /// `"chain"`, its index): formats 7 and 10.
 type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 
-fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, RouteAnswers)> {
+/// Each system's joint verdict by system id, format 13.
+type Joint = Vec<(String, String)>;
+
+fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, RouteAnswers, Joint)> {
     use std::io::Write;
     let mut child = std::process::Command::new(exe)
         .stdin(std::process::Stdio::piped())
@@ -5804,8 +5967,15 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
     let mut answers = BTreeMap::new();
     let mut assumed = Assumed::new();
     let mut routes = RouteAnswers::new();
+    let mut joint = Joint::new();
     for line in text.lines() {
         let v: serde_json::Value = serde_json::from_str(line)?;
+        // Format 13: a system's joint verdict, before its cases' answers.
+        if let Some(j) = v["joint"].as_str() {
+            let id = v["id"].as_str().unwrap_or_default().to_string();
+            joint.push((id, j.to_string()));
+            continue;
+        }
         // Format 7: one line per route, after the streams'; format 10: one
         // per chain, after the routes'.
         for kind in ["route", "chain"] {
@@ -5860,7 +6030,7 @@ fn run_checker(exe: &Path, input: &str) -> eyre::Result<(Answers, Assumed, Route
     if !out.status.success() {
         eyre::bail!("it exited with {}", out.status);
     }
-    Ok((answers, assumed, routes))
+    Ok((answers, assumed, routes, joint))
 }
 
 /// A chain's route verdict as `check --explain` prints it.
@@ -7747,12 +7917,79 @@ topics:
             text.contains("a timer set late by more urgent work 4.82 ms"),
             "{text}"
         );
+        // ros-contract #220: brake's lateness, 4.82 ms, is below its period,
+        // so its case states the section and the jitter it has besides.
         assert!(
-            text.contains("the timer of /brake/work can be set late"),
+            !text.contains("the timer of /brake/work can be set late"),
             "{text}"
         );
-        assert!(r.cases.is_empty(), "no proof covers it yet");
+        assert_eq!(r.cases.len(), 1, "{}", r.certificates());
+        let (case, names) = &r.cases[0];
+        assert!(case.format >= certificate::FORMAT_RELEASES);
+        let brake = names.iter().position(|n| n == "/brake/work").unwrap();
+        let task = &case.facts.tasks[brake];
+        let set = task.set_late.expect("brake's timer states its section");
+        assert_eq!(set.section, 20_000);
+        assert_eq!(task.jitter, set.base_jitter + 4_820_000);
+        let steer = names.iter().position(|n| n == "/steer/work").unwrap();
+        assert_eq!(
+            case.facts.tasks[steer].set_late.map(|s| s.section),
+            Some(20_000)
+        );
+        assert!(r.premises.contains(SET_LATE_PREMISE));
+        assert!(!before.premises.contains(SET_LATE_PREMISE));
         assert!(late(&r), "14.42 ms is past the limit of 12 ms");
+        if let Some(exe) = real_checker("a_timer_can_be_set_late") {
+            let mut checked = r.clone();
+            checked.check_with_lean(&Checker::Found(exe.clone()));
+            assert!(
+                checked.lean_rejected.is_empty(),
+                "{:?}",
+                checked.lean_rejected
+            );
+            assert!(
+                matches!(kind(&checked, "/brake"), Kind::Proved { .. }),
+                "{:?}",
+                kind(&checked, "/brake")
+            );
+            // The section one nanosecond longer: its lateness passes the
+            // jitter stated, refused.
+            let mut longer = r.clone();
+            let t = &mut longer.cases[0].0.facts.tasks[brake];
+            t.set_late = Some(certificate::SetLate {
+                section: set.section + 1,
+                base_jitter: set.base_jitter,
+            });
+            longer.check_with_lean(&Checker::Found(exe));
+            assert!(
+                !longer.lean_rejected.is_empty(),
+                "one nanosecond over is refused"
+            );
+        }
+        // As late as its period or more, a tick can be skipped: no case,
+        // and the reason named.
+        let fast = contract.replace("rate: 77Hz", "rate: 200Hz");
+        let skipping = run(
+            launch,
+            &fast,
+            &plan(stated, "core: 2")
+                .replace(
+                    "budget: 4.8ms, sleep_setup: 20us }\n  brake",
+                    "budget: 6ms, sleep_setup: 20us }\n  brake",
+                )
+                .replace(
+                    "priority: 39, core: 2, budget: 4.8ms",
+                    "priority: 39, core: 2, budget: 1ms",
+                ),
+            &host,
+            false,
+        );
+        assert!(skipping.cases.is_empty(), "{}", skipping.certificates());
+        assert!(
+            matches!(kind(&skipping, "/brake"), Kind::Bounded { why, .. } if why.contains("by its period or more")),
+            "{:?}",
+            kind(&skipping, "/brake")
+        );
 
         // Not stated: named, for the node below it too, and left out of what
         // is known.
@@ -9272,6 +9509,134 @@ topics:
         run_with(BOX, TIMERS, plan, &q, processes, false)
     }
 
+    /// #234's survey, run by hand (`--ignored --nocapture`): random systems
+    /// with a ranked container (play_launch's `RankedExecutor`) of two to
+    /// four composables, each a timer or released by a message of a plain
+    /// node or of an earlier composable, a peer node above, beside or below
+    /// the container on its CPU, and timers that can be set late or not.
+    /// Prints, for every composable's path, what keeps it from a proof,
+    /// counted by reason.
+    #[test]
+    #[ignore]
+    fn survey_what_keeps_a_ranked_callback_unproved() {
+        let mut r = ros_launch_rt_engine::simulate::Random::new(234);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut systems = 0;
+        let q = quiet();
+        let host: Vec<&str> = q.iter().map(String::as_str).collect();
+        for _ in 0..400 {
+            let n = 2 + r.below(3) as usize;
+            let mut launch = String::from(
+                "<launch>\n  <node pkg=\"p\" exec=\"src\" name=\"src\"/>\n  <node pkg=\"p\" exec=\"peer\" name=\"peer\"/>\n  <node_container pkg=\"rclcpp_components\" exec=\"component_container\" name=\"box\" namespace=\"/\">\n",
+            );
+            let mut contract = String::from(
+                "nodes:\n  src:\n    pub: { s: {} }\n    paths: { tick: { trigger: { timer: { rate: 50Hz } }, output: [s], max_latency: 20ms } }\n  peer:\n    pub: { p: {} }\n    paths: { tick: { trigger: { timer: { rate: 100Hz } }, output: [p], max_latency: 10ms } }\n",
+            );
+            let mut topics = vec![("s".to_string(), "src/s".to_string(), Vec::<String>::new())];
+            topics.push(("p".into(), "peer/p".into(), vec![]));
+            let late = r.below(3) == 0;
+            let mut plan = String::from(
+                "target: posix\npriority_assignment: manual\nresources: { rt_priority_band: { min: 1, max: 40 } }\noverrides:\n",
+            );
+            for i in 0..n {
+                launch +=
+                    &format!("    <composable_node pkg=\"p\" plugin=\"p::C{i}\" name=\"c{i}\"/>\n");
+                // A timer, or a message of src, of peer or of an earlier one.
+                let pick = r.below(4 + i as u64);
+                let trigger = match pick {
+                    0 | 1 => format!(
+                        "{{ timer: {{ rate: {}Hz }} }}",
+                        [10, 20, 50][r.below(3) as usize]
+                    ),
+                    2 => {
+                        topics[0].2.push(format!("c{i}/s"));
+                        "{ input: [s] }".to_string()
+                    }
+                    3 => {
+                        topics[1].2.push(format!("c{i}/p"));
+                        "{ input: [p] }".to_string()
+                    }
+                    k => {
+                        let j = (k - 4) as usize;
+                        topics[2 + j].2.push(format!("c{i}/o{j}"));
+                        format!("{{ input: [o{j}] }}")
+                    }
+                };
+                let input = match pick {
+                    2 => "    sub: { s: { link: local } }\n".to_string(),
+                    3 => "    sub: { p: { link: local } }\n".to_string(),
+                    k if k >= 4 => format!("    sub: {{ o{}: {{ link: local }} }}\n", k - 4),
+                    _ => String::new(),
+                };
+                contract += &format!(
+                    "  c{i}:\n{input}    pub: {{ o{i}: {{}} }}\n    paths: {{ run: {{ trigger: {trigger}, output: [o{i}], max_latency: 100ms }} }}\n"
+                );
+                topics.push((format!("o{i}"), format!("c{i}/o{i}"), vec![]));
+                plan += &format!(
+                    "  c{i}: {{ budget: {}us, sleep_setup: {} }}\n",
+                    500 + 500 * r.below(4),
+                    if late { "100us" } else { "0us" }
+                );
+            }
+            launch += "  </node_container>\n</launch>\n";
+            contract += "links:\n  local: { max_transport: 100us }\ntopics:\n";
+            for (t, p, subs) in &topics {
+                let subs = if subs.is_empty() {
+                    String::new()
+                } else {
+                    format!(", sub: [{}]", subs.join(", "))
+                };
+                contract += &format!("  /{t}: {{ type: std_msgs/msg/Header, pub: [{p}]{subs} }}\n");
+            }
+            let peer = [30, 20, 10][r.below(3) as usize];
+            let src_cpu = [2, 3][r.below(2) as usize];
+            plan += &format!(
+                "  box: {{ sched_class: SCHED_FIFO, priority: 20, core: 2, sleep_setup: {} }}\n  peer: {{ sched_class: SCHED_FIFO, priority: {peer}, core: 2, budget: 500us, sleep_setup: 0us }}\n  src: {{ sched_class: SCHED_FIFO, priority: 35, core: {src_cpu}, budget: 1ms, sleep_setup: 0us }}\n",
+                if late { "100us" } else { "0us" }
+            );
+            let out = run_in(&launch, &contract, &plan, &host, false, false);
+            systems += 1;
+            for i in 0..n {
+                let node = format!("/c{i}");
+                let Some(p) = out.paths.iter().find(|p| p.node == node) else {
+                    *counts.entry("no path".into()).or_default() += 1;
+                    continue;
+                };
+                let key = match &p.kind {
+                    Kind::Proved { .. } => "proved".to_string(),
+                    Kind::NotBounded => format!("not bounded: {:?}", p.outcome)
+                        .chars()
+                        .take(120)
+                        .collect(),
+                    Kind::Bounded { why, .. } => {
+                        let why = why.as_str();
+                        if why.contains("no rank relates") {
+                            "bounded: ranked thread tied with another (RanksInTie)".into()
+                        } else if why.contains("set late") {
+                            "bounded: a timer can be set late (sleep_setup)".into()
+                        } else if why.contains("released by a message")
+                            || why.contains("is released when")
+                        {
+                            "bounded: released by a message".into()
+                        } else if why.contains("standard analysis") {
+                            "bounded: a pool's work".into()
+                        } else {
+                            format!("bounded: {}", why.chars().take(80).collect::<String>())
+                        }
+                    }
+                };
+                *counts.entry(key).or_default() += 1;
+            }
+        }
+        let total: usize = counts.values().sum();
+        eprintln!("survey: {systems} systems, {total} composable paths");
+        let mut sorted: Vec<_> = counts.into_iter().collect();
+        sorted.sort_by_key(|e| std::cmp::Reverse(e.1));
+        for (k, v) in sorted {
+            eprintln!("{v:>5}  {k}");
+        }
+    }
+
     /// Realization map R8: composables that play_launch's container runs by
     /// rank. brake comes first and waits for a detect that is running.
     #[test]
@@ -9298,26 +9663,126 @@ topics:
         let names = &r.cases[0].1;
         assert_eq!(names.len(), 3, "{names:?}");
 
-        // At lidar's priority no rank relates the two threads.
-        let tied = ranked_plan(&plan.replace(
+        // #234: at lidar's priority, lidar's one callback is stated ranked
+        // ahead of the box's, since its executor yields before each look.
+        let tie_plan = plan.replace(
             "box: { sched_class: SCHED_FIFO, priority: 20",
             "box: { sched_class: SCHED_FIFO, priority: 30",
-        ));
-        match kind(&tied, "/brake") {
-            Kind::Bounded { row: "R8", why } => assert!(why.contains("no rank relates"), "{why}"),
-            k => panic!("{k:?}"),
+        );
+        let mut tied = ranked_plan(&tie_plan);
+        for node in ["/lidar", "/detect", "/brake"] {
+            assert!(
+                matches!(kind(&tied, node), Kind::Proved { .. }),
+                "{node}: {:?}",
+                kind(&tied, node)
+            );
         }
+        assert!(tied.premises.contains(RANKED_TIE_PREMISE));
+        assert!(
+            !r.premises.contains(RANKED_TIE_PREMISE),
+            "no tie, no premise"
+        );
+        let tasks = &tied.cases[0].0.facts.tasks;
+        let names = tied.cases[0].1.clone();
+        let rank_of = |n: &str| tasks[names.iter().position(|x| x.starts_with(n)).unwrap()].rank;
+        assert_eq!(rank_of("/lidar"), 0);
+        assert!(rank_of("/detect") >= 1 && rank_of("/brake") >= 1);
+        // Under SCHED_RR a slice can end mid-callback: not stated (R3).
+        let rr = ranked_plan(
+            &tie_plan
+                .replace(
+                    "box: { sched_class: SCHED_FIFO",
+                    "box: { sched_class: SCHED_RR",
+                )
+                .replace(
+                    "lidar: { sched_class: SCHED_FIFO",
+                    "lidar: { sched_class: SCHED_RR",
+                ),
+        );
+        assert!(
+            matches!(kind(&rr, "/brake"), Kind::Bounded { row: "R3", .. }),
+            "{:?}",
+            kind(&rr, "/brake")
+        );
 
         let Some(exe) = real_checker("composables_run_by_rank_are_proved") else {
             return;
         };
-        r.check_with_lean(&Checker::Found(exe));
+        r.check_with_lean(&Checker::Found(exe.clone()));
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         assert!(r.paths.iter().all(|p| p.lean));
+        // The tie: accepted, and refused one nanosecond lower.
+        let short = tied.clone();
+        tied.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(tied.lean_rejected.is_empty(), "{:?}", tied.lean_rejected);
+        assert!(tied.paths.iter().all(|p| p.lean));
+        let at = names.iter().position(|n| n.starts_with("/brake")).unwrap();
+        let mut short = short;
+        let claim = short.cases[0]
+            .0
+            .claims
+            .iter_mut()
+            .find(|c| c.task == at)
+            .unwrap();
+        claim.r -= 1;
+        short.check_with_lean(&Checker::Found(exe));
+        assert!(
+            !short.lean_rejected.is_empty(),
+            "one nanosecond lower is refused"
+        );
         eprintln!(
             "lean-ranked-plan: {}",
             r.lean.as_deref().unwrap_or_default()
         );
+    }
+
+    /// #234's control: two threads that both run by rank at one priority
+    /// take turns, which no rank order states, so neither is proved and the
+    /// reason names the other.
+    #[test]
+    fn two_ranked_threads_at_one_priority_are_not_proved() {
+        const TWO: &str = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+  <node_container pkg="rclcpp_components" exec="component_container" name="two" namespace="/">
+    <composable_node pkg="p" plugin="p::C" name="c"/>
+    <composable_node pkg="p" plugin="p::D" name="d"/>
+  </node_container>
+</launch>"#;
+        let mut contract = String::from("nodes:\n");
+        for (n, hz) in [("a", 50), ("b", 20), ("c", 50), ("d", 20)] {
+            contract += &format!(
+                "  {n}:\n    pub: {{ {n}o: {{}} }}\n    paths: {{ run: {{ trigger: {{ timer: {{ rate: {hz}Hz }} }}, output: [{n}o], max_latency: 50ms }} }}\n"
+            );
+        }
+        contract += "topics:\n";
+        for n in ["a", "b", "c", "d"] {
+            contract += &format!("  /{n}o: {{ type: std_msgs/msg/Header, pub: [{n}/{n}o] }}\n");
+        }
+        let plan = "target: posix
+priority_assignment: manual
+resources: { rt_priority_band: { min: 10, max: 40 } }
+overrides:
+  one: { sched_class: SCHED_FIFO, priority: 20, core: 2 }
+  two: { sched_class: SCHED_FIFO, priority: 20, core: 2 }
+  a: { budget: 1ms }
+  b: { budget: 2ms }
+  c: { budget: 1ms }
+  d: { budget: 2ms }
+";
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let r = run_in(TWO, &contract, plan, &q, false, false);
+        for n in ["/a", "/b", "/c", "/d"] {
+            assert!(
+                matches!(kind(&r, n), Kind::Bounded { why, .. } if why.contains("no rank relates")),
+                "{n}: {:?}",
+                kind(&r, n)
+            );
+        }
+        assert!(!r.premises.contains(RANKED_TIE_PREMISE));
     }
 
     /// #234: detect and brake are released by messages, on lidar's CPU.
@@ -9426,6 +9891,69 @@ topics:
         r.check_with_lean(&Checker::Found(exe));
         assert!(!r.lean_rejected.is_empty());
         assert!(r.paths.iter().all(|p| !p.lean));
+    }
+
+    /// ros-contract #206, format 13: lidar's timer feeds detect on its own
+    /// level and core. The system is written as format 13, and lidar, the
+    /// stream's producer, is claimed at its window there as the hop's
+    /// premise, though its reported bound is the shorter run-by-run one. The
+    /// joint check is not shown: detect's stated jitter rests on lidar's
+    /// run-by-run response, below its window, so the hop fails. The answers
+    /// are format 6's, and `--explain` says so. No bound changes.
+    #[test]
+    fn a_timer_feeding_its_own_level_is_judged_jointly() {
+        let one = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 30, core: 2,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let mut r = on_quiet(CONTRACT, &one);
+        let before: Vec<Kind> = ["/lidar", "/detect", "/brake"]
+            .iter()
+            .map(|n| kind(&r, n))
+            .collect();
+        let (system, names) = &r.systems[0];
+        let lidar = names[0].iter().position(|n| n == "/lidar/sample").unwrap();
+        assert!(
+            system.streams.iter().any(|s| s.producer
+                == certificate::End {
+                    case: 0,
+                    task: lidar
+                }),
+            "lidar produces detect's stream"
+        );
+        assert!(
+            system.cases[0].claims.iter().any(|c| c.task == lidar),
+            "the producer's window is claimed in the system line"
+        );
+        let certs = r.certificates();
+        assert!(certs.contains("\"format\":13"), "{certs}");
+        // The chain stop's route goes in the format 7 copy.
+        assert!(
+            certs.contains("\"format\":7,\"id\":\"system-routes\""),
+            "{certs}"
+        );
+        let Some(exe) = real_checker("a_timer_feeding_its_own_level_is_judged_jointly") else {
+            return;
+        };
+        r.check_with_lean(&Checker::Found(exe));
+        assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
+        assert_eq!(r.joint, [("system".to_string(), "not_shown".to_string())]);
+        assert!(
+            r.render()
+                .contains("were not shown to hold jointly (not_shown)"),
+            "{}",
+            r.render()
+        );
+        let after: Vec<Kind> = ["/lidar", "/detect", "/brake"]
+            .iter()
+            .map(|n| kind(&r, n))
+            .collect();
+        assert_eq!(before, after, "no bound changes");
     }
 
     /// #234, format 6: detect on a CPU of its own is released by lidar's
@@ -9715,7 +10243,7 @@ topics:
         }
         let mut a = RouteAnswers::new();
         a.insert(
-            ("system".to_string(), "chain", 0),
+            (certificate::routes_id("system"), "chain", 0),
             serde_json::json!({"id": "system", "chain": 0, "answer": "certified",
                 "total": rc.total, "assumed": {"lossless": [], "legs": [{"from_out": "/relay", "bound": 7_000_000}]}}),
         );
@@ -9808,13 +10336,13 @@ topics:
         let fresh = || on_quiet(CONTRACT, &apart);
         let answer = |r: &mut Responses, line: serde_json::Value| {
             let mut a = RouteAnswers::new();
-            a.insert(("system".to_string(), "route", 0), line);
+            a.insert((certificate::routes_id("system"), "route", 0), line);
             let note = r.judge_routes(&a);
             let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
             (note, stop.lean.clone())
         };
         let total = fresh().routes[0].total;
-        let certified = serde_json::json!({"id": "system", "route": 0, "answer": "certified",
+        let certified = serde_json::json!({"id": "system-routes", "route": 0, "answer": "certified",
             "total": total, "assumed": {"lossless": [1]}});
         // Certified, not proved: no hop's certificate was checked.
         let mut r = fresh();
@@ -9878,7 +10406,7 @@ topics:
         let mut r = fresh();
         let (note, v) = answer(
             &mut r,
-            serde_json::json!({"id": "system", "route": 0,
+            serde_json::json!({"id": "system-routes", "route": 0,
             "answer": "exceeds", "total": total}),
         );
         assert_eq!(v, Some(RouteVerdict::Exceeds { total }));
@@ -9894,7 +10422,7 @@ topics:
             .total_ms = 70.0;
         answer(
             &mut r,
-            serde_json::json!({"id": "system", "route": 0,
+            serde_json::json!({"id": "system-routes", "route": 0,
             "answer": "exceeds", "total": total}),
         );
         let said: Vec<String> = r
@@ -9909,7 +10437,7 @@ topics:
         let mut r = fresh();
         answer(
             &mut r,
-            serde_json::json!({"id": "system", "route": 0,
+            serde_json::json!({"id": "system-routes", "route": 0,
             "answer": "certified", "total": total + 1}),
         );
         assert!(
@@ -9925,7 +10453,7 @@ topics:
             let mut r = fresh();
             let (_, v) = answer(
                 &mut r,
-                serde_json::json!({"id": "system", "route": 0,
+                serde_json::json!({"id": "system-routes", "route": 0,
                 "answer": odd, "total": total}),
             );
             assert!(matches!(v, Some(RouteVerdict::Unknown(_))), "{v:?}");

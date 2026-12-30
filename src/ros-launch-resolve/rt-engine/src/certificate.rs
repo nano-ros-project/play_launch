@@ -201,6 +201,21 @@ pub struct PoolClaim {
     pub r: Ns,
 }
 
+/// The format of a system judged jointly (ros-contract #206, v0.3.84): format
+/// 6 with every stream assumed. The checker answers each case with every
+/// stream's releases and checks each hop and that the stream graph is
+/// acyclic: `{"joint": "holds"}`, sound by `joint_sound_rules`, or
+/// `"not_shown"` and format 6's answers. It certifies a subscription fed by
+/// a timer on its own level and core, which format 6 refuses. No routes or
+/// chains: a format 13 line with either is a decode error.
+pub const FORMAT_JOINT: u32 = 13;
+
+/// The id of the format 7 or 10 copy of a system with routes or chains (see
+/// [`SystemCase::routes_copy`]).
+pub fn routes_id(system: &str) -> String {
+    format!("{system}-routes")
+}
+
 /// The format of a core on one CPU of a pool's set, below the pool
 /// (ros-contract #208, v0.3.85): a pool case and a format 5 case of the
 /// threads below it.
@@ -441,6 +456,34 @@ impl SystemCase {
         Some(total)
     }
 
+    /// The system as format 13, judged jointly, without its routes and
+    /// chains, which format 13 does not take.
+    pub fn joint(&self) -> SystemCase {
+        SystemCase {
+            format: FORMAT_JOINT,
+            routes: Vec::new(),
+            chains: Vec::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Where the system has routes or chains, a copy for them alone, in its
+    /// own format (7, or 10 with chains): its id and its cases' ids are
+    /// suffixed, so its claims' answers never stand for the format 13
+    /// line's. A route or chain is certified as format 7 or 10 certifies
+    /// it, every stream on it holding as format 6 builds them.
+    pub fn routes_copy(&self) -> Option<SystemCase> {
+        if self.routes.is_empty() && self.chains.is_empty() {
+            return None;
+        }
+        let mut copy = self.clone();
+        copy.id = routes_id(&self.id);
+        for c in &mut copy.cases {
+            c.id = routes_id(&c.id);
+        }
+        Some(copy)
+    }
+
     /// Add `route`, which makes this a format 7 system; its index.
     pub fn add_route(&mut self, route: Route) -> usize {
         self.format = self.format.max(FORMAT_ROUTES);
@@ -544,6 +587,19 @@ pub struct Task {
     /// prove them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub releases: Option<&'static str>,
+    /// Format 5 on (ros-contract #220): a timer its executor can set late,
+    /// by the read-to-sleep section and the jitter it has besides. `jitter`
+    /// already holds the lateness; the checker computes it again and refuses
+    /// a jitter below `base_jitter` plus it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_late: Option<SetLate>,
+}
+
+/// `facts.tasks[m].set_late` (ros-contract #220).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SetLate {
+    pub section: Ns,
+    pub base_jitter: Ns,
 }
 
 /// One claim: task `task` responds within `R` of its actual release.
@@ -656,10 +712,26 @@ pub fn case(
         let mut ranks: Vec<i64> = t.callbacks.iter().map(|c| c.rank).collect();
         ranks.sort_unstable_by(|a, b| b.cmp(a));
         ranks.dedup();
-        let tied = |o: &crate::Thread| o.name != t.name && o.priority == t.priority;
-        if ranks.len() > 1 && core.threads.iter().any(tied) {
+        let tied = |o: &&crate::Thread| o.name != t.name && o.priority == t.priority;
+        let ties: Vec<&crate::Thread> = core.threads.iter().filter(tied).collect();
+        // A thread that runs by rank beside threads of its priority (#234):
+        // play_launch's executor yields to them before each look, so a ready
+        // one of them runs before its next pick. Each of them runs one
+        // callback, stated at rank 0, served with each other in any order
+        // (ros-contract's equal ranks, #139), and the ranked thread's ranks
+        // come after. Two threads that both run by rank take turns, which no
+        // rank order states.
+        let ranked_tie = ranks.len() > 1 && !ties.is_empty();
+        if ranked_tie && ties.iter().any(|o| o.callbacks.len() > 1) {
             return Err(Unfit::RanksInTie(t.name.clone()));
         }
+        // A one-callback thread tied with a thread that runs by rank.
+        let beside_ranked = ties.iter().any(|o| {
+            let mut r: Vec<i64> = o.callbacks.iter().map(|c| c.rank).collect();
+            r.sort_unstable();
+            r.dedup();
+            r.len() > 1
+        });
         for cb in &t.callbacks {
             let cost = match &cb.cost {
                 Fact::Known(c) => *c,
@@ -670,7 +742,11 @@ pub fn case(
                 [Release::Every(Fact::Missing(m))] => return Err(Unfit::Missing(m.clone())),
                 _ => return Err(Unfit::NotPeriodic(cb.name.clone())),
             };
-            let rank = ranks.iter().position(|&r| r == cb.rank).unwrap() as u32;
+            let rank = if beside_ranked {
+                0
+            } else {
+                ranks.iter().position(|&r| r == cb.rank).unwrap() as u32 + u32::from(ranked_tie)
+            };
             let urgency = 2 * t.priority as i64;
             work.push((urgency, rank, cost, arrival, Some(cb.name.clone())));
             tails.push(cb.tail);
@@ -710,6 +786,7 @@ pub fn case(
             suspends: premises.suspends,
             waits: false,
             bursts: false,
+            set_late: None,
             releases: None,
         })
         .collect();
@@ -1165,6 +1242,7 @@ mod tests {
             suspends: false,
             waits: false,
             bursts: false,
+            set_late: None,
             releases: None,
         };
         let tasks = [
@@ -1435,21 +1513,50 @@ mod tests {
         }
     }
 
+    /// #234: beside a thread of one callback at its priority, a thread that
+    /// runs by rank is stated with that callback at rank 0, ahead of its
+    /// own, since its executor yields to it before each look. Beside one of
+    /// several callbacks it is refused: two such take turns.
     #[test]
-    fn ranks_beside_a_tied_thread_are_refused() {
-        let two = |ranks: [i64; 2]| Core {
+    fn ranks_beside_a_tied_thread_come_after_it() {
+        let two = |ranks: [i64; 2], equal: Thread| Core {
             threads: vec![
                 ranked("box", 5, &[(ranks[0], 2, 40), (ranks[1], 6, 60)]),
-                thread("equal", 5, 1, 10, 0),
+                equal,
             ],
             ..Default::default()
         };
+        let ok = case(
+            &two([1, 0], thread("equal", 5, 1, 10, 0)),
+            &[],
+            "x",
+            producer(),
+            NONE,
+        )
+        .unwrap();
+        let ranks: Vec<u32> = ok.facts.tasks.iter().map(|t| t.rank).collect();
+        assert_eq!(ranks, [1, 2, 0], "box's after equal's");
+        assert!(
+            ok.facts
+                .tasks
+                .iter()
+                .all(|t| t.level == ok.facts.tasks[0].level)
+        );
+        let several = ranked("equal", 5, &[(1, 1, 10), (0, 1, 20)]);
         assert!(matches!(
-            case(&two([1, 0]), &[], "x", producer(), NONE),
+            case(&two([1, 0], several), &[], "x", producer(), NONE),
             Err(Unfit::RanksInTie(n)) if n == "box"
         ));
         // With one rank there is no order to state.
-        assert!(case(&two([1, 1]), &[], "x", producer(), NONE).is_ok());
+        let flat = case(
+            &two([1, 1], thread("equal", 5, 1, 10, 0)),
+            &[],
+            "x",
+            producer(),
+            NONE,
+        )
+        .unwrap();
+        assert!(flat.facts.tasks.iter().all(|t| t.rank == 0));
     }
 
     /// Two threads at one priority are one level, each its own slot: the
@@ -1556,6 +1663,7 @@ mod tests {
             suspends: false,
             waits: false,
             bursts: false,
+            set_late: None,
             releases: None,
         };
         let case = |id: &str, claims: Vec<(usize, Ns)>| Case {
@@ -1636,5 +1744,18 @@ mod tests {
         assert_eq!(sys.add_route(route(end(0, 1), vec![])), 1);
         assert_eq!(sys.format, FORMAT_ROUTES);
         assert_eq!(sys.routes.len(), 2);
+        // ros-contract #206: written as format 13 without its routes, which
+        // go in a format 7 copy whose ids are its own, so the copy's claim
+        // answers never stand for the joint line's.
+        let joint = serde_json::to_value(sys.joint()).unwrap();
+        assert_eq!(joint["format"], FORMAT_JOINT);
+        assert!(joint.get("routes").is_none(), "format 13 takes no routes");
+        let copy = sys.routes_copy().unwrap();
+        assert_eq!(copy.format, FORMAT_ROUTES);
+        assert_eq!(copy.id, routes_id("s"));
+        assert_eq!(copy.cases[0].id, "a-routes");
+        assert_eq!(copy.routes, sys.routes);
+        sys.routes.clear();
+        assert!(sys.routes_copy().is_none(), "no routes, no copy");
     }
 }
