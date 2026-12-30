@@ -1589,6 +1589,7 @@ mod tests {
             start,
             streams,
             bound: 100,
+            entry: None,
         };
         // 3 + 11 + 7.
         assert_eq!(sys.route_total(end(0, 0), &[1]), Some(21));
