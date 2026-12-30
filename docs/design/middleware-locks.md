@@ -116,11 +116,32 @@ two runs:
 
 (4217 and 4218 chains after the first 250, from the brake's `CHAIN`
 lines; CPU from each container's `metrics.csv`, the last two thirds of the
-run.) For this demo's messages (a small stamped message at 50 Hz) the cost
-is within run-to-run noise. **That does not carry to large messages**: a
-point cloud over UDP is copied through the kernel and fragmented, where
-shared memory hands over a buffer. A system with large real-time payloads
-measures it again; the design does not assert it.
+run.) **The range measured is 33 to 38 bytes a message at 50 Hz** (the
+three safety topics' `mean_message_bytes` in `endpoint_stats.json`), and
+for that range the cost is within run-to-run noise. It does not carry to
+large messages: a point cloud over UDP is copied through the kernel and,
+past one datagram, fragmented and reassembled, where shared memory hands
+over a buffer.
+
+So the fact is stated **with the range it was measured for**, and the run
+judges every real-time topic against it:
+
+```yaml
+realization:
+  middleware:
+    transport: udpv4
+    measured_for: { max_message: 38B, max_rate: 50Hz, run: "host118 play_log/<run>" }
+```
+
+A real-time topic whose messages exceed `max_message` (from
+`endpoint_stats.json`, as Health reads it now) is a Health issue,
+`rt_transport_unmeasured`: the latency and CPU the plan assumed for the
+transport were not measured at that size. Past one UDP datagram it joins
+the existing D2 rule, `large_udp_message` (`health/host.rs`), which today
+warns only where UDP is certain (Cyclone DDS) because Fast DDS takes shared
+memory on one host; with the transport stated as `udpv4` it is certain for
+Fast DDS too, so the rule warns there as well. Measuring a larger size is a
+new run and a new `measured_for`, never an extrapolation.
 
 It is a configuration, so it is **stated**, not hidden in an environment
 variable: the platform file's `realization:` gains the transport the
@@ -240,6 +261,63 @@ BOUNDED, named with the cause. Host118 shows no hold off the CPU in steady
 state under either transport; the study's PREEMPT_RT laptop showed them
 (#244), so the PREEMPT_RT run (section 6) decides this.
 
+### 2.5 The middleware's threads are interference, and what bounds their work
+
+At the container's priority on its CPU (1.1), Fast DDS's receive, event and
+announcer threads delay every callback there: they are tasks of the CPU's
+case, not background. Two consequences.
+
+**A measured cost is an assumption.** Their cost and period come from a
+run. A bound that rests on them is "certified, assuming the measured
+budget" in the verdict's words, the same standing as a callback's measured
+budget (#620's MEASURED label), never "guaranteed". The certificate names
+the run they came from, and the premise of section 4 judges every later run
+against them.
+
+**Their work is not periodic, so it needs a stated bound.** What the
+middleware threads do in steady state:
+
+| work | driven by | what bounds it |
+|---|---|---|
+| receiving user data | the subscribed topics' publishers | the topics' rates, already in the contract (the receive thread runs once per sample delivered, plus the heartbeats below) |
+| heartbeats and acknowledgements (reliable QoS) | the number of matched reliable endpoints and the heartbeat period | matched endpoints × (1 / heartbeat period), from the endpoints this process created (`endpoints.tsv`) and Fast DDS's heartbeat period (default 3 s; stated where changed) |
+| participant announcements | the number of participants in the domain | participants × (1 / announcement period); Fast DDS announces every 3 s by default |
+| discovery of a new participant or endpoint | a node joining or leaving | **not periodic**: bounded only by a stated arrival curve of graph changes |
+
+So the terms state, per middleware thread, `cost` per job and an arrival
+curve, not a bare period:
+
+```yaml
+terms:
+  middleware_threads:
+    threads:
+      - name: "/safety/detector_box#<receive>"
+        cpu: 6
+        priority: 39
+        cost: <us>                                   # measured, run named
+        arrival: { rate: <Hz>, burst: <n> }          # from the rows above
+    participants: { max: 12 }                        # stated: the domain's ceiling
+    graph_changes: { max: 1, in: 10s }               # stated: discovery's arrival curve
+```
+
+The participant ceiling and the graph-change curve are **stated
+requirements of the deployment**, not measurements: a run cannot show how
+many participants a domain will ever hold. The census run had 11
+participants (ten processes and play_launch) and one graph change in
+steady state (`locks.json` `graph_changes`).
+
+**A participant joining mid-run is a covered phase, not an exclusion.**
+`locks.json` already splits holds into startup, steady state and graph
+change. A bound used while the system runs has to hold through graph
+changes, since a monitoring tool or a respawn can join at any time. So the
+blocking term for a lock is max(steady, graph_change), as `locks.json`'s
+note already says, and the middleware threads' cost includes their
+graph-change jobs at the stated arrival curve. Only **startup**, before
+the plan's first release, is outside the bound, and the premise says so.
+The premise of section 4 checks the stated curve: more participants than
+`participants.max`, or graph changes faster than stated, is a broken
+premise for that window, named, not a silent widening.
+
 ## 3. What the checker needs stated
 
 Per CPU case (format 5), as agreed with play 133 (who writes it) and
@@ -303,8 +381,15 @@ Each fact stated in section 3 is a premise the run judges, as the existing
 - **The transport** (2.1): `dds_report.txt` lists the transports each
   participant opened; a real-time participant with shared memory open
   under a stated `udpv4` is a broken premise.
-- A bound proved on steady-state figures holds only while no graph change
-  occurs (`locks.json`); the premise says which phases it covered.
+- The middleware threads' stated arrival (2.5): participants counted in
+  the domain (`discovery.json`, Health's `discovery_pressure` source) against
+  `participants.max`, and graph changes against their curve. A window that
+  breaks either is named.
+- The phases: a bound covers steady state **and** graph changes (2.5);
+  only startup is excluded, and the premise reports which phases each
+  window held through.
+- The transport's measured range (2.1): `rt_transport_unmeasured` and
+  `large_udp_message` for a real-time topic outside `measured_for`.
 
 ## 5. Prototype plan
 
