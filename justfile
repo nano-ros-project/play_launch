@@ -1007,7 +1007,7 @@ test-ir:
 # cases are written to tmp/rta_check_cases.jsonl and the check says SKIP.
 test-lean-rta:
     #!/usr/bin/env bash
-    set -e
+    set -eo pipefail
     # The checker of the ros-contract tag the manifests pin, built once in
     # cargo's checkout of it ($RTA_CHECK or $RLM_PROOFS override).
     mkdir -p tmp
@@ -1021,6 +1021,10 @@ test-lean-rta:
     fi
     cd src/ros-launch-resolve
     if [ -n "$exe" ]; then
+        # Every test that needs the checker has to be in here: without one it
+        # skips and passes. scripts/lean_tests_ran.py reads this and fails.
+        log="$OLDPWD/tmp/lean_rta.log"
+        {
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         # A third oracle (#34 (a)): ros-contract's simulator on those cases.
@@ -1031,14 +1035,17 @@ test-lean-rta:
         # A cluster with its dispatch lag and interrupt sources (format 12, #407).
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
             cargo test -p ros-launch-rt-engine --test lean_cluster_irq -- --nocapture
-        # A plan's own certificates, through `check`'s path.
-        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file a_timer_feeding_its_own_level_is_judged_jointly the_engine_and_the_lean_checker_agree_on_generated_systems
+        # A plan's own certificates, through `check`'s path: the whole module,
+        # since a list of names left new tests out.
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" cargo test -p ros-launch-resolve --lib -- --nocapture ros::sched_rta::tests
+        } 2>&1 | tee "$log"
+        python3 ../../scripts/lean_tests_ran.py --log "$log"
     else
         echo "SKIP: lean-rta: no rta-check of the pinned ros-contract (see above); cases written to $cases, not checked"
         env -u RTA_CHECK RTA_CHECK_CASES="$cases" \
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         env -u RTA_CHECK -u RLM_PROOFS \
-            cargo test -p ros-launch-resolve --lib -- --nocapture the_lean_checker composables_run_by_rank a_stream_that_holds_proves_what_a_message_releases a_chain_through_a_node_with_no_case_is_written_with_a_stated_leg a_stated_tail_is_charged_and_certified a_pool_s_serialised_core_has_its_arithmetic_checked a_cluster_is_written_as_format_12_only_on_its_premises a_cluster_reads_its_lag_and_interrupt_rows_from_the_platform_file a_timer_feeding_its_own_level_is_judged_jointly
+            cargo test -p ros-launch-resolve --lib -- --nocapture ros::sched_rta::tests
     fi
 
 # #34 (a): the engine against ros-contract's Lean checker on `systems`
@@ -1604,6 +1611,7 @@ check:
     # #107: the parity comparator reads a node-keyed param section as that
     # node's only, so a file aimed at the wrong node still fails parity.
     step "Parity comparator self-test" python3 -I scripts/compare_models.py --self-test
+    step "Lean test guard self-test" python3 -I scripts/lean_tests_ran.py --self-test
 
     step_tool "C++ (cpplint)" ament_cpplint ament_cpplint {{cpp_packages}}
 
