@@ -88,6 +88,43 @@ def code_sites(rule: str, files: dict[Path, str]) -> list[str]:
     return sorted(sites)
 
 
+def body_end(t: str, open_at: int) -> int:
+    """The index past the `}` that closes the `{` at `open_at`, skipping
+    braces inside comments, strings, raw strings and char literals."""
+    depth, j, n = 1, open_at + 1, len(t)
+    while j < n and depth:
+        c = t[j]
+        if t.startswith("//", j):
+            j = t.find("\n", j)
+            j = n if j < 0 else j
+            continue
+        if t.startswith("/*", j):
+            j = t.find("*/", j + 2)
+            j = n if j < 0 else j + 2
+            continue
+        raw = re.match(r'b?r(#*)"', t[j : j + 20]) if c in "rb" and not t[j - 1].isalnum() else None
+        if raw:
+            close = '"' + raw.group(1)
+            j = t.find(close, j + raw.end())
+            j = n if j < 0 else j + len(close)
+            continue
+        if c == '"':
+            j += 1
+            while j < n and t[j] != '"':
+                j += 2 if t[j] == "\\" else 1
+            j += 1
+            continue
+        if c == "'":
+            # a char literal ('{', '\\'', '\\u{..}'), not a lifetime ('a)
+            m = re.match(r"'(?:\\.[^']*|[^'\\])'", t[j : j + 12])
+            if m:
+                j += m.end()
+                continue
+        depth += {"{": 1, "}": -1}.get(c, 0)
+        j += 1
+    return j
+
+
 def test_bodies() -> dict[str, str]:
     """Every test function's name and body, unit and integration."""
     out = {}
@@ -98,11 +135,7 @@ def test_bodies() -> dict[str, str]:
             t = p.read_text(errors="replace")
             for m in cg.TEST_FN.finditer(t):
                 open_at = t.find("{", m.end())
-                depth, j = 1, open_at + 1
-                while j < len(t) and depth:
-                    depth += {"{": 1, "}": -1}.get(t[j], 0)
-                    j += 1
-                out[m.group(1)] = t[open_at:j]
+                out[m.group(1)] = t[open_at : body_end(t, open_at)]
     return out
 
 
@@ -296,6 +329,9 @@ def render(table, ids, files, bodies, props, muts, version) -> str:
 
 
 def self_test(files, tests, decls) -> None:
+    body = 'fn t() { let s = "a } b"; let r = r#"{ "x" }"#; let c = \'}\'; // }\n "best-effort-starved" } after'
+    end = body_end(body, body.index("{"))
+    assert body[:end].endswith('"best-effort-starved" }'), body[:end]
     ids = {"a-rule": "static"}
     good = {
         "rule": [{"id": "a-rule", "lean": ["RlmProofs.Check.answer_sound"]}],

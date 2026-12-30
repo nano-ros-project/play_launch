@@ -1058,8 +1058,11 @@ mutants-engine jobs="6":
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
     cd src/ros-launch-resolve
+    # nextest in release: the engine's suite takes 19 minutes under a debug
+    # `cargo test` and under a minute this way, so a run is hours, not days.
     TMPDIR="$scratch" cargo mutants -p ros-launch-rt-engine \
         -f rt-engine/src/lib.rs -f rt-engine/src/cluster.rs -f rt-engine/src/pool.rs \
+        --test-tool nextest --profile release \
         -j {{jobs}} -o "$out"
     echo "missed mutants: $out/mutants.out/missed.txt"
 
