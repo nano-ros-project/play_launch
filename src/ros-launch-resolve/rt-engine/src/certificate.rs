@@ -52,6 +52,7 @@
 //! what a stream that holds takes on trust: its `best`, `dmin` and `dmax`.
 
 use crate::{Arrival, Core, Dispatch, Fact, Ns, Outcome, Release, Verdict};
+#[cfg(any(test, feature = "old-writer"))]
 use serde::Serialize;
 
 /// The case format this writes (`format` in rlm's document) where no
@@ -69,6 +70,23 @@ pub const FORMAT_RELEASES: u32 = 5;
 /// streams between them.
 pub const FORMAT_SYSTEM: u32 = 6;
 
+/// Whether the certificate crate's `line` for `case` says what this crate's
+/// own serde writer did, JSON-equal: the differential the move onto
+/// ros-contract's certificate crate rests on (#31). `Err` shows both.
+#[cfg(any(test, feature = "old-writer"))]
+pub fn same_as_old_writer<T: Serialize>(case: &T, line: &str) -> Result<(), String> {
+    let old = serde_json::to_value(case).map_err(|e| e.to_string())?;
+    let new: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("not JSON: {e}: {line}"))?;
+    if old == new {
+        Ok(())
+    } else {
+        Err(format!(
+            "the certificate crate writes it differently:\n old: {old}\n new: {line}"
+        ))
+    }
+}
+
 /// The format of a system with routes (ros-contract #30, v0.3.81): format 6
 /// and chains of tasks joined by its streams, each with a bound.
 pub const FORMAT_ROUTES: u32 = 7;
@@ -82,7 +100,8 @@ pub const FORMAT_CLUSTER_IRQ: u32 = 12;
 /// dispatch lag and interrupt sources (format 12). Its claims hold jointly:
 /// `rta-check` answers each `bounded` only when every one passes
 /// `claimTestIrq` (`answer_irq_sound`), else names the claim at fault.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct ClusterCase {
     pub format: u32,
     pub id: String,
@@ -91,13 +110,15 @@ pub struct ClusterCase {
     pub claims: Vec<ClusterClaim>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct ClusterFacts {
     pub cluster: Cluster,
     pub tasks: Vec<crate::cluster::LevelTask>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Cluster {
     pub cpus: u32,
     pub policy: &'static str,
@@ -106,10 +127,11 @@ pub struct Cluster {
     pub irq: Vec<crate::cluster::IrqSource>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct ClusterClaim {
     pub task: usize,
-    #[serde(rename = "R")]
+    #[cfg_attr(any(test, feature = "old-writer"), serde(rename = "R"))]
     pub r: Ns,
 }
 
@@ -124,7 +146,8 @@ pub const FORMAT_POOL: u32 = 11;
 
 /// A pool of an executor whose dispatch a test pins as work-conserving, as
 /// ros-contract's checker reads it (format 11): one bound `R` for every job.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct PoolCase {
     pub format: u32,
     pub id: String,
@@ -133,7 +156,8 @@ pub struct PoolCase {
     pub claim: PoolClaim,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct PoolFacts {
     pub pool: PoolHead,
     pub jobs: Vec<PoolJob>,
@@ -141,7 +165,8 @@ pub struct PoolFacts {
 }
 
 /// The pool, its dispatch and what its run keeps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct PoolHead {
     pub thread: String,
     pub set: Vec<u32>,
@@ -157,7 +182,8 @@ pub struct PoolHead {
 }
 
 /// The executor and the test that pin its dispatch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct PinnedBy {
     pub executor: String,
     pub version: String,
@@ -167,20 +193,25 @@ pub struct PinnedBy {
 
 /// One callback of the pool. `releases` is `proved`, `stream` (with
 /// `from`, stated) or `unproved`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct PoolJob {
     pub task: String,
     pub cost: Ns,
     pub period: Ns,
     pub jitter: Ns,
     pub releases: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     pub from: Option<String>,
 }
 
 /// Work of the set at the pool's priority (`equal`, with its own bound
 /// `R`) or above (`above`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct PoolAbove {
     pub name: String,
     pub cpu: u32,
@@ -188,16 +219,23 @@ pub struct PoolAbove {
     pub period: Ns,
     pub jitter: Ns,
     pub priority: String,
-    #[serde(rename = "R", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(rename = "R", skip_serializing_if = "Option::is_none")
+    )]
     pub r: Option<Ns>,
     pub releases: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     pub from: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct PoolClaim {
-    #[serde(rename = "R")]
+    #[cfg_attr(any(test, feature = "old-writer"), serde(rename = "R"))]
     pub r: Ns,
 }
 
@@ -225,7 +263,8 @@ pub const FORMAT_BELOW: u32 = 14;
 /// above the whole core: what of the pool's `above` and `equal` work is on
 /// `cpu`, and the pool's demand over a window `R - 1` longer, `R` its
 /// format 11 bound. The core's claims are answered only where the pool is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct BelowCase {
     pub format: u32,
     pub id: String,
@@ -332,7 +371,8 @@ impl ClusterCase {
 /// one period, and the consumer's jitter at least the producer's plus the
 /// spread of its response and the delivery. ros-contract proves what a stream
 /// that holds gives every run that keeps it (`system_sound`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct SystemCase {
     pub format: u32,
     pub id: String,
@@ -341,10 +381,16 @@ pub struct SystemCase {
     pub streams: Vec<Stream>,
     /// Format 7: each chain of tasks joined by `streams`, with its bound.
     /// Absent in a format 6 line, where it is a decode error.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Vec::is_empty")
+    )]
     pub routes: Vec<Route>,
     /// Format 10: routes joined by external legs, with a bound each.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Vec::is_empty")
+    )]
     pub chains: Vec<Chain>,
 }
 
@@ -352,15 +398,17 @@ pub struct SystemCase {
 /// starting and ending with a route. The checker sums each route's total and
 /// each leg's stated bound. A leg is never checked: a chain certified
 /// through one is certified on its statement (`assumed.legs`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Chain {
     pub legs: Vec<Leg>,
     pub bound: Ns,
 }
 
 /// A leg of a [`Chain`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
+#[cfg_attr(any(test, feature = "old-writer"), serde(rename_all = "snake_case"))]
 pub enum Leg {
     Route(RouteLeg),
     /// From the route before publishing on its output to the route after
@@ -373,7 +421,8 @@ pub enum Leg {
 }
 
 /// A route within a chain: a first task and the streams it crosses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct RouteLeg {
     pub start: End,
     pub streams: Vec<usize>,
@@ -385,7 +434,8 @@ pub struct RouteLeg {
 /// stream's `dmax`: `certified` where that is at most `bound`, every task is
 /// answered bounded and every stream holds (`route_check_sound`), assuming
 /// no message on the route is lost.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Route {
     pub start: End,
     pub streams: Vec<usize>,
@@ -393,7 +443,8 @@ pub struct Route {
 }
 
 /// A task of a system: its case's place in `cases` and its task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct End {
     pub case: usize,
     pub task: usize,
@@ -401,7 +452,8 @@ pub struct End {
 
 /// One stream of a system. `best`, `dmin` and `dmax` are stated and never
 /// checked: the checker names them as assumed for a stream that holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Stream {
     pub consumer: End,
     pub producer: End,
@@ -517,7 +569,8 @@ impl SystemCase {
 }
 
 /// One case: one core and the claims to check on it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Case {
     pub format: u32,
     pub id: String,
@@ -526,31 +579,40 @@ pub struct Case {
     pub origin: &'static str,
     pub check: &'static str,
     /// Format 4: where `R` ends. Always `"callback"` here.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     pub r_ends: Option<&'static str>,
     pub claims: Vec<Claim>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Producer {
     pub name: String,
     pub version: String,
 }
 
 /// `CoreFacts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Facts {
     pub tasks: Vec<Task>,
     pub locks: bool,
     pub tail: bool,
     pub slot: Vec<u32>,
     /// Format 4: each task's own tail, for the tasks that state one.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     pub tail_cost: Option<Vec<TailCost>>,
 }
 
 /// One task's tail (`facts.tail_cost`, format 4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct TailCost {
     pub task: usize,
     pub cost: Ns,
@@ -569,7 +631,8 @@ impl Facts {
 }
 
 /// `Rta.Task`, with the per-task premises of `CoreFacts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Task {
     pub level: u32,
     pub rank: u32,
@@ -585,34 +648,43 @@ pub struct Task {
     /// keep its `period` and `jitter` (a callback a message releases); absent
     /// is proved. Format 6: `"stream"` where a stream of the system may
     /// prove them.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     pub releases: Option<&'static str>,
     /// Format 5 on (ros-contract #220): a timer its executor can set late,
     /// by the read-to-sleep section and the jitter it has besides. `jitter`
     /// already holds the lateness; the checker computes it again and refuses
     /// a jitter below `base_jitter` plus it.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        any(test, feature = "old-writer"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     pub set_late: Option<SetLate>,
 }
 
 /// `facts.tasks[m].set_late` (ros-contract #220).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct SetLate {
     pub section: Ns,
     pub base_jitter: Ns,
 }
 
 /// One claim: task `task` responds within `R` of its actual release.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Claim {
     pub task: usize,
-    #[serde(rename = "R")]
+    #[cfg_attr(any(test, feature = "old-writer"), serde(rename = "R"))]
     pub r: Ns,
     pub found: Found,
 }
 
 /// `Found`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "old-writer"), derive(Serialize))]
 pub struct Found {
     pub blocking: Ns,
     pub length: Ns,
@@ -1536,6 +1608,8 @@ mod tests {
         .unwrap();
         let ranks: Vec<u32> = ok.facts.tasks.iter().map(|t| t.rank).collect();
         assert_eq!(ranks, [1, 2, 0], "box's after equal's");
+        // #31: a ranked tie, as ros-contract's certificate crate writes it.
+        same_as_old_writer(&ok, &crate::cert_line::CertLine::line(&ok).unwrap()).unwrap();
         assert!(
             ok.facts
                 .tasks
@@ -1557,6 +1631,7 @@ mod tests {
         )
         .unwrap();
         assert!(flat.facts.tasks.iter().all(|t| t.rank == 0));
+        same_as_old_writer(&flat, &crate::cert_line::CertLine::line(&flat).unwrap()).unwrap();
     }
 
     /// Two threads at one priority are one level, each its own slot: the
@@ -1574,6 +1649,8 @@ mod tests {
         };
         let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
         let case = case(&core, &verdicts, "tie", producer(), NONE).unwrap();
+        // #31: a ranked tie, as ros-contract's certificate crate writes it.
+        same_as_old_writer(&case, &crate::cert_line::CertLine::line(&case).unwrap()).unwrap();
         let levels: Vec<u32> = case.facts.tasks.iter().map(|t| t.level).collect();
         assert_eq!(levels, [1, 1, 0]);
         assert_eq!(case.facts.slot, [0, 1, 2]);
