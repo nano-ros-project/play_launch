@@ -53,6 +53,10 @@ const MS: f64 = 1e6;
 /// The last part is what the case assumes, in words for `--explain`.
 type ClusterResult = Result<(ClusterCase, Vec<String>, String), String>;
 
+/// Each callback a cluster bounds: its cluster's CPUs, whether a message
+/// releases it, and its task's index in the cluster's case (#648).
+pub type ClusterCallbacks = BTreeMap<String, (Vec<u32>, bool, usize)>;
+
 /// A cluster's CPUs and its [`ClusterResult`].
 type ClusterEntry = (Vec<u32>, ClusterResult);
 
@@ -741,7 +745,7 @@ pub struct Responses {
     /// The callbacks a cluster's analysis bounds (format 12), each with its
     /// cluster's CPUs, whether a message releases it, and its task's index in
     /// the cluster's case.
-    pub cluster_callbacks: BTreeMap<String, (Vec<u32>, bool, usize)>,
+    pub cluster_callbacks: ClusterCallbacks,
     /// Of the claims of [`Self::pool_twins`]: accepted, and claimed.
     pub pool_arithmetic: (usize, usize),
     /// Each node that states `concurrency:` in a container that runs its
@@ -1007,7 +1011,7 @@ struct Builder<'a> {
     /// As [`Responses::clusters`].
     clusters: std::cell::RefCell<Vec<ClusterEntry>>,
     /// As [`Responses::cluster_callbacks`].
-    cluster_callbacks: std::cell::RefCell<BTreeMap<String, (Vec<u32>, bool, usize)>>,
+    cluster_callbacks: std::cell::RefCell<ClusterCallbacks>,
     /// A case states a thread that runs by rank beside threads of its
     /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
     ranked_ties: std::cell::Cell<bool>,
