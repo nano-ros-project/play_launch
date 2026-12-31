@@ -2698,6 +2698,79 @@ mod tests {
         );
     }
 
+    /// #34: what may hold the CPU once ahead of a rank's window is the core's
+    /// known critical sections together with the longest less urgent callback
+    /// of its thread: the two add. A missing section or cost adds nothing.
+    #[test]
+    fn a_ranks_blocking_is_the_cores_sections_and_the_longest_less_urgent_callback() {
+        let ranked = |rank, c: Callback| Callback { rank, ..c };
+        let missing = Callback {
+            cost: Fact::Missing("cost".into()),
+            ..ranked(0, cb("unknown", 1, 100, 0))
+        };
+        let cores = [Core {
+            threads: vec![Thread {
+                dispatch: Dispatch::Ranked,
+                ..thread(
+                    "t",
+                    1,
+                    vec![
+                        ranked(3, cb("urgent", 1, 100, 0)),
+                        ranked(2, cb("middle", 7, 100, 0)),
+                        ranked(1, cb("slow", 4, 100, 0)),
+                        missing,
+                    ],
+                )
+            }],
+            blocking: vec![
+                Blocking {
+                    name: "lock".into(),
+                    longest: Fact::Known(10 * MS),
+                },
+                Blocking {
+                    name: "other".into(),
+                    longest: Fact::Known(3 * MS),
+                },
+                Blocking {
+                    name: "unstated".into(),
+                    longest: Fact::Missing("its longest hold".into()),
+                },
+            ],
+            ..Default::default()
+        }];
+        let at = |rank| Level {
+            core: 0,
+            thread: 0,
+            rank,
+        };
+        // 10 + 3 of sections, and the middle one (7), the longest below rank 3.
+        assert_eq!(at(Some(3)).blocking(&cores), 20 * MS);
+        // Below rank 2 only the slow one (4).
+        assert_eq!(at(Some(2)).blocking(&cores), 17 * MS);
+        // Nothing below the least urgent; a thread with no rank has none.
+        assert_eq!(at(Some(0)).blocking(&cores), 13 * MS);
+        assert_eq!(at(None).blocking(&cores), 13 * MS);
+    }
+
+    /// #34: `shorter` is a response strictly below the window. Where counting
+    /// the runs one by one gives the window itself, there is nothing shorter.
+    #[test]
+    fn a_run_by_run_end_equal_to_the_window_is_not_shorter() {
+        for dispatch in [Dispatch::AnyOrder, Dispatch::Ranked] {
+            let core = Core {
+                threads: vec![Thread {
+                    dispatch,
+                    ..thread("t", 1, vec![cb("alone", 3, 10, 0)])
+                }],
+                ..Default::default()
+            };
+            let analysis = analyse(std::slice::from_ref(&core));
+            let v = &analysis.verdicts[0][0];
+            assert_eq!(v.outcome, Outcome::Bounded(3 * MS));
+            assert_eq!(analysis.shorter(v), None, "{dispatch:?}");
+        }
+    }
+
     #[test]
     fn the_callback_already_running_is_met() {
         let core = Core {

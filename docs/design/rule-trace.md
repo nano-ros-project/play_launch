@@ -4,13 +4,13 @@
 
 Each response-time rule and run-time monitor of play_launch, with the code that emits it, the tests that name it, the guarantees-ledger properties that cite it, its mutant results, and the Lean declarations of ros-contract v0.3.97 it rests on. **no theorem** marks a rule nothing proves: those are the gaps the ledger records. Code, tests and properties are read off the tree on every run; only the theorems are written down, and each is checked against the pinned proofs.
 
-Mutants: recorded 2026-12-30 at b4996292, caught of caught, missed and timed out, per file.
+Mutants: recorded per file (cluster.rs, pool.rs 2026-12-30 at b4996292; lib.rs 2026-12-31 at 01874703), caught of caught, missed and timed out.
 
 ## Analyses
 
 | Analysis | Code | Tests | Mutants | Lean |
 |---|---|---|---|---|
-| **Fixed priority on one CPU (formats 1-5)** (`fixed-priority-core`) | `lib::analyse`<br>`certificate::case` | `every_bounded_verdict_is_a_case_the_lean_checker_accepts`<br>`one_callback_per_thread_is_the_textbook_busy_period`<br>`no_simulated_response_exceeds_its_bound`<br>`the_engine_is_never_below_the_proved_bound`<br>`a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused` | lib.rs: 253/331 caught | `RlmProofs.Check.answer_sound`<br>`RlmProofs.Check.answerAll_sound`<br>`RlmProofs.Check.answerTail_sound`<br>`RlmProofs.Check.answerOwnTailRel_sound` |
+| **Fixed priority on one CPU (formats 1-5)** (`fixed-priority-core`) | `lib::analyse`<br>`certificate::case` | `every_bounded_verdict_is_a_case_the_lean_checker_accepts`<br>`one_callback_per_thread_is_the_textbook_busy_period`<br>`no_simulated_response_exceeds_its_bound`<br>`the_engine_is_never_below_the_proved_bound`<br>`a_tail_is_a_case_the_lean_checker_accepts_and_a_bound_without_it_is_refused` | lib.rs: 254/331 caught | `RlmProofs.Check.answer_sound`<br>`RlmProofs.Check.answerAll_sound`<br>`RlmProofs.Check.answerTail_sound`<br>`RlmProofs.Check.answerOwnTailRel_sound` |
 | **Callbacks run by rank in play_launch's container** (`ranked`) | `certificate::case` | `ranked_callbacks_are_cases_the_lean_checker_accepts` | not run | `RlmProofs.Check.answer_congr_behind` |
 | **Messages between CPUs as streams (formats 6, 13)** (`streams`) | `certificate::system_case` | `a_stream_that_holds_proves_what_a_message_releases`<br>`the_lean_checker_judges_a_cpu_with_messages` | not run | `RlmProofs.Check.system_sound`<br>`RlmProofs.Check.joint_sound` |
 | **The fixed point between CPUs** (`holistic`) | `pool::settle` | `the_wait_of_a_receiving_thread_is_inside_the_bound`<br>`a_cycle_of_messages_ends_without_a_bound` | pool.rs: 75/98 caught | **no theorem**: the engine's iteration between CPUs; a stream that holds is proved by system_sound, the iteration that finds the jitters is not |
@@ -21,7 +21,7 @@ Mutants: recorded 2026-12-30 at b4996292, caught of caught, missed and timed out
 | **play_launch's pinned pool (format 11)** (`pool-pinned`) | `pool::pinned` | `no_response_of_a_pinned_pool_passes_its_bound`<br>`a_pinned_pool_is_written_as_a_pool_case_and_certified`<br>`the_container_s_dispatch_replays_as_the_fair_rule` | pool.rs: 75/98 caught | **no theorem**: the checker certifies the pool case's arithmetic only (bounded, never proved); the work-conserving dispatch it assumes is pinned by the container's dispatch replay, not proved (#572) |
 | **Threads below a pinned pool (format 14)** (`below-pool`) | `certificate::below_case` | `a_thread_below_a_pinned_pool_is_certified_with_the_pool_s_charge` | not run | `RlmProofs.Check.pool_below_bounded`<br>`RlmProofs.Check.pool_below_bounded_within` |
 | **A stock multi-threaded executor, serialised onto one CPU** (`pool-serialised`) | `pool::serialized` | `no_response_of_a_pool_exceeds_its_bound`<br>`a_pool_on_several_cpus_is_serialised`<br>`a_pool_s_serialised_core_has_its_arithmetic_checked` | pool.rs: 75/98 caught | **no theorem**: the reduction of the pool to one serialised core is not proved (ros-contract #172); the serialised core's arithmetic is checked |
-| **Timers an executor sets late (`sleep_setup`)** (`late-timers`) | `lib::analyse_timers` | `no_timer_set_late_ends_after_its_bound`<br>`the_attack_notices_how_late_a_timer_is_set`<br>`a_timer_can_be_set_late` | lib.rs: 253/331 caught | **no theorem**: a CPU with a timer set late writes no case until set_late (ros-contract v0.3.89, #605) |
+| **Timers an executor sets late (`sleep_setup`)** (`late-timers`) | `lib::analyse_timers` | `no_timer_set_late_ends_after_its_bound`<br>`the_attack_notices_how_late_a_timer_is_set`<br>`a_timer_can_be_set_late` | lib.rs: 254/331 caught | **no theorem**: a CPU with a timer set late writes no case until set_late (ros-contract v0.3.89, #605) |
 
 ## Rules of the response-time analysis
 
