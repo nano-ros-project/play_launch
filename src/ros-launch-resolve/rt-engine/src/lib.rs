@@ -659,6 +659,14 @@ fn known_blocking(core: &Core) -> Ns {
     known.sum()
 }
 
+/// Whether a message releases `c`: then its releases as seen from outside its
+/// CPU's window hold its producer's response.
+fn by_message(c: &Callback) -> bool {
+    c.releases
+        .iter()
+        .any(|r| matches!(r, Release::After { .. }))
+}
+
 /// A callback's releases as seen from outside, with nothing else to charge.
 fn late(outside: &HashMap<&str, Seen>, name: &str) -> Inside {
     let seen = outside.get(name).cloned().unwrap_or_default();
@@ -752,17 +760,24 @@ impl<'a> System<'a> {
     }
 
     /// `callback`'s releases inside the busy window of `level`.
+    /// `reads` is set where a release is taken as seen from outside the
+    /// window for a callback a message releases: that reads its producer's
+    /// response (#659).
     fn inside(
         &self,
         callback: &'a Callback,
         level: Level,
         outside: &HashMap<&'a str, Seen>,
         done: &mut HashMap<&'a str, Option<Inside>>,
+        reads: &mut bool,
     ) -> Inside {
         match done.get(callback.name.as_str()) {
             Some(Some(found)) => return found.clone(),
             // A cycle of messages.
-            Some(None) => return late(outside, &callback.name),
+            Some(None) => {
+                *reads = true;
+                return late(outside, &callback.name);
+            }
             None => {}
         }
         done.insert(&callback.name, None);
@@ -781,6 +796,7 @@ impl<'a> System<'a> {
                         .is_some_and(|&at| level.holds(self.cores, at));
                     let (Some(producer), true) = (self.callback(p), here) else {
                         // One producer outside the window: as seen from outside.
+                        *reads = true;
                         out = late(outside, &callback.name);
                         break;
                     };
@@ -788,12 +804,13 @@ impl<'a> System<'a> {
                         Fact::Known(t) => t.saturating_add(blocking),
                         Fact::Missing(_) => blocking,
                     };
-                    let before = self.inside(producer, level, outside, done);
+                    let before = self.inside(producer, level, outside, done, reads);
                     out.extend(before.into_iter().map(|(a, _)| (a, way)));
                 }
             }
         }
         if out.len() > STREAMS {
+            *reads |= by_message(callback);
             out = late(outside, &callback.name);
         }
         done.insert(&callback.name, Some(out.clone()));
@@ -807,6 +824,22 @@ impl<'a> System<'a> {
         outside: &HashMap<&'a str, Seen>,
         by_source: bool,
     ) -> (Vec<Source>, BTreeSet<String>) {
+        let (sources, missing, _) = self.sources_reading(level, outside, by_source);
+        (sources, missing)
+    }
+
+    /// [`Self::sources`], and whether any source read another callback's
+    /// response: a release of a callback a message releases, taken as seen
+    /// from outside the window (#659). Every other source of a window is a
+    /// stated fact: a stated release, a load's work, a section, a cost, or a
+    /// message counted by what releases its producer inside the window.
+    fn sources_reading(
+        &self,
+        level: Level,
+        outside: &HashMap<&'a str, Seen>,
+        by_source: bool,
+    ) -> (Vec<Source>, BTreeSet<String>, bool) {
+        let mut reads = false;
         let core = level.core;
         let here = &self.cores[core];
         let me = &here.threads[level.thread];
@@ -890,8 +923,9 @@ impl<'a> System<'a> {
                     }
                 };
                 let releases = if by_source {
-                    self.inside(c, level, outside, &mut done)
+                    self.inside(c, level, outside, &mut done, &mut reads)
                 } else {
+                    reads |= by_message(c);
                     late(outside, &c.name)
                 };
                 for (a, way) in releases {
@@ -911,7 +945,7 @@ impl<'a> System<'a> {
                 }
             }
         }
-        (known, missing)
+        (known, missing, reads)
     }
 
     /// What a thread's runs of `cost` CPU time each have to wait for when nothing
@@ -1112,7 +1146,7 @@ impl<'a> System<'a> {
             thread,
             rank: None,
         };
-        let releases = self.inside(c, level, outside, &mut HashMap::new());
+        let releases = self.inside(c, level, outside, &mut HashMap::new(), &mut false);
         let [(Fact::Known(a), _)] = releases[..] else {
             return None;
         };
@@ -1326,12 +1360,19 @@ impl<'a> System<'a> {
         None
     }
 
-    fn verdict(&self, level: Level, outside: &HashMap<&'a str, Seen>) -> (Outcome, Vec<Share>) {
-        let (found, (sources, missing)) = [true, false]
-            .map(|by_source| self.sources(level, outside, by_source))
+    /// The verdict of `level`, its shares, and whether its window read no
+    /// other callback's response ([`Self::sources_reading`]): such a bound
+    /// holds whatever the others' rounds come to (#659).
+    fn verdict(
+        &self,
+        level: Level,
+        outside: &HashMap<&'a str, Seen>,
+    ) -> (Outcome, Vec<Share>, bool) {
+        let (found, (sources, missing, reads)) = [true, false]
+            .map(|by_source| self.sources_reading(level, outside, by_source))
             .map(|s| (window(&s.0), s))
             .into_iter()
-            .min_by_key(|(found, (_, missing))| (!missing.is_empty(), found.is_none(), *found))
+            .min_by_key(|(found, (_, missing, _))| (!missing.is_empty(), found.is_none(), *found))
             .expect("two");
         let full = full(&sources);
         let shares = shares_in(sources, found.unwrap_or(1));
@@ -1346,6 +1387,7 @@ impl<'a> System<'a> {
                 },
             },
             shares,
+            !reads,
         )
     }
 }
@@ -1828,6 +1870,8 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
     let mut round = 0;
     let verdicts = loop {
         let next_outside = system.outside(&outside, &known, settled);
+        // The callbacks whose window read no other callback's response.
+        let mut independent: BTreeSet<String> = BTreeSet::new();
         let mut verdicts: Vec<Vec<Verdict>> = cores
             .iter()
             .enumerate()
@@ -1835,16 +1879,20 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
                 let mut out = Vec::new();
                 for (thread, t) in c.threads.iter().enumerate() {
                     // One window for each rank, or one for the thread.
-                    let mut done: BTreeMap<Option<i64>, (Outcome, Vec<Share>)> = BTreeMap::new();
+                    let mut done: BTreeMap<Option<i64>, (Outcome, Vec<Share>, bool)> =
+                        BTreeMap::new();
                     for cb in &t.callbacks {
                         let rank = match t.dispatch {
                             Dispatch::AnyOrder | Dispatch::Pooled => None,
                             Dispatch::Ranked => Some(cb.rank),
                         };
                         let level = Level { core, thread, rank };
-                        let (outcome, shares) = done
+                        let (outcome, shares, alone) = done
                             .entry(rank)
                             .or_insert_with(|| system.verdict(level, &next_outside));
+                        if *alone {
+                            independent.insert(cb.name.clone());
+                        }
                         out.push(Verdict {
                             callback: cb.name.clone(),
                             best: cb.best.unwrap_or(0),
@@ -1892,20 +1940,39 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
                     v.outcome = Outcome::Unsettled;
                 }
             }
-            // Nor has anything that a thread of the same system delays.
-            if verdicts
-                .iter()
-                .flatten()
-                .any(|v| matches!(v.outcome, Outcome::Overloaded | Outcome::Unsettled))
-            {
+            // Nor has anything whose window read a response that may still
+            // move: one taken as seen from outside for a callback a message
+            // releases. A window of stated releases, loads, sections and
+            // costs, and of messages counted by what releases their producer
+            // inside it, holds whatever the others' rounds come to (#659).
+            let named = |o: fn(&Outcome) -> bool| -> Vec<&str> {
+                verdicts
+                    .iter()
+                    .flatten()
+                    .filter(|v| o(&v.outcome))
+                    .map(|v| v.callback.as_str())
+                    .collect()
+            };
+            let moving = named(|o| matches!(o, Outcome::Unsettled));
+            let full = named(|o| matches!(o, Outcome::Overloaded));
+            if !moving.is_empty() || !full.is_empty() {
+                let why = if moving.is_empty() {
+                    format!(
+                        "response times that settle: {} have none, on a full CPU",
+                        full.join(", ")
+                    )
+                } else {
+                    format!(
+                        "response times that settle: {} keep raising each other",
+                        moving.join(", ")
+                    )
+                };
                 for v in verdicts.iter_mut().flatten() {
-                    if let Outcome::Bounded(x) = v.outcome {
+                    if let Outcome::Bounded(x) = v.outcome
+                        && !independent.contains(&v.callback)
+                    {
                         v.outcome = Outcome::Unbounded {
-                            missing: vec![
-                                "response times that settle: some keep raising each \
-                                           other"
-                                    .into(),
-                            ],
+                            missing: vec![why.clone()],
                             known: Some(x),
                         };
                     }
@@ -2449,13 +2516,14 @@ mod tests {
         for i in 0..3 {
             assert_eq!(outcome(0, i), Outcome::Unsettled);
         }
-        // ... and what waits for it has no bound, naming why.
+        // ... and what waits for it has no bound, naming why and what still
+        // moves (#659): `x` read `l`'s response.
         let Outcome::Unbounded { missing, .. } = outcome(1, 0) else {
             panic!("{:?}", outcome(1, 0));
         };
         assert_eq!(
             missing,
-            ["response times that settle: some keep raising each other"]
+            ["response times that settle: h, l, also keep raising each other"]
         );
     }
 
