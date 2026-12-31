@@ -217,6 +217,8 @@ pub fn system_case(
         streams,
         routes: None,
         chains: None,
+        // Format 19's cache streams (ros-contract v0.3.96): none yet (#616).
+        cache_streams: None,
     }
 }
 
@@ -512,6 +514,7 @@ pub fn case(
             bursts: Some(false),
             set_late: None,
             releases: None,
+            timer: None,
         })
         .collect();
     let tail_cost: Option<TailCosts> = tails.iter().any(|&t| t > 0).then(|| {
@@ -691,6 +694,7 @@ impl CaseExt for Case {
             bursts: Some(false),
             releases: Some(Releases::Unproved),
             set_late: None,
+            timer: None,
         });
         self.facts.slot.get_or_insert_with(Vec::new).push(at(below));
         self.facts.locks = Some(true);
@@ -1083,6 +1087,7 @@ mod tests {
             bursts: Some(false),
             set_late: None,
             releases: None,
+            timer: None,
         };
         let tasks = [
             Task {
@@ -1525,6 +1530,7 @@ mod tests {
             bursts: Some(false),
             set_late: None,
             releases: None,
+            timer: None,
         };
         let case = |id: &str, claims: Vec<(usize, Ns)>| Case {
             format: FORMAT_RELEASES,
@@ -1590,6 +1596,8 @@ mod tests {
             streams,
             bound: 100,
             entry: None,
+            hops: None,
+            silence: None,
         };
         // 3 + 11 + 7.
         assert_eq!(sys.route_total(end(0, 0), &[1]), Some(21));

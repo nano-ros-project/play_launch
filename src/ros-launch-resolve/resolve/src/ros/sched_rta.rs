@@ -5526,6 +5526,9 @@ fn route_of(
             bound,
             // Format 18's entry stream is not written yet.
             entry: None,
+            // Formats 19 and 20 (ros-contract v0.3.96) are not written yet (#616).
+            hops: None,
+            silence: None,
         };
         let total = system
             .route_total(route.start, &route.streams)
