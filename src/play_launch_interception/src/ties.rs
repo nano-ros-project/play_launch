@@ -17,6 +17,12 @@
 //! [`play_launch_interception_ranked_thread`], found by `dlsym`, as it starts
 //! and as it stops.
 //!
+//! A look is judged by the policy it ran under: the executor yields under
+//! SCHED_FIFO and SCHED_RR only, and a ranked loop can start before the
+//! plan's schedule reaches its thread. The thread's policy is read as it
+//! announces itself and once a second after; a second's looks are judged
+//! only where the policy was SCHED_FIFO or SCHED_RR at both of its ends.
+//!
 //! Once a second, and once more at exit, each announced thread whose counts
 //! moved becomes one `YieldTally` event with its running totals, so a lost
 //! event loses nothing. Costs a thread-local read per yield and per look.
@@ -44,10 +50,24 @@ struct Counts {
     running: AtomicBool,
 }
 
-/// What a tally last sent, per thread: (looks, unyielded, running).
-type Sent = (u64, u64, bool);
+/// What a tally sends: the judged looks, those with no yield, all looks,
+/// the policy and whether the loop runs.
+type Sent = (u64, u64, u64, i32, bool);
 
-static THREADS: Mutex<Vec<(Arc<Counts>, Option<Sent>)>> = Mutex::new(Vec::new());
+/// The looks and the looks with no yield so far, and the policy then.
+type Mark = (u64, u64, i32);
+
+/// What the flusher keeps of one announced thread.
+struct Kept {
+    counts: Arc<Counts>,
+    /// Where its current window started.
+    start: Mark,
+    /// The judged looks and the judged looks with no yield.
+    judged: (u64, u64),
+    sent: Option<Sent>,
+}
+
+static THREADS: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 static SINK: OnceLock<Sink> = OnceLock::new();
 static FLUSHER: OnceLock<()> = OnceLock::new();
 
@@ -70,7 +90,12 @@ pub extern "C" fn play_launch_interception_ranked_thread(on: libc::c_int) {
                 running: AtomicBool::new(true),
                 ..Default::default()
             });
-            THREADS.lock().push((counts.clone(), None));
+            THREADS.lock().push(Kept {
+                start: (0, 0, policy_of(counts.tid)),
+                counts: counts.clone(),
+                judged: (0, 0),
+                sent: None,
+            });
             *m = Some(counts);
             // The loop yields before its first look.
             YIELDED.with(|y| y.set(false));
@@ -131,17 +156,26 @@ fn flush() {
     };
     let now = monotonic_ns();
     let mut events = Vec::new();
-    for (counts, sent) in THREADS.lock().iter_mut() {
-        let at = (
+    for kept in THREADS.lock().iter_mut() {
+        let counts = &kept.counts;
+        let mark = (
             counts.looks.load(Relaxed),
             counts.unyielded.load(Relaxed),
+            policy_of(counts.tid),
+        );
+        kept.start = advance(kept.start, mark, &mut kept.judged);
+        let at = (
+            kept.judged.0,
+            kept.judged.1,
+            mark.0,
+            mark.2,
             counts.running.load(Relaxed),
         );
-        if *sent == Some(at) {
+        if kept.sent == Some(at) {
             continue;
         }
-        *sent = Some(at);
-        events.push(tally(counts.tid, at, policy_of(counts.tid), now));
+        kept.sent = Some(at);
+        events.push(tally(counts.tid, at, now));
     }
     let mut sink = sink.lock();
     for e in &events {
@@ -149,17 +183,34 @@ fn flush() {
     }
 }
 
+/// Ends the window that started at `start` at `now`: its looks count in
+/// `judged` only where the thread ran under a policy whose executor yields
+/// at both ends. Returns the next window's start.
+fn advance(start: Mark, now: Mark, judged: &mut (u64, u64)) -> Mark {
+    let yields = |p: i32| p == libc::SCHED_FIFO || p == libc::SCHED_RR;
+    if yields(start.2) && yields(now.2) {
+        judged.0 += now.0.saturating_sub(start.0);
+        judged.1 += now.1.saturating_sub(start.1);
+    }
+    now
+}
+
 /// The thread's policy as the kernel has it, without the reset-on-fork
 /// flag; -1 where it cannot be read.
 fn policy_of(tid: u32) -> i32 {
     // SAFETY: a plain system call on a thread id.
     let p = unsafe { libc::sched_getscheduler(tid as libc::pid_t) };
-    if p < 0 { -1 } else { p & !libc::SCHED_RESET_ON_FORK }
+    if p < 0 {
+        -1
+    } else {
+        p & !libc::SCHED_RESET_ON_FORK
+    }
 }
 
-/// `handle` carries the looks, `topic_hash` the looks with no yield before
-/// them, `stamp_sec` the policy and `stamp_nanosec` 1 while the loop runs.
-fn tally(tid: u32, (looks, unyielded, running): Sent, policy: i32, now: u64) -> InterceptionEvent {
+/// `handle` carries the judged looks, `topic_hash` those with no yield
+/// before them, `cpu_ns` all looks, `stamp_sec` the policy and
+/// `stamp_nanosec` 1 while the loop runs.
+fn tally(tid: u32, (looks, unyielded, all, policy, running): Sent, now: u64) -> InterceptionEvent {
     InterceptionEvent {
         kind: EventKind::YieldTally,
         _pad: [0; 3],
@@ -168,7 +219,7 @@ fn tally(tid: u32, (looks, unyielded, running): Sent, policy: i32, now: u64) -> 
         stamp_sec: policy,
         stamp_nanosec: running as u32,
         monotonic_ns: now,
-        cpu_ns: 0,
+        cpu_ns: all,
         tid,
         payload_bytes: 0,
         recv_ns: 0,
@@ -215,9 +266,31 @@ mod tests {
 
     #[test]
     fn a_tally_carries_its_running_totals_and_the_policy() {
-        let e = tally(42, (10, 3, true), libc::SCHED_FIFO, 7);
+        let e = tally(42, (10, 3, 12, libc::SCHED_FIFO, true), 7);
         assert_eq!(e.kind, EventKind::YieldTally);
-        assert_eq!((e.tid, e.handle, e.topic_hash), (42, 10, 3));
+        assert_eq!((e.tid, e.handle, e.topic_hash, e.cpu_ns), (42, 10, 3, 12));
         assert_eq!((e.stamp_sec, e.stamp_nanosec), (libc::SCHED_FIFO, 1));
+    }
+
+    /// A look is judged by the policy it ran under (#661): looks without a
+    /// yield under SCHED_OTHER, before the schedule reached the thread, are
+    /// not misses once it runs under SCHED_FIFO, and a window that crosses
+    /// the change is not judged. Misses under SCHED_FIFO are.
+    #[test]
+    fn looks_are_judged_by_the_policy_they_ran_under() {
+        let (other, fifo, rr) = (libc::SCHED_OTHER, libc::SCHED_FIFO, libc::SCHED_RR);
+        let mut judged = (0, 0);
+        let mut at = (0, 0, other);
+        // A second under SCHED_OTHER: 40 looks, none with a yield.
+        at = advance(at, (40, 40, other), &mut judged);
+        // The schedule is applied: the window across it is not judged.
+        at = advance(at, (60, 50, fifo), &mut judged);
+        // Then under SCHED_FIFO and SCHED_RR, yielding each time.
+        at = advance(at, (100, 50, fifo), &mut judged);
+        at = advance(at, (130, 50, rr), &mut judged);
+        assert_eq!(judged, (70, 0));
+        // A miss under SCHED_FIFO counts.
+        advance(at, (140, 52, fifo), &mut judged);
+        assert_eq!(judged, (80, 2));
     }
 }

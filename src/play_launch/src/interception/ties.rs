@@ -46,21 +46,17 @@ pub fn latest() -> Vec<Tally> {
 pub struct Tally {
     pub member: String,
     pub tid: u32,
-    /// `rcl_wait` calls since it announced itself.
+    /// Its `rcl_wait` calls judged: those of the seconds that began and
+    /// ended under SCHED_FIFO or SCHED_RR, whose executor yields.
     pub looks: u64,
     /// Those with no `sched_yield` on the thread since the look before.
     pub unyielded: u64,
+    /// All its `rcl_wait` calls since it announced itself.
+    pub all_looks: u64,
     /// `SCHED_*`, or -1 where the interceptor could not read it.
     pub policy: i32,
     /// Whether its ranked loop still ran at the last tally.
     pub running: bool,
-}
-
-impl Tally {
-    /// Whether the thread runs under a policy whose executor yields.
-    pub fn yields_by_policy(&self) -> bool {
-        self.policy == libc::SCHED_FIFO || self.policy == libc::SCHED_RR
-    }
 }
 
 #[derive(Debug, Default)]
@@ -75,6 +71,7 @@ impl TieBook {
             tid: e.tid,
             looks: e.handle,
             unyielded: e.topic_hash,
+            all_looks: e.cpu_ns,
             policy: e.stamp_sec,
             running: e.stamp_nanosec != 0,
         };
@@ -113,6 +110,5 @@ mod tests {
             .map(|t| (t.tid, t.looks, t.unyielded))
             .collect();
         assert_eq!(rows, [(7, 20, 0), (8, 4, 1)]);
-        assert!(book.by_thread.values().all(Tally::yields_by_policy));
     }
 }

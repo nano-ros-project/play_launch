@@ -289,7 +289,7 @@ pub const RANKED_TIES: &str = "ranked_ties";
 pub fn tie_conditions(ties: &TieInputs) -> Vec<Condition> {
     let mut by_member: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for t in &ties.tallies {
-        if t.yields_by_policy() && t.unyielded > 0 {
+        if t.unyielded > 0 {
             by_member.entry(&t.member).or_default().push(format!(
                 "thread {}: {} of {} looks without a yield",
                 t.tid, t.unyielded, t.looks
@@ -340,6 +340,9 @@ impl TieInputs {
 /// Whether every ranked executor's thread yielded before each look under
 /// SCHED_FIFO and SCHED_RR. Only the threads the executor announced are
 /// judged: a ranked process has other threads that wait without a yield.
+/// The interceptor counts only the looks of seconds that began and ended
+/// under those policies, so looks before the schedule reached a thread,
+/// under which the executor rightly does not yield, are not misses.
 /// A member expected to run one that announced none is not shown. Absent
 /// where the run has no ranked executor, since it is no premise of it.
 fn ranked_ties(ties: &TieInputs) -> Option<Premise> {
@@ -353,11 +356,8 @@ fn ranked_ties(ties: &TieInputs) -> Option<Premise> {
                 .to_string(),
         ));
     }
-    let judged: Vec<&crate::interception::ties::Tally> = ties
-        .tallies
-        .iter()
-        .filter(|t| t.yields_by_policy())
-        .collect();
+    let judged: Vec<&crate::interception::ties::Tally> =
+        ties.tallies.iter().filter(|t| t.looks > 0).collect();
     let missed: Vec<String> = judged
         .iter()
         .filter(|t| t.unyielded > 0)
@@ -2665,6 +2665,7 @@ mod callback_costs_tests {
             tid,
             looks,
             unyielded,
+            all_looks: looks,
             policy,
             running: true,
         }
@@ -2712,7 +2713,7 @@ mod callback_costs_tests {
             judged(&ties(
                 &["/c"],
                 true,
-                vec![tally("/c", 7, 50, 50, libc::SCHED_DEADLINE)]
+                vec![tally("/c", 7, 0, 0, libc::SCHED_DEADLINE)]
             )),
             Some(Status::Unknown)
         );
@@ -2733,7 +2734,7 @@ mod callback_costs_tests {
                 tally("/c", 7, 50, 2, libc::SCHED_FIFO),
                 tally("/c", 8, 50, 1, libc::SCHED_RR),
                 tally("/d", 9, 50, 0, libc::SCHED_FIFO),
-                tally("/d", 10, 50, 50, libc::SCHED_DEADLINE),
+                tally("/d", 10, 0, 0, libc::SCHED_DEADLINE),
             ],
         );
         let c = tie_conditions(&t);

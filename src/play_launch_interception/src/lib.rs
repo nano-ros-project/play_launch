@@ -38,7 +38,6 @@ mod intra;
 mod introspection;
 mod jobs;
 mod locks;
-mod ties;
 mod node_identity;
 mod plugin;
 mod plugin_dispatch;
@@ -47,6 +46,7 @@ mod registry;
 mod sample;
 mod spin;
 mod tf;
+mod ties;
 
 use std::{
     ffi::{CStr, c_char, c_void},
