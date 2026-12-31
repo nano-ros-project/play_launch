@@ -11767,6 +11767,7 @@ overrides:
             lean: Some(RouteVerdict::Certified {
                 total: 0,
                 proved: true,
+                entry: None,
                 lossless: vec![],
                 legs: vec![],
             }),
