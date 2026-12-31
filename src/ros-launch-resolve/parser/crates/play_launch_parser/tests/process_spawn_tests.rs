@@ -264,3 +264,92 @@ def generate_launch_description():
         "{shelled}"
     );
 }
+
+/// A node's environment, in the order the record carries it.
+fn env_names(json: &serde_json::Value, node: &str) -> Vec<String> {
+    let n = json["node"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == node)
+        .unwrap_or_else(|| panic!("no node {node} in {json}"));
+    n["env"]
+        .as_array()
+        .map(|e| {
+            e.iter()
+                .map(|kv| kv[0].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A process's environment comes out in the order launch sets it, the same
+/// on every resolve (#665): `context.environment` is a Python dict, so a set
+/// of a variable already set keeps its place, one set again after an unset
+/// goes to the end, and a node's own `<env>` follows. It came out of a hash
+/// map, in a different order on each run.
+#[test]
+fn the_environment_is_in_the_order_launch_sets_it() {
+    let body = r#"<launch>
+      <set_env name="PL_C" value="1"/>
+      <set_env name="PL_A" value="1"/>
+      <set_env name="PL_B" value="1"/>
+      <set_env name="PL_D" value="1"/>
+      <set_env name="PL_E" value="1"/>
+      <set_env name="PL_A" value="2"/>
+      <unset_env name="PL_B"/>
+      <set_env name="PL_B" value="2"/>
+      <node pkg="demo_nodes_cpp" exec="talker" name="n">
+        <env name="PL_Z" value="own"/>
+        <env name="PL_Y" value="own"/>
+      </node>
+    </launch>"#;
+    for _ in 0..8 {
+        let json = parse(".launch.xml", body);
+        assert_eq!(
+            env_names(&json, "n"),
+            ["PL_C", "PL_A", "PL_D", "PL_E", "PL_B", "PL_Z", "PL_Y"]
+        );
+    }
+}
+
+/// The same through a `.launch.py`, whose state crosses to the Python half
+/// and back at an include (#665): the order survives the crossing, where it
+/// was sorted.
+#[test]
+fn the_environment_keeps_its_order_across_a_python_include() {
+    let _guard = python_test_guard();
+    let mut py = NamedTempFile::with_suffix(".launch.py").unwrap();
+    py.write_all(
+        br#"
+from launch import LaunchDescription
+from launch.actions import SetEnvironmentVariable
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        SetEnvironmentVariable('PL_M', '1'),
+        SetEnvironmentVariable('PL_B', '1'),
+    ])
+"#,
+    )
+    .unwrap();
+    py.flush().unwrap();
+    let body = format!(
+        r#"<launch>
+      <set_env name="PL_Z" value="1"/>
+      <set_env name="PL_A" value="1"/>
+      <include file="{}"/>
+      <set_env name="PL_C" value="1"/>
+      <node pkg="demo_nodes_cpp" exec="talker" name="n"/>
+    </launch>"#,
+        py.path().display()
+    );
+    for _ in 0..4 {
+        let json = parse(".launch.xml", &body);
+        assert_eq!(
+            env_names(&json, "n"),
+            ["PL_Z", "PL_A", "PL_M", "PL_B", "PL_C"]
+        );
+    }
+}
