@@ -122,22 +122,27 @@ fn attack(
         let core = random_core(&mut r);
         let analysis = analyse(&[weaken(&core)]);
         let bounds = &analysis.verdicts[0];
-        if bounds
+        // Every Bounded verdict is judged, beside Overloaded or Unsettled ones
+        // too (#658): skipping those systems hid a simulator harsher than
+        // SCHED_FIFO, and would hide an engine that undercharged them.
+        if !bounds
             .iter()
-            .any(|v| !matches!(v.outcome, Outcome::Bounded(_)))
+            .any(|v| matches!(v.outcome, Outcome::Bounded(_)))
         {
             continue;
         }
         for picks in PICKS {
             for dense in [true, false] {
                 let seen = longest_responses(&core, picks, dense, 150_000, &mut r);
+                // A CPU with an Overloaded verdict states no most work.
                 for window in [3_000, 20_000] {
-                    let most = analysis.most_work(0, window).unwrap();
-                    assert!(weakened || seen.most_work(window) <= most, "seed {seed}");
+                    if let Some(most) = analysis.most_work(0, window) {
+                        assert!(weakened || seen.most_work(window) <= most, "seed {seed}");
+                    }
                 }
                 for ((v, seen), least) in bounds.iter().zip(seen.longest).zip(seen.shortest) {
                     let Outcome::Bounded(window) = v.outcome else {
-                        unreachable!()
+                        continue;
                     };
                     let run = analysis.shorter(v).filter(|_| picks.keeps_order());
                     let bound = run.map_or(window, |run| run.end);
