@@ -114,7 +114,9 @@ evidence = [
   { kind = "test", ref = "a_pinned_pool_is_written_as_a_pool_case_and_certified" },
   { kind = "test", ref = "a_thread_below_a_pinned_pool_is_certified_with_the_pool_s_charge" },
   { kind = "test", ref = "ranks_beside_a_tied_thread_come_after_it" },
-  { kind = "test", ref = "two_ranked_threads_at_one_priority_are_not_proved" },
+  { kind = "test", ref = "two_ranked_threads_at_one_priority_are_proved_at_one_rank" },
+  { kind = "test", ref = "an_rclcpp_thread_of_several_callbacks_waits_a_pass" },
+  { kind = "test", ref = "levels_that_were_refused_are_stated_and_proved_where_the_checker_answers" },
   { kind = "test", ref = "the_ranked_ties_premise_is_judged_from_the_announced_threads" },
   { kind = "test", ref = "a_ranked_executor_is_seen_to_yield_before_each_look" },
   { kind = "test", ref = "a_run_without_ranked_ties_lowers_only_the_bounds_that_rest_on_them" },
@@ -136,7 +138,7 @@ evidence = [
 id = "P1a"
 [property.static]
 status = "partial"
-note = "For composables in play_launch's own single-threaded container each callback has a response time of its own, from the order that container runs them in. For a node with its own main() the analysis assumes nothing about rclcpp's order, only that it never waits while a callback is ready, so all its callbacks share one. The first is proved where every callback of the container is periodic and no other thread has its priority: `check` states it as a certificate (one level, a rank per callback) that ros-contract's Lean checker judges (#234; 6156 of 6156 claims accepted on a small domain, and 0 of 1701 where the callback that may be running is left out). That the executor runs as the certificate says is by its tests, not proved. The second is bounded, not proved."
+note = "For composables in play_launch's own single-threaded container each callback has a response time of its own, from the order that container runs them in. For a node with its own main() the analysis assumes nothing about rclcpp's order, only that it never waits while a callback is ready, so all its callbacks share one. The first is proved where every callback of the container is periodic and no other thread has its priority: `check` states it as a certificate (one level, a rank per callback) that ros-contract's Lean checker judges (#234; 6156 of 6156 claims accepted on a small domain, and 0 of 1701 where the callback that may be running is left out). That the executor runs as the certificate says is by its tests, not proved. The second is stated too (ros-contract #232): rclcpp serves a snapshot of what was ready, so its callbacks are stated as waiting a pass, at one rank, and a priority where two threads run several callbacks is stated at one rank, which claims no order across them. Such a bound is proved where the Lean checker accepts the engine's figure and stays bounded where it does not (8291 of 8687 claims accepted on levels that used to be refused; the rest within a median 1.1 times the figure)."
 evidence = [
   { kind = "rule", ref = "response-time" },
   { kind = "test", ref = "composables_run_by_rank_are_proved" },

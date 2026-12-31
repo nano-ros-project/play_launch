@@ -668,3 +668,165 @@ fn a_claim_above_every_message_is_judged_and_one_beside_a_message_is_not() {
         "lean-rta: releases: {judged} judged above every message, {refused} refused beside one"
     );
 }
+
+/// ros-contract #232: a level holding rclcpp's executor running several
+/// callbacks, or two threads of several callbacks that take turns, is stated
+/// at one rank, with `waits: true` on the rclcpp thread's callbacks. Such a
+/// level was refused (`SeveralCallbacks`, `RanksInTie`). The engine's figure
+/// is proved only where the checker answers it `bounded`; where the
+/// pass-counting bound is looser, it is refused, and the bound play_launch
+/// reports stays bounded. Prints how many are proved and, for the refused,
+/// how much more than the engine's figure the checker accepts.
+#[test]
+fn levels_that_were_refused_are_stated_and_proved_where_the_checker_answers() {
+    use ros_launch_rt_engine::{
+        Arrival, Callback, Core, Dispatch, Fact, Outcome, Release, Thread, simulate::Random,
+    };
+    let mut cases = Vec::new();
+    for seed in 0..3_000u64 {
+        let mut r = Random::new(seed);
+        let threads: Vec<Thread> = (0..1 + r.below(3))
+            .map(|t| Thread {
+                name: format!("t{t}"),
+                priority: 1 + r.below(2) as i32,
+                dispatch: [Dispatch::AnyOrder, Dispatch::Ranked][r.below(2) as usize],
+                callbacks: (0..1 + r.below(3))
+                    .map(|c| {
+                        let period = [20, 50, 100, 200][r.below(4) as usize] * 100;
+                        let cost = 1 + r.below(period / 8);
+                        Callback {
+                            name: format!("t{t}/c{c}"),
+                            cost: Fact::Known(cost),
+                            best: Some(cost),
+                            tail: 0,
+                            rank: r.below(3) as i64,
+                            releases: vec![Release::Every(Fact::Known(Arrival {
+                                period,
+                                jitter: r.below(2) * r.below(period),
+                            }))],
+                        }
+                    })
+                    .collect(),
+                missing: vec![],
+            })
+            .collect();
+        // Only the levels that used to be refused.
+        let was_refused = threads.iter().any(|t| {
+            let level: Vec<&Thread> = threads
+                .iter()
+                .filter(|o| o.priority == t.priority)
+                .collect();
+            (t.dispatch != Dispatch::Ranked && t.callbacks.len() > 1)
+                || level.iter().filter(|o| o.callbacks.len() > 1).count() >= 2
+        });
+        if !was_refused {
+            continue;
+        }
+        let core = Core {
+            threads,
+            ..Default::default()
+        };
+        let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
+        if !verdicts
+            .iter()
+            .any(|v| matches!(v.outcome, Outcome::Bounded(_)))
+        {
+            continue;
+        }
+        let c = case(
+            &core,
+            &verdicts,
+            &format!("level-{seed:04}"),
+            Producer {
+                name: "ros-launch-rt-engine".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
+            Premises {
+                budgeted: false,
+                suspends: false,
+            },
+        )
+        .unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
+        line(&c).unwrap();
+        cases.push(c);
+    }
+    let claims: usize = cases.iter().map(|c| c.claims.len()).sum();
+    assert!(
+        cases.len() > 500 && claims > 1000,
+        "{} cases, {claims} claims",
+        cases.len()
+    );
+    let Ok(exe) = std::env::var("RTA_CHECK") else {
+        eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable; {claims} not checked");
+        return;
+    };
+    let answer = |cases: &[ros_launch_rt_engine::certificate::Case]| -> Vec<bool> {
+        let lines: Vec<String> = cases.iter().map(|c| line(c).unwrap()).collect();
+        let answers = ask(&exe, lines.join("\n") + "\n");
+        assert_eq!(
+            answers.len(),
+            cases.iter().map(|c| c.claims.len()).sum::<usize>()
+        );
+        answers.iter().map(|a| a["answer"] == "bounded").collect()
+    };
+    let first = answer(&cases);
+    let proved = first.iter().filter(|&&b| b).count();
+    // For each refused claim, the least multiple of the engine's figure the
+    // checker accepts, on a doubling then halving search.
+    let mut refused: Vec<(usize, usize)> = Vec::new();
+    let mut k = 0;
+    for (ci, c) in cases.iter().enumerate() {
+        for cl in 0..c.claims.len() {
+            if !first[k] {
+                refused.push((ci, cl));
+            }
+            k += 1;
+        }
+    }
+    let mut factors: Vec<f64> = Vec::new();
+    for factor in [1.1, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0] {
+        if refused.is_empty() {
+            break;
+        }
+        let asked: Vec<_> = refused
+            .iter()
+            .map(|&(ci, cl)| {
+                let mut one = cases[ci].clone();
+                let mut claim = one.claims[cl].clone();
+                claim.r = (claim.r as f64 * factor).ceil() as u64;
+                one.claims = vec![claim];
+                one
+            })
+            .collect();
+        let got = answer(&asked);
+        let mut still = Vec::new();
+        for (i, ok) in got.into_iter().enumerate() {
+            if ok {
+                factors.push(factor);
+            } else {
+                still.push(refused[i]);
+            }
+        }
+        refused = still;
+    }
+    factors.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = factors.get(factors.len() / 2).copied().unwrap_or(1.0);
+    let waits: usize = cases
+        .iter()
+        .map(|c| {
+            c.claims
+                .iter()
+                .filter(|cl| c.facts.tasks[ix(cl.task)].waits == Some(true))
+                .count()
+        })
+        .sum();
+    eprintln!(
+        "lean-rta: levels that were refused: {} cases, {claims} claims ({waits} on a task that waits); \
+         {proved} proved at the engine's figure; of the rest, {} accepted within 10x (median {median}x), \
+         {} not within 10x",
+        cases.len(),
+        factors.len(),
+        refused.len()
+    );
+    assert!(proved > 0, "no claim on such a level was proved");
+}

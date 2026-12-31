@@ -351,13 +351,6 @@ pub fn below_case(
 /// Why a core cannot be stated in the checker's model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unfit {
-    /// A thread runs several callbacks in an order nothing states: rclcpp's
-    /// own executor.
-    SeveralCallbacks(String),
-    /// A thread that runs its callbacks by rank shares its priority with
-    /// another. The model orders a whole level by rank, and no rank relates
-    /// the callbacks of two threads.
-    RanksInTie(String),
     /// Released by several streams, or by another callback's message that
     /// [`crate::Analysis::stated`] did not turn into a period and a jitter.
     NotPeriodic(String),
@@ -427,6 +420,8 @@ pub fn case(
     let mut work: Vec<(i64, u32, Ns, Arrival, Option<String>)> = Vec::new();
     // Each task's tail, by task.
     let mut tails: Vec<Ns> = Vec::new();
+    // Each task's `waits`, by task.
+    let mut waiting: Vec<bool> = Vec::new();
     if let Some(t) = core.threads.iter().find(|t| t.dispatch == Dispatch::Pooled) {
         return Err(Unfit::Pooled(t.name.clone()));
     }
@@ -434,9 +429,24 @@ pub fn case(
         if let Some(m) = t.missing.first() {
             return Err(Unfit::Missing(m.clone()));
         }
-        if t.dispatch != Dispatch::Ranked && t.callbacks.len() > 1 {
-            return Err(Unfit::SeveralCallbacks(t.name.clone()));
-        }
+        // rclcpp's executor serves a snapshot of what was ready: a callback
+        // made ready during a pass waits for the next one, so its runs do
+        // not keep the level's in-order premise. Its callbacks are stated
+        // `waits: true` and answered by passes (ros-contract #232,
+        // `Rta/Passes.lean`).
+        let snapshot = |o: &crate::Thread| o.dispatch != Dispatch::Ranked && o.callbacks.len() > 1;
+        // A level holding such a thread, or two threads of several callbacks
+        // that take turns, is stated at one rank: any order among equal ranks
+        // covers each executor's order and their interleaving (ros-contract
+        // #232), and so claims no order across them.
+        let level: Vec<&crate::Thread> = core
+            .threads
+            .iter()
+            .filter(|o| o.priority == t.priority)
+            .collect();
+        let one_rank = level.iter().any(|o| snapshot(o))
+            || level.iter().filter(|o| o.callbacks.len() > 1).count() >= 2;
+        let waits = snapshot(t);
         let mut ranks: Vec<i64> = t.callbacks.iter().map(|c| c.rank).collect();
         ranks.sort_unstable_by(|a, b| b.cmp(a));
         ranks.dedup();
@@ -449,10 +459,7 @@ pub fn case(
         // (ros-contract's equal ranks, #139), and the ranked thread's ranks
         // come after. Two threads that both run by rank take turns, which no
         // rank order states.
-        let ranked_tie = ranks.len() > 1 && !ties.is_empty();
-        if ranked_tie && ties.iter().any(|o| o.callbacks.len() > 1) {
-            return Err(Unfit::RanksInTie(t.name.clone()));
-        }
+        let ranked_tie = ranks.len() > 1 && !ties.is_empty() && !one_rank;
         // A one-callback thread tied with a thread that runs by rank.
         let beside_ranked = ties.iter().any(|o| {
             let mut r: Vec<i64> = o.callbacks.iter().map(|c| c.rank).collect();
@@ -470,7 +477,7 @@ pub fn case(
                 [Release::Every(Fact::Missing(m))] => return Err(Unfit::Missing(m.clone())),
                 _ => return Err(Unfit::NotPeriodic(cb.name.clone())),
             };
-            let rank = if beside_ranked {
+            let rank = if beside_ranked || one_rank {
                 0
             } else {
                 ranks.iter().position(|&r| r == cb.rank).unwrap() as u32 + u32::from(ranked_tie)
@@ -478,6 +485,7 @@ pub fn case(
             let urgency = 2 * t.priority as i64;
             work.push((urgency, rank, cost, arrival, Some(cb.name.clone())));
             tails.push(cb.tail);
+            waiting.push(waits);
         }
     }
     for l in &core.loads {
@@ -488,6 +496,7 @@ pub fn case(
         let urgency = l.above.map_or(i64::MAX, |p| 2 * p as i64 + 1);
         work.push((urgency, 0, cost, arrival, None));
         tails.push(0);
+        waiting.push(false);
     }
     let blocking = core
         .blocking
@@ -503,7 +512,8 @@ pub fn case(
     let level_of = |u: i64| urgencies.iter().position(|&x| x == u).unwrap() as u64;
     let tasks: Vec<Task> = work
         .iter()
-        .map(|&(u, rank, cost, a, _)| Task {
+        .zip(&waiting)
+        .map(|(&(u, rank, cost, a, _), &waits)| Task {
             level: level_of(u),
             rank: u64::from(rank),
             threshold: level_of(u),
@@ -512,7 +522,7 @@ pub fn case(
             jitter: a.jitter,
             budgeted: Some(premises.budgeted),
             suspends: Some(premises.suspends),
-            waits: Some(false),
+            waits: Some(waits),
             bursts: Some(false),
             set_late: None,
             releases: None,
@@ -1259,18 +1269,26 @@ mod tests {
         }
     }
 
+    /// rclcpp's executor serves a snapshot of what was ready, so a thread of
+    /// several callbacks run by it is stated at one rank with `waits: true`
+    /// on each of its callbacks: their runs may wait a pass, and ros-contract
+    /// answers such a level by passes (#232). It used to be refused.
     #[test]
-    fn a_core_the_model_cannot_state_is_refused_with_its_reason() {
+    fn an_rclcpp_thread_of_several_callbacks_waits_a_pass() {
         let mut two = thread("t", 5, 1, 4, 0);
-        two.callbacks.push(two.callbacks[0].clone());
+        let mut second = two.callbacks[0].clone();
+        second.name = "t/2".into();
+        second.rank = 3;
+        two.callbacks.push(second);
         let core = Core {
-            threads: vec![two],
+            threads: vec![two, thread("u", 4, 1, 10, 0)],
             ..Default::default()
         };
-        assert!(matches!(
-            case(&core, &[], "x", producer(), NONE),
-            Err(Unfit::SeveralCallbacks(_))
-        ));
+        let case = case(&core, &[], "x", producer(), NONE).unwrap();
+        let t: Vec<(u64, Option<bool>)> =
+            case.facts.tasks.iter().map(|t| (t.rank, t.waits)).collect();
+        assert_eq!(t, [(0, Some(true)), (0, Some(true)), (0, Some(false))]);
+        crate::cert_line::round_trip(&case).unwrap();
     }
 
     /// #35: a thread of several workers is standard analysis, not proved, so
@@ -1365,7 +1383,9 @@ mod tests {
     /// #234: beside a thread of one callback at its priority, a thread that
     /// runs by rank is stated with that callback at rank 0, ahead of its
     /// own, since its executor yields to it before each look. Beside one of
-    /// several callbacks it is refused: two such take turns.
+    /// several callbacks the two take turns, which no rank order states: every
+    /// callback of the level is stated at one rank, in any order (#232), and
+    /// an rclcpp thread's callbacks wait a pass.
     #[test]
     fn ranks_beside_a_tied_thread_come_after_it() {
         let two = |ranks: [i64; 2], equal: Thread| Core {
@@ -1394,10 +1414,38 @@ mod tests {
                 .all(|t| t.level == ok.facts.tasks[0].level)
         );
         let several = ranked("equal", 5, &[(1, 1, 10), (0, 1, 20)]);
-        assert!(matches!(
-            case(&two([1, 0], several), &[], "x", producer(), NONE),
-            Err(Unfit::RanksInTie(n)) if n == "box"
-        ));
+        let turns = case(&two([1, 0], several.clone()), &[], "x", producer(), NONE).unwrap();
+        let t: Vec<(u64, Option<bool>)> = turns
+            .facts
+            .tasks
+            .iter()
+            .map(|t| (t.rank, t.waits))
+            .collect();
+        assert_eq!(
+            t,
+            [(0, Some(false)); 4],
+            "two ranked executors: one rank, in order"
+        );
+        let mut rclcpp = several;
+        rclcpp.dispatch = Dispatch::AnyOrder;
+        let mixed = case(&two([1, 0], rclcpp), &[], "x", producer(), NONE).unwrap();
+        let t: Vec<(u64, Option<bool>)> = mixed
+            .facts
+            .tasks
+            .iter()
+            .map(|t| (t.rank, t.waits))
+            .collect();
+        assert_eq!(
+            t,
+            [
+                (0, Some(false)),
+                (0, Some(false)),
+                (0, Some(true)),
+                (0, Some(true))
+            ],
+            "the rclcpp thread's callbacks wait a pass, the ranked one's do not"
+        );
+        crate::cert_line::round_trip(&mixed).unwrap();
         // With one rank there is no order to state.
         let flat = case(
             &two([1, 1], thread("equal", 5, 1, 10, 0)),
