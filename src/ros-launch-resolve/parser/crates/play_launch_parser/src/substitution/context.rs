@@ -57,7 +57,11 @@ impl Drop for ResolutionDepthGuard {
 /// `UnsetEnvironmentVariable` deletes from it, so a variable the launcher's
 /// own shell exported is gone for every process started after it (#0085).
 /// A missing key means "inherited, untouched".
-pub type EnvOverlay = HashMap<String, Option<String>>;
+///
+/// Kept in the order launch set them, as `context.environment` is a Python
+/// dict (#665): a set of a variable already set keeps its place, and one set
+/// again after an unset goes to the end, as `del` and a new key would.
+pub type EnvOverlay = indexmap::IndexMap<String, Option<String>>;
 
 /// Snapshot of the namespace depth for save/restore.
 /// Used by `save_scope()` / `restore_scope()` to ensure cleanup on early returns.
@@ -177,7 +181,7 @@ impl LaunchContext {
         Self {
             parent: None,
             local_configurations: HashMap::new(),
-            local_environment: HashMap::new(),
+            local_environment: EnvOverlay::new(),
             local_declared_arguments: HashMap::new(),
             lists: SharedLists::default(),
             remap_list: None,
@@ -210,7 +214,7 @@ impl LaunchContext {
         Self {
             parent: Some(Arc::new(parent)),
             local_configurations: HashMap::new(), // Empty local scope
-            local_environment: HashMap::new(),
+            local_environment: EnvOverlay::new(),
             local_declared_arguments: HashMap::new(),
             // The lists are held by reference in launch; a child sees the
             // same ones (its own copy of them, since nothing writes back).
@@ -542,6 +546,9 @@ impl LaunchContext {
 
     /// Set environment variable in local scope only
     pub fn set_environment_variable(&mut self, name: String, value: String) {
+        if matches!(self.local_environment.get(&name), Some(None)) {
+            self.local_environment.shift_remove(&name);
+        }
         self.local_environment.insert(name, Some(value));
     }
 
@@ -629,7 +636,7 @@ impl LaunchContext {
 
     /// The variables launch SET (`<set_env>`), from the entire scope chain.
     /// Unsets are not here; see [`Self::environment_unset`].
-    pub fn environment(&self) -> HashMap<String, String> {
+    pub fn environment(&self) -> indexmap::IndexMap<String, String> {
         self.environment_overlay()
             .into_iter()
             .filter_map(|(k, v)| v.map(|v| (k, v)))

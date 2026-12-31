@@ -134,6 +134,10 @@ name = "param_lists"
 path = "tests/param_lists.rs"
 
 [[test]]
+name = "reproducible_model"
+path = "tests/reproducible_model.rs"
+
+[[test]]
 name = "process_spawn"
 path = "tests/process_spawn.rs"
 
