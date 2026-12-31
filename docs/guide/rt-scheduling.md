@@ -2393,7 +2393,12 @@ held a callback for 692 ms.
   whose sender is on a CPU with no case has no stream in either.
 - An *event chain* whose route runs through such a system is written as a
   route of it too (ros-contract's format 7): its first charged callback,
-  then the stream to each next one, with `max_latency` as the bound. The
+  then the stream to each next one, with `max_latency` as the bound. A
+  chain counts from the publication of its input, and a route from its first
+  callback's take of it, so where a node of the scope publishes that input
+  the link's `max_transport` is off the bound the checker is given and in the
+  total printed, and the line names it: `ASSUMED: <publisher> to <node>
+  within <time> ms, and not lost`. The checker does not see that link. The
   checker sums the hops' accepted bounds and each stream's `max_transport`;
   format 13 takes no routes or chains, so they go in a copy of the system
   in format 7 (or 10, with chains), whose claims' answers are not read;

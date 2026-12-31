@@ -589,10 +589,13 @@ pub enum RouteVerdict {
     /// lists as assumed to lose no message (`assumed.lossless`), `legs` each
     /// external leg it took as stated (`assumed.legs`, format 10). The chain
     /// is proved where every hop's bound is proved too and it has no leg: a
-    /// leg is stated, never checked.
+    /// leg is stated, never checked. `entry` is the link the chain's input
+    /// takes to its first task ([`RouteCase::entry`]), in words; `total`
+    /// counts it.
     Certified {
         total: Ns,
         proved: bool,
+        entry: Option<String>,
         lossless: Vec<String>,
         legs: Vec<String>,
     },
@@ -682,6 +685,13 @@ pub struct RouteCase {
     /// Written as a format 10 chain, through external legs.
     pub legs: bool,
     pub total: Ns,
+    /// The longest delivery of the chain's input to the route's first task,
+    /// where a node of the scope publishes it. A chain counts from that
+    /// publication and a route from its first task's take, so the bound
+    /// written is the chain's less this, and the total reported is `total`
+    /// and this. 0 where the input comes from outside the scope: the chain
+    /// counts from the take there.
+    pub entry: Ns,
 }
 
 /// A system on its way to the joint check with jitters that follow from its
@@ -5342,12 +5352,13 @@ fn attach_routes(out: &mut Responses) {
         }
         let written = route_of(chain, &out.paths, &mut out.systems);
         match written {
-            Ok((system, route, legs, total)) => out.routes.push(RouteCase {
+            Ok((system, route, legs, total, entry)) => out.routes.push(RouteCase {
                 chain: c,
                 system,
                 route,
                 legs,
                 total,
+                entry,
             }),
             Err(why) => chain.lean = Some(RouteVerdict::NotWritten(why)),
         }
@@ -5355,7 +5366,8 @@ fn attach_routes(out: &mut Responses) {
 }
 
 /// `chain`'s route in one of `systems`: (system, its index, whether it is a
-/// format 10 chain, the total the checker is to find).
+/// format 10 chain, the total the checker is to find, the delivery into its
+/// first task, [`RouteCase::entry`]).
 ///
 /// A hop the analysis bounds is a task. A run of hops it does not (a node that
 /// is not real-time) between two such tasks is an external leg (format 10),
@@ -5366,7 +5378,7 @@ fn route_of(
     chain: &ChainResponse,
     paths: &[PathResponse],
     systems: &mut [(SystemCase, Vec<Vec<String>>)],
-) -> Result<(usize, usize, bool, Ns), String> {
+) -> Result<(usize, usize, bool, Ns, Ns), String> {
     enum Part {
         Task(String),
         Leg { from_out: String, bound_ms: f64 },
@@ -5492,13 +5504,21 @@ fn route_of(
                 legs.push(certificate::Leg::Route(close(&mut run, system, names)?));
                 legs.push(certificate::Leg::External(certificate::ExternalLeg {
                     from_out: from_out.clone(),
-                    bound: (bound_ms * MS).round() as Ns,
+                    bound: up(*bound_ms),
                 }));
             }
         }
     }
     let last = close(&mut run, system, names)?;
-    let bound = (chain.max_latency_ms * MS).round() as Ns;
+    let entry = match entry_link(chain) {
+        Some((_, to, ms)) => {
+            up(ms.ok_or_else(|| format!("the link into {to} states no `max_transport`"))?)
+        }
+        None => 0,
+    };
+    // Rounded down, never past the bound stated. A link longer than the whole
+    // bound leaves 0, which no route fits.
+    let bound = ((chain.max_latency_ms * MS).floor() as Ns).saturating_sub(entry);
     if legs.is_empty() {
         let route = certificate::Route {
             start: last.start,
@@ -5510,7 +5530,7 @@ fn route_of(
         let total = system
             .route_total(route.start, &route.streams)
             .ok_or_else(|| "a task on it has no claim".to_string())?;
-        return Ok((s, system.push_route(route), false, total));
+        return Ok((s, system.push_route(route), false, total, entry));
     }
     legs.push(certificate::Leg::Route(last));
     let c = certificate::Chain {
@@ -5521,7 +5541,17 @@ fn route_of(
     let total = system
         .chain_total(&c)
         .ok_or_else(|| "a task on it has no claim".to_string())?;
-    Ok((s, system.push_chain(c), true, total))
+    Ok((s, system.push_chain(c), true, total, entry))
+}
+
+/// The link the chain's input takes to its first charged hop: (the node that
+/// publishes it in the scope, the hop's node, the link's `max_transport`).
+/// None where no node of the scope publishes it.
+fn entry_link(chain: &ChainResponse) -> Option<(&str, &str, Option<f64>)> {
+    let first = chain.walk.iter().position(|s| !s.stimulus)?;
+    let from = &chain.walk[first.checked_sub(1)?];
+    let to = &chain.walk[first];
+    Some((&from.node, &to.node, to.transport_in_ms))
 }
 
 /// Whether ros-contract's format 7 answers `found`'s route (#372): a latest
@@ -6527,15 +6557,18 @@ impl Responses {
                         })
                         .collect();
                     RouteVerdict::Certified {
-                        total: rc.total,
+                        total: rc.total + rc.entry,
                         proved: false,
+                        entry: entry_link(chain).map(|(from, to, _)| {
+                            format!("{from} to {to} within {:.3} ms", rc.entry as f64 / MS)
+                        }),
                         lossless,
                         legs,
                     }
                 }
-                Some(serde_json::Value::String(a)) if a == "exceeds" => {
-                    RouteVerdict::Exceeds { total: rc.total }
-                }
+                Some(serde_json::Value::String(a)) if a == "exceeds" => RouteVerdict::Exceeds {
+                    total: rc.total + rc.entry,
+                },
                 Some(serde_json::Value::Object(o)) if o.contains_key("unknown") => {
                     // Format 10 names the route at fault: `{segment, why}`.
                     let segment = o["unknown"]["segment"].as_u64();
@@ -6598,6 +6631,7 @@ impl Responses {
             let verdict = match verdict {
                 RouteVerdict::Certified {
                     total,
+                    entry,
                     lossless,
                     legs,
                     ..
@@ -6617,6 +6651,7 @@ impl Responses {
                     RouteVerdict::Certified {
                         total,
                         proved,
+                        entry,
                         lossless,
                         legs,
                     }
@@ -6647,8 +6682,10 @@ impl Responses {
         // What the certified routes take on trust, together: no message lost
         // on a stream, and each stated leg (#372).
         let (mut lossless, mut legs) = (BTreeSet::new(), BTreeSet::new());
+        let mut entries = BTreeSet::new();
         for c in &self.chains {
             if let Some(RouteVerdict::Certified {
+                entry,
                 lossless: l,
                 legs: g,
                 ..
@@ -6656,6 +6693,7 @@ impl Responses {
             {
                 lossless.extend(l.iter().cloned());
                 legs.extend(g.iter().cloned());
+                entries.extend(entry.iter().cloned());
             }
         }
         if !lossless.is_empty() || !legs.is_empty() {
@@ -6673,6 +6711,13 @@ impl Responses {
                     legs.into_iter().collect::<Vec<_>>().join(", ")
                 );
             }
+        }
+        if !entries.is_empty() {
+            note += &format!(
+                "; each chain's input is assumed to reach its first task, and not be lost, which \
+                 the checker does not see: {}",
+                entries.into_iter().collect::<Vec<_>>().join(", ")
+            );
         }
         note
     }
@@ -7567,32 +7612,43 @@ fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyr
 
 /// A chain's route verdict as `check --explain` prints it.
 fn route_words(v: &RouteVerdict) -> String {
+    let entered = |entry: &Option<String>| match entry {
+        Some(e) => format!(
+            "; that counts its input's way to its first task, which the checker does not see, \
+             ASSUMED: {e}, and not lost"
+        ),
+        None => String::new(),
+    };
     match v {
         RouteVerdict::NotWritten(why) => format!("not checked by format 7: {why}"),
         RouteVerdict::Certified {
             total,
             proved: _,
+            entry,
             lossless: _,
             legs,
         } if !legs.is_empty() => format!(
             "certified, with stated legs, by ros-contract's checker at {:.3} ms; never proved: \
-             ASSUMED: each stated leg holds ({}) and no message on it is lost",
+             ASSUMED: each stated leg holds ({}) and no message on it is lost{}",
             *total as f64 / MS,
-            legs.join(", ")
+            legs.join(", "),
+            entered(entry)
         ),
         RouteVerdict::Certified {
             total,
             proved,
+            entry,
             lossless,
             legs: _,
         } => format!(
-            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}",
+            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}",
             *total as f64 / MS,
             if lossless.is_empty() {
                 String::new()
             } else {
                 format!(" ({})", lossless.join(", "))
             },
+            entered(entry),
             if *proved {
                 "; proved"
             } else {
@@ -11711,6 +11767,7 @@ overrides:
             lean: Some(RouteVerdict::Certified {
                 total: 0,
                 proved: true,
+                entry: None,
                 lossless: vec![],
                 legs: vec![],
             }),
@@ -12619,7 +12676,10 @@ overrides:
             names[ix(system.streams[ix(k)].consumer.case)][ix(system.streams[ix(k)].consumer.task)],
             "/brake/obstacles"
         );
-        assert_eq!(route.bound, 60_000_000);
+        // The chain counts from the publication of /scan and the route from
+        // detect's take of it, so the 1 ms between them is off the bound.
+        assert_eq!(route.bound, 59_000_000);
+        assert_eq!(r.routes[0].entry, 1_000_000);
         assert_eq!(
             system.route_total(route.start, &route.streams),
             Some(r.routes[0].total)
@@ -12650,8 +12710,9 @@ overrides:
         // The route is certified, and proved, since every hop is.
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, lossless, legs })
-                if legs.is_empty() && *total == r.routes[0].total && lossless == &["/detect/scan to /brake/obstacles"]),
+            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, entry, lossless, legs })
+                if legs.is_empty() && *total == r.routes[0].total + 1_000_000
+                    && entry.as_deref() == Some("/lidar to /detect within 1.000 ms") && lossless == &["/detect/scan to /brake/obstacles"]),
             "{:?}",
             stop.lean
         );
@@ -12674,7 +12735,12 @@ overrides:
         let tight = checked(tight);
         assert!(tight.lean_rejected.is_empty(), "{:?}", tight.lean_rejected);
         let stop = tight.chains.iter().find(|c| c.name == "stop").unwrap();
-        assert_eq!(stop.lean, Some(RouteVerdict::Exceeds { total }));
+        assert_eq!(
+            stop.lean,
+            Some(RouteVerdict::Exceeds {
+                total: total + 1_000_000
+            })
+        );
         assert!(
             tight
                 .diagnostics()
@@ -12763,6 +12829,113 @@ overrides:
         );
     }
 
+    /// A chain counts from the publication of its input, and format 7's route
+    /// from its first task's take of it. The link between them is off the
+    /// bound the checker is given and in the total reported.
+    ///
+    /// - A bound under the engine's total (13 ms) and over the route's
+    ///   (12 ms) was certified: it is exceeded.
+    /// - An input nobody in the scope publishes has no such link: its route
+    ///   keeps the chain's whole bound.
+    #[test]
+    fn a_chain_is_certified_from_its_inputs_publication() {
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let within = |contract: &str, bound: &str| {
+            on_quiet(
+                &contract.replace(
+                    "output: [/cmd], max_latency: 60ms",
+                    &format!("output: [/cmd], max_latency: {bound}"),
+                ),
+                &apart,
+            )
+        };
+        let outside = CONTRACT
+            .replace(
+                "    pub: { scan: {} }\n    paths:\n      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan],",
+                "    pub: { other: {} }\n    paths:\n      sample: { trigger: { timer: { rate: 50Hz } }, output: [other],",
+            )
+            .replace(
+                "sub: { scan: { link: local } }",
+                "sub: { scan: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+            )
+            .replace(
+                "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan] }\n",
+                "  /scan: { type: std_msgs/msg/Header, external: pub, sub: [detect/scan] }\n  \
+                 /other: { type: std_msgs/msg/Header, pub: [lidar/other] }\n",
+            );
+        let stated = |r: &Responses| {
+            let [rc] = r.routes[..] else {
+                panic!("{:?}", r.chains)
+            };
+            let bound = r.systems[rc.system].0.route_list()[rc.route].bound;
+            (bound, rc.total, rc.entry)
+        };
+        // The engine's total and the one reported are the same number.
+        let r = within(CONTRACT, "12.5ms");
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert_eq!(stated(&r), (11_500_000, 12_000_000, 1_000_000));
+        assert_eq!(up(stop.total_ms), 13_000_000);
+        let free = within(&outside, "12.5ms");
+        assert_eq!(stated(&free), (12_500_000, 12_000_000, 0));
+        // A link longer than the whole bound leaves nothing, not a wrap.
+        assert_eq!(
+            stated(&within(CONTRACT, "0.5ms")),
+            (0, 12_000_000, 1_000_000)
+        );
+
+        let Some(exe) = real_checker("a_chain_is_certified_from_its_inputs_publication") else {
+            return;
+        };
+        let verdict = |mut r: Responses| {
+            r.check_with_lean(&Checker::Found(exe.clone()));
+            let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+            (stop.lean.clone().unwrap(), r.render())
+        };
+        for bound in ["0.5ms", "12.5ms", "12.999ms"] {
+            assert_eq!(
+                verdict(within(CONTRACT, bound)).0,
+                RouteVerdict::Exceeds { total: 13_000_000 },
+                "{bound}"
+            );
+        }
+        let (at, table) = verdict(within(CONTRACT, "13ms"));
+        assert!(
+            matches!(
+                at,
+                RouteVerdict::Certified {
+                    total: 13_000_000,
+                    ..
+                }
+            ),
+            "{at:?}"
+        );
+        assert!(
+            table.contains("ASSUMED: /lidar to /detect within 1.000 ms, and not lost"),
+            "{table}"
+        );
+        let (at, table) = verdict(within(&outside, "12.5ms"));
+        assert!(
+            matches!(
+                at,
+                RouteVerdict::Certified {
+                    total: 12_000_000,
+                    entry: None,
+                    ..
+                }
+            ),
+            "{at:?}"
+        );
+        assert!(!table.contains("its input's way"), "{table}");
+    }
+
     /// #372, format 10: the chain `stop` passes through `relay`, which is not
     /// real-time: detect, then a leg through relay stated as the link in,
     /// relay's `max_latency` and the link out (1 + 5 + 1 ms), then brake.
@@ -12828,7 +13001,7 @@ overrides:
         assert_eq!(names[ix(a.start.case)][ix(a.start.task)], "/detect/scan");
         assert_eq!(names[ix(b.start.case)][ix(b.start.task)], "/brake/relayed");
         assert_eq!((from_out.as_str(), *bound), ("/relay", 7_000_000));
-        assert_eq!(chain.bound, 60_000_000);
+        assert_eq!(chain.bound, 59_000_000);
         let claimed = |e| system.claimed(e).unwrap();
         assert_eq!(rc.total, claimed(a.start) + 7_000_000 + claimed(b.start));
         // A chain that ends at relay has no route to end with.
@@ -12856,7 +13029,8 @@ overrides:
         assert_eq!(
             stop.lean,
             Some(RouteVerdict::Certified {
-                total: rc.total,
+                total: rc.total + rc.entry,
+                entry: Some("/lidar to /detect within 1.000 ms".into()),
                 proved: false,
                 lossless: Vec::new(),
                 legs: vec!["/relay within 7.000 ms".into()],
@@ -12904,7 +13078,12 @@ overrides:
         r.systems[0].0.chains.as_mut().unwrap()[k].bound = rc.total - 1;
         r.check_with_lean(&Checker::Found(exe));
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
-        assert_eq!(stop.lean, Some(RouteVerdict::Exceeds { total: rc.total }));
+        assert_eq!(
+            stop.lean,
+            Some(RouteVerdict::Exceeds {
+                total: rc.total + rc.entry
+            })
+        );
     }
 
     /// #572, #34: a callback whose release rests on a starvable one through
@@ -13049,7 +13228,13 @@ overrides:
             serde_json::json!({"id": "system-routes", "route": 0,
             "answer": "exceeds", "total": total}),
         );
-        assert_eq!(v, Some(RouteVerdict::Exceeds { total }));
+        // With the link of the chain's input, which the checker does not see.
+        assert_eq!(
+            v,
+            Some(RouteVerdict::Exceeds {
+                total: total + 1_000_000
+            })
+        );
         assert!(note.contains("0 certified, 1 over"), "{note}");
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         // Exceeds where the engine's total is over too: the engine's own
@@ -13132,7 +13317,7 @@ overrides:
         for (s, _) in &mut systems {
             s.routes = None;
         }
-        let (_, _, _, total) = route_of(&chain, &r.paths, &mut systems).unwrap();
+        let (_, _, _, total, _) = route_of(&chain, &r.paths, &mut systems).unwrap();
         assert_eq!(total, r.routes[0].total);
         let want = systems[0].0.route_list()[0].clone();
         // A path of the hop's node that is not the hop, listed first.
