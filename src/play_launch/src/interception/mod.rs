@@ -27,6 +27,7 @@ mod order;
 pub mod run_phase;
 pub mod sample;
 mod tf;
+pub mod ties;
 pub use calls::{CallSnapshot, ClientRow, ServerRow};
 pub use chains::{
     CHAINS_FORMAT, Chain, ChainPath, ChainSnapshot, Hop, SampledEdge, TopicAge, TriggeredEdge,
@@ -225,6 +226,12 @@ pub enum EventKind {
     /// the site (`LockSite`). With `_pad[2] == 1` instead, `topic_hash` such
     /// holds were overwritten before they were read, since the last.
     LockBlocked = 46,
+    /// A ranked executor's thread (#661), once a second while its counts
+    /// move: `tid`, `handle` = its looks since it announced itself,
+    /// `topic_hash` = those with no `sched_yield` since the look before,
+    /// `stamp_sec` = its policy (-1 unread), `stamp_nanosec` = 1 while its
+    /// ranked loop runs.
+    YieldTally = 47,
 }
 
 /// Interception event (64 bytes, matches play_launch_interception::event::InterceptionEvent).
@@ -1401,6 +1408,9 @@ fn process_event(
         | EventKind::ThreadStart
         | EventKind::LockBlocked => {
             // Totalled by `locks::LockBook`.
+        }
+        EventKind::YieldTally => {
+            // Kept by `ties::TieBook`.
         }
         EventKind::FirstSpin => {
             // Judged by the contract monitor (`runtime_enforcement::creation`).

@@ -280,6 +280,12 @@ pub enum EventKind {
     /// the site (`LockSite`). With `_pad[2] == 1` instead, `topic_hash` such
     /// holds were overwritten before they were read, since the last.
     LockBlocked = 46,
+    /// A ranked executor's thread (play_launch #661), once a second while
+    /// its counts move: `tid`, `handle` = its looks (`rcl_wait` calls) since
+    /// it announced itself, `topic_hash` = those with no `sched_yield` on the
+    /// thread since the look before, `stamp_sec` = its policy (-1 unread),
+    /// `stamp_nanosec` = 1 while its ranked loop runs, 0 after.
+    YieldTally = 47,
 }
 
 /// A single interception event (64 bytes, `#[repr(C)]`).

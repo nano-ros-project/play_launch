@@ -347,6 +347,11 @@ pub struct PathResponse {
     /// Where a cluster's analysis bounds it (format 12): the cluster's CPUs,
     /// and what backs the bound there (#648).
     pub cluster: Vec<ClusterBacking>,
+    /// Whether the bound rests on [`RANKED_TIE_PREMISE`] (#661): a node it
+    /// depends on runs on a CPU where callbacks run by rank beside a thread
+    /// of their priority. `check --against` lowers it, and only it, where the
+    /// run did not show the premise.
+    pub rests_on_ties: bool,
 }
 
 /// One callback of a path that a cluster's analysis bounds (#648): the
@@ -831,6 +836,9 @@ pub enum ShareVerdict {
 
 /// The premises only a run can show, by their names in `premises.json`.
 const RUN_PREMISES: [&str; 4] = ["priorities", "throttling", "suspension", "single_publish"];
+/// The run's reading of [`RANKED_TIE_PREMISE`] (play_launch #661): judged
+/// for the bounds that rest on it ([`PathResponse::rests_on_ties`]) only.
+const TIES_PREMISE: &str = "ranked_ties";
 /// One that no proof needs: the figures that count a callback's runs one by one,
 /// in the order their messages were sent (`Analysis::shorter`, #359).
 const RUN_ORDER: &str = "message_order";
@@ -1214,6 +1222,9 @@ struct Builder<'a> {
     /// A case states a thread that runs by rank beside threads of its
     /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
     ranked_ties: std::cell::Cell<bool>,
+    /// The callbacks of every CPU of that shape (#661): a bound that rests on
+    /// one of their nodes rests on the premise.
+    tied: std::cell::RefCell<BTreeSet<String>>,
     /// Each late-set timer's release jitter besides its lateness (#220).
     base_jitter: std::cell::RefCell<BTreeMap<String, Ns>>,
     /// A case states a timer set late (#220), which rests on
@@ -1280,6 +1291,16 @@ impl<'a> Builder<'a> {
     /// proved through a stream that holds, and the claims it holds up with it.
     /// Where no callback's sender has a case, each case is written alone, as
     /// format 5 gives it.
+    /// Notes `core`'s callbacks as resting on [`RANKED_TIE_PREMISE`] (#661).
+    fn tie_callbacks(&self, core: &Core) {
+        self.tied.borrow_mut().extend(
+            core.threads
+                .iter()
+                .flat_map(|t| &t.callbacks)
+                .map(|c| c.name.clone()),
+        );
+    }
+
     fn system_of(&self, parts: Vec<Part>) {
         let mut streams = Vec::new();
         for (p, part) in parts.iter().enumerate() {
@@ -1682,6 +1703,7 @@ impl<'a> Builder<'a> {
             clusters: Default::default(),
             cluster_callbacks: Default::default(),
             ranked_ties: Default::default(),
+            tied: Default::default(),
             base_jitter: Default::default(),
             set_late: Default::default(),
             ceiling_lock: Default::default(),
@@ -4305,6 +4327,7 @@ impl<'a> Builder<'a> {
                 }
                 if ranked_beside_equals(core) {
                     self.ranked_ties.set(true);
+                    self.tie_callbacks(core);
                 }
                 // `case` lists the callbacks first, in order.
                 let names: Vec<String> = core
@@ -4398,8 +4421,9 @@ impl<'a> Builder<'a> {
         // once, which beside another thread of its priority holds only because
         // its executor yields to that thread before each look. That is so
         // for every verdict of such a CPU, analysed as well as certified.
-        if cores.iter().any(ranked_beside_equals) {
+        for core in cores.iter().filter(|c| ranked_beside_equals(c)) {
             self.ranked_ties.set(true);
+            self.tie_callbacks(core);
         }
         self.system_of(parts);
         *self.shares.borrow_mut() = self.shares_of(cpus, cores, found, &limited);
@@ -5096,6 +5120,7 @@ pub(super) fn responses_of(
                 depends_on,
                 callbacks: names,
                 lean: false,
+                rests_on_ties: false,
                 message: of_message,
                 restated: None,
                 assumes: Vec::new(),
@@ -5179,6 +5204,16 @@ pub(super) fn responses_of(
     }
     if builder.ranked_ties.get() {
         out.premises.insert(RANKED_TIE_PREMISE.to_string());
+        let tied = builder.tied.borrow();
+        let nodes: BTreeSet<String> = out
+            .paths
+            .iter()
+            .filter(|p| p.callbacks.iter().any(|c| tied.contains(c)))
+            .map(|p| p.node.clone())
+            .collect();
+        for p in &mut out.paths {
+            p.rests_on_ties = p.depends_on.iter().any(|n| nodes.contains(n));
+        }
     }
     let lock_premises = builder.lock_premises.take();
     out.ceiling_lock = builder.ceiling_lock.get();
@@ -5693,6 +5728,7 @@ impl Responses {
                             && q.premise != LOCK_PREMISE
                             && q.premise != COSTS_PREMISE
                             && q.premise != SINGLE_LEVEL_PREMISE
+                            && q.premise != TIES_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
@@ -5794,6 +5830,54 @@ impl Responses {
                          that run does not show: {RUN_ORDER} {why}"
                     ));
                 }
+            }
+        }
+        // A bound that rests on a ranked executor yielding to its equals
+        // needs the run to have shown it; the others do not (#661).
+        let ties = read
+            .as_ref()
+            .ok()
+            .filter(|_| self.paths.iter().any(|p| p.rests_on_ties))
+            .map(|p| {
+                let window = format!(
+                    "the run at {} ({} to {})",
+                    run.display(),
+                    utc(p.run.start_unix_ms),
+                    utc(p.run.end_unix_ms)
+                );
+                let status = match p.premises.iter().find(|q| q.premise == TIES_PREMISE) {
+                    None => Some("not recorded".to_string()),
+                    Some(q) if q.status == "held" => None,
+                    Some(q) => Some(format!("{} ({})", q.status, q.detail)),
+                };
+                (window, status)
+            });
+        if let Some((window, Some(status))) = ties {
+            let mut lowered = 0;
+            for p in self.paths.iter_mut().filter(|p| p.rests_on_ties) {
+                if let Kind::Proved { row } = p.kind {
+                    lowered += 1;
+                    p.kind = Kind::Bounded {
+                        row,
+                        why: format!(
+                            "a premise was not shown to hold on {window}: {TIES_PREMISE} {status}"
+                        ),
+                    };
+                } else if let Kind::Bounded { why, .. } = &mut p.kind {
+                    why.push_str(&format!(
+                        "; and it counts a ranked thread's less urgent callbacks once, which \
+                         that run does not show: {TIES_PREMISE} {status}"
+                    ));
+                }
+            }
+            if lowered > 0
+                && let Some(backed) = &mut self.backed_by
+            {
+                backed.push_str(&format!(
+                    ", except {lowered} bound{} that rest on a ranked executor yielding to its \
+                     equals ({TIES_PREMISE})",
+                    if lowered == 1 { "" } else { "s" }
+                ));
             }
         }
         let Some(why) = why else {
@@ -12296,6 +12380,9 @@ topics:
             !r.premises.contains(RANKED_TIE_PREMISE),
             "no tie, no premise"
         );
+        // #661: each bound of the tied CPU rests on it; none without a tie.
+        assert!(tied.paths.iter().all(|p| p.rests_on_ties));
+        assert!(r.paths.iter().all(|p| !p.rests_on_ties));
         let tasks = &tied.cases[0].0.facts.tasks;
         let names = tied.cases[0].1.clone();
         let rank_of = |n: &str| tasks[names.iter().position(|x| x.starts_with(n)).unwrap()].rank;
@@ -14266,6 +14353,85 @@ overrides:
             found[0].starts_with("best-effort-share-unread: "),
             "said, not claimed: {found:?}"
         );
+    }
+
+    /// #661: `ranked_ties` not held lowers only the bounds that rest on a
+    /// ranked executor yielding to its equals, and a failed premise of the
+    /// others still lowers every bound.
+    #[test]
+    fn a_run_without_ranked_ties_lowers_only_the_bounds_that_rest_on_them() {
+        let plan = PLAN.to_string()
+            + "  box: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms }\n";
+        let proved = || {
+            let mut r = ranked_plan(&plan);
+            let mut proved: Vec<String> = r
+                .paths
+                .iter()
+                .filter(|p| matches!(p.kind, Kind::Proved { .. }))
+                .map(|p| p.node.clone())
+                .collect();
+            proved.dedup();
+            assert!(proved.len() >= 2, "two proved bounds needed: {proved:?}");
+            // The first rests on the tie, the others do not.
+            for p in &mut r.paths {
+                p.rests_on_ties = p.node == proved[0];
+            }
+            (r, proved)
+        };
+        let run = tempfile::tempdir().unwrap();
+        let write = |priorities: &str, ties: Option<&str>| {
+            let ties = ties
+                .map(|s| format!(r#",{{"premise":"ranked_ties","status":"{s}","detail":"/box thread 7 (3 of 50 looks without a yield)"}}"#))
+                .unwrap_or_default();
+            std::fs::write(
+                run.path().join("premises.json"),
+                format!(
+                    r#"{{"format":1,"run":{{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000}},
+                    "premises":[{{"premise":"priorities","status":"{priorities}","detail":"d"}},
+                    {{"premise":"throttling","status":"held","detail":"d"}},
+                    {{"premise":"suspension","status":"held","detail":"d"}},
+                    {{"premise":"single_publish","status":"held","detail":"d"}},
+                    {{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}},
+                    {{"premise":"callback_costs","status":"held","detail":"d"}}{ties}]}}"#
+                ),
+            )
+            .unwrap();
+        };
+
+        // Held: every bound stays proved.
+        write("held", Some("held"));
+        let (mut r, proved_nodes) = proved();
+        r.against_run(run.path());
+        for n in &proved_nodes {
+            assert!(matches!(kind(&r, n), Kind::Proved { .. }), "{n}");
+        }
+
+        // Failed, unknown or not recorded: the tied bound is lowered, naming
+        // it; the others keep their proved figure.
+        for ties in [Some("failed"), Some("unknown"), None] {
+            write("held", ties);
+            let (mut r, proved_nodes) = proved();
+            r.against_run(run.path());
+            match kind(&r, &proved_nodes[0]) {
+                Kind::Bounded { why, .. } => assert!(why.contains("ranked_ties"), "{why}"),
+                k => panic!("{ties:?}: {k:?}"),
+            }
+            for n in &proved_nodes[1..] {
+                assert!(matches!(kind(&r, n), Kind::Proved { .. }), "{ties:?}: {n}");
+            }
+            assert!(r.render().contains("ranked executor yielding"), "{ties:?}");
+        }
+
+        // One of the others failed: every bound is lowered, as before.
+        write("failed", Some("held"));
+        let (mut r, proved_nodes) = proved();
+        r.against_run(run.path());
+        for n in &proved_nodes {
+            match kind(&r, n) {
+                Kind::Bounded { why, .. } => assert!(why.contains("priorities failed"), "{why}"),
+                k => panic!("{n}: {k:?}"),
+            }
+        }
     }
 
     /// Realization map 5.3: a run's premises back a proved bound for that

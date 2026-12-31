@@ -1,0 +1,1 @@
+- **Changed:** `check --explain --against <run>` lowers a proved bound for `ranked_ties` only where the bound rests on a CPU whose callbacks run by rank beside a thread of their priority; any other premise not held still lowers every bound (#661).
