@@ -1,0 +1,1 @@
+- **Fixed:** when response times do not settle, the engine voided every bound on the system. It now keeps a bound whose window read no other callback's response, which holds whatever those rounds come to. Each voided figure names the callbacks still moving. On 3000 generated systems that keeps 29 more bounds, and none is exceeded in simulation (#659).
