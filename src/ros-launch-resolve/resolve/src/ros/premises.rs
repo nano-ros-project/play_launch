@@ -244,6 +244,17 @@ pub fn premises(
                 .into(),
         ),
     ];
+    if !by_rank.is_empty() {
+        out.push(p(
+            "a thread that runs callbacks by rank lets the threads of its priority run before \
+             each look",
+            Backing::Monitored,
+            "play_launch's executor yields first under SCHED_FIFO and SCHED_RR, and with \
+             interception on the run counts each look its announced threads make without a \
+             yield (`premises.json`: `ranked_ties`, Health `rt_tie_unyielded`)"
+                .into(),
+        ));
+    }
     if free > 0 {
         out.push(p(
             "threads free on several CPUs are scheduled as global fixed priority with eager \

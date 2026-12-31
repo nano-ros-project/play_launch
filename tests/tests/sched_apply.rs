@@ -3485,3 +3485,181 @@ fn a_lock_in_shared_memory_fails_the_single_level_lock_premise() {
     );
     assert_eq!(fast["status"], "failed", "{fast:#}");
 }
+
+/// Builds `libnoyield.so` in `dir`: a `sched_yield` that does not yield and
+/// writes `$PL_NOYIELD_MARK` as it loads, so a run can tell it was there
+/// (#661's negative control).
+fn no_yield_library(dir: &std::path::Path) -> std::path::PathBuf {
+    let source = dir.join("noyield.c");
+    std::fs::write(
+        &source,
+        r#"#include <stdio.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void loaded(void) {
+  const char *mark = getenv("PL_NOYIELD_MARK");
+  FILE *f = mark ? fopen(mark, "w") : NULL;
+  if (f) { fputs("loaded\n", f); fclose(f); }
+}
+int sched_yield(void) { return 0; }
+"#,
+    )
+    .unwrap();
+    let lib = dir.join("libnoyield.so");
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&lib)
+        .arg(&source)
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "cc failed to build the no-yield library");
+    lib
+}
+
+/// #661: the run watches that a ranked executor yields to its equals before
+/// each look. One container runs a ranked composable under SCHED_FIFO, which
+/// also spins an executor of its own on a second thread (`own_executor`);
+/// that thread waits without a yield and is not judged, since only the
+/// threads the ranked executor announces are. Then the same with a `sched_yield` that does nothing,
+/// loaded ahead of the interceptor through the container's launch prefix:
+/// the premise fails, a Health warning names the container, and the run says
+/// the library was loaded, so a control that did not take effect cannot pass.
+#[test]
+fn a_ranked_executor_is_seen_to_yield_before_each_look() {
+    if !fixtures::host_can_apply_rt_sched() {
+        eprintln!("SKIP: a_ranked_executor_is_seen_to_yield_before_each_look: needs `just setcap`");
+        return;
+    }
+    let env = fixtures::install_env();
+    let Some(&cpu) = fixtures::usable_cpus().last() else {
+        eprintln!("SKIP: a_ranked_executor_is_seen_to_yield_before_each_look: no usable CPU");
+        return;
+    };
+    let run = |shim: bool| {
+        let work = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: String| {
+            let path = work.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let mark = work.path().join("noyield.loaded");
+        let prefix = if shim {
+            let lib = no_yield_library(work.path());
+            format!(
+                r#" launch-prefix="sh -c &quot;LD_PRELOAD={}:$LD_PRELOAD exec \&quot;\$0\&quot; \&quot;\$@\&quot;&quot;""#,
+                lib.display()
+            )
+        } else {
+            String::new()
+        };
+        let launch = write(
+            "ties.launch.xml",
+            format!(
+                r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="box" namespace="/"{prefix}>
+    <composable_node pkg="play_launch_container" plugin="play_launch_container::RankProbe" name="worker">
+      <param name="source" value="false"/>
+      <param name="own_executor" value="true"/></composable_node>
+  </node_container>
+  <node_container pkg="rclcpp_components" exec="component_container" name="outside" namespace="/">
+    <composable_node pkg="play_launch_container" plugin="play_launch_container::RankProbe" name="source">
+      <param name="source" value="true"/></composable_node>
+  </node_container>
+</launch>"#
+            ),
+        );
+        let mut contract = String::from("nodes:\n  worker:\n    sub:\n");
+        for (t, rate) in [("bulk_a", 24), ("urgent", 47)] {
+            contract +=
+                &format!("      {t}: {{ arrival_curve: {{ rate: {rate}Hz, burst: 2 }} }}\n");
+        }
+        contract += "    pub: { done: {} }\n    paths:\n";
+        contract +=
+            "      bulk_a: { trigger: { input: [bulk_a] }, output: [], max_latency: 90ms }\n";
+        contract +=
+            "      urgent: { trigger: { input: [urgent] }, output: [done], max_latency: 40ms }\n";
+        contract += "topics:\n";
+        for t in ["bulk_a", "urgent"] {
+            contract += &format!(
+                "  /probe/{t}: {{ type: rcl_interfaces/msg/Log, sub: [worker/{t}], external: {{ side: pub }} }}\n"
+            );
+        }
+        contract += "  /probe/done: { type: rcl_interfaces/msg/Log, pub: [worker/done], external: { side: sub } }\n";
+        write("ties.contract.yaml", contract);
+        write(
+            "ties.system.posix.yaml",
+            format!(
+                "target: posix\npriority_assignment: manual\noverrides:\n  \
+                 box: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu}, budget: 9ms }}\n  \
+                 worker: {{ budget: 9ms }}\n"
+            ),
+        );
+        let config = write(
+            "config.yaml",
+            "realtime: { executor: auto }\ninterception: { enabled: true }\n".into(),
+        );
+        let mut cmd = fixtures::play_launch_cmd(&env);
+        cmd.current_dir(work.path())
+            .args(["launch", "--disable-web-ui", "--sched-apply", "strict"])
+            .arg("--config")
+            .arg(&config)
+            .arg(&launch)
+            .env("PL_NOYIELD_MARK", &mark)
+            .env(
+                "PLAY_LAUNCH_INTERCEPTION_SO",
+                fixtures::repo_root().join(
+                    "src/play_launch_interception/target/release/libplay_launch_interception.so",
+                ),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+        std::thread::sleep(Duration::from_secs(20));
+        let log = work.path().join("play_log/latest");
+        let read = |name: &str| std::fs::read_to_string(log.join(name)).unwrap_or_default();
+        let (premises, health, started) = (
+            read("premises.json"),
+            read("health.jsonl"),
+            read("play_launch.log"),
+        );
+        drop(proc);
+        (premises, health, started, mark.exists(), work)
+    };
+    let ties_of = |premises: &str| -> (String, String) {
+        let v: serde_json::Value = serde_json::from_str(premises)
+            .unwrap_or_else(|e| panic!("premises.json unreadable ({e}):\n{premises}"));
+        let p = v["premises"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["premise"] == "ranked_ties")
+            .unwrap_or_else(|| panic!("no ranked_ties premise:\n{premises}"));
+        (
+            p["status"].as_str().unwrap().to_string(),
+            p["detail"].as_str().unwrap().to_string(),
+        )
+    };
+
+    let (premises, health, log, loaded, _work) = run(false);
+    assert!(
+        !loaded,
+        "the no-yield library loaded where it was not asked for"
+    );
+    assert!(log.contains("most urgent ready callback first"), "{log}");
+    let (status, detail) = ties_of(&premises);
+    eprintln!("ranked_ties: {status}: {detail}");
+    assert_eq!(status, "held", "{detail}\n{log}");
+    assert!(
+        !health.contains("rt_tie_unyielded"),
+        "a thread that is not the ranked executor's was judged:\n{health}"
+    );
+
+    let (premises, health, log, loaded, _work) = run(true);
+    assert!(
+        loaded,
+        "the no-yield library never loaded, so this control showed nothing:\n{log}"
+    );
+    let (status, detail) = ties_of(&premises);
+    assert_eq!(status, "failed", "{detail}\n{log}");
+    assert!(detail.contains("box"), "{detail}");
+    assert!(health.contains("rt_tie_unyielded"), "{health}");
+}

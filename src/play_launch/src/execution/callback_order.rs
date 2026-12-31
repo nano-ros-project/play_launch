@@ -69,6 +69,13 @@ fn real_time_composables<'a>(
     (ranked, unranked)
 }
 
+/// The order written, and the composables it ranks.
+pub struct Written {
+    pub path: std::path::PathBuf,
+    /// The real-time composables whose callbacks run by rank (#661).
+    pub nodes: std::collections::BTreeSet<String>,
+}
+
 /// Write the order into the run directory. `composables` are (node,
 /// container). `None` when no real-time composable has one.
 pub fn write<'a>(
@@ -78,7 +85,7 @@ pub fn write<'a>(
     composables: impl Iterator<Item = (&'a str, &'a str, Runs)>,
     mode: ContainerMode,
     run_dir: &Path,
-) -> eyre::Result<Option<std::path::PathBuf>> {
+) -> eyre::Result<Option<Written>> {
     if setting == Executor::Stock {
         return Ok(None);
     }
@@ -99,5 +106,8 @@ pub fn write<'a>(
     }
     let path = std::path::absolute(run_dir.join(FILE_NAME))?;
     std::fs::write(&path, text)?;
-    Ok(Some(path))
+    Ok(Some(Written {
+        path,
+        nodes: nodes.iter().map(|n| n.to_string()).collect(),
+    }))
 }

@@ -38,6 +38,7 @@ mod intra;
 mod introspection;
 mod jobs;
 mod locks;
+mod ties;
 mod node_identity;
 mod plugin;
 mod plugin_dispatch;
@@ -1160,6 +1161,7 @@ fn try_open_producer() -> Option<Arc<Mutex<Producer<InterceptionEvent>>>> {
     let producer = Arc::new(Mutex::new(producer));
     jobs::enable(&producer);
     locks::enable(&producer);
+    ties::enable(&producer);
     spin::enable(&producer);
     intra::enable(&producer);
     Some(producer)
@@ -2385,6 +2387,7 @@ pub unsafe extern "C" fn rcl_wait(wait_set: *mut c_void, timeout: i64) -> rcl_re
     let Some(original) = runtime().and_then(|rt| rt.originals.wait) else {
         return RCL_RET_ERROR;
     };
+    ties::before_wait();
     // SAFETY: rcl_wait's own wait set.
     unsafe { jobs::before_wait(wait_set) };
     // SAFETY: rcl_wait's own wait set.
@@ -2392,6 +2395,35 @@ pub unsafe extern "C" fn rcl_wait(wait_set: *mut c_void, timeout: i64) -> rcl_re
     let ret = unsafe { original(wait_set, timeout) };
     jobs::after_wait();
     ret
+}
+
+/// The next `sched_yield` in the lookup order: libc's, or another preloaded
+/// library's (`libplay_launch_locks.so` counts yields too).
+static NEXT_SCHED_YIELD: std::sync::OnceLock<Option<unsafe extern "C" fn() -> libc::c_int>> =
+    std::sync::OnceLock::new();
+
+/// Noted for a ranked executor's thread (`ties`, play_launch #661), then
+/// passed on. Needs nothing of the runtime, so it is safe in every process.
+///
+/// # Safety
+///
+/// Called by the dynamic linker as an override for `sched_yield`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sched_yield() -> libc::c_int {
+    ties::on_yield();
+    let next = NEXT_SCHED_YIELD.get_or_init(|| {
+        // SAFETY: looks a NUL-terminated name up; when present it is
+        // `sched_yield`'s next definition.
+        let p = unsafe { libc::dlsym(libc::RTLD_NEXT, c"sched_yield".as_ptr()) };
+        (!p.is_null()).then(|| unsafe {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> libc::c_int>(p)
+        })
+    });
+    match next {
+        // SAFETY: the next definition of `sched_yield`.
+        Some(f) => unsafe { f() },
+        None => 0,
+    }
 }
 
 /// How long ago the tick `rcl_timer_call` is about to serve was due, on the

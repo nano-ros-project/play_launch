@@ -1320,6 +1320,11 @@ one. No privilege is needed. The Health page reports:
   only compared. On a PREEMPT_RT kernel see "The CPU clock can miss time" below.
 - `rt_callback_blocked`: a callback gave up the CPU, for a sleep, a lock, a file
   or a device. This is information: the middleware's own locks count too.
+- `rt_tie_unyielded`: play_launch's executor, which runs a container's real-time
+  composables by rank, looked for work without first letting the threads of its
+  own priority run (#661). The response times count its less urgent callbacks
+  once only because it does, so `premises.json` then records `ranked_ties`
+  failed and `check --explain --against` lowers the bounds that rest on it.
 - `rt_sent_several`: a callback published more than one message in a run on a topic
   that a real-time node subscribes to (#393). `check --explain` releases a
   subscriber once for each run, so its response times can be too short then. Not

@@ -265,8 +265,9 @@ pub fn judge(
     rows: &[CallbackUse],
     expected: Option<&[String]>,
     locks: &LockInputs,
+    ties: &TieInputs,
 ) -> Vec<Premise> {
-    vec![
+    let mut out = vec![
         priorities(findings, planned),
         throttling(host),
         suspension(rows, expected),
@@ -274,7 +275,142 @@ pub fn judge(
         message_order(rows, expected),
         middleware_locks(locks),
         single_level_locks(findings, locks),
-    ]
+    ];
+    out.extend(ranked_ties(ties));
+    out
+}
+
+/// The premise that a ranked executor yields to its equals before each look
+/// (#661): `check`'s `RANKED_TIE_PREMISE`.
+pub const RANKED_TIES: &str = "ranked_ties";
+
+/// One warning per member whose ranked executor looked for work without
+/// first yielding to its equals (#661), under SCHED_FIFO or SCHED_RR.
+pub fn tie_conditions(ties: &TieInputs) -> Vec<Condition> {
+    let mut by_member: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for t in &ties.tallies {
+        if t.yields_by_policy() && t.unyielded > 0 {
+            by_member.entry(&t.member).or_default().push(format!(
+                "thread {}: {} of {} looks without a yield",
+                t.tid, t.unyielded, t.looks
+            ));
+        }
+    }
+    by_member
+        .into_iter()
+        .map(|(member, threads)| Condition {
+            key: format!("rt_tie_unyielded:{member}"),
+            kind: "rt_tie_unyielded",
+            severity: Severity::Warning,
+            subject: Subject {
+                kind: "member",
+                name: member.to_string(),
+            },
+            title: "a ranked executor does not yield to its equals before it looks for work"
+                .to_string(),
+            detail: format!(
+                "{}. A thread of the same priority on its CPU waits until it has run every \
+                 ready callback, which the response times do not count ({RANKED_TIES})",
+                threads.join("; ")
+            ),
+            link: None,
+        })
+        .collect()
+}
+
+/// What the `ranked_ties` premise is read from (#661).
+#[derive(Debug, Clone, Default)]
+pub struct TieInputs {
+    /// The members expected to run a ranked executor, and whether the run
+    /// intercepts; `None` when the run has none.
+    pub expected: Option<(std::collections::BTreeSet<String>, bool)>,
+    /// The latest tally of each thread a ranked executor announced.
+    pub tallies: Vec<crate::interception::ties::Tally>,
+}
+
+impl TieInputs {
+    pub fn of_run() -> Self {
+        TieInputs {
+            expected: crate::interception::ties::expected().map(|(m, i)| (m.clone(), i)),
+            tallies: crate::interception::ties::latest(),
+        }
+    }
+}
+
+/// Whether every ranked executor's thread yielded before each look under
+/// SCHED_FIFO and SCHED_RR. Only the threads the executor announced are
+/// judged: a ranked process has other threads that wait without a yield.
+/// A member expected to run one that announced none is not shown. Absent
+/// where the run has no ranked executor, since it is no premise of it.
+fn ranked_ties(ties: &TieInputs) -> Option<Premise> {
+    let (members, intercepted) = ties.expected.as_ref()?;
+    if !intercepted {
+        return Some(premise(
+            RANKED_TIES,
+            Status::Unknown,
+            "the interceptor is off, so whether each ranked executor yields to its equals \
+             before each look is not known"
+                .to_string(),
+        ));
+    }
+    let judged: Vec<&crate::interception::ties::Tally> = ties
+        .tallies
+        .iter()
+        .filter(|t| t.yields_by_policy())
+        .collect();
+    let missed: Vec<String> = judged
+        .iter()
+        .filter(|t| t.unyielded > 0)
+        .map(|t| {
+            format!(
+                "{} thread {} ({} of {} looks without a yield)",
+                t.member, t.tid, t.unyielded, t.looks
+            )
+        })
+        .collect();
+    if !missed.is_empty() {
+        return Some(premise(
+            RANKED_TIES,
+            Status::Failed,
+            format!(
+                "a ranked executor looked for work without first yielding to its equals: {}",
+                missed.join(", ")
+            ),
+        ));
+    }
+    let silent: Vec<&str> = members
+        .iter()
+        .filter(|m| !ties.tallies.iter().any(|t| &t.member == *m))
+        .map(String::as_str)
+        .collect();
+    if !silent.is_empty() {
+        return Some(premise(
+            RANKED_TIES,
+            Status::Unknown,
+            format!(
+                "no ranked executor announced itself in {} (an older container, or \
+                 `realtime.executor: stock`)",
+                silent.join(", ")
+            ),
+        ));
+    }
+    let looks: u64 = judged.iter().map(|t| t.looks).sum();
+    if looks == 0 {
+        return Some(premise(
+            RANKED_TIES,
+            Status::Unknown,
+            "no ranked executor under SCHED_FIFO or SCHED_RR has looked for work yet".to_string(),
+        ));
+    }
+    Some(premise(
+        RANKED_TIES,
+        Status::Held,
+        format!(
+            "{} ranked executor thread(s) under SCHED_FIFO or SCHED_RR yielded before each of \
+             {looks} looks",
+            judged.len()
+        ),
+    ))
 }
 
 fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
@@ -2222,6 +2358,7 @@ mod tests {
                 stated: held_locks().stated,
                 ..single_inputs(single_level("/lidar"))
             },
+            &TieInputs::default(),
         );
         // Every premise held but `single_level_locks`, whose stated parts
         // the run does not judge (#628 P3).
@@ -2237,14 +2374,30 @@ mod tests {
         assert!(conditions(&ok).is_empty());
 
         // Nothing read: every premise unknown, none held.
-        let none = judge(&[], 0, None, &[], None, &LockInputs::default());
+        let none = judge(
+            &[],
+            0,
+            None,
+            &[],
+            None,
+            &LockInputs::default(),
+            &TieInputs::default(),
+        );
         assert!(none.iter().all(|p| p.status == Status::Unknown), "{none:?}");
         assert_eq!(conditions(&none).len(), 6);
 
         // Throttling: on, the fair server, and a runtime of the whole period.
         let on = |h: HostReads| {
             status(
-                &judge(&[], 1, Some(&h), &[], None, &LockInputs::default()),
+                &judge(
+                    &[],
+                    1,
+                    Some(&h),
+                    &[],
+                    None,
+                    &LockInputs::default(),
+                    &TieInputs::default(),
+                ),
                 "throttling",
             )
         };
@@ -2263,7 +2416,15 @@ mod tests {
         // threads, leaves it unknown.
         let s = |rows: &[CallbackUse]| {
             status(
-                &judge(&[], 1, None, rows, Some(&nodes), &LockInputs::default()),
+                &judge(
+                    &[],
+                    1,
+                    None,
+                    rows,
+                    Some(&nodes),
+                    &LockInputs::default(),
+                    &TieInputs::default(),
+                ),
                 "suspension",
             )
         };
@@ -2284,7 +2445,15 @@ mod tests {
             runs: 1,
             most: 2,
         }];
-        let p = judge(&[], 1, None, &[twice], Some(&nodes), &LockInputs::default());
+        let p = judge(
+            &[],
+            1,
+            None,
+            &[twice],
+            Some(&nodes),
+            &LockInputs::default(),
+            &TieInputs::default(),
+        );
         assert_eq!(status(&p, "single_publish"), Status::Failed);
         assert_eq!(status(&p, "suspension"), Status::Held);
         let p = judge(
@@ -2294,6 +2463,7 @@ mod tests {
             &[row("/lidar", 0, Some(0))],
             Some(&nodes),
             &LockInputs::default(),
+            &TieInputs::default(),
         );
         assert_eq!(status(&p, "single_publish"), Status::Unknown);
 
@@ -2328,6 +2498,7 @@ mod tests {
                 std::slice::from_ref(&row),
                 Some(&nodes),
                 &LockInputs::default(),
+                &TieInputs::default(),
             );
             assert_eq!(status(&p, "message_order"), want, "{row:?}");
             assert_eq!(status(&p, "suspension"), Status::Held);
@@ -2340,6 +2511,7 @@ mod tests {
             &[row("/lidar", 10, Some(0))],
             Some(&nodes),
             &LockInputs::default(),
+            &TieInputs::default(),
         );
         assert_eq!(status(&p, "message_order"), Status::Unknown);
 
@@ -2352,7 +2524,15 @@ mod tests {
             deviations: vec![],
             overtakes: vec![],
         };
-        let p = judge(&[lost], 1, None, &[], None, &LockInputs::default());
+        let p = judge(
+            &[lost],
+            1,
+            None,
+            &[],
+            None,
+            &LockInputs::default(),
+            &TieInputs::default(),
+        );
         assert_eq!(status(&p, "priorities"), Status::Failed);
         assert!(
             conditions(&p)
@@ -2471,5 +2651,94 @@ mod callback_costs_tests {
         assert_eq!(status(&over, "/a"), Status::Unknown);
         let off = callback_costs(&[], None);
         assert_eq!((off.status, off.nodes), (Status::Unknown, None));
+    }
+
+    fn tally(
+        member: &str,
+        tid: u32,
+        looks: u64,
+        unyielded: u64,
+        policy: i32,
+    ) -> crate::interception::ties::Tally {
+        crate::interception::ties::Tally {
+            member: member.into(),
+            tid,
+            looks,
+            unyielded,
+            policy,
+            running: true,
+        }
+    }
+
+    fn ties(
+        members: &[&str],
+        intercepted: bool,
+        tallies: Vec<crate::interception::ties::Tally>,
+    ) -> TieInputs {
+        TieInputs {
+            expected: Some((members.iter().map(|m| m.to_string()).collect(), intercepted)),
+            tallies,
+        }
+    }
+
+    /// #661: whether each ranked executor yielded before each look, from the
+    /// threads it announced: held, failed, and not shown where the run does
+    /// not intercept or a container announced none. A run with no ranked
+    /// executor has no such premise.
+    #[test]
+    fn the_ranked_ties_premise_is_judged_from_the_announced_threads() {
+        let fifo = libc::SCHED_FIFO;
+        let judged = |t: &TieInputs| ranked_ties(t).map(|p| p.status);
+        assert_eq!(ranked_ties(&TieInputs::default()), None);
+        assert_eq!(
+            judged(&ties(&["/c"], true, vec![tally("/c", 7, 50, 0, fifo)])),
+            Some(Status::Held)
+        );
+        let missed = ties(&["/c"], true, vec![tally("/c", 7, 50, 3, fifo)]);
+        let p = ranked_ties(&missed).unwrap();
+        assert_eq!(p.status, Status::Failed);
+        assert!(
+            p.detail.contains("/c thread 7 (3 of 50 looks"),
+            "{}",
+            p.detail
+        );
+        assert_eq!(judged(&ties(&["/c"], false, vec![])), Some(Status::Unknown));
+        let silent = ties(&["/c", "/d"], true, vec![tally("/c", 7, 50, 0, fifo)]);
+        let p = ranked_ties(&silent).unwrap();
+        assert_eq!(p.status, Status::Unknown);
+        assert!(p.detail.contains("/d"), "{}", p.detail);
+        // Under SCHED_DEADLINE the executor rightly does not yield.
+        assert_eq!(
+            judged(&ties(
+                &["/c"],
+                true,
+                vec![tally("/c", 7, 50, 50, libc::SCHED_DEADLINE)]
+            )),
+            Some(Status::Unknown)
+        );
+        assert_eq!(
+            judged(&ties(&["/c"], true, vec![tally("/c", 7, 0, 0, fifo)])),
+            Some(Status::Unknown)
+        );
+    }
+
+    /// One warning per member whose ranked thread looked without a yield,
+    /// and none for a thread under SCHED_DEADLINE or one that yielded.
+    #[test]
+    fn a_missed_yield_opens_one_warning_per_member() {
+        let t = ties(
+            &["/c", "/d"],
+            true,
+            vec![
+                tally("/c", 7, 50, 2, libc::SCHED_FIFO),
+                tally("/c", 8, 50, 1, libc::SCHED_RR),
+                tally("/d", 9, 50, 0, libc::SCHED_FIFO),
+                tally("/d", 10, 50, 50, libc::SCHED_DEADLINE),
+            ],
+        );
+        let c = tie_conditions(&t);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].key, "rt_tie_unyielded:/c");
+        assert!(c[0].detail.contains("thread 7") && c[0].detail.contains("thread 8"));
     }
 }

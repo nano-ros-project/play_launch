@@ -953,6 +953,7 @@ pub const CONDITION_KINDS: &[&str] = &[
     "rt_host",
     "rt_host_changed",
     "rt_partition_lost",
+    "rt_tie_unyielded",
     "rt_transport_shm",
     "rt_transport_unmeasured",
     "sched_changed",
@@ -1222,6 +1223,7 @@ pub async fn run_health_task(inputs: HealthInputs) {
                     participants: discovery_view.as_ref().map(|d| d.participants),
                     ..premises::LockInputs::of_run()
                 };
+                let tie_inputs = premises::TieInputs::of_run();
                 let read = premises::judge(
                     &findings,
                     sched_audit::real_time_processes().len(),
@@ -1229,7 +1231,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
                     &rows,
                     expected.as_deref(),
                     &lock_inputs,
+                    &tie_inputs,
                 );
+                sched_conds.extend(premises::tie_conditions(&tie_inputs));
                 let mut read = read;
                 read.push(premises::callback_costs(&rows, jobs::expected_figures()));
                 premises::after_loss(&mut read, &crate::interception::monitor::losses());
