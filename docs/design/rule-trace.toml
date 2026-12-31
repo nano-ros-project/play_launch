@@ -41,6 +41,13 @@ tests = ["the_wait_of_a_receiving_thread_is_inside_the_bound", "a_cycle_of_messa
 lean_none = "the engine's iteration between CPUs; a stream that holds is proved by system_sound, the iteration that finds the jitters is not"
 
 [[analysis]]
+id = "restated"
+title = "A system restated from its own claims (format 13)"
+code = ["joint::restate"]
+tests = ["a_timer_feeding_its_own_level_is_judged_jointly", "the_lean_checker_accepts_each_least_claim_and_none_lower", "the_lean_checker_judges_a_cpu_with_messages"]
+lean = ["RlmProofs.Check.joint_sound_rules"]
+
+[[analysis]]
 id = "routes"
 title = "Event chains and routes (formats 7, 10)"
 code = ["chains::compose"]

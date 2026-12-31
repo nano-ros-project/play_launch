@@ -1029,6 +1029,9 @@ test-lean-rta:
             cargo test -p ros-launch-rt-engine --test lean_certificates -- --nocapture
         # A third oracle (#34 (a)): ros-contract's simulator on those cases.
         python3 ../../scripts/sim_oracle.py --cases "$cases"
+        # A system with its jitters restated from its own claims (#206).
+        RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
+            cargo test -p ros-launch-rt-engine --test joint -- --nocapture
         # What the differential with messages certifies as proved (#34).
         RTA_CHECK="$exe" RTA_CHECK_FROM="$from" \
             cargo test -p ros-launch-rt-engine --test differential_messages -- --nocapture

@@ -2375,9 +2375,22 @@ held a callback for 692 ms.
   A sender whose own reported bound is shorter run by run is claimed there
   at its window, as the hop's premise only. Under the table, `--explain`
   says whether the streams of the system hold jointly or were answered as
-  format 6, one by one. Today they are not shown to: a callback's stated
-  jitter rests on its sender's run-by-run response, below the window the
-  checker certifies, so the hop fails, and the answers are format 6's.
+  format 6, one by one. The system as the analysis states it is often not
+  shown to: a callback's jitter there can rest on its sender's run-by-run
+  response, below the window the checker certifies, so that hop fails.
+- So the system is asked a second time, *restated from its own claims*: from
+  no jitter, each round claims every sender's least bound and gives the
+  callback it releases the jitter that bound asks for, until nothing
+  changes. A callback is proved by this system where its streams hold jointly
+  and the bound certified there is no more than the one reported; its line
+  says `in its system restated from its own claims (format 13)`. Where the
+  certified bound is more, the reported one stays, not proved, and the line
+  names the certified figure: `ros-contract's Lean checker certified 16.000
+  ms for it, ..., which is more than this bound`. No reported bound changes. Where no round
+  is the last, or callbacks release each other in a circle with no timer in
+  it, the system cannot be restated, and the line under the table says why.
+  Event chains' routes are not taken from the restated system, and a callback
+  whose sender is on a CPU with no case has no stream in either.
 - An *event chain* whose route runs through such a system is written as a
   route of it too (ros-contract's format 7): its first charged callback,
   then the stream to each next one, with `max_latency` as the bound. A
@@ -2467,6 +2480,58 @@ play_launch check my_robot bringup.launch.xml --explain \
 held, and then says it is backed for that run's window only. Otherwise it
 lowers the bound to bounded, naming the premise. The design is in
 [`docs/design/linux-realization-map.md`](../design/linux-realization-map.md).
+
+### 2.10.1 One word per bound, and `--require certified`
+
+Every bound `check --explain` reports leads with one of three words (nano-ros
+RFC-0154 D8a, #372). The words change no number.
+
+- **Certified**: ros-contract's checker accepted its certificate, and every
+  premise is stated or proved. The word names what the bound assumes, each
+  figure a run measured or a person declared: always the stated costs (a
+  `budget` is a declared observed cost, never a proven worst case), and each
+  term the host states (`--host` terms, the platform file's interrupt and
+  blocking rows), named with the `source` its file gives it, whether that
+  says measured, stated or ASSUMED: for example `interrupts (rtla osnoise,
+  ...)`. The source field is read, never the term's name.
+  `Certified, guaranteed` appears only where a bound assumes no such figure.
+- **Analysed**: computed, not certified, with the reason. A bound the checker
+  refused reads `Analysed: REFUSED: ...`, with the checker's answers.
+- **Unbounded**: no response time.
+
+A bound from a format 12 cluster (global fixed priority over several CPUs)
+reads its cluster's word (#648): Certified only where the checker bounded
+every claim of the cluster's case and the path reports no less than its
+task's claim, assuming the case's premises as well (its dispatch lag, measured
+or stated, and each interrupt source); Analysed where the case was not
+written, not checked or not certified, or where a message releases it (its
+jitter would be stated, not proved). Today the analysis reports no bound for
+a thread on a cluster (#407's premise that Linux moves a waiting thread at
+once, and interrupts under global scheduling, are missing), so those paths
+read Unbounded whatever the checker answers.
+
+A chain is Certified only where the checker certified its route and every hop
+is Certified; a hop with no bound reported reads Analysed, never Certified by
+its absence. It then assumes what its hops assume, that no message on it is
+lost, and each stated leg.
+
+`check` always prints which checker judged the bounds, with `--explain` or
+without it: `Checker: ros-contract's rta-check (<path>, cases for ros-contract
+<tag>) judged the certificates`, or `Checker: none ran (<why>), so no bound is
+Certified`.
+
+`check --require certified` fails the check:
+- for each bound it holds that does not read Certified (`bound-not-certified`,
+  naming the path, its word and why);
+- once where no checker judged the plan (`require-no-checker`), and where no
+  scheduling plan was resolved.
+
+`--for` narrows which bounds it holds:
+- `--for hazard:<name>`: the nodes the hazard reaches, by the criticality
+  derivation's roles;
+- `--for criticality:<low|medium|high>`: the nodes of that criticality or
+  above, derived from the hazards first, and from the node's label only where
+  no hazard reaches it. Each error says which it was.
 
 ### 2.11 The most urgent callback first
 

@@ -40,6 +40,10 @@ pub struct Host {
     /// The platform file's interrupt rows, each its own sporadic load. A
     /// `--host` `terms.interrupts` replaces them all.
     platform_interrupts: Vec<Load>,
+    /// Each of [`Self::platform_interrupts`]: what it is, and its source.
+    platform_sources: Vec<(String, String)>,
+    /// Each of [`Self::platform_blocking`]: what it is, and its source.
+    platform_blocking_sources: Vec<(String, String)>,
     sources: Sources,
     /// The stated release latency holds although no run has shown the kernel
     /// to be PREEMPT_RT. Only for comparing plans ([`Host::for_search`]).
@@ -265,6 +269,26 @@ struct MiddlewareThreads {
     #[serde(skip)]
     jitter: Option<Duration>,
     threads: Option<Vec<ThreadRow>>,
+    /// The most participants the domain will hold (#628 P3, design 2.5):
+    /// a stated requirement of the deployment, which a run's
+    /// `single_level_locks` is judged against by `check --against`.
+    participants: Option<ParticipantsBound>,
+    /// Discovery's arrival curve: at most `max` graph changes in any `in`.
+    graph_changes: Option<GraphChangesBound>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParticipantsBound {
+    max: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphChangesBound {
+    max: u32,
+    #[serde(rename = "in")]
+    within: Duration,
 }
 
 /// One thread of the middleware's, under `SCHED_FIFO` at its process's
@@ -307,7 +331,13 @@ fn member_of(thread: &str) -> &str {
 impl MiddlewareThreads {
     /// Stated together; `None` where each thread is stated.
     fn work(&self) -> Option<Work> {
-        self.threads.is_none().then(|| Work {
+        // A block that states only the participants or the graph changes
+        // states no work; one that states nothing is refused as before.
+        let only_bounds = self.cost.is_none()
+            && self.period.is_none()
+            && self.windows.is_none()
+            && (self.participants.is_some() || self.graph_changes.is_some());
+        (self.threads.is_none() && !only_bounds).then(|| Work {
             cost: self.cost,
             period: self.period,
             windows: self.windows.clone(),
@@ -353,6 +383,8 @@ impl From<Work> for MiddlewareThreads {
             source: w.source,
             jitter: w.jitter,
             threads: None,
+            participants: None,
+            graph_changes: None,
         }
     }
 }
@@ -662,12 +694,14 @@ impl Host {
                 }
             });
         let mut interrupts = Vec::new();
+        let mut platform_sources = Vec::new();
         self.irq_rows.clear();
         for row in &p.interrupts {
             let key = format!("interrupts.{}", row.name);
             let cost = row.handler.bound(Role::Cost);
             let gap = row.min_interarrival.bound(Role::Spacing);
             let name = format!("interrupt {} ({})", row.name, src(&key, &row.handler));
+            platform_sources.push((format!("interrupt {}", row.name), src(&key, &row.handler)));
             self.irq_rows.insert(
                 name.clone(),
                 IrqRow {
@@ -703,6 +737,7 @@ impl Host {
             });
         }
         let mut blocking = Vec::new();
+        let mut blocking_sources = Vec::new();
         for (key, term, what) in [
             (
                 "kernel_blocking",
@@ -716,6 +751,7 @@ impl Host {
             ),
         ] {
             let Some(t) = term else { continue };
+            blocking_sources.push((what.to_string(), src(key, t)));
             blocking.push(Blocking {
                 name: format!("{what} ({})", src(key, t)),
                 longest: match t.bound(Role::Cost) {
@@ -726,6 +762,7 @@ impl Host {
             self.sources.from.insert(key_name(key), here(key));
         }
         self.platform_blocking = blocking;
+        self.platform_blocking_sources = blocking_sources;
         for (key, stated) in p.overheads.iter().flat_map(|o| o.entries()) {
             let key = format!("overheads.{key}");
             match stated {
@@ -850,6 +887,7 @@ impl Host {
         );
         if mine.interrupts.is_none() {
             self.platform_interrupts = interrupts;
+            self.platform_sources = platform_sources;
         }
         self.terms = Terms {
             kernel_release_latency: mine.kernel_release_latency.or(
@@ -1156,6 +1194,52 @@ impl Host {
                  and state `terms.kernel_release_latency` (`--host`)",
             ),
         }
+    }
+
+    /// Every term the host states that a bound can rest on, each named with
+    /// the `source` its file gives it (#372): what a Certified bound assumes,
+    /// whether the source says measured, stated or assumed. Read from each
+    /// term's source field, never from its name.
+    pub fn stated_terms(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut put = |what: &str, source: &str| {
+            let t = format!("{what} ({source})");
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        };
+        if let Some(t) = self.latency_term() {
+            put("how late the kernel wakes a real-time thread", &t.source);
+        }
+        if let Some(w) = &self.terms.interrupts {
+            put("interrupts", &w.source);
+        } else {
+            for (what, source) in &self.platform_sources {
+                put(what, source);
+            }
+        }
+        for (what, source) in &self.platform_blocking_sources {
+            put(what, source);
+        }
+        if let Some(m) = &self.terms.middleware_threads {
+            put("the middleware's own threads", &m.source);
+        }
+        if let Some(l) = &self.terms.middleware_locks {
+            put("the middleware's locks", &l.source);
+        }
+        if let Some(t) = &self.terms.release_overhead {
+            put("the timer's alarm", &t.source);
+        }
+        if let Some(t) = &self.terms.executor_handoff {
+            put("the executor's hand-off", &t.source);
+        }
+        if let Some(w) = &self.terms.parameter_services {
+            put("each node's parameter services", &w.source);
+        }
+        if let Some(p) = &self.terms.reservation_partition {
+            put("the reservation partition", &p.source);
+        }
+        out
     }
 
     /// Where the release latency was stated, for the reader.
@@ -1693,6 +1777,14 @@ pub fn stated_lock_longest(
 // transport and flags a real-time topic past either bound
 // (`rt_transport_unmeasured`). Kept apart from the lock and thread terms.
 
+/// See [`Host::run_facts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunFacts {
+    pub nested: Option<bool>,
+    pub participants: Option<u32>,
+    pub graph_changes: Option<(u32, Ns)>,
+}
+
 /// The measured range, read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MiddlewareTransport {
@@ -1715,6 +1807,21 @@ fn transport_range(b: &hf::MiddlewareTransportBounds) -> MiddlewareTransport {
 }
 
 impl Host {
+    /// What the `--host` terms state that a run's `single_level_locks`
+    /// records without judging (#628 P3): whether a middleware lock may be
+    /// taken inside another, the most participants, and the graph-change
+    /// curve `(max, in)`.
+    pub fn run_facts(&self) -> RunFacts {
+        let threads = self.terms.middleware_threads.as_ref();
+        RunFacts {
+            nested: self.terms.middleware_locks.as_ref().and_then(|l| l.nested),
+            participants: threads.and_then(|t| t.participants).map(|p| p.max),
+            graph_changes: threads
+                .and_then(|t| t.graph_changes.as_ref())
+                .map(|g| (g.max, nanos(&g.within))),
+        }
+    }
+
     /// The size and rate the real-time processes' transport was measured
     /// for: a `--host` file's, else the platform file's.
     pub fn middleware_transport(&self) -> Option<MiddlewareTransport> {
@@ -1867,6 +1974,39 @@ mod transport_tests {
             .unwrap();
             assert!(Host::read(&[&file]).is_err(), "{why} is refused");
         }
+    }
+
+    /// #628 P3: the participant ceiling and the graph-change curve are read
+    /// beside the lock terms' `nested`, and a block that states only them
+    /// states no work of the middleware's threads.
+    #[test]
+    fn the_stated_facts_a_runs_single_level_premise_is_judged_against_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.yaml");
+        std::fs::write(
+            &file,
+            "terms:\n  middleware_threads: { source: design, participants: { max: 12 }, \
+             graph_changes: { max: 1, in: 10s } }\n  middleware_locks: { longest: 40us, \
+             source: x, protocol: plain, nested: true }\n",
+        )
+        .unwrap();
+        let h = Host::read(&[&file]).unwrap();
+        assert_eq!(
+            h.run_facts(),
+            RunFacts {
+                nested: Some(true),
+                participants: Some(12),
+                graph_changes: Some((1, 10_000_000_000)),
+            }
+        );
+        assert!(h.middleware_rows().is_none());
+        assert_eq!(Host::default().run_facts(), RunFacts::default());
+        std::fs::write(
+            &file,
+            "terms:\n  middleware_threads: { source: d, participants: { max: 12, min: 1 } }\n",
+        )
+        .unwrap();
+        assert!(Host::read(&[&file]).is_err(), "an unknown key is refused");
     }
 
     /// The platform file's two keys, found through the model it resolved.
@@ -2332,6 +2472,26 @@ overheads:
                     jitter: 1_000_000
                 }
             ))
+        );
+    }
+
+    /// #372: the terms a Certified bound assumes are read from each term's
+    /// `source`, whatever it says, and a term the host does not state is not
+    /// named.
+    #[test]
+    fn stated_terms_name_each_term_by_its_source() {
+        let terms = "terms:\n  \
+             kernel_release_latency: { longest: 34us, source: \"cyclictest, four hours\" }\n  \
+             interrupts: { cost: 428us, period: 10ms, source: \"rtla osnoise\" }\n  \
+             middleware_threads: { cost: 1us, period: 20ms, source: \"ASSUMED per thread\" }\n";
+        let h = host(&[&model("6.8.0-rt", true, -1), terms]).unwrap();
+        assert_eq!(
+            h.stated_terms(),
+            [
+                "how late the kernel wakes a real-time thread (cyclictest, four hours)",
+                "interrupts (rtla osnoise)",
+                "the middleware's own threads (ASSUMED per thread)",
+            ]
         );
     }
 }
