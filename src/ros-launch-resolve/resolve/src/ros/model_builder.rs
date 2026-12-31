@@ -78,6 +78,23 @@ fn resolved_override(
     })
 }
 
+/// The model's `meta.silence` (ros-contract v0.3.98, nros 241): the resolve
+/// target's silence-detection facts, read from its platform file's
+/// `measured.<target>.monitor` and `.clock`, the same section the K59 rules
+/// read (`manifest_loader`). `None` when no platform file resolved or it
+/// states neither, so a model without those facts is unchanged.
+fn silence_facts(
+    index: &ManifestIndex,
+) -> Option<ros_launch_manifest_types::consequence::SilenceFacts> {
+    index
+        .measured
+        .as_ref()
+        .zip(index.measured_target.as_ref())
+        .and_then(|(m, t)| m.targets.get(t))
+        .map(|t| t.silence_facts())
+        .filter(|f| !f.is_empty())
+}
+
 /// Join a namespace and a name into an FQN (`/ns/name`, root-safe). An
 /// absolute name (a contract's `/k36_gate`) is already one: joining it gave
 /// `//k36_gate`, a key no endpoint ref of the view matched.
@@ -2658,6 +2675,9 @@ pub fn build_system_model(
             // Register K20: whose `measured:` facts are folded in.
             target: index.measured_target.clone(),
             discovery_allowance_ms: index.discovery_allowance_ms,
+            // ros-contract v0.3.98 (nros 241): the target's silence-detection
+            // facts, from the same `measured:` section `meta.target` names.
+            silence: silence_facts(index),
             // rlm #154: complete here. A collect-mode resolve that found
             // missing packages marks the model partial and fills the list
             // afterwards (`verbs::resolve`, play_launch #406).
@@ -4619,6 +4639,91 @@ contracts:
                 .contracts
                 .event_chains
                 .contains_key("/bringup.launch.xml/e2e")
+        );
+    }
+
+    /// The model a launch with no contracts resolves to under the platform
+    /// file `text` (`None`: no platform file), through the same steps the
+    /// model verb takes: `platform_target`, `load_manifests`, then the build.
+    fn model_under_platform(text: Option<&str>) -> model::SystemModel {
+        let dump = LaunchDump::empty();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.system.posix.yaml");
+        if let Some(text) = text {
+            std::fs::write(&path, text).unwrap();
+        }
+        let target = crate::ros::sched_loader::platform_target(
+            &dump,
+            text.map(|_| path.as_path()),
+            &[],
+            false,
+            "posix",
+        );
+        let sources = crate::ros::manifest_loader::ContractSources {
+            target,
+            ..Default::default()
+        };
+        let index = crate::ros::manifest_loader::load_manifests(&dump, &sources).unwrap();
+        build_system_model(&dump, &index, None, BTreeMap::new(), &BTreeSet::new(), None)
+    }
+
+    /// nros 241 (ros-contract v0.3.98): a platform file's
+    /// `measured.<target>.monitor` and `.clock` reach the model's
+    /// `meta.silence`, so a realizer charges a silence's detection from the
+    /// same facts the checker judged it with.
+    #[test]
+    fn the_targets_monitor_and_clock_reach_meta_silence() {
+        let model = model_under_platform(Some(
+            "target: posix\npriority_assignment: manual\nmeasured:\n  posix:\n    \
+             monitor:\n      credit_lag: { max: 2ms, source: stated, run: spec }\n      \
+             check_latency: { max: 500us, source: stated, run: spec }\n    \
+             clock:\n      drift: { max: 50us, source: stated, run: spec }\n      \
+             granularity: { max: 1ms, source: stated, run: spec }\n",
+        ));
+        assert_eq!(model.meta.target.as_deref(), Some("posix"));
+        let silence = model.meta.silence.expect("meta.silence");
+        assert_eq!(silence.credit_lag_ms, Some(2.0));
+        assert_eq!(silence.check_latency_ms, Some(0.5));
+        assert_eq!(silence.drift_ms_per_s, Some(0.05));
+        assert_eq!(silence.granularity_ms, Some(1.0));
+        let yaml = serde_yaml_ng::to_string(&model).unwrap();
+        assert!(yaml.contains("silence:"), "{yaml}");
+
+        // One half stated: the other stays absent, not zero.
+        let model = model_under_platform(Some(
+            "target: posix\npriority_assignment: manual\nmeasured:\n  posix:\n    \
+             monitor:\n      credit_lag: { max: 2ms, source: stated, run: spec }\n",
+        ));
+        let silence = model.meta.silence.expect("meta.silence");
+        assert_eq!(silence.credit_lag_ms, Some(2.0));
+        assert_eq!(silence.check_latency_ms, None);
+        assert_eq!(silence.drift_ms_per_s, None);
+        assert_eq!(silence.granularity_ms, None);
+    }
+
+    /// With neither stated, `meta.silence` is absent and the model is the
+    /// one it was before v0.3.98: no platform file, or one whose `measured:`
+    /// states other facts of the target but no monitor or clock.
+    #[test]
+    fn no_monitor_or_clock_leaves_meta_silence_absent() {
+        let none = model_under_platform(None);
+        assert_eq!(none.meta.silence, None);
+        assert!(
+            !serde_yaml_ng::to_string(&none).unwrap().contains("silence"),
+            "absent field must not serialise"
+        );
+
+        let other = model_under_platform(Some(
+            "target: posix\npriority_assignment: manual\nmeasured:\n  posix:\n    \
+             middleware_locks: { max: 30us, source: measured, n: 1000, run: probe }\n",
+        ));
+        assert_eq!(other.meta.target.as_deref(), Some("posix"));
+        assert_eq!(other.meta.silence, None);
+        assert!(
+            !serde_yaml_ng::to_string(&other)
+                .unwrap()
+                .contains("silence"),
+            "absent field must not serialise"
         );
     }
 }
