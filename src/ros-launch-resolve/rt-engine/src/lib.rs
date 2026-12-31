@@ -167,6 +167,7 @@ pub mod ftti;
 pub mod joint;
 pub mod pool;
 pub mod simulate;
+pub mod tree;
 
 /// The one route search and its input, from ros-contract (v0.3.74, #31).
 pub use ros_launch_manifest_route::{route, search};
@@ -181,7 +182,7 @@ pub const HORIZON: Ns = 60_000_000_000;
 pub const STREAMS: usize = 64;
 
 /// Steps of one window search before it is taken as one that never closes.
-const STEPS: u32 = 1_000_000;
+pub(crate) const STEPS: u32 = 1_000_000;
 
 /// Runs of one callback counted one by one before only the window is used.
 const RUNS: u64 = 256;
@@ -1946,6 +1947,24 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
             }
         }
     }
+    // #663: a tree of messages from a timer on one CPU, counted by its
+    // root's releases (ros-contract's format 21). One way: it may lower a
+    // member's figure and feeds nothing back.
+    tree::apply(
+        cores,
+        &mut verdicts,
+        settled,
+        &outside,
+        |core, thread, callback| {
+            let t = &cores[core].threads[thread];
+            Level {
+                core,
+                thread,
+                rank: (t.dispatch == Dispatch::Ranked).then(|| t.callbacks[callback].rank),
+            }
+            .blocking(cores)
+        },
+    );
     let work = cores
         .iter()
         .map(|core| {
