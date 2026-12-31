@@ -431,7 +431,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "ros-launch-manifest-check"
 version = "0.51.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.98#5641d8c8fb147bd9a7d811548d2d02a88c13b048"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.100#8f05c6f1cdfecd41832c3f6491ad2c6adf93b557"
 dependencies = [
  "codespan-reporting",
  "petgraph",
@@ -445,7 +445,7 @@ dependencies = [
 [[package]]
 name = "ros-launch-manifest-derive"
 version = "0.51.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.98#5641d8c8fb147bd9a7d811548d2d02a88c13b048"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.100#8f05c6f1cdfecd41832c3f6491ad2c6adf93b557"
 dependencies = [
  "ros-launch-manifest-model",
  "ros-launch-manifest-route",
@@ -456,7 +456,7 @@ dependencies = [
 [[package]]
 name = "ros-launch-manifest-model"
 version = "0.51.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.98#5641d8c8fb147bd9a7d811548d2d02a88c13b048"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.100#8f05c6f1cdfecd41832c3f6491ad2c6adf93b557"
 dependencies = [
  "indexmap",
  "ros-launch-manifest-sched",
@@ -470,7 +470,7 @@ dependencies = [
 [[package]]
 name = "ros-launch-manifest-rlx"
 version = "0.51.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.98#5641d8c8fb147bd9a7d811548d2d02a88c13b048"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.100#8f05c6f1cdfecd41832c3f6491ad2c6adf93b557"
 dependencies = [
  "sha2",
  "unicode-normalization",
@@ -479,7 +479,7 @@ dependencies = [
 [[package]]
 name = "ros-launch-manifest-route"
 version = "0.51.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.98#5641d8c8fb147bd9a7d811548d2d02a88c13b048"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.100#8f05c6f1cdfecd41832c3f6491ad2c6adf93b557"
 dependencies = [
  "serde",
 ]
@@ -487,7 +487,7 @@ dependencies = [
 [[package]]
 name = "ros-launch-manifest-sched"
 version = "0.51.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.98#5641d8c8fb147bd9a7d811548d2d02a88c13b048"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.100#8f05c6f1cdfecd41832c3f6491ad2c6adf93b557"
 dependencies = [
  "ros-launch-manifest-types",
  "serde",
@@ -498,7 +498,7 @@ dependencies = [
 [[package]]
 name = "ros-launch-manifest-types"
 version = "0.51.0"
-source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.98#5641d8c8fb147bd9a7d811548d2d02a88c13b048"
+source = "git+https://github.com/nano-ros-project/ros-contract.git?tag=v0.3.100#8f05c6f1cdfecd41832c3f6491ad2c6adf93b557"
 dependencies = [
  "ros-launch-manifest-rlx",
  "serde",
@@ -971,3 +971,55 @@ name = "zmij"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ff05f8caa9038894637571ae6b9e29466c1f4f829d26c9b28f869a29cbe3445"
+
+[[patch.unused]]
+name = "action_msgs"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "builtin_interfaces"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "composition_interfaces"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "diagnostic_msgs"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "example_interfaces"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "geometry_msgs"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "lifecycle_msgs"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "play_launch_msgs"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "rcl_interfaces"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "rosgraph_msgs"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "std_msgs"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "test_msgs"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "unique_identifier_msgs"
+version = "0.0.0"
