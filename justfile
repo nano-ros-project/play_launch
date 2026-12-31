@@ -1084,18 +1084,29 @@ check-submodule-pins:
 # overwrite each other's binaries and the result meaningless.
 #
 # Mutation testing of the response-time arithmetic (issue #0127).
-mutants-engine jobs="6":
+mutants-engine jobs="6" files="lib.rs cluster.rs pool.rs":
     #!/usr/bin/env bash
     set -e
     command -v cargo-mutants >/dev/null || { echo "cargo-mutants is not installed: cargo install cargo-mutants"; exit 1; }
     out="$PWD/tmp/mutants"
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
+    # The tests that need ros-contract's checker skip, and pass, without one,
+    # so a mutant only the checker refuses would survive here and die in CI's
+    # lean-rta job. Use the pinned checker where there is one.
+    if found=$(scripts/pinned_rta_check.sh); then
+        export RTA_CHECK=$(sed -n 1p <<<"$found")
+        echo "mutants: rta-check from $(sed -n 2p <<<"$found")"
+    else
+        echo "mutants: no rta-check (see above): mutants only its tests can kill will survive"
+    fi
     cd src/ros-launch-resolve
     # nextest in release: the engine's suite takes 19 minutes under a debug
     # `cargo test` and under a minute this way, so a run is hours, not days.
-    TMPDIR="$scratch" cargo mutants -p ros-launch-rt-engine \
-        -f rt-engine/src/lib.rs -f rt-engine/src/cluster.rs -f rt-engine/src/pool.rs \
+    # `files`: one at a time where disk is tight (`just mutants-engine 6 lib.rs`).
+    picked=()
+    for f in {{files}}; do picked+=(-f "rt-engine/src/$f"); done
+    TMPDIR="$scratch" cargo mutants -p ros-launch-rt-engine "${picked[@]}" \
         --test-tool nextest --profile release \
         -j {{jobs}} -o "$out"
     echo "missed mutants: $out/mutants.out/missed.txt"
