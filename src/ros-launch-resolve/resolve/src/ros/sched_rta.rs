@@ -4303,13 +4303,7 @@ impl<'a> Builder<'a> {
                     case.r_ends.get_or_insert(certificate::REnds::Tail);
                     self.set_late.set(true);
                 }
-                if core.threads.iter().any(|t| {
-                    t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank)
-                        && core
-                            .threads
-                            .iter()
-                            .any(|o| o.name != t.name && o.priority == t.priority)
-                }) {
+                if ranked_beside_equals(core) {
                     self.ranked_ties.set(true);
                 }
                 // `case` lists the callbacks first, in order.
@@ -4399,6 +4393,13 @@ impl<'a> Builder<'a> {
                         .any(|t| t.callbacks.iter().any(|c| &c.name == n))
                 });
             }
+        }
+        // #658: a thread that runs by rank counts its less urgent callbacks
+        // once, which beside another thread of its priority holds only because
+        // its executor yields to that thread before each look. That is so
+        // for every verdict of such a CPU, analysed as well as certified.
+        if cores.iter().any(ranked_beside_equals) {
+            self.ranked_ties.set(true);
         }
         self.system_of(parts);
         *self.shares.borrow_mut() = self.shares_of(cpus, cores, found, &limited);
@@ -4723,16 +4724,32 @@ fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> 
     None
 }
 
-/// What a thread that runs by rank beside one-callback threads of its
-/// priority rests on, where a case states them ranked ahead of its callbacks
-/// (#234): its executor yields before each look, so a ready thread of its
-/// priority runs before its next callback.
+/// Whether `core` has a thread that runs by rank, with callbacks of more
+/// than one rank, beside another thread of its priority: the shape whose
+/// verdicts rest on [`RANKED_TIE_PREMISE`] (#234, #658).
+fn ranked_beside_equals(core: &Core) -> bool {
+    core.threads.iter().any(|t| {
+        t.dispatch == Dispatch::Ranked
+            && t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank)
+            && core
+                .threads
+                .iter()
+                .any(|o| o.name != t.name && o.priority == t.priority)
+    })
+}
+
+/// What a thread that runs by rank beside threads of its priority rests on
+/// (#234, #658): its executor yields before each look, so a ready thread of
+/// its priority runs before its next callback. The analysis then counts the
+/// thread's less urgent callbacks once, and a case states one-callback
+/// threads of that priority ranked ahead of it.
 pub(crate) const RANKED_TIE_PREMISE: &str = "a thread that runs its callbacks by rank beside \
-     threads of its priority, each running one callback, is stated with them ranked ahead: \
-     play_launch_container's RankedExecutor yields before each look under SCHED_FIFO, which a \
-     ready thread of that priority on its CPU then runs before its next callback (pinned by \
-     play_launch_container test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; \
-     a SCHED_RR tie is not stated, and none under SCHED_DEADLINE, where it does not yield)";
+     threads of its priority counts its less urgent callbacks once, and a case states those \
+     threads, where each runs one callback, ranked ahead of it: play_launch_container's \
+     RankedExecutor yields before each look under SCHED_FIFO, which a ready thread of that \
+     priority on its CPU then runs before its next callback (pinned by play_launch_container \
+     test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; a SCHED_RR tie is not \
+     stated, and none under SCHED_DEADLINE, where it does not yield)";
 
 /// How late `timer`'s executor can set it as ros-contract's checker computes
 /// it (#220): its read-to-sleep `section`, plus every more urgent callback
@@ -12335,7 +12352,8 @@ topics:
 
     /// #234's control: two threads that both run by rank at one priority
     /// take turns, which no rank order states, so neither is proved and the
-    /// reason names the other.
+    /// reason names the other. Each still counts its less urgent callback
+    /// once in its analysed bound, which rests on the yield (#658).
     #[test]
     fn two_ranked_threads_at_one_priority_are_not_proved() {
         const TWO: &str = r#"<launch>
@@ -12379,7 +12397,91 @@ overrides:
                 kind(&r, n)
             );
         }
-        assert!(!r.premises.contains(RANKED_TIE_PREMISE));
+        assert!(r.premises.contains(RANKED_TIE_PREMISE));
+    }
+
+    /// #658: a thread that runs by rank beside a thread of its priority that
+    /// runs several callbacks in rclcpp's order. No case states the two, so
+    /// nothing is proved, yet the ranked thread's analysed bound counts its
+    /// less urgent callback once, which holds only because its executor
+    /// yields: the premise is named. The same container under SCHED_DEADLINE
+    /// gets no bound from the ranked window, and no premise.
+    #[test]
+    fn an_analysed_ranked_bound_beside_an_equal_names_the_yield() {
+        const BESIDE: &str = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+  <node pkg="p" exec="c" name="c"/>
+</launch>"#;
+        let mut contract = String::from("nodes:\n");
+        for (n, hz) in [("a", 50), ("b", 20)] {
+            contract += &format!(
+                "  {n}:\n    pub: {{ {n}o: {{}} }}\n    paths: {{ run: {{ trigger: {{ timer: {{ rate: {hz}Hz }} }}, output: [{n}o], max_latency: 50ms }} }}\n"
+            );
+        }
+        contract += "  c:\n    pub: { co: {}, cp: {} }\n    paths:\n      fast: { trigger: { timer: { rate: 50Hz } }, output: [co], max_latency: 50ms }\n      slow: { trigger: { timer: { rate: 20Hz } }, output: [cp], max_latency: 50ms }\n";
+        contract += "topics:\n";
+        for (t, p) in [
+            ("ao", "a/ao"),
+            ("bo", "b/bo"),
+            ("co", "c/co"),
+            ("cp", "c/cp"),
+        ] {
+            contract += &format!("  /{t}: {{ type: std_msgs/msg/Header, pub: [{p}] }}\n");
+        }
+        let plan = |one: &str| {
+            format!(
+                "target: posix
+priority_assignment: manual
+resources: {{ rt_priority_band: {{ min: 10, max: 40 }} }}
+overrides:
+  one: {one}
+  c: {{ sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 1ms }}
+  a: {{ budget: 1ms }}
+  b: {{ budget: 2ms }}
+"
+            )
+        };
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let fifo = run_in(
+            BESIDE,
+            &contract,
+            &plan("{ sched_class: SCHED_FIFO, priority: 20, core: 2 }"),
+            &q,
+            false,
+            false,
+        );
+        for n in ["/a", "/b"] {
+            assert!(
+                matches!(kind(&fifo, n), Kind::Bounded { .. }),
+                "{n}: {:?}",
+                kind(&fifo, n)
+            );
+        }
+        assert!(fifo.premises.contains(RANKED_TIE_PREMISE));
+
+        let reserved = run_in(
+            BESIDE,
+            &contract,
+            &plan("{ sched_class: SCHED_DEADLINE, budget: 3ms }"),
+            &q,
+            false,
+            false,
+        );
+        for n in ["/a", "/b"] {
+            assert!(
+                !matches!(
+                    kind(&reserved, n),
+                    Kind::Proved { .. } | Kind::Bounded { .. }
+                ),
+                "{n}: {:?}",
+                kind(&reserved, n)
+            );
+        }
+        assert!(!reserved.premises.contains(RANKED_TIE_PREMISE));
     }
 
     /// #234: detect and brake are released by messages, on lidar's CPU.

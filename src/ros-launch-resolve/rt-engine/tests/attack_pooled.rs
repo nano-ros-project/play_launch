@@ -134,9 +134,12 @@ fn attack(seeds: std::ops::Range<u64>, weaken: impl Fn(&mut Core, &Pool)) -> (us
         }
         let analysis = analyse(&[analysed]);
         let bounds = &analysis.verdicts[0];
-        if bounds
+        // Every Bounded verdict is judged, beside Overloaded or Unsettled ones
+        // too (#658): skipping those systems hid a simulator harsher than
+        // SCHED_FIFO, and would hide an engine that undercharged them.
+        if !bounds
             .iter()
-            .any(|v| !matches!(v.outcome, Outcome::Bounded(_)))
+            .any(|v| matches!(v.outcome, Outcome::Bounded(_)))
         {
             continue;
         }
@@ -151,7 +154,7 @@ fn attack(seeds: std::ops::Range<u64>, weaken: impl Fn(&mut Core, &Pool)) -> (us
                 let seen = longest_pooled(&core, &pools, picks, dense, 150_000, &mut r);
                 for (v, seen) in bounds.iter().zip(seen.longest) {
                     let Outcome::Bounded(window) = v.outcome else {
-                        unreachable!()
+                        continue;
                     };
                     let run = analysis.shorter(v).filter(|_| picks.keeps_order());
                     let bound = run.map_or(window, |run| run.end);
