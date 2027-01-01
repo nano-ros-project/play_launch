@@ -1773,6 +1773,7 @@ mod irq_tests {
         // fails; and one at each limit it allows.
         for (bad, why) in [
             (irq(2, 0, 0, 2), "period 0"),
+            (irq(0, 0, 0, 0), "period 0, with nothing past it"),
             (irq(60, 50, 0, 60), "cost past its period"),
             (irq(2, 50, 0, 1), "cost past its response"),
         ] {
@@ -1801,6 +1802,12 @@ mod irq_tests {
         assert!(claim_test_irq(1, &tasks, 0, &[], &[10], 0));
         assert!(!claim_test_irq(1, &tasks, 0, &[], &[9], 0));
         assert_eq!(global_fp_lag_irq(1, &tasks, 0, &[]), [Some(10)]);
+        // A thread whose cost is its period less its jitter is bounded there,
+        // at the first claim the search tries.
+        assert_eq!(
+            global_fp_lag_irq(1, &[task(0, 70, 100, 30)], 0, &[]),
+            [Some(70)]
+        );
     }
 
     #[test]
@@ -1815,7 +1822,11 @@ mod irq_tests {
 
     /// On seeded clusters of one thread per level, no claim below the one
     /// found passes the test, given the others' claims as found: the steps
-    /// that skip ahead never skip a passing claim.
+    /// that skip ahead never skip a passing claim. The test is not monotone
+    /// in the claim: over 20000 such clusters, 1779 threads had a claim that
+    /// passes with a larger one refused. 2000 clusters, since 400
+    /// did not catch a step that divides the work by the CPUs' count the
+    /// wrong way round.
     #[test]
     fn the_search_skips_no_smaller_passing_claim() {
         let mut state = 0x2545_f491_4f6c_dd1du64;
@@ -1826,7 +1837,7 @@ mod irq_tests {
             state % n
         };
         let mut checked = 0;
-        for _ in 0..400 {
+        for _ in 0..2000 {
             let cpus = 1 + below(3) as u32;
             let n = 2 + below(4) as usize;
             let tasks: Vec<LevelTask> = (0..n)
@@ -1862,7 +1873,7 @@ mod irq_tests {
                 assert!(claim_test_irq(cpus, &tasks, lag, &sources, &r, k));
             }
         }
-        assert!(checked > 300, "{checked}");
+        assert!(checked > 1500, "{checked}");
     }
 
     fn every(period: Ns, jitter: Ns) -> Arrival {
