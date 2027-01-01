@@ -1,0 +1,1 @@
+- **Fixed:** `check` no longer refuses to have a chain's route checked where the subscription that takes the chain's input stores it (`sampled: true`) and also triggers the path on the route. It is a triggered hop there, and its link is counted once. In `examples/rt_av_demo` the chain `lidar_to_brake` is now certified by ros-contract's checker (#615).

@@ -6440,7 +6440,14 @@ fn route_shape(
                     decl.node
                 ));
             }
-            if st.before_ms > 0.0 {
+            // The link of an input published inside the scope. Where the
+            // input's message releases this hop (a subscription that stores
+            // the message and triggers, #615), it is that link and no read of
+            // a cache: with the publisher on the route, `route_of` counts it
+            // as it does any chain's first link. Without the publisher,
+            // nothing would, so the route is refused.
+            let message_releases = decl.sampling_ms <= 0.0 && k > 0;
+            if st.before_ms > 0.0 && !message_releases {
                 if !cache_start {
                     return Err(format!(
                         "{} reads the chain's input from a cache, which format 7 does not carry",
@@ -7710,7 +7717,7 @@ impl Responses {
             return String::new();
         }
         let mut note = format!(
-            "; of the event chains' routes (formats 7, 10, 18 and 19), {} certified, {} over their \
+            "; of the event chains' routes (formats 7, 10, 18, 19 and 22), {} certified, {} over their \
              bound, {} not answered, and {} not written",
             count[0], count[1], count[2], count[3]
         );
@@ -8358,7 +8365,7 @@ type Assumed = Vec<(String, usize, String)>;
 type Answers = BTreeMap<(String, usize), String>;
 
 /// Each route's or chain's answer line by (system id, `"route"` or
-/// `"chain"`, its index): formats 7, 10, 18 and 19.
+/// `"chain"`, its index): formats 7, 10, 18, 19 and 22.
 type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 
 /// Each system's joint verdict by system id, format 13.
@@ -14245,6 +14252,73 @@ overrides:
         );
     }
 
+    /// #615: detect's scan is stored as well as triggering it, for a timer of
+    /// the same node that is not on the chain. The chain's route is the one
+    /// its twin with a plain subscription has: entered by lidar's stream,
+    /// whose delivery is counted once.
+    #[test]
+    fn a_stored_input_that_triggers_is_a_triggered_hop() {
+        let apart = PLAN
+            .replace("priority: 20, core: 2,", "priority: 20, core: 3,")
+            .replace(
+                "core: 3, budget: 8ms",
+                "core: 3, budgets: { detect: 3ms, lost: 1ms }",
+            )
+            .replace("priority: 25, core: 2,", "priority: 25, core: 4,");
+        let with = |sampled: &str, reads: &str, deviation: &str| {
+            CONTRACT
+                .replace(
+                    "sub: { scan: { link: local } }\n    pub: { obstacles: {} }",
+                    &format!(
+                        "sub: {{ scan: {{ link: local{sampled} }} }}\n    pub: {{ obstacles: {{}}, \
+                         lost: {{}} }}"
+                    ),
+                )
+                .replace(
+                    "output: [obstacles], max_latency: 12ms }",
+                    &format!(
+                        "output: [obstacles], max_latency: 12ms }}\n      lost: {{ trigger: {{ \
+                         timer: {{ rate: 50Hz }} }}{reads}, output: [lost], max_latency: 12ms }}"
+                    ),
+                )
+                .replace("event_chains:\n", &format!("{deviation}event_chains:\n"))
+                + "  /lost: { type: std_msgs/msg/Header, pub: [detect/lost] }\n"
+        };
+        let plain = with("", "", "");
+        let stored = with(
+            ", sampled: true",
+            ", reads: [scan]",
+            "deviations:\n  - { rule: sampled-triggering, at: nodes.detect.sub.scan.sampled, \
+             reason: test }\n",
+        );
+        let routes: Vec<_> = [&plain, &stored]
+            .map(|contract| {
+                let mut r = on_quiet(contract, &apart);
+                let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+                assert_eq!(r.routes.len(), 1, "{:?} {:?}", stop.lean, stop.missing);
+                assert_eq!(r.routes[0].entry, None);
+                let total_ms = stop.total_ms;
+                let (system, _) = &r.systems[r.routes[0].system];
+                let route = system.route_list()[0].clone();
+                assert!(route.entry.is_some());
+                let total = r.routes[0].total;
+                if let Some(exe) = real_checker("a_stored_input_that_triggers_is_a_triggered_hop") {
+                    r.check_with_lean(&Checker::Found(exe));
+                    let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+                    assert!(
+                        matches!(&stop.lean, Some(RouteVerdict::Certified { total: t, entry: None, .. })
+                            if *t == total),
+                        "{:?} {:?}",
+                        stop.lean,
+                        r.lean_rejected
+                    );
+                }
+                (route, total, total_ms)
+            })
+            .into();
+        assert_eq!(routes[0], routes[1]);
+    }
+
     /// #616, format 19: detect stores each scan and a 200 Hz timer of the
     /// same node, watch, reads it and tells brake. The chain stop's route is
     /// the scan's writer, lidar, then the cache into watch, then the stream
@@ -15348,7 +15422,17 @@ overrides:
             });
             g
         };
-        assert!(why(route_shape(&start(2.0, false), &found, &[], false)).contains("cache"));
+        // The link alone is the message's own where that message releases the
+        // hop and its publisher is on the route (#615); a clock's read, or a
+        // route that leaves the publisher out, is refused.
+        assert_eq!(route_shape(&start(2.0, false), &found, &[], false), Ok(()));
+        let mut clocked = start(2.0, false);
+        clocked.vertices[1].sampling_ms = 10.0;
+        assert!(why(route_shape(&clocked, &found, &[], false)).contains("cache"));
+        let mut alone = found.clone();
+        alone.vertices.remove(0);
+        assert!(why(route_shape(&start(2.0, false), &alone, &[], false)).contains("cache"));
+        assert!(why(route_shape(&start(2.0, true), &found, &[], false)).contains("waits"));
         assert!(why(route_shape(&start(0.0, true), &found, &[], false)).contains("cache"));
         assert_eq!(route_shape(&start(0.0, false), &found, &[], false), Ok(()));
     }

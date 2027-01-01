@@ -2424,6 +2424,10 @@ held a callback for 692 ms.
   format 7: <why>`: an earliest route, a clock or a wait on it (a timer
   hop, a sampled read), a cache, a `sync:` path, or a callback on a CPU
   no stream joins.
+  A subscription that stores the chain's input (`sampled: true`) and also
+  triggers the path on the route is an ordinary triggered hop there: the
+  path runs once per message, and only the other paths, which read the
+  stored message, wait for a release of their own.
 - A chain that passes through a node with no real-time schedule (a node
   `check` gives no response time) is written as a chain of routes
   (ros-contract's format 10): the run of hops before it, an *external leg*
