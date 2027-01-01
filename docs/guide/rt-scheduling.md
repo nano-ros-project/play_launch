@@ -2400,13 +2400,19 @@ held a callback for 692 ms.
   route of it too (ros-contract's format 7): its first charged callback,
   then the stream to each next one, with `max_latency` as the bound. A
   chain counts from the publication of its input, and a route from its first
-  callback's take of it, so where a node of the scope publishes that input
-  the link's `max_transport` is off the bound the checker is given and in the
-  total printed, and the line names it: `ASSUMED: <publisher> to <node>
-  within <time> ms, and not lost`. The checker does not see that link. The
+  callback's take of it. Where a stream of the system carries the input
+  from its publisher, the route enters by that stream (ros-contract's format
+  18): the checker counts its delivery, and names it with the other streams
+  below. Where a node of the scope publishes the input and no stream carries
+  it (the first callback is released by its stated `arrival_curve`), the
+  checker does not see the link: its `max_transport` is off the bound the
+  checker is given and in the total printed, and the line names it:
+  `ASSUMED: <publisher> to <node> within <time> ms, and not lost`. The
   checker sums the hops' accepted bounds and each stream's `max_transport`;
   format 13 takes no routes or chains, so they go in a copy of the system
-  in format 7 (or 10, with chains), whose claims' answers are not read;
+  in format 7 (10 with chains, 18 with an entry, 19 with a cache and 22 with
+  a callback released by its own arrival curve on the
+  route), whose claims' answers are not read;
   the chain's line then reads `route: certified by ros-contract's checker at
   <total> ms, ASSUMED: no message on it is lost (<sender> to <callback>,
   ...)`, naming each stream the checker takes as lossless, and `proved` where every
