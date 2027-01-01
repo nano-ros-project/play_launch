@@ -168,7 +168,7 @@ fn system(seed: u64) -> System {
         host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n".into());
     }
     launch += "</launch>";
-    // An event chain over the last hop, so routes (formats 7, 10) are
+    // An event chain over the last hop, so routes (formats 7, 10, 18) are
     // written too.
     let mut chains = String::new();
     if consumers > 0 {
@@ -360,7 +360,7 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
                 }
             }
         }
-        // A route (formats 7, 10): the checker sums it to the engine's total,
+        // A route (formats 7, 10, 18): the checker sums it to the engine's total,
         // and certifies it or says it exceeds its bound.
         for rc in &r.routes {
             entry.4 += 1;
@@ -381,6 +381,24 @@ fn the_engine_and_the_lean_checker_agree_on_generated_systems() {
                         "seed {seed} ({}): {kind} {} of {id} is unknown over {case} task {t}, \
                          which the checker bounded",
                         s.shape, rc.route
+                    ));
+                }
+                continue;
+            }
+            // One that enters by a stream that does not hold (format 18) says
+            // so: agreement only where the stream's consumer, the route's
+            // first task, was refused too.
+            let entry = line.and_then(|v| v["answer"]["unknown"]["entry"]["not_held"].as_u64());
+            if let Some(k) = entry {
+                let system = &r.systems[rc.system].0;
+                let to = system.streams[k as usize].consumer;
+                let case = certificate::routes_id(&system.cases[to.case as usize].id);
+                let said = answers.get(&(case.clone(), to.task as usize));
+                if said.map(String::as_str) == Some("bounded") {
+                    disagree.push(format!(
+                        "seed {seed} ({}): {kind} {} of {id} enters by stream {k}, which does \
+                         not hold, and the checker bounded its consumer, {case} task {}",
+                        s.shape, rc.route, to.task
                     ));
                 }
                 continue;

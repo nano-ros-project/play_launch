@@ -422,6 +422,10 @@ pub fn tree_system(system: &SystemCase, trees: Vec<Tree>, sections: &[Ns]) -> Sy
 /// threads below it.
 pub const FORMAT_BELOW: u64 = 14;
 
+/// The format a route or chain needs to enter through a stream from its
+/// input's publisher, whose delivery the checker then adds to its total.
+pub const FORMAT_ENTRY: u64 = 18;
+
 /// The id of the format 7 or 10 copy of a system with routes or chains (see
 /// [`SystemCaseExt::routes_copy`]).
 pub fn routes_id(system: &str) -> String {
@@ -538,12 +542,14 @@ pub fn system_case(
 
 /// What play_launch adds to ros-contract's system case.
 pub trait SystemCaseExt {
-    /// Add `route`, which makes this a format 7 system; its index.
+    /// Add `route`, which makes this a format 7 system, or a format 18 one
+    /// where it enters through a stream; its index.
     fn push_route(&mut self, route: Route) -> usize;
-    /// Add `chain`, which makes this a format 10 system; its index.
+    /// Add `chain`, which makes this a format 10 system, or a format 18 one
+    /// where it enters through a stream; its index.
     fn push_chain(&mut self, chain: Chain) -> usize;
     /// Where the system has routes or chains, a copy for them alone, in its
-    /// own format (7, or 10 with chains): its id and its cases' ids are
+    /// own format (7, 10 with chains, 18 with an entry stream): its id and its cases' ids are
     /// suffixed, so its claims' answers never stand for the format 13
     /// line's. A route or chain is certified as format 7 or 10 certifies
     /// it, every stream on it holding as format 6 builds them.
@@ -566,13 +572,19 @@ pub trait SystemCaseExt {
 
 impl SystemCaseExt for SystemCase {
     fn push_route(&mut self, route: Route) -> usize {
-        self.format = self.format.max(FORMAT_ROUTES);
+        self.format = self.format.max(match route.entry {
+            Some(_) => FORMAT_ENTRY,
+            None => FORMAT_ROUTES,
+        });
         self.add_route(route);
         self.route_list().len() - 1
     }
 
     fn push_chain(&mut self, chain: Chain) -> usize {
-        self.format = FORMAT_CHAINS;
+        self.format = self.format.max(match chain.entry {
+            Some(_) => FORMAT_ENTRY,
+            None => FORMAT_CHAINS,
+        });
         self.add_chain(chain);
         self.chain_list().len() - 1
     }
