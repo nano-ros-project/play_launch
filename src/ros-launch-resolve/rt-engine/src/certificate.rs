@@ -268,6 +268,14 @@ pub fn trees_of(system: &SystemCase) -> Vec<Tree> {
 /// is answered over its whole tree window, far above its own figure, and a
 /// claim below that keeps every tree of its case from being shown (both
 /// measured, #663).
+///
+/// Taking a proved answer from either reading is sound (nros 241) on three
+/// conditions, which this keeps: the two state the same facts, every task,
+/// period, jitter, cost, slot, stream and claim alike, and differ only in
+/// their trees and ids ([`same_facts`], asserted here); each answer is read
+/// from the one line it came from, whose id it keeps; and neither is built
+/// from the other's answers: both come from the engine's verdicts alone,
+/// and nothing a checker answers is written into either.
 pub fn with_slot_roots(tree: &SystemCase) -> Option<SystemCase> {
     let mut out = tree.clone();
     let trees = out.trees.get_or_insert_with(Vec::new);
@@ -310,7 +318,27 @@ pub fn with_slot_roots(tree: &SystemCase) -> Option<SystemCase> {
     for c in &mut out.cases {
         c.id = format!("{}-roots", c.id);
     }
+    assert!(
+        same_facts(tree, &out),
+        "the two readings state the same facts"
+    );
     Some(out)
+}
+
+/// Whether `a` and `b` state the same facts: their cases' tasks, slots,
+/// locks, tails, claims and origins, and their streams, all alike; only
+/// their ids and trees may differ ([`with_slot_roots`]).
+pub fn same_facts(a: &SystemCase, b: &SystemCase) -> bool {
+    let strip = |s: &SystemCase| {
+        let mut s = s.clone();
+        s.id = String::new();
+        s.trees = None;
+        for c in &mut s.cases {
+            c.id = String::new();
+        }
+        s
+    };
+    strip(a) == strip(b)
 }
 
 /// `system`'s format 21 copy with `trees` (#663): its id and its cases'

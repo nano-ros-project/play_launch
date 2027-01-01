@@ -56,10 +56,17 @@
 //!   jitter. The callback's jobs are exactly the union of its timers'
 //!   releases, served in arrival order from one queue; the order within a
 //!   level is not what the checker's rules read, and two pending releases
-//!   served in one run only remove work. Each such task is a task in no
-//!   tree, charged with its own answer (made the root of a tree of its own,
-//!   as the golden `tree-shared-slot-timers` states it, it is answered over
-//!   its whole tree window and keeps its case's trees from being shown);
+//!   served in one run only remove work. Such a task is written two ways,
+//!   on two format 21 lines: as a task in no tree, charged with its own
+//!   answer, and as the root of a tree of its own with no streams, as the
+//!   golden `tree-shared-slot-timers` states it
+//!   ([`crate::certificate::with_slot_roots`]); each shows trees the other
+//!   does not. A proved answer may be taken from either (nros 241) because
+//!   the two state the same facts and differ only in their trees
+//!   ([`crate::certificate::same_facts`], asserted), each answer is read
+//!   from its own line and keeps its id, and the two are built
+//!   independently from the engine's verdicts: no answer of either line,
+//!   or of any checker, is written into the other as a fact;
 //! - a CPU the format 5 writer states ([`crate::certificate::case`]): no
 //!   pool, no missing fact. Since v0.3.100 a level that waits a pass (an
 //!   rclcpp thread of several callbacks) or bursts carries a tree;

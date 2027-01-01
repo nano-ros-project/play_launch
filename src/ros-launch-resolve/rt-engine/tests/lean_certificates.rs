@@ -1171,6 +1171,16 @@ fn seed_2741_beside_two_timers_on_one_queue_is_proved_through_its_tree() {
         }
     }
     assert!(lower > 0, "the second timer raises some member's figure");
+    // Both readings state the same facts, and only their trees differ; a
+    // reading that changed a fact would not be the other one's.
+    let both = ros_launch_rt_engine::certificate::with_slot_roots(&tree).unwrap();
+    assert!(ros_launch_rt_engine::certificate::same_facts(&tree, &both));
+    assert_ne!(tree.trees, both.trees);
+    let mut moved = both.clone();
+    moved.cases[0].facts.tasks[z[1]].period += 1;
+    assert!(!ros_launch_rt_engine::certificate::same_facts(
+        &tree, &moved
+    ));
     line(&tree).unwrap();
     let Ok(exe) = std::env::var("RTA_CHECK") else {
         eprintln!(

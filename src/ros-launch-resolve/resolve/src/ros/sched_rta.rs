@@ -335,8 +335,11 @@ pub struct PathResponse {
     /// than `outcome`.
     pub restated: Option<Ns>,
     /// Proved through its system's stream trees (format 21, #663), not its
-    /// own case: its bound rests on one message per parent job.
-    pub by_tree: bool,
+    /// own case: the id of the one format 21 line, as written to the
+    /// certificates and checked, whose answers prove it, so the proof is
+    /// reproduced from that line alone. Its bound rests on one message per
+    /// parent job.
+    pub by_tree: Option<String>,
     /// The clients, as `<node>/cli.<endpoint>`, that the bound takes not to
     /// wait for their answer, though no contract says so (#265).
     pub assumes: Vec<String>,
@@ -5280,7 +5283,7 @@ pub(super) fn responses_of(
                 rests_on_ties: false,
                 message: of_message,
                 restated: None,
-                by_tree: false,
+                by_tree: None,
                 assumes: Vec::new(),
                 node: node.to_string(),
                 path: path.clone(),
@@ -6096,11 +6099,13 @@ impl Responses {
                 let mut said = format!("a premise was not shown to hold {why}");
                 // A tree's bound counts its members once per root release,
                 // which is format 21's one message per parent job (#663).
-                if p.by_tree && why.contains("single_publish") {
-                    said.push_str(
-                        "; its stream tree counts one message from each job of a parent \
-                         (single_publish)",
-                    );
+                if let Some(line) = &p.by_tree
+                    && why.contains("single_publish")
+                {
+                    said.push_str(&format!(
+                        "; its stream tree (certificate line `{line}`) counts one message from \
+                         each job of a parent (single_publish)"
+                    ));
                 }
                 p.kind = Kind::Bounded { row, why: said };
             }
@@ -6538,7 +6543,7 @@ impl Responses {
                 }
                 p.kind = Kind::Proved { row };
                 p.message = None;
-                p.by_tree = true;
+                p.by_tree = Some(tree.id.clone());
             }
         }
         // A pool's serialised core: arithmetic only, the pool stays bounded
@@ -14599,7 +14604,7 @@ overrides:
             proved.dedup();
             assert!(!proved.is_empty());
             for p in &mut r.paths {
-                p.by_tree = p.node == proved[0];
+                p.by_tree = (p.node == proved[0]).then(|| "t-tree".to_string());
             }
             (r, proved)
         };
@@ -14634,7 +14639,8 @@ overrides:
         match kind(&r, &nodes[0]) {
             Kind::Bounded { why, .. } => {
                 assert!(
-                    why.contains("single_publish") && why.contains("stream tree"),
+                    why.contains("single_publish")
+                        && why.contains("stream tree (certificate line `t-tree`)"),
                     "{why}"
                 )
             }
