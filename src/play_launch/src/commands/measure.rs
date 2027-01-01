@@ -1190,8 +1190,6 @@ fn interception_dir(run_arg: &Path) -> PathBuf {
     }
 }
 
-/// `alarm` (a `measured.<target>` block, or comments only) with the K59
-/// facts this run gives (#583) added under the same target.
 /// `lines` under `measured.<target>`, printed after `before`: under the
 /// `measured:` key `before` opened, or under one of their own.
 fn after_measured(before: &str, lines: &str, target: &str) -> String {
@@ -1218,6 +1216,8 @@ fn with_lines(alarm: String, lines: &str, target: &str) -> String {
     }
 }
 
+/// `alarm` (a `measured.<target>` block, or comments only) with the K59
+/// facts this run gives (#583) added under the same target.
 fn with_k59(alarm: String, run_arg: &Path, target: &str) -> String {
     let (notes, lines) = render_k59(run_arg);
     if lines.is_empty() {
@@ -1860,6 +1860,80 @@ fn render_middleware(run_dir: &Path) -> Option<crate::execution::middleware_jobs
 
 #[cfg(test)]
 mod tests {
+    /// The middleware lines (#628) join a `measured:` block another
+    /// fragment opened, or open one of their own, and in each case the
+    /// output parses as one YAML document with no key twice.
+    mod joining {
+        use super::super::{after_measured, with_lines};
+
+        const LINES: &str = "    middleware_tasks:\n      rmw_cyclonedds_cpp:\n        \
+                             receive_recv: { count: 1 }\n";
+
+        fn parse(text: &str) -> serde_yaml_ng::Value {
+            serde_yaml_ng::from_str(text).unwrap_or_else(|e| panic!("{e}:\n{text}"))
+        }
+
+        fn tasks(v: &serde_yaml_ng::Value, target: &str) -> serde_yaml_ng::Value {
+            v["measured"][target]["middleware_tasks"]["rmw_cyclonedds_cpp"]["receive_recv"]["count"]
+                .clone()
+        }
+
+        #[test]
+        fn with_lines_joins_the_alarms_block_for_its_target() {
+            let alarm = "\n# overheads.release: ...\nmeasured:\n  posix:\n    overheads:\n      \
+                         release: { max: 9us }\n"
+                .to_string();
+            let out = with_lines(alarm.clone(), LINES, "posix");
+            assert_eq!(out.matches("measured:").count(), 1, "{out}");
+            let v = parse(&out);
+            assert_eq!(tasks(&v, "posix"), serde_yaml_ng::Value::from(1));
+            assert!(v["measured"]["posix"]["overheads"]["release"].is_mapping());
+            // Nothing to add: the alarm as it was.
+            assert_eq!(with_lines(alarm.clone(), "", "posix"), alarm);
+        }
+
+        #[test]
+        fn with_lines_opens_a_block_where_the_alarm_has_none() {
+            // Comments only (no alarm measured), and nothing at all (a run
+            // with no events).
+            for alarm in ["\n# overheads.release: no alarm measured\n", ""] {
+                let out = with_lines(alarm.to_string(), LINES, "posix");
+                assert_eq!(tasks(&parse(&out), "posix"), serde_yaml_ng::Value::from(1));
+            }
+            // A block for another target is not joined: a block of its own
+            // follows, which `under_measured` then merges as it does any
+            // target's.
+            let other = "\nmeasured:\n  orin:\n    overheads: {}\n".to_string();
+            let out = with_lines(other, LINES, "posix");
+            assert!(
+                out.ends_with(&format!("\nmeasured:\n  posix:\n{LINES}")),
+                "{out}"
+            );
+        }
+
+        #[test]
+        fn after_measured_goes_under_the_key_discovery_opened() {
+            let discovery = "# discovery: ...\nmeasured:\n  discovery:\n    /a/sub: { max: 3ms }\n";
+            let out = format!("{discovery}{}", after_measured(discovery, LINES, "posix"));
+            assert_eq!(out.matches("measured:").count(), 1, "{out}");
+            let v = parse(&out);
+            assert_eq!(tasks(&v, "posix"), serde_yaml_ng::Value::from(1));
+            assert!(v["measured"]["discovery"]["/a/sub"].is_mapping());
+            // At the very start of the text too.
+            let bare = "measured:\n  discovery:\n    /a/sub: { max: 3ms }\n";
+            let out = format!("{bare}{}", after_measured(bare, LINES, "posix"));
+            assert_eq!(out.matches("measured:").count(), 1, "{out}");
+        }
+
+        #[test]
+        fn after_measured_opens_a_key_where_discovery_did_not() {
+            let discovery = "\n# discovery not measured:\n#   no discovery.json\n";
+            let out = format!("{discovery}{}", after_measured(discovery, LINES, "posix"));
+            assert_eq!(tasks(&parse(&out), "posix"), serde_yaml_ng::Value::from(1));
+            assert_eq!(after_measured(discovery, "", "posix"), "");
+        }
+    }
+
     use super::*;
 
     /// #583: the K59 fragment `measure` prints parses as ros-contract's
