@@ -11,10 +11,10 @@ use ros_launch_rt_engine::{
 };
 use std::collections::BTreeMap;
 
-/// A core with one pooled thread among others, and its pool.
 /// A placeholder second release that `random_core` replaces (#673).
 const FAN_IN: Release = Release::Every(Fact::Missing(String::new()));
 
+/// A core with one pooled thread among others, and its pool.
 fn random_core(r: &mut Random) -> (Core, BTreeMap<usize, Pool>) {
     let arrival = |r: &mut Random| {
         let period = [20, 50, 70, 100, 130, 200][r.below(6) as usize] * 100;
