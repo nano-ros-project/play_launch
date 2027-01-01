@@ -628,6 +628,9 @@ struct Known {
 struct Seen {
     arrivals: Vec<Fact<Arrival>>,
     missing: BTreeSet<String>,
+    /// Each release's one known arrival, or `None` where it gave none or
+    /// several: what a task per release states ([`Analysis::split_streams`]).
+    per_release: Vec<Option<Arrival>>,
 }
 
 struct System<'a> {
@@ -700,9 +703,14 @@ impl<'a> System<'a> {
         {
             let mut seen = Seen::default();
             for r in &c.releases {
+                let from = seen.arrivals.len();
+                seen.per_release.push(None);
                 let (producer, transit) = match r {
                     Release::Every(a) => {
                         seen.arrivals.push(a.clone());
+                        if let Fact::Known(a) = a {
+                            *seen.per_release.last_mut().unwrap() = Some(*a);
+                        }
                         continue;
                     }
                     Release::After { callback, transit } => (callback, transit),
@@ -747,6 +755,9 @@ impl<'a> System<'a> {
                     }
                     m => m.clone(),
                 }));
+                if let [Fact::Known(a)] = &seen.arrivals[from..] {
+                    *seen.per_release.last_mut().unwrap() = Some(*a);
+                }
             }
             if seen.arrivals.len() > STREAMS || (settled && seen.arrivals.is_empty()) {
                 seen.arrivals = vec![Fact::Missing(format!(
@@ -1416,6 +1427,10 @@ pub struct Analysis {
     /// The period and jitter of each callback that one stream releases by a
     /// message, where nothing about it is missing.
     messages: HashMap<String, Arrival>,
+    /// The period and jitter of each release of each callback that several
+    /// streams release, where each gives one known arrival and nothing about
+    /// the callback is missing ([`Analysis::split_streams`]).
+    streams: HashMap<String, Vec<Arrival>>,
     /// Every callback's releases as seen from outside its CPU's window.
     outside: HashMap<String, Seen>,
     /// The longest response of a callback alone on its thread, run by run.
@@ -1775,6 +1790,77 @@ impl Analysis {
         self.messages.get(callback).copied()
     }
 
+    /// `core` with each callback that several streams release written one
+    /// callback per release (ros-contract #235), the first keeping its name
+    /// and the others [`certificate::SPLIT_MARK`] and the release's index,
+    /// each released by that release's period and jitter as seen from
+    /// outside. A callback whose releases are all known timers is written
+    /// so too ([`certificate::split_timers`]); one whose releases give no
+    /// single known arrival each is left as it is, and its case refused.
+    /// Each copy keeps the callback's cost: every release is a job of its
+    /// own, never two run as one dearer run. Each task consumes only its own
+    /// release's stream (formats 6, 13; ros-contract v0.3.101).
+    ///
+    /// A message a full queue drops (`KEEP_LAST`) is outside the response
+    /// bound: the formats need only at most one job per message, each after
+    /// its message (`Link.mono` in ros-contract's `Check/SystemRuns.lean`:
+    /// a link's index map is strictly increasing but not onto, so a drop is
+    /// a skipped index; `Releases.apart`: releases are sporadic, bounded
+    /// below in spacing only). Loss is owned by `lossless` and
+    /// `max_outage`. A route, which does need each message delivered, says
+    /// so in the checker's `assumed.lossless`.
+    pub fn split_streams(&self, core: &Core) -> Core {
+        let mut out = certificate::split_timers(core);
+        for t in &mut out.threads {
+            let mut callbacks = Vec::new();
+            for cb in &t.callbacks {
+                let each = self.streams.get(&cb.name).filter(|e| {
+                    cb.releases.len() > 1
+                        && e.len() == cb.releases.len()
+                        && cb
+                            .releases
+                            .iter()
+                            .any(|r| matches!(r, Release::After { .. }))
+                });
+                let Some(each) = each else {
+                    callbacks.push(cb.clone());
+                    continue;
+                };
+                for (i, a) in each.iter().enumerate() {
+                    let mut one = cb.clone();
+                    if i > 0 {
+                        one.name = format!("{}{}{i}", cb.name, certificate::SPLIT_MARK);
+                    }
+                    one.releases = vec![Release::Every(Fact::Known(*a))];
+                    callbacks.push(one);
+                }
+            }
+            t.callbacks = callbacks;
+        }
+        out
+    }
+
+    /// The names of the callbacks [`Analysis::split_streams`] writes one per
+    /// release for being released by several streams, a message among them.
+    pub fn split_by_streams(&self, core: &Core) -> Vec<String> {
+        core.threads
+            .iter()
+            .flat_map(|t| &t.callbacks)
+            .filter(|cb| {
+                cb.releases.len() > 1
+                    && cb
+                        .releases
+                        .iter()
+                        .any(|r| matches!(r, Release::After { .. }))
+                    && self
+                        .streams
+                        .get(&cb.name)
+                        .is_some_and(|e| e.len() == cb.releases.len())
+            })
+            .map(|cb| cb.name.clone())
+            .collect()
+    }
+
     pub fn stated(&self, core: &Core) -> Core {
         let mut core = core.clone();
         for c in core.threads.iter_mut().flat_map(|t| &mut t.callbacks) {
@@ -2124,6 +2210,14 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
             _ => None,
         })
         .collect();
+    let streams = outside
+        .iter()
+        .filter(|(_, seen)| seen.per_release.len() > 1 && seen.missing.is_empty())
+        .filter_map(|(name, seen)| {
+            let each: Option<Vec<Arrival>> = seen.per_release.iter().copied().collect();
+            Some((name.to_string(), each?))
+        })
+        .collect();
     let outside = outside
         .into_iter()
         .map(|(name, seen)| (name.to_string(), seen))
@@ -2134,6 +2228,7 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
         settled,
         work,
         messages,
+        streams,
         outside,
         runs,
         from_tick: BTreeMap::new(),
