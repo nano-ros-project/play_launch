@@ -107,18 +107,27 @@ pub const FORMAT_CLUSTER_IRQ: u64 = 12;
 /// chains: a format 13 line with either is a decode error.
 pub const FORMAT_JOINT: u64 = 13;
 
-/// What [`split_timers`] appends to a callback's name for its second and
-/// later releases: `t/c#timer1` is `t/c`'s second timer.
-pub const TIMER_MARK: &str = "#timer";
+/// What [`split_timers`] and [`crate::Analysis::split_streams`] append to a
+/// callback's name for its second and later releases: `t/c#release1` is
+/// `t/c`'s second release.
+pub const SPLIT_MARK: &str = "#release";
+
+/// The index among its callback's releases of the release the task `name`
+/// stands for ([`SPLIT_MARK`]): 0 for a callback's own name.
+pub fn split_index(name: &str) -> usize {
+    name.split_once(SPLIT_MARK)
+        .and_then(|(_, i)| i.parse().ok())
+        .unwrap_or(0)
+}
 
 /// The callback a task written by [`split_timers`] stands for.
-pub fn timer_base(name: &str) -> &str {
-    name.split(TIMER_MARK).next().unwrap_or(name)
+pub fn split_base(name: &str) -> &str {
+    name.split(SPLIT_MARK).next().unwrap_or(name)
 }
 
 /// `core` with each callback that several timers release, and nothing else
 /// releases, written as one callback per timer (#663, ros-contract #235):
-/// the first keeps its name, the others take [`TIMER_MARK`] and an index.
+/// the first keeps its name, the others take [`SPLIT_MARK`] and an index.
 /// [`case`] states them as tasks sharing one queue slot, each claimed at
 /// the callback's figure. Sound because the callback's jobs are exactly the
 /// union of its timers' releases, served in arrival order from one queue:
@@ -146,7 +155,7 @@ pub fn split_timers(core: &Core) -> Core {
             for (i, r) in cb.releases.iter().enumerate() {
                 let mut one = cb.clone();
                 if i > 0 {
-                    one.name = format!("{}{TIMER_MARK}{i}", cb.name);
+                    one.name = format!("{}{SPLIT_MARK}{i}", cb.name);
                 }
                 one.releases = vec![r.clone()];
                 debug_assert_eq!(one.cost, cb.cost, "a release costs the callback's cost");
@@ -722,7 +731,7 @@ pub fn case(
         let callbacks = |o: &crate::Thread| {
             o.callbacks
                 .iter()
-                .filter(|c| !c.name.contains(TIMER_MARK))
+                .filter(|c| !c.name.contains(SPLIT_MARK))
                 .count()
         };
         let snapshot = |o: &crate::Thread| o.dispatch != Dispatch::Ranked && callbacks(o) > 1;
@@ -841,9 +850,9 @@ pub fn case(
         .enumerate()
         .map(|(i, (.., name))| {
             name.as_deref()
-                .filter(|n| n.contains(TIMER_MARK))
+                .filter(|n| n.contains(SPLIT_MARK))
                 .and_then(|n| {
-                    let base = timer_base(n);
+                    let base = split_base(n);
                     work.iter().position(|w| w.4.as_deref() == Some(base))
                 })
                 .unwrap_or(i) as u64
@@ -863,7 +872,7 @@ pub fn case(
     let mut claims = Vec::new();
     for (i, (.., name)) in work.iter().enumerate() {
         let Some(name) = name else { continue };
-        let Some(v) = verdicts.iter().find(|v| v.callback == timer_base(name)) else {
+        let Some(v) = verdicts.iter().find(|v| v.callback == split_base(name)) else {
             continue;
         };
         let Outcome::Bounded(r) = v.outcome else {

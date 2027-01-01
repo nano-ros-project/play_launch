@@ -1987,9 +1987,21 @@ impl<'a> Builder<'a> {
                          jitter here, and the certificate states one for each callback",
                         c.name
                     )),
+                    // Several timers, or several streams each of one known
+                    // arrival: one task per release, in one queue slot
+                    // (`split_timers`, `Analysis::split_streams`, ros-contract
+                    // #235). The message's premise is noted with the others.
+                    (_, rs)
+                        if rs
+                            .iter()
+                            .all(|r| matches!(r, Release::Every(Fact::Known(_))))
+                            || messages.contains(&c.name.as_str()) =>
+                    {
+                        None
+                    }
                     _ => Some(format!(
-                        "{} is released by several streams, and the certificate states one \
-                         period and jitter for each callback",
+                        "{} is released by several streams, not all of them with a period \
+                         and jitter, and the certificate states one for each task",
                         c.name
                     )),
                 })
@@ -4254,13 +4266,19 @@ impl<'a> Builder<'a> {
                 .map(|cb| cb.name.as_str());
             // The callbacks a message releases, which `stated` gave a period
             // and a jitter.
+            // And each callback several streams release, a message among them,
+            // which the certificate states one task per stream in one queue
+            // slot (`Analysis::split_streams`, ros-contract #235).
+            let streamed = found.split_by_streams(&stated);
             let messages: Vec<&str> = stated
                 .threads
                 .iter()
                 .zip(&core.threads)
                 .flat_map(|(s, t)| s.callbacks.iter().zip(&t.callbacks))
                 // A pool's message too, which the cores already state (#527).
-                .filter(|(s, c)| s.releases != c.releases || fed.contains(&c.name))
+                .filter(|(s, c)| {
+                    s.releases != c.releases || fed.contains(&c.name) || streamed.contains(&c.name)
+                })
                 .map(|(_, c)| c.name.as_str())
                 .collect();
             let changed = messages.first().copied();
@@ -4345,13 +4363,35 @@ impl<'a> Builder<'a> {
                 .map(|v| v.callback.clone())
                 .collect();
             let tree_verdicts = ros_launch_rt_engine::tree::tree_verdicts(&found.verdicts[c]);
-            let made = certificate::case(
+            let mut made = certificate::case(
                 core,
                 &found.verdicts[c],
                 &format!("cpu-{c}"),
                 producer.clone(),
                 premises,
             );
+            // A callback that several timers release is stated one task per
+            // timer, the tasks sharing one queue slot (`split_timers`), which
+            // formats 5 and 13 accept (ros-contract #235). Its tasks are named
+            // after the callback (`split_base`), and it is proved only where
+            // every one of them is answered `bounded` (`Builder::answers`).
+            let given = core;
+            let split_core;
+            let core = if let Err(certificate::Unfit::NotPeriodic(n)) = &made
+                && (several_timers(core, n) || streamed.contains(n))
+            {
+                split_core = found.split_streams(core);
+                made = certificate::case(
+                    &split_core,
+                    &found.verdicts[c],
+                    &format!("cpu-{c}"),
+                    producer.clone(),
+                    premises,
+                );
+                &split_core
+            } else {
+                core
+            };
             // A CPU the certificate refuses proves nothing on it, whatever
             // its rows said: an unknown load below a callback leaves that
             // callback's bound known, and no case to check it (#34). A host
@@ -4441,16 +4481,23 @@ impl<'a> Builder<'a> {
                     case.r_ends.get_or_insert(certificate::REnds::Tail);
                     self.set_late.set(true);
                 }
-                if ranked_beside_equals(core) {
+                if ranked_beside_equals(given) {
                     self.ranked_ties.set(true);
-                    self.tie_callbacks(core);
+                    self.tie_callbacks(given);
                 }
                 // `case` lists the callbacks first, in order.
                 let names: Vec<String> = core
                     .threads
                     .iter()
                     .flat_map(|t| &t.callbacks)
-                    .map(|c| c.name.clone())
+                    .map(|c| certificate::split_base(&c.name).to_string())
+                    .collect();
+                // The release each task stands for.
+                let split_of: Vec<usize> = core
+                    .threads
+                    .iter()
+                    .flat_map(|t| &t.callbacks)
+                    .map(|c| certificate::split_index(&c.name))
                     .collect();
                 let member = |cl: &certificate::Claim, set: &BTreeSet<String>| {
                     names.get(ix(cl.task)).is_some_and(|n| set.contains(n))
@@ -4513,13 +4560,17 @@ impl<'a> Builder<'a> {
                     .iter()
                     .filter_map(|&task| {
                         let cb = core_orig_callback(&cores[c], &names[task])?;
-                        match cb.releases.as_slice() {
-                            [
-                                Release::After {
-                                    callback,
-                                    transit: Fact::Known(t),
-                                },
-                            ] => Some((task, callback.clone(), *t)),
+                        // A task per stream (`split_streams`) consumes its own
+                        // release's stream, and only that one.
+                        let one = match cb.releases.as_slice() {
+                            [one] => Some(one),
+                            several => several.get(split_of[task]),
+                        };
+                        match one {
+                            Some(Release::After {
+                                callback,
+                                transit: Fact::Known(t),
+                            }) => Some((task, callback.clone(), *t)),
                             _ => None,
                         }
                     })
@@ -4910,6 +4961,21 @@ fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> 
 /// Whether `core` has a thread that runs by rank, with callbacks of more
 /// than one rank, beside another thread of its priority: the shape whose
 /// verdicts rest on [`RANKED_TIE_PREMISE`] (#234, #658).
+/// Whether callback `name` of `core` is released by several timers and
+/// nothing else: [`certificate::split_timers`] states it.
+fn several_timers(core: &Core, name: &str) -> bool {
+    core.threads
+        .iter()
+        .flat_map(|t| &t.callbacks)
+        .find(|c| c.name == name)
+        .is_some_and(|c| {
+            c.releases.len() > 1
+                && c.releases
+                    .iter()
+                    .all(|r| matches!(r, Release::Every(Fact::Known(_))))
+        })
+}
+
 fn ranked_beside_equals(core: &Core) -> bool {
     core.threads.iter().any(|t| {
         t.dispatch == Dispatch::Ranked
@@ -6353,7 +6419,11 @@ impl Responses {
             for claim in &case.claims {
                 let answer = said(&case.id, ix(claim.task));
                 if let Some(n) = names.get(ix(claim.task)) {
-                    by_callback.insert(n, answer);
+                    // A callback stated as several tasks (`split_timers`) is
+                    // answered by the least of them: `bounded` only where all are.
+                    if by_callback.get(n.as_str()).is_none_or(|a| a == "bounded") {
+                        by_callback.insert(n, answer);
+                    }
                 }
             }
         }
@@ -6367,7 +6437,10 @@ impl Responses {
                 for claim in &case.claims {
                     let answer = said(&case.id, ix(claim.task));
                     if let Some(n) = names.get(ix(claim.task)) {
-                        by_stream.insert(n, answer.clone());
+                        // The least of a callback's tasks (`split_timers`).
+                        if by_stream.get(n.as_str()).is_none_or(|a| a == "bounded") {
+                            by_stream.insert(n, answer.clone());
+                        }
                         by_callback.entry(n).or_insert(answer);
                     }
                 }
@@ -6420,9 +6493,15 @@ impl Responses {
                 continue;
             }
             let mut certified: BTreeMap<&str, Ns> = BTreeMap::new();
+            // A callback stated as several tasks (`split_timers`) is
+            // certified only where every one of them is.
+            let mut refused: BTreeSet<&str> = BTreeSet::new();
             for (case, names) in restated.system.cases.iter().zip(&sys.names) {
                 for claim in &case.claims {
                     if said(&case.id, ix(claim.task)) != "bounded" {
+                        if let Some(n) = names.get(ix(claim.task)) {
+                            refused.insert(n);
+                        }
                         continue;
                     }
                     let Some(n) = names.get(ix(claim.task)) else {
@@ -6438,6 +6517,7 @@ impl Responses {
                     certified.insert(n, claim.r.saturating_add(late));
                 }
             }
+            certified.retain(|n, _| !refused.contains(n));
             let mut proved_one = false;
             for p in &mut self.paths {
                 let (Kind::Bounded { row, .. }, Some(_), Outcome::Bounded(_)) =
@@ -6505,16 +6585,20 @@ impl Responses {
         // others as format 13 answers them.
         for (tree, names) in &self.trees {
             let mut certified: BTreeMap<&str, Ns> = BTreeMap::new();
+            let mut refused: BTreeSet<&str> = BTreeSet::new();
             for (case, names) in tree.cases.iter().zip(names) {
                 for claim in &case.claims {
+                    let Some(n) = names.get(ix(claim.task)) else {
+                        continue;
+                    };
                     if said(&case.id, ix(claim.task)) != "bounded" {
+                        refused.insert(n);
                         continue;
                     }
-                    if let Some(n) = names.get(ix(claim.task)) {
-                        certified.insert(n, claim.r);
-                    }
+                    certified.insert(n, claim.r);
                 }
             }
+            certified.retain(|n, _| !refused.contains(n));
             for p in &mut self.paths {
                 let (Kind::Bounded { row, .. }, Some(_), Outcome::Bounded(_)) =
                     (&p.kind, p.message, &p.outcome)
@@ -8494,6 +8578,109 @@ overrides:
         let r = on_quiet(&fan_in, PLAN);
         let w = why(&r, "/lidar");
         assert!(w.contains("released by several streams"), "{w}");
+    }
+
+    /// A callback two topics release from another CPU, `/brake/obstacles`
+    /// fed by `/detect/scan` and `/detect/also`, is stated one task per
+    /// stream in one queue slot (`Analysis::split_streams`, ros-contract
+    /// #235): each task takes its own producer's period and jitter and
+    /// consumes only that producer's stream. It used to refuse its CPU's
+    /// case (no period for a callback of several streams), taking `/lidar`
+    /// with it; now `/lidar` is proved as with one input, and with
+    /// ros-contract's checker so are `/detect` and `/brake` through their
+    /// streams.
+    #[test]
+    fn a_callback_two_topics_release_from_another_cpu_is_one_queue() {
+        let fan_in = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }",
+                "    sub: { scan: { link: local }, also: { link: local } }",
+            )
+            .replace("input: [scan] }", "input: [scan, also] }")
+            .replace(
+                "  lidar:\n    pub: { scan: {} }",
+                "  lidar:\n    pub: { scan: {}, also: {} }",
+            )
+            .replace(
+                "output: [scan], max_latency: 5ms }",
+                "output: [scan], max_latency: 5ms }\n      \
+                 again: { trigger: { timer: { rate: 20Hz } }, output: [also], max_latency: 5ms }",
+            )
+            + "  /also: { type: std_msgs/msg/Header, pub: [lidar/also], sub: [detect/also] }\n";
+        let plan = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+        );
+        let mut r = on_quiet(&fan_in, &plan);
+        // One system, one slot for brake's two tasks, each consuming one of
+        // detect's streams.
+        let (system, names) = &r.systems[0];
+        let case = system
+            .cases
+            .iter()
+            .zip(names)
+            .find(|(_, n)| n.iter().filter(|n| *n == "/brake/obstacles").count() == 2)
+            .expect("brake's two tasks");
+        let tasks: Vec<usize> = (0..case.1.len())
+            .filter(|&i| case.1[i] == "/brake/obstacles")
+            .collect();
+        let slot = case.0.facts.slot.as_ref().unwrap();
+        assert_eq!(slot[tasks[0]], slot[tasks[1]], "{slot:?}");
+        let producers: Vec<String> = tasks
+            .iter()
+            .map(|&t| {
+                let at = system.cases.iter().position(|c| c.id == case.0.id).unwrap();
+                let s: Vec<_> = system
+                    .streams
+                    .iter()
+                    .filter(|s| ix(s.consumer.case) == at && ix(s.consumer.task) == t)
+                    .collect();
+                assert_eq!(s.len(), 1, "one stream into each task");
+                names[ix(s[0].producer.case)][ix(s[0].producer.task)].clone()
+            })
+            .collect();
+        assert_eq!(producers, ["/detect/scan", "/detect/also"]);
+        assert!(matches!(kind(&r, "/lidar"), Kind::Proved { .. }));
+        let Some(exe) = real_checker("a_callback_two_topics_release_from_another_cpu_is_one_queue")
+        else {
+            return;
+        };
+        let mut tampered = on_quiet(&fan_in, &plan);
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        for node in ["/lidar", "/detect", "/brake"] {
+            assert!(
+                matches!(kind(&r, node), Kind::Proved { .. }),
+                "{node}: {:?}",
+                kind(&r, node)
+            );
+        }
+        // The control: brake's second task stated with no more jitter than
+        // its producer's own fails the hop check against that stream, in
+        // every line that states it, and brake is not proved.
+        let tamper = |system: &mut SystemCase, names: &[Vec<String>]| {
+            for (case, names) in system.cases.iter_mut().zip(names) {
+                let brake: Vec<usize> = (0..names.len())
+                    .filter(|&i| names[i] == "/brake/obstacles")
+                    .collect();
+                if let [_, second] = brake[..] {
+                    case.facts.tasks[second].jitter = 0;
+                }
+            }
+        };
+        for (system, names) in &mut tampered.systems {
+            tamper(system, names);
+        }
+        for r in &mut tampered.restated {
+            if let Ok(x) = &mut r.system {
+                tamper(&mut x.system, &r.names);
+            }
+        }
+        tampered.check_with_lean(&Checker::Found(exe));
+        assert!(
+            !matches!(kind(&tampered, "/brake"), Kind::Proved { .. }),
+            "{:?}",
+            kind(&tampered, "/brake")
+        );
     }
 
     /// #429: a set of one CPU confines a thread to it, as `core` does.
