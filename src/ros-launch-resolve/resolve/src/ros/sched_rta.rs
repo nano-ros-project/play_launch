@@ -7370,7 +7370,7 @@ impl Responses {
                             certificate::Hop::Cache(k) => {
                                 system.cache_streams.as_deref()?.get(ix(*k))
                             }
-                            certificate::Hop::Stream(_) => None,
+                            certificate::Hop::Stream(_) | certificate::Hop::Curve(_) => None,
                         })
                         .map(|c| name(&c.consumer))
                         .collect();
