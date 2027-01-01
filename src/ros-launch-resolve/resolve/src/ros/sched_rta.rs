@@ -1530,26 +1530,32 @@ impl<'a> Builder<'a> {
             return Some((
                 lag,
                 format!(
-                    "a dispatch lag of {} ms (measured, a test's)",
-                    lag as f64 / MS
+                    "a dispatch lag of {} ms (measured, a test's{})",
+                    lag as f64 / MS,
+                    stall_note(lag)
                 ),
             ));
         }
-        self.host.dispatch_lag().map(|d| {
-            (
-                d.lag,
-                format!(
-                    "a dispatch lag of {} ms ({}; {})",
-                    d.lag as f64 / MS,
-                    if d.measured {
-                        "measured: a figure of a run, not a guarantee"
-                    } else {
-                        "stated"
-                    },
-                    d.source
-                ),
-            )
-        })
+        // A lag with no source is no premise: the path stays unbounded.
+        self.host
+            .dispatch_lag()
+            .filter(|d| !d.source.trim().is_empty())
+            .map(|d| {
+                (
+                    d.lag,
+                    format!(
+                        "a dispatch lag of {} ms ({}; {}{})",
+                        d.lag as f64 / MS,
+                        if d.measured {
+                            "measured: a figure of a run, not a guarantee"
+                        } else {
+                            "ASSUMED: stated, not measured"
+                        },
+                        d.source,
+                        stall_note(d.lag)
+                    ),
+                )
+            })
     }
 
     /// The format 12 case of the cluster on `set` (ros-contract #151): the
@@ -2426,8 +2432,53 @@ impl<'a> Builder<'a> {
             }
             let verdicts = cluster::global_fp_released(m, &tasks, &origins, &best, sections);
             let case = self.cluster_case(set, &shared, sections, &tasks, &origins);
+            // Where the case is written, each task's claim is its bound
+            // (#653): the case states the dispatch lag that stands for the
+            // placement and each interrupt source, so neither is missing.
+            // The engine finds the claim, so the bound is the same with a
+            // checker and without one; its word says which.
+            let claims: BTreeMap<usize, Ns> = match &case {
+                Ok((c, _, _)) => c.claims.iter().map(|k| (ix(k.task), k.r)).collect(),
+                Err(_) => BTreeMap::new(),
+            };
             self.clusters.borrow_mut().push((set.clone(), case));
             for (k, t, mut missing) in own {
+                missing.retain(|m| !m.is_empty());
+                if let Some(&r) = claims.get(&k)
+                    && missing.is_empty()
+                {
+                    let mut rows = self.rows.borrow_mut();
+                    for cb in &t.callbacks {
+                        rows.insert(
+                            cb.name.clone(),
+                            (
+                                "R12",
+                                Some(format!(
+                                    "its claim in the ros-contract format 12 case of the cluster \
+                                     on CPUs {set:?}"
+                                )),
+                            ),
+                        );
+                    }
+                    drop(rows);
+                    for cb in &t.callbacks {
+                        let by_message =
+                            !cb.releases.iter().all(|r| matches!(r, Release::Every(_)));
+                        self.cluster_callbacks
+                            .borrow_mut()
+                            .insert(cb.name.clone(), (set.clone(), by_message, k));
+                        out.push((
+                            cb.name.clone(),
+                            Verdict {
+                                callback: cb.name.clone(),
+                                outcome: Outcome::Bounded(r),
+                                best: cb.best.unwrap_or(0),
+                                shares: vec![],
+                            },
+                        ));
+                    }
+                    continue;
+                }
                 missing.extend(shared.iter().cloned());
                 missing.retain(|m| !m.is_empty());
                 let outcome = match (verdicts[k].outcome.clone(), missing.is_empty()) {
@@ -4796,6 +4847,23 @@ impl<'a> Builder<'a> {
         );
         out
     }
+}
+
+/// The longest stall #407 measured: a ready thread on a cluster left behind
+/// a more urgent one for up to about 1 ms, on a loaded PREEMPT_RT host.
+const STALL_407: Ns = 1_000_000;
+
+/// What a dispatch lag below #407's stall does not cover (#653): until a
+/// run under that load shape measures it, or `check --against` reads a run
+/// that shows no longer lag, a smaller Δ is an assumption that real
+/// hardware has beaten.
+fn stall_note(lag: Ns) -> String {
+    if lag >= STALL_407 {
+        return String::new();
+    }
+    "; #407 measured rare stalls of about 1 ms on a loaded PREEMPT_RT host, which a smaller \
+     lag does not cover"
+        .into()
 }
 
 /// Why a system has no restated one (#206), naming its callbacks.
@@ -9745,8 +9813,14 @@ topics:
         assert_eq!(case.claims.len(), names.len(), "{case:?}");
         let n = case.claims.len();
         assert!(r.certificates().unwrap().contains("\"format\":12"));
-        // No reported bound changes.
-        assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
+        // #653: with its case written, lidar's bound is its claim (with its
+        // own wake-up); with none, it has none.
+        assert!(matches!(kind(&unstated, "/lidar"), Kind::NotBounded));
+        assert!(
+            matches!(kind(&r, "/lidar"), Kind::Bounded { row: "R12", .. }),
+            "{:?}",
+            kind(&r, "/lidar")
+        );
         // #648: a bound from the cluster reads the cluster's word, and
         // `--require certified` holds it to that.
         let clustered = |r: &Responses| -> Vec<PathResponse> {
@@ -9776,18 +9850,45 @@ topics:
             |r: &Responses| -> Vec<Outcome> { r.paths.iter().map(|p| p.outcome.clone()).collect() };
         let before = outcomes(&r);
         assert!(!clustered(&r).is_empty(), "the cluster bounds a path");
-        // The analysis reports no bound for them yet (#407's premise and the
-        // interrupts under global scheduling are missing): Unbounded,
-        // whatever the checker says, and --require fails them.
+        // #653: each callback's bound before its wake-up is exactly its
+        // task's claim in the written case, and a path of one callback
+        // reports that claim plus its own thread's wake-up, no more.
+        let claim = |k: usize| {
+            case.claims
+                .iter()
+                .find(|c| ix(c.task) == k)
+                .map(|c| c.r)
+                .expect("every task is claimed")
+        };
+        for (cb, (_, _, k)) in &r.cluster_callbacks {
+            assert_eq!(r.before_wake.get(cb), Some(&claim(*k)), "{cb}");
+        }
         for p in clustered(&r) {
-            assert_eq!(
-                p.word(),
-                Word::Unbounded,
-                "{}/{} {:?}",
-                p.node,
-                p.path,
-                p.outcome
-            );
+            let [cb] = p.callbacks.as_slice() else {
+                continue;
+            };
+            let (_, _, k) = r.cluster_callbacks[cb];
+            assert_eq!(p.outcome, Outcome::Bounded(claim(k) + r.wake), "{cb}");
+        }
+        // The case's lag is the Δ the word names.
+        let [(_, Ok((_, _, said)))] = &r.clusters[..] else {
+            panic!("{:?}", r.clusters)
+        };
+        assert!(
+            said.contains(&format!(
+                "a dispatch lag of {} ms",
+                case.facts.cluster.lag.unwrap() as f64 / MS
+            )),
+            "{said}"
+        );
+        // Each reports its task's claim, plus its thread's wake-up: not
+        // checked yet, so Analysed, and --require fails it.
+        for p in clustered(&r) {
+            assert!(matches!(p.outcome, Outcome::Bounded(_)), "{:?}", p.outcome);
+            match p.word() {
+                Word::Analysed(why) => assert!(why.contains("was not checked"), "{why}"),
+                w => panic!("{w:?}"),
+            }
             assert_eq!(failed(&r, &p).expect("held").rule_id, "bound-not-certified");
         }
         // Each path's word once it reports a bound: here, at its claim.
@@ -9913,6 +10014,20 @@ topics:
         mixed.kind = Kind::Proved { row: "R1" };
         mixed.lean = true;
         assert!(mixed.word().is_certified(), "{:?}", mixed.word());
+        // The real paths: Certified, naming the assumed lag and the stall
+        // it does not cover, and --require passes them.
+        for p in clustered(&r) {
+            let Word::Certified { assuming } = p.word() else {
+                panic!("{:?}", p.word())
+            };
+            assert!(
+                assuming
+                    .iter()
+                    .any(|a| a.contains("#407 measured rare stalls of about 1 ms")),
+                "{assuming:?}"
+            );
+            assert!(failed(&r, &p).is_none(), "{:?}", failed(&r, &p));
+        }
         // --require passes a certified cluster bound.
         let mut passing = r.clone();
         let certified = bounded_at(&r);
@@ -9938,7 +10053,10 @@ topics:
                 && text.contains("hard interrupts do not nest"),
             "{text}"
         );
-        assert_eq!(kind(&r, "/lidar"), kind(&unstated, "/lidar"));
+        assert!(matches!(
+            kind(&r, "/lidar"),
+            Kind::Bounded { row: "R12", .. }
+        ));
     }
 
     /// ros-contract v0.3.87's keys: Δ from `measured.<target>.dispatch_lag`,
@@ -10007,6 +10125,43 @@ interrupts:
         // eth0 with its stated response; tick at its handler's cost; nvme,
         // on CPUs 0 and 1, not counted.
         assert_eq!(irq, [(20_000, 40_000), (5_000, 5_000)], "{case:?}");
+        // #653: a lag below #407's stall names the stall it does not cover.
+        assert!(
+            assumed.contains("#407 measured rare stalls of about 1 ms"),
+            "{assumed}"
+        );
+        // A stated lag reads ASSUMED; one of 1 ms or more carries no note.
+        for (line, want, note) in [
+            (
+                "dispatch_lag: { max: 30us, source: stated, run: vendor }",
+                "a dispatch lag of 0.03 ms (ASSUMED: stated, not measured;",
+                true,
+            ),
+            (
+                "dispatch_lag: { max: 1ms, source: measured, n: 100, run: \"msi run 7\" }",
+                "a dispatch lag of 1 ms (measured: a figure of a run, not a guarantee;",
+                false,
+            ),
+        ] {
+            let platform = platform.replace(
+                "dispatch_lag: { max: 30us, source: measured, n: 100, run: \"msi run 7\" }",
+                line,
+            );
+            let host = hosts::with_platform(&[&model, &terms], &platform);
+            let other = run_on(
+                LAUNCH,
+                CONTRACT,
+                &plan,
+                &host,
+                crate::ros::composable_processes::ComposableProcesses::from_mode(false),
+                false,
+            );
+            let [(_, Ok((_, _, said)))] = &other.clusters[..] else {
+                panic!("{:?}", other.clusters)
+            };
+            assert!(said.contains(want), "{want}: {said}");
+            assert_eq!(said.contains("#407 measured rare stalls"), note, "{said}");
+        }
         for want in [
             "a dispatch lag of 0.03 ms (measured: a figure of a run, not a guarantee;",
             "2 interrupt source(s) (1 with affinity unstated, counted on every CPU; 1 more not \

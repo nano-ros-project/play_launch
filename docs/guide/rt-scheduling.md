@@ -2510,10 +2510,23 @@ every claim of the cluster's case and the path reports no less than its
 task's claim, assuming the case's premises as well (its dispatch lag, measured
 or stated, and each interrupt source); Analysed where the case was not
 written, not checked or not certified, or where a message releases it (its
-jitter would be stated, not proved). Today the analysis reports no bound for
-a thread on a cluster (#407's premise that Linux moves a waiting thread at
-once, and interrupts under global scheduling, are missing), so those paths
-read Unbounded whatever the checker answers.
+jitter would be stated, not proved).
+
+Where the cluster's case is written, each path on it reports its task's
+claim, plus its own thread's wake-up, as its bound (#653): the case states
+the dispatch lag Δ that stands for Linux's placement, and each interrupt
+source, so neither is missing. The engine finds the claim, so the bound is
+the same with a checker and without one. Where no case is written, the path
+has no bound, as before.
+
+The word names Δ by its source: `measured: a figure of a run, not a
+guarantee`, or `ASSUMED: stated, not measured`. A Δ below 1 ms also says
+that #407 measured rare stalls of about 1 ms on a loaded PREEMPT_RT host,
+which a smaller lag does not cover. A Δ with no source is no premise: the
+case is not written. Until play_launch records the dispatch lag and the
+interrupt time of a run, and `check --against` lowers a cluster's bounds
+where a run shows more (#653), a Certified cluster bound is backed only by
+that named assumption.
 
 A chain is Certified only where the checker certified its route and every hop
 is Certified; a hop with no bound reported reads Analysed, never Certified by

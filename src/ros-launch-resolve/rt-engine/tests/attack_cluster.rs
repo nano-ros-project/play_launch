@@ -5,7 +5,10 @@
 
 use ros_launch_rt_engine::{
     Arrival, Fact, Load, Ns, Outcome,
-    cluster::{Reservation, Task, global_edf, global_fp, hand_over},
+    cluster::{
+        IrqSource, LevelTask, Reservation, Task, global_edf, global_fp, global_fp_lag_irq,
+        hand_over,
+    },
     simulate::Random,
 };
 use std::collections::VecDeque;
@@ -801,4 +804,241 @@ fn no_reservation_that_sets_its_timer_late_ends_after_its_bound() {
     };
     let (_, over, _) = attack_reservations(1..8_000, with_timers, own);
     eprintln!("a deadline alone: over by {over}");
+}
+
+/// A cluster as ros-contract's format 12 states it (#653): levels, a
+/// dispatch lag and interrupt sources.
+struct Lagged {
+    cpus: u32,
+    tasks: Vec<LevelTask>,
+    lag: Ns,
+    irq: Vec<IrqSource>,
+}
+
+fn random_lagged(r: &mut Random) -> Lagged {
+    let cpus = 2 + r.below(2) as u32;
+    let tasks = (0..2 + r.below(4))
+        .map(|_| {
+            let period = 20 + r.below(80);
+            LevelTask {
+                level: r.below(4) as u32,
+                cost: 1 + r.below(period / 4),
+                period,
+                jitter: if r.below(2) == 0 {
+                    0
+                } else {
+                    r.below(period / 4)
+                },
+            }
+        })
+        .collect();
+    let irq = (0..r.below(3))
+        .map(|i| {
+            let cost = 1 + r.below(2);
+            IrqSource {
+                name: format!("irq{i}"),
+                cost,
+                period: 15 + r.below(40),
+                jitter: 0,
+                response: cost,
+            }
+        })
+        .collect();
+    Lagged {
+        cpus,
+        tasks,
+        lag: 1 + r.below(2),
+        irq,
+    }
+}
+
+/// How the simulated dispatcher lags (#653): it sees each release, and each
+/// completion's free CPU, up to `per_event` late (`dense`: always that
+/// late). A released job waits for the dispatcher to see it, and a CPU a job
+/// left stays idle until then. `stall`: once, the first release of the most
+/// urgent level is seen that late instead, #407's rare case.
+#[derive(Clone, Copy)]
+struct Dispatch {
+    per_event: Ns,
+    stall: Option<Ns>,
+}
+
+/// The longest response of each thread over `length`, under global fixed
+/// priority with the dispatcher lagging as `d` says and each interrupt
+/// taking one CPU, chosen at random, for its cost.
+fn simulate_lagged(c: &Lagged, d: Dispatch, dense: bool, length: Ns, r: &mut Random) -> Vec<Ns> {
+    let n = c.tasks.len();
+    let m = c.cpus as usize;
+    let mut releases: Vec<VecDeque<Ns>> = c
+        .tasks
+        .iter()
+        .map(|t| {
+            let a = Arrival {
+                period: t.period,
+                jitter: t.jitter,
+            };
+            arrivals(a, 0, dense, length, r)
+        })
+        .collect();
+    let mut irq_next: Vec<Ns> = c.irq.iter().map(|s| r.below(s.period)).collect();
+    let prefer: Vec<u64> = (0..n).map(|_| r.below(1000)).collect();
+    let top = c.tasks.iter().map(|t| t.level).min().unwrap_or(0);
+    let late = |r: &mut Random| {
+        if dense {
+            d.per_event
+        } else {
+            r.below(d.per_event + 1)
+        }
+    };
+    // Jobs released and not done: (release, left, seen).
+    let mut queue: Vec<VecDeque<(Ns, Ns, Ns)>> = vec![VecDeque::new(); n];
+    let mut longest = vec![0; n];
+    let mut on: Vec<Option<usize>> = vec![None; m];
+    let mut idle_until: Vec<Ns> = vec![0; m];
+    let mut irq_left: Vec<Ns> = vec![0; m];
+    let mut stalled = false;
+    for now in 0..length * 3 {
+        for (i, rel) in releases.iter_mut().enumerate() {
+            while rel.front().is_some_and(|&at| at <= now) {
+                let at = rel.pop_front().unwrap();
+                let mut seen = at + late(r);
+                if let Some(s) = d.stall
+                    && !stalled
+                    && c.tasks[i].level == top
+                    && at > 0
+                {
+                    stalled = true;
+                    seen = at + s;
+                }
+                queue[i].push_back((at, c.tasks[i].cost, seen));
+            }
+        }
+        for (s, next) in c.irq.iter().zip(irq_next.iter_mut()) {
+            if *next <= now {
+                irq_left[r.below(m as u64) as usize] += s.cost;
+                *next = now + s.period;
+            }
+        }
+        // The most urgent jobs the dispatcher has seen, on the CPUs it has
+        // seen free; those chosen keep their CPU.
+        let free = (0..m).filter(|&cpu| idle_until[cpu] <= now).count();
+        let mut ready: Vec<usize> = (0..n)
+            .filter(|&i| queue[i].front().is_some_and(|j| j.2 <= now))
+            .collect();
+        ready.sort_by_key(|&i| (c.tasks[i].level, prefer[i]));
+        ready.truncate(free);
+        for slot in on.iter_mut() {
+            if slot.is_some_and(|i| !ready.contains(&i)) {
+                *slot = None;
+            }
+        }
+        for i in ready {
+            if !on.contains(&Some(i))
+                && let Some(cpu) = (0..m).find(|&cpu| on[cpu].is_none() && idle_until[cpu] <= now)
+            {
+                on[cpu] = Some(i);
+            }
+        }
+        for cpu in 0..m {
+            if irq_left[cpu] > 0 {
+                irq_left[cpu] -= 1;
+                continue;
+            }
+            let Some(i) = on[cpu] else { continue };
+            let job = queue[i].front_mut().unwrap();
+            job.1 -= 1;
+            if job.1 == 0 {
+                let (at, _, _) = queue[i].pop_front().unwrap();
+                longest[i] = longest[i].max(now + 1 - at);
+                on[cpu] = None;
+                idle_until[cpu] = now + 1 + late(r);
+            }
+        }
+        if now >= length && queue.iter().all(VecDeque::is_empty) {
+            break;
+        }
+    }
+    longest
+}
+
+/// The cluster bounds checked against the lagged simulation, and the largest
+/// overshoot. `analyse` gives what the analysis is told; the simulation
+/// runs the cluster as it is, its dispatcher as `d`.
+fn attack_lagged(
+    seeds: std::ops::Range<u64>,
+    d: impl Fn(&Lagged) -> Dispatch,
+    analyse: impl Fn(&Lagged) -> (Ns, Vec<IrqSource>),
+) -> (usize, Ns) {
+    let (mut checked, mut over) = (0, 0);
+    for seed in seeds {
+        let mut r = Random::new(seed);
+        let c = random_lagged(&mut r);
+        let (lag, irq) = analyse(&c);
+        let bounds = global_fp_lag_irq(c.cpus, &c.tasks, lag, &irq);
+        if bounds.iter().any(Option::is_none) {
+            continue;
+        }
+        for dense in [true, false, false] {
+            let seen = simulate_lagged(&c, d(&c), dense, 3_000, &mut r);
+            for (b, s) in bounds.iter().zip(seen) {
+                checked += 1;
+                over = over.max(s.saturating_sub(b.unwrap()));
+            }
+        }
+    }
+    (checked, over)
+}
+
+/// #653: a cluster's claims, which a path reports as its bound, hold in a
+/// simulation whose dispatcher lags up to the stated Δ after each event,
+/// with the interrupts on any CPU.
+#[test]
+fn no_lagged_global_response_exceeds_its_claim() {
+    let (checked, over) = attack_lagged(
+        1..300,
+        |c| Dispatch {
+            per_event: c.lag,
+            stall: None,
+        },
+        |c| (c.lag, c.irq.clone()),
+    );
+    assert_eq!(over, 0, "a response exceeded its claim by {over}");
+    assert!(checked > 300, "only {checked} claims were checked");
+}
+
+/// The lagged attack must have power (#653): a dispatcher that lags twice
+/// the stated Δ, one stall of #407's shape (about 1 ms against a Δ of
+/// 65 us, here 15 times Δ), and an interrupt source the analysis is not
+/// told of, must each be noticed. The stall is what `check --against`
+/// lowers a certified cluster bound for (#653 PR 2).
+#[test]
+fn the_lagged_attack_notices_a_longer_lag_a_stall_and_a_hidden_interrupt() {
+    let told = |c: &Lagged| (c.lag, c.irq.clone());
+    let (_, over) = attack_lagged(
+        1..300,
+        |c| Dispatch {
+            per_event: 2 * c.lag,
+            stall: None,
+        },
+        told,
+    );
+    assert!(over > 0, "a lag of twice Δ went unnoticed");
+    let (_, over) = attack_lagged(
+        1..300,
+        |c| Dispatch {
+            per_event: c.lag,
+            stall: Some(15 * c.lag),
+        },
+        told,
+    );
+    assert!(over > 0, "a stall of 15 times Δ went unnoticed");
+    let (_, over) = attack_lagged(
+        1..300,
+        |c| Dispatch {
+            per_event: c.lag,
+            stall: None,
+        },
+        |c| (c.lag, vec![]),
+    );
+    assert!(over > 0, "an interrupt left out went unnoticed");
 }
