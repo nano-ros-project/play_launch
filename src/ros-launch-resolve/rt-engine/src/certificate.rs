@@ -514,6 +514,8 @@ pub fn system_case(
         cache_streams: None,
         // Format 21's stream trees (ros-contract v0.3.100): none yet (#663).
         trees: None,
+        // Format 22's curve streams (ros-contract v0.3.102): none yet (#679).
+        curve_streams: None,
     }
 }
 
