@@ -623,7 +623,11 @@ pub enum RouteVerdict {
     /// takes to its first task ([`RouteCase::entry`]), in words; `total`
     /// counts it. `clocks` names each cache's reader whose tick gap is its
     /// nominal period (format 19, #616): that its clock does not drift
-    /// against the reference is assumed, not measured (#583).
+    /// against the reference is assumed, not measured (#583). `curves`
+    /// names each curve hop's producer and consumer (format 22, #679): that
+    /// the consumer's stated releases count the producer's messages with
+    /// every other publisher's, and that the producer's first job reading
+    /// the change sends, are assumed.
     Certified {
         total: Ns,
         proved: bool,
@@ -631,6 +635,7 @@ pub enum RouteVerdict {
         lossless: Vec<String>,
         legs: Vec<String>,
         clocks: Vec<String>,
+        curves: Vec<(String, String)>,
     },
     /// The sum of the claimed bounds and stated deliveries is over the
     /// chain's bound.
@@ -654,6 +659,7 @@ impl ChainResponse {
                 lossless,
                 legs,
                 clocks,
+                curves,
                 ..
             }) => {
                 let hops: Vec<&PathResponse> = self
@@ -708,6 +714,7 @@ impl ChainResponse {
                 for c in clocks {
                     assuming.push(format!("{c}'s clock does not drift"));
                 }
+                assuming.extend(curve_assumptions(curves));
                 Word::Certified { assuming }
             }
             Some(v) => Word::Analysed(route_words(v)),
@@ -5705,11 +5712,15 @@ fn route_of(
     /// The cache a task reads the task before it through, with the link's
     /// `max_transport` (ms).
     type CacheIn = Option<(String, Option<f64>)>;
+    /// A task on the route: where it is, the cache it reads the task
+    /// before it through, and the link into it's `max_transport` (ms), which
+    /// a curve hop charges (format 22, #679).
+    type Hop = (certificate::End, CacheIn, Option<f64>);
     /// A closed run of tasks: its first task, its streams, and its hops
     /// where it crosses a cache.
     type Closed = (certificate::End, Vec<Ns>, Option<Vec<certificate::Hop>>);
     enum Part {
-        Task(String, CacheIn),
+        Task(String, CacheIn, Option<f64>),
         Leg { from_out: String, bound_ms: f64 },
     }
     let one_callback = |node: &str, path: &str| -> Result<String, String> {
@@ -5731,6 +5742,7 @@ fn route_of(
         parts.push(Part::Task(
             one_callback(&cs.node, &cs.path)
                 .map_err(|w| format!("the writer of the cache {}: {w}", cs.endpoint))?,
+            None,
             None,
         ));
     }
@@ -5756,7 +5768,7 @@ fn route_of(
                     (_, _, Some(c)) => Some((format!("{}/{c}", step.node), step.transport_in_ms)),
                     _ => None,
                 };
-                parts.push(Part::Task(one.clone(), cache));
+                parts.push(Part::Task(one.clone(), cache, step.transport_in_ms));
             }
             None if step.cache.is_some() || (first && chain.cache_start.is_some()) => {
                 return Err(format!(
@@ -5812,7 +5824,7 @@ fn route_of(
             })
         })
     };
-    let Some(Part::Task(first, _)) = parts.first() else {
+    let Some(Part::Task(first, ..)) = parts.first() else {
         unreachable!("parts starts with a task")
     };
     let Some(s) = systems
@@ -5828,8 +5840,8 @@ fn route_of(
     // A run's hops are its streams, or in format 19 its streams and cache
     // streams, where a task reads the one before it through a cache.
     let mut legs: Vec<certificate::Leg> = Vec::new();
-    let mut run: Vec<(certificate::End, CacheIn)> = Vec::new();
-    let close = |run: &mut Vec<(certificate::End, CacheIn)>,
+    let mut run: Vec<Hop> = Vec::new();
+    let close = |run: &mut Vec<Hop>,
                  system: &mut SystemCase,
                  names: &[Vec<String>]|
      -> Result<Closed, String> {
@@ -5840,10 +5852,19 @@ fn route_of(
         // one task per release (#675), and the route enters it at the task
         // its stream releases.
         let mut from = run[0].0;
-        for (to, cache) in &run[1..] {
+        let mut curved = false;
+        for (to, cache, into_ms) in &run[1..] {
             let to = *to;
             match cache {
                 Some((endpoint, transport_ms)) => {
+                    if curved {
+                        return Err(format!(
+                            "{} reads the cache {endpoint} after a curve hop, and after a curve \
+                             hop the walk follows one job, so no cache read is carried there \
+                             (format 22)",
+                            name(to)
+                        ));
+                    }
                     let dmax = up(transport_ms.ok_or_else(|| {
                         format!("the link into the cache {endpoint} states no `max_transport`")
                     })?);
@@ -5863,18 +5884,36 @@ fn route_of(
                     from = to;
                 }
                 None => {
-                    let k = system
-                        .streams
-                        .iter()
-                        .position(|st| {
-                            st.producer == from
-                                && certificate::split_base(name(st.consumer))
-                                    == certificate::split_base(name(to))
-                        })
-                        .ok_or_else(|| {
-                            let released =
-                                system.cases[ix(to.case)].facts.tasks[ix(to.task)].releases;
-                            if released == Some(certificate::Releases::Stream) {
+                    let released = system.cases[ix(to.case)].facts.tasks[ix(to.task)].releases;
+                    let k = system.streams.iter().position(|st| {
+                        st.producer == from
+                            && certificate::split_base(name(st.consumer))
+                                == certificate::split_base(name(to))
+                    });
+                    match k {
+                        Some(k) => {
+                            streams.push(at(k));
+                            hops.push(certificate::Hop::Stream(at(k)));
+                            from = system.streams[k].consumer;
+                        }
+                        // Released by a period and jitter of its own (an
+                        // arrival curve): a curve hop (format 22, #679),
+                        // charged the link's `max_transport` and no wait.
+                        None if matches!(released, None | Some(certificate::Releases::Proved)) => {
+                            let dmax = up(into_ms.ok_or_else(|| {
+                                format!("the link into {} states no `max_transport`", name(to))
+                            })?);
+                            let k = system.push_curve(certificate::CurveStream {
+                                producer: from,
+                                consumer: to,
+                                dmax,
+                            });
+                            hops.push(certificate::Hop::Curve(k));
+                            from = to;
+                            curved = true;
+                        }
+                        None => {
+                            return Err(if released == Some(certificate::Releases::Stream) {
                                 format!(
                                     "no stream carries {}'s messages to {}",
                                     name(from),
@@ -5882,21 +5921,18 @@ fn route_of(
                                 )
                             } else {
                                 format!(
-                                    "{} is released by a period and jitter of its own (an \
-                                     arrival curve or a timer), not by {}'s messages, so no \
-                                     stream carries them to it",
+                                    "{} states no releases of its own and no stream carries \
+                                     {}'s messages to it",
                                     name(to),
                                     name(from)
                                 )
-                            }
-                        })?;
-                    streams.push(at(k));
-                    hops.push(certificate::Hop::Stream(at(k)));
-                    from = system.streams[k].consumer;
+                            });
+                        }
+                    }
                 }
             }
         }
-        let sampled = run.iter().any(|(_, c)| c.is_some());
+        let sampled = run.iter().any(|(_, c, _)| c.is_some()) || curved;
         let start = run[0].0;
         run.clear();
         Ok((start, streams, sampled.then_some(hops)))
@@ -5904,8 +5940,8 @@ fn route_of(
     let leg_of = |(start, streams, hops): Closed| -> Result<certificate::RouteLeg, String> {
         if hops.is_some() {
             return Err(
-                "a sampled hop on a route through an external leg, which a chain of format 19 \
-                 does not carry"
+                "a sampled or curve hop on a route through an external leg, which a chain of \
+                 format 19 or 22 does not carry"
                     .into(),
             );
         }
@@ -5913,13 +5949,13 @@ fn route_of(
     };
     for part in &parts {
         match part {
-            Part::Task(name, cache) => {
+            Part::Task(name, cache, into_ms) => {
                 let end = place(names, name)
                     .ok_or_else(|| format!("{name} is not in the system its route starts in"))?;
                 if system.claimed(end).is_none() {
                     return Err(format!("{name} has no claim to check"));
                 }
-                run.push((end, cache.clone()));
+                run.push((end, cache.clone(), *into_ms));
             }
             Part::Leg { from_out, bound_ms } => {
                 legs.push(certificate::Leg::Route(leg_of(close(
@@ -5975,6 +6011,20 @@ fn route_of(
         .chain_total(&c)
         .ok_or_else(|| "a task on it has no claim".to_string())?;
     Ok((s, system.push_chain(c), true, total, entry))
+}
+
+/// What a certified route with curve hops takes on trust, beside a lost
+/// message (ros-contract format 22, `envelope` and `sends_on_change`).
+fn curve_assumptions(curves: &[(String, String)]) -> Vec<String> {
+    curves
+        .iter()
+        .flat_map(|(p, c)| {
+            [
+                format!("{c}'s stated releases count {p}'s messages with every other publisher's"),
+                format!("{p}'s first job that reads the change sends to {c}"),
+            ]
+        })
+        .collect()
 }
 
 /// The link the chain's input takes to its first charged hop: (the node that
@@ -7345,6 +7395,24 @@ impl Responses {
                                     )
                                 }),
                         )
+                        .chain(
+                            line.and_then(|v| v["assumed"]["lossless_curve"].as_array())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|k| {
+                                    system.curve_streams.as_deref()?.get(k.as_u64()? as usize)
+                                })
+                                .map(|s| {
+                                    format!(
+                                        "{} to {}, none coalesced either (its queue holds {}'s \
+                                         arrivals from every publisher over its response window; \
+                                         the depth is not checked)",
+                                        name(&s.producer),
+                                        name(&s.consumer),
+                                        name(&s.consumer)
+                                    )
+                                }),
+                        )
                         .collect();
                     let legs = line
                         .and_then(|v| v["assumed"]["legs"].as_array())
@@ -7374,6 +7442,21 @@ impl Responses {
                         })
                         .map(|c| name(&c.consumer))
                         .collect();
+                    // Each curve hop's ends (format 22, #679).
+                    let curves = (!rc.legs)
+                        .then(|| system.route_list().get(rc.route))
+                        .flatten()
+                        .and_then(|r| r.hops.as_deref())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|h| match h {
+                            certificate::Hop::Curve(k) => {
+                                system.curve_streams.as_deref()?.get(ix(*k))
+                            }
+                            _ => None,
+                        })
+                        .map(|c| (name(&c.producer), name(&c.consumer)))
+                        .collect();
                     RouteVerdict::Certified {
                         total: rc.total + rc.entry,
                         proved: false,
@@ -7383,6 +7466,7 @@ impl Responses {
                         lossless,
                         legs,
                         clocks,
+                        curves,
                     }
                 }
                 Some(serde_json::Value::String(a)) if a == "exceeds" => RouteVerdict::Exceeds {
@@ -7454,6 +7538,7 @@ impl Responses {
                     lossless,
                     legs,
                     clocks,
+                    curves,
                     ..
                 } => {
                     // A stated leg is never checked, so a chain through one
@@ -7475,6 +7560,7 @@ impl Responses {
                         lossless,
                         legs,
                         clocks,
+                        curves,
                     }
                 }
                 v => v,
@@ -8453,6 +8539,7 @@ fn route_words(v: &RouteVerdict) -> String {
             lossless: _,
             legs,
             clocks: _,
+            curves: _,
         } if !legs.is_empty() => format!(
             "certified, with stated legs, by ros-contract's checker at {:.3} ms; never proved: \
              ASSUMED: each stated leg holds ({}) and no message on it is lost{}",
@@ -8467,8 +8554,9 @@ fn route_words(v: &RouteVerdict) -> String {
             lossless,
             legs: _,
             clocks,
+            curves,
         } => format!(
-            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}{}",
+            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}{}{}",
             *total as f64 / MS,
             if lossless.is_empty() {
                 String::new()
@@ -8478,6 +8566,10 @@ fn route_words(v: &RouteVerdict) -> String {
             clocks
                 .iter()
                 .map(|c| format!(", ASSUMED: {c}'s clock does not drift"))
+                .collect::<String>(),
+            curve_assumptions(curves)
+                .iter()
+                .map(|a| format!(", ASSUMED: {a}"))
                 .collect::<String>(),
             entered(entry),
             if *proved {
@@ -12800,6 +12892,7 @@ overrides:
                 lossless: vec![],
                 legs: vec![],
                 clocks: vec![],
+                curves: vec![],
             }),
         };
         assert!(
@@ -13754,6 +13847,93 @@ overrides:
     /// watch's tick gap and jitter. Twin: lidar's period shortened below its
     /// jitter, response and delivery, so it need not write the cache in
     /// order, is refused by the checker (`out_of_order`), not by this file.
+    /// A hop into a callback released by its own arrival curve (a
+    /// subscription several publishers may feed) is a format 22 curve hop
+    /// (#679): charged the producer's `R` and the link, then the consumer's
+    /// `R`, with no wait; certified with the curve's three assumptions.
+    #[test]
+    fn a_hop_into_an_arrival_curve_is_written_as_format_22() {
+        let contract = CONTRACT.replace(
+            "    sub: { obstacles: { link: local } }",
+            "    sub: { obstacles: { link: local, arrival_curve: { rate: 50Hz, burst: 2 } } }",
+        );
+        assert_ne!(contract, CONTRACT);
+        let fresh = || on_quiet(&contract, PLAN);
+        let r = fresh();
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(stop.shape.is_ok(), "{:?} {:?}", stop.shape, stop.missing);
+        assert_eq!(r.routes.len(), 1, "{:?}", stop.lean);
+        let (system, names) = &r.systems[0];
+        let route = &system.route_list()[0];
+        let name = |e: certificate::End| names[ix(e.case)][ix(e.task)].as_str();
+        assert_eq!(name(route.start), "/detect/scan");
+        let Some([certificate::Hop::Curve(k)]) = route.hops.as_deref() else {
+            panic!("{route:?}")
+        };
+        let curve = &system.curve_streams.as_ref().unwrap()[ix(*k)];
+        assert_eq!(name(curve.producer), "/detect/scan");
+        assert_eq!(name(curve.consumer), "/brake/obstacles");
+        assert_eq!(curve.dmax, 1_000_000);
+        assert_eq!(
+            certificate::hops_total(system, route.start, route.hops.as_deref().unwrap()),
+            Ok(r.routes[0].total)
+        );
+        // Only the routes copy is format 22; the joint line states no curve.
+        let lines = r.certificates().unwrap();
+        assert!(
+            lines
+                .lines()
+                .any(|l| l.contains("\"format\":22") && l.contains("curve_streams"))
+        );
+        assert!(
+            !lines
+                .lines()
+                .any(|l| l.contains("\"format\":13") && l.contains("curve_streams"))
+        );
+        let Some(exe) = real_checker("a_hop_into_an_arrival_curve_is_written_as_format_22") else {
+            return;
+        };
+        let mut r = fresh();
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.lean, Some(RouteVerdict::Certified { total, lossless, curves, .. })
+                if *total == r.routes[0].total + r.routes[0].entry
+                    && lossless.iter().any(|l| l.contains("none coalesced"))
+                    && curves == &[("/detect/scan".to_string(), "/brake/obstacles".to_string())]),
+            "{:?} {:?}",
+            stop.lean,
+            r.lean_rejected
+        );
+        let table = r.render();
+        assert!(
+            table.contains(
+                "ASSUMED: /brake/obstacles's stated releases count /detect/scan's messages with \
+                 every other publisher's"
+            ) && table.contains("ASSUMED: /detect/scan's first job that reads the change sends"),
+            "{table}"
+        );
+        // Twin: the curve stream from a task that is not the one before it;
+        // the engine's walk and the checker both refuse it.
+        let mut twin = fresh();
+        let (system, _) = &mut twin.systems[0];
+        let curve = &mut system.curve_streams.as_mut().unwrap()[0];
+        curve.producer = curve.consumer;
+        let s = &twin.systems[0].0;
+        let route = &s.route_list()[0];
+        assert!(
+            certificate::hops_total(s, route.start, route.hops.as_deref().unwrap())
+                .is_err_and(|e| e.contains("not from the task before it"))
+        );
+        twin.check_with_lean(&Checker::Found(exe));
+        let stop = twin.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.lean, Some(RouteVerdict::Unknown(w)) if w.contains("curve_not_from")),
+            "{:?}",
+            stop.lean
+        );
+    }
+
     #[test]
     fn a_sampled_hop_is_written_as_format_19() {
         let contract = CONTRACT
@@ -14378,6 +14558,7 @@ overrides:
                 lossless: Vec::new(),
                 legs: vec!["/relay within 7.000 ms".into()],
                 clocks: Vec::new(),
+                curves: Vec::new(),
             })
         );
         let table = r.render();
