@@ -621,13 +621,16 @@ pub enum RouteVerdict {
     /// is proved where every hop's bound is proved too and it has no leg: a
     /// leg is stated, never checked. `entry` is the link the chain's input
     /// takes to its first task ([`RouteCase::entry`]), in words; `total`
-    /// counts it.
+    /// counts it. `clocks` names each cache's reader whose tick gap is its
+    /// nominal period (format 19, #616): that its clock does not drift
+    /// against the reference is assumed, not measured (#583).
     Certified {
         total: Ns,
         proved: bool,
         entry: Option<String>,
         lossless: Vec<String>,
         legs: Vec<String>,
+        clocks: Vec<String>,
     },
     /// The sum of the claimed bounds and stated deliveries is over the
     /// chain's bound.
@@ -647,7 +650,12 @@ impl ChainResponse {
         }
         match &self.lean {
             None => Word::Analysed("its route was not checked".into()),
-            Some(RouteVerdict::Certified { lossless, legs, .. }) => {
+            Some(RouteVerdict::Certified {
+                lossless,
+                legs,
+                clocks,
+                ..
+            }) => {
                 let hops: Vec<&PathResponse> = self
                     .hops
                     .iter()
@@ -696,6 +704,9 @@ impl ChainResponse {
                 });
                 if !legs.is_empty() {
                     assuming.push(format!("each stated leg holds ({})", legs.join(", ")));
+                }
+                for c in clocks {
+                    assuming.push(format!("{c}'s clock does not drift"));
                 }
                 Word::Certified { assuming }
             }
@@ -7252,6 +7263,22 @@ impl Responses {
                             )
                         })
                         .collect();
+                    // Each cache's reader, whose tick gap is written as its
+                    // nominal period: no drift of its clock is measured (#583).
+                    let clocks = (!rc.legs)
+                        .then(|| system.route_list().get(rc.route))
+                        .flatten()
+                        .and_then(|r| r.hops.as_deref())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|h| match h {
+                            certificate::Hop::Cache(k) => {
+                                system.cache_streams.as_deref()?.get(ix(*k))
+                            }
+                            certificate::Hop::Stream(_) => None,
+                        })
+                        .map(|c| name(&c.consumer))
+                        .collect();
                     RouteVerdict::Certified {
                         total: rc.total + rc.entry,
                         proved: false,
@@ -7260,6 +7287,7 @@ impl Responses {
                         }),
                         lossless,
                         legs,
+                        clocks,
                     }
                 }
                 Some(serde_json::Value::String(a)) if a == "exceeds" => RouteVerdict::Exceeds {
@@ -7330,6 +7358,7 @@ impl Responses {
                     entry,
                     lossless,
                     legs,
+                    clocks,
                     ..
                 } => {
                     // A stated leg is never checked, so a chain through one
@@ -7350,6 +7379,7 @@ impl Responses {
                         entry,
                         lossless,
                         legs,
+                        clocks,
                     }
                 }
                 v => v,
@@ -8327,6 +8357,7 @@ fn route_words(v: &RouteVerdict) -> String {
             entry,
             lossless: _,
             legs,
+            clocks: _,
         } if !legs.is_empty() => format!(
             "certified, with stated legs, by ros-contract's checker at {:.3} ms; never proved: \
              ASSUMED: each stated leg holds ({}) and no message on it is lost{}",
@@ -8340,14 +8371,19 @@ fn route_words(v: &RouteVerdict) -> String {
             entry,
             lossless,
             legs: _,
+            clocks,
         } => format!(
-            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}",
+            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}{}",
             *total as f64 / MS,
             if lossless.is_empty() {
                 String::new()
             } else {
                 format!(" ({})", lossless.join(", "))
             },
+            clocks
+                .iter()
+                .map(|c| format!(", ASSUMED: {c}'s clock does not drift"))
+                .collect::<String>(),
             entered(entry),
             if *proved {
                 "; proved"
@@ -12668,6 +12704,7 @@ overrides:
                 entry: None,
                 lossless: vec![],
                 legs: vec![],
+                clocks: vec![],
             }),
         };
         assert!(
@@ -13705,12 +13742,18 @@ overrides:
         r.check_with_lean(&Checker::Found(exe.clone()));
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(&stop.lean, Some(RouteVerdict::Certified { total, lossless, .. })
+            matches!(&stop.lean, Some(RouteVerdict::Certified { total, lossless, clocks, .. })
                 if *total == r.routes[0].total
-                    && lossless.iter().any(|l| l.contains("its cache /detect/scan"))),
+                    && lossless.iter().any(|l| l.contains("its cache /detect/scan"))
+                    && clocks == &["/detect/watch"]),
             "{:?} {:?}",
             stop.lean,
             r.lean_rejected
+        );
+        let table = r.render();
+        assert!(
+            table.contains("ASSUMED: /detect/watch's clock does not drift"),
+            "{table}"
         );
         // Twin: lidar's period below its jitter, response and delivery.
         let mut twin = fresh();
@@ -13862,7 +13905,7 @@ overrides:
         // The route is certified, and proved, since every hop is.
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, entry, lossless, legs })
+            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, entry, lossless, legs, .. })
                 if legs.is_empty() && *total == r.routes[0].total + 1_000_000
                     && entry.as_deref() == Some("/lidar to /detect within 1.000 ms") && lossless == &["/detect/scan to /brake/obstacles"]),
             "{:?}",
@@ -14186,6 +14229,7 @@ overrides:
                 proved: false,
                 lossless: Vec::new(),
                 legs: vec!["/relay within 7.000 ms".into()],
+                clocks: Vec::new(),
             })
         );
         let table = r.render();
