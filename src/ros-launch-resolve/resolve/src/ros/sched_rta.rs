@@ -5602,10 +5602,11 @@ fn chains(
             Err(_) => continue,
         };
         let found = composed.found;
-        let cache_start = cache_start(&g, &found, &moded, &sp.input_topics);
+        let cache_start = cache_start(index, &g, &found, &moded, &sp.input_topics);
         let shape = match &cache_start {
             Err(why) => Err(why.clone()),
-            Ok(cs) => route_shape(&g, &found, &composed.missing, cs.is_some()),
+            Ok(cs) => mid_route_writers(index, &g, &found, &moded)
+                .and_then(|()| route_shape(&g, &found, &composed.missing, cs.is_some())),
         };
         let cache_start = cache_start.ok().flatten();
         let walk: Vec<Step> = {
@@ -5752,7 +5753,7 @@ fn route_of(
                 }
                 let cache = match (&chain.cache_start, first, &step.cache) {
                     (Some(cs), true, _) => Some((cs.endpoint.clone(), cs.transport_ms)),
-                    (_, _, Some(c)) => Some((c.clone(), step.transport_in_ms)),
+                    (_, _, Some(c)) => Some((format!("{}/{c}", step.node), step.transport_in_ms)),
                     _ => None,
                 };
                 parts.push(Part::Task(one.clone(), cache));
@@ -5986,6 +5987,125 @@ fn entry_link(chain: &ChainResponse) -> Option<(&str, &str, Option<f64>)> {
     Some((&from.node, &to.node, to.transport_in_ms))
 }
 
+/// The one writer of the cache `endpoint`, a subscription to `topic`: the
+/// declared path that publishes it (#616). `Err` names every writer where
+/// there is not exactly one, counting each publishing endpoint of the topic
+/// (the contracts' and the launch tree's, #76), an endpoint no declared path
+/// lists as a writer of its own, and an external publisher: a cache stream
+/// has one writer, in order, so no one of them is chosen (nros 241).
+fn cache_writer(
+    index: &ManifestIndex,
+    graph: &GlobalDataflowGraph,
+    topic: &str,
+    endpoint: &str,
+) -> Result<(String, String), String> {
+    let mut endpoints: BTreeSet<(String, String)> = graph
+        .topic_pub_endpoints
+        .get(topic)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    for fqn in index
+        .topics
+        .get(topic)
+        .into_iter()
+        .flat_map(|t| &t.publishers)
+    {
+        if let Some((n, ep)) = fqn.rsplit_once('/') {
+            endpoints.insert((n.to_string(), ep.to_string()));
+        }
+    }
+    let mut writers: Vec<String> = Vec::new();
+    let mut paths: Vec<(String, String)> = Vec::new();
+    for (n, ep) in &endpoints {
+        let by: Vec<&String> = graph
+            .nodes
+            .get(n)
+            .into_iter()
+            .flat_map(|node| &node.paths)
+            .filter(|(_, d)| d.output.iter().any(|o| o == ep))
+            .map(|(p, _)| p)
+            .collect();
+        if by.is_empty() {
+            writers.push(format!("{n}/{ep}, which no declared path publishes"));
+        }
+        for p in by {
+            writers.push(format!("{n}/{p}"));
+            paths.push((n.clone(), p.clone()));
+        }
+    }
+    if matches!(
+        index.externals.get(topic),
+        Some(
+            ros_launch_manifest_types::ExternalSide::Pub
+                | ros_launch_manifest_types::ExternalSide::Both
+        )
+    ) {
+        writers.push("a publisher outside the launch (`external`)".to_string());
+    }
+    match (writers.len(), paths.as_slice()) {
+        (1, [one]) => Ok(one.clone()),
+        _ => Err(format!(
+            "the cache {endpoint} is written by {} ({}), and a cache stream has one writer, so \
+             no one of them is the route's",
+            match writers.len() {
+                0 => "nothing the launch states".to_string(),
+                1 => "a writer that is not a declared path".to_string(),
+                n => format!("{n} writers"),
+            },
+            writers.join(", ")
+        )),
+    }
+}
+
+/// Each cache `found`'s route reads after its first hop has one writer,
+/// the path before it ([`cache_writer`]).
+fn mid_route_writers(
+    index: &ManifestIndex,
+    g: &route::Graph,
+    found: &search::Found,
+    graph: &GlobalDataflowGraph,
+) -> Result<(), String> {
+    let at = |(node, path): &search::Vertex| {
+        g.vertices
+            .iter()
+            .position(|v| &v.node == node && &v.path == path)
+    };
+    for pair in found.vertices.windows(2) {
+        let (Some(p), Some(v)) = (at(&pair[0]), at(&pair[1])) else {
+            continue;
+        };
+        let Some(sub) = g
+            .edges
+            .iter()
+            .find(|e| e.from == p && e.to == v)
+            .and_then(|e| e.cache.as_ref())
+        else {
+            continue;
+        };
+        let reader = &g.vertices[v].node;
+        let endpoint = format!("{reader}/{sub}");
+        let Some(topic) = graph
+            .edges
+            .iter()
+            .find(|e| &e.to == reader && &e.sub_endpoint == sub)
+            .map(|e| e.topic.clone())
+        else {
+            return Err(format!("the cache {endpoint} names no topic"));
+        };
+        let writer = cache_writer(index, graph, &topic, &endpoint)?;
+        let before = &g.vertices[p];
+        if Some(&writer.1) != before.path.as_ref() || writer.0 != before.node {
+            return Err(format!(
+                "the cache {endpoint}'s one writer is {}/{}, not the route's {}",
+                writer.0, writer.1, before.node
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Where `found`'s first charged hop reads the chain's input from a cache
 /// (#616): its one writer in the scope and the reader's subscription, for a
 /// format 19 route that starts at the writer. `Ok(None)` where the first hop
@@ -5994,6 +6114,7 @@ fn entry_link(chain: &ChainResponse) -> Option<(&str, &str, Option<f64>)> {
 /// cache has several writers: a cache stream has one writer, in order, and
 /// the route is refused rather than one of them chosen (nros 241).
 fn cache_start(
+    index: &ManifestIndex,
     g: &route::Graph,
     found: &search::Found,
     graph: &GlobalDataflowGraph,
@@ -6030,37 +6151,11 @@ fn cache_start(
         .map(|e| e.sub_endpoint.clone())
         .unwrap_or_else(|| topic.clone());
     let endpoint = format!("{}/{sub}", first.node);
-    // Every path that publishes the input, in the tree: each writes the
-    // cache.
-    let writers: Vec<String> = graph
-        .topic_pub_endpoints
-        .get(topic)
-        .into_iter()
-        .flatten()
-        .flat_map(|(n, endpoint)| {
-            graph.nodes.get(n).into_iter().flat_map(move |node| {
-                node.paths
-                    .iter()
-                    .filter(move |(_, d)| d.output.iter().any(|o| o == endpoint))
-                    .map(move |(p, _)| format!("{n}/{p}"))
-            })
-        })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let [writer] = writers.as_slice() else {
-        return Err(format!(
-            "the cache {endpoint} is written by {} paths ({}), and a cache stream has one \
-             writer, so no one of them is the route's",
-            writers.len(),
-            writers.join(", ")
-        ));
-    };
-    let (node, path) = writer.rsplit_once('/').expect("node/path");
+    let (node, path) = cache_writer(index, graph, topic, &endpoint)?;
     Ok(Some(CacheStart {
         endpoint,
-        node: node.to_string(),
-        path: path.to_string(),
+        node,
+        path,
         transport_ms: Some(start.before_ms),
     }))
 }
@@ -13816,12 +13911,65 @@ overrides:
         let r = on_quiet(&contract, &apart);
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(&stop.shape, Err(w) if w.contains("the cache /detect/scan is written by 2 paths")
+            matches!(&stop.shape, Err(w) if w.contains("the cache /detect/scan is written by 2 writers")
                 && w.contains("/lidar/again") && w.contains("/lidar/sample")),
             "{:?}",
             stop.shape
         );
         assert!(r.routes.is_empty());
+    }
+
+    /// #616: a second publisher of `/scan` that no declared path names
+    /// still writes the cache: the route is refused, naming it, rather than
+    /// lidar taken for the one writer; an external publisher likewise.
+    #[test]
+    fn a_cache_a_path_less_publisher_writes_is_refused_by_name() {
+        let sampled = CONTRACT.replace(
+            "    sub: { scan: { link: local } }\n    pub: { obstacles: {} }\n    paths:\n      \
+             detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+            "    sub: { scan: { link: local, sampled: true } }\n    pub: { obstacles: {} }\n    \
+             paths:\n      watch: { trigger: { timer: { rate: 200Hz } }, reads: [scan], output: \
+             [obstacles], max_latency: 12ms }",
+        );
+        assert_ne!(sampled, CONTRACT);
+        let apart = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms",
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3, budget: 1ms",
+        );
+        // The control: lidar alone writes it, and the shape is accepted.
+        let r = on_quiet(&sampled, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(stop.shape.is_ok(), "{:?}", stop.shape);
+        let spare = sampled
+            .replace("  brake:\n", "  spare:\n    pub: { scan: {} }\n  brake:\n")
+            .replace(
+                "pub: [lidar/scan], sub: [detect/scan]",
+                "pub: [lidar/scan, spare/scan], sub: [detect/scan]",
+            );
+        assert_eq!(spare.matches("spare").count(), 2);
+        let r = on_quiet(&spare, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.shape, Err(w) if w.contains("the cache /detect/scan is written by 2 writers")
+                && w.contains("/spare/scan, which no declared path publishes")
+                && w.contains("/lidar/sample")),
+            "{:?}",
+            stop.shape
+        );
+        assert!(r.routes.is_empty());
+        let outside = sampled.replace(
+            "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan] }",
+            "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan], \
+             external: { side: pub } }",
+        );
+        assert_ne!(outside, sampled);
+        let r = on_quiet(&outside, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.shape, Err(w) if w.contains("a publisher outside the launch")),
+            "{:?}",
+            stop.shape
+        );
     }
 
     /// #234, format 6: detect on a CPU of its own is released by lidar's
