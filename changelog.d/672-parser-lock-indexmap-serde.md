@@ -1,0 +1,1 @@
+- **Fixed:** the parser workspace's `Cargo.lock` lists indexmap's `serde` feature, which #666 turned on, so a `--locked` build of `play_launch_parser_pyexec` works again (#672).
