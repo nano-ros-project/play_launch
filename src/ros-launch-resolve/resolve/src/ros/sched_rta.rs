@@ -4958,9 +4958,6 @@ fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> 
     None
 }
 
-/// Whether `core` has a thread that runs by rank, with callbacks of more
-/// than one rank, beside another thread of its priority: the shape whose
-/// verdicts rest on [`RANKED_TIE_PREMISE`] (#234, #658).
 /// Whether callback `name` of `core` is released by several timers and
 /// nothing else: [`certificate::split_timers`] states it.
 fn several_timers(core: &Core, name: &str) -> bool {
@@ -4976,6 +4973,9 @@ fn several_timers(core: &Core, name: &str) -> bool {
         })
 }
 
+/// Whether `core` has a thread that runs by rank, with callbacks of more
+/// than one rank, beside another thread of its priority: the shape whose
+/// verdicts rest on [`RANKED_TIE_PREMISE`] (#234, #658).
 fn ranked_beside_equals(core: &Core) -> bool {
     core.threads.iter().any(|t| {
         t.dispatch == Dispatch::Ranked
@@ -6432,6 +6432,8 @@ impl Responses {
         // a stream can prove keeps its arithmetic answer (its `-given` twin)
         // in `by_callback`.
         let mut by_stream: BTreeMap<&str, String> = BTreeMap::new();
+        // The callbacks whose answer in `by_callback` came from a system.
+        let mut from_systems: BTreeSet<&str> = BTreeSet::new();
         for (system, names) in &self.systems {
             for (case, names) in system.cases.iter().zip(names) {
                 for claim in &case.claims {
@@ -6441,7 +6443,18 @@ impl Responses {
                         if by_stream.get(n.as_str()).is_none_or(|a| a == "bounded") {
                             by_stream.insert(n, answer.clone());
                         }
-                        by_callback.entry(n).or_insert(answer);
+                        // A case's answer stands; among a system's tasks
+                        // for one callback, the least.
+                        match by_callback.get(n.as_str()) {
+                            None => {
+                                by_callback.insert(n, answer);
+                                from_systems.insert(n);
+                            }
+                            Some(a) if from_systems.contains(n.as_str()) && a == "bounded" => {
+                                by_callback.insert(n, answer);
+                            }
+                            Some(_) => {}
+                        }
                     }
                 }
             }
@@ -8681,6 +8694,74 @@ overrides:
             "{:?}",
             kind(&tampered, "/brake")
         );
+    }
+    /// A callback stated as several tasks is answered by the least of them:
+    /// where the checker refuses one of `/brake/obstacles`' two tasks and
+    /// accepts the other, brake is neither proved nor `lean`.
+    #[test]
+    fn a_callback_of_several_tasks_is_refused_where_one_task_is() {
+        let fan_in = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }",
+                "    sub: { scan: { link: local }, also: { link: local } }",
+            )
+            .replace("input: [scan] }", "input: [scan, also] }")
+            .replace(
+                "  lidar:\n    pub: { scan: {} }",
+                "  lidar:\n    pub: { scan: {}, also: {} }",
+            )
+            .replace(
+                "output: [scan], max_latency: 5ms }",
+                "output: [scan], max_latency: 5ms }\n      \
+                 again: { trigger: { timer: { rate: 20Hz } }, output: [also], max_latency: 5ms }",
+            )
+            + "  /also: { type: std_msgs/msg/Header, pub: [lidar/also], sub: [detect/also] }\n";
+        let plan = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+        );
+        let mut r = on_quiet(&fan_in, &plan);
+        let (system, names) = &r.systems[0];
+        let (at, second) = system
+            .cases
+            .iter()
+            .zip(names)
+            .enumerate()
+            .find_map(|(k, (_, n))| {
+                let brake: Vec<usize> = (0..n.len())
+                    .filter(|&i| n[i] == "/brake/obstacles")
+                    .collect();
+                (brake.len() == 2).then(|| (k, brake[1]))
+            })
+            .unwrap();
+        let id = system.cases[at].id.clone();
+        // Every claim bounded but brake's second task's.
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("rta-check-one-refused");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &exe,
+                format!(
+                    "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+                     json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
+                     c['claims']:\n            a = 'not_shown' if (c['id'], k['task']) == \
+                     ('{id}', {second}) else 'bounded'\n            \
+                     print(json.dumps({{'id': c['id'], 'task': k['task'], 'answer': a}}))\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            executable(&exe);
+        }
+        r.check_with_lean(&Checker::Found(exe));
+        let brake = r.paths.iter().find(|p| p.node == "/brake").unwrap();
+        assert!(
+            !matches!(brake.kind, Kind::Proved { .. }),
+            "{:?}",
+            brake.kind
+        );
+        assert!(!brake.lean, "{:?}", brake.kind);
     }
 
     /// #429: a set of one CPU confines a thread to it, as `core` does.
