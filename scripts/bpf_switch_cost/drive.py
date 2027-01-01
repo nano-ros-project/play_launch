@@ -12,7 +12,12 @@ usage: drive.py <ordinary|fifo> <name=helper[,name=helper...]> <bench> <cpu>
 A helper written `<path>+syscalls` also attaches its system-call programs
 (#628), which run at every system call, the bench's pipe reads and writes
 included; `<path>+syscalls+planned` also enters the bench's process in the
-plan, so those programs measure it as they measure a node.
+plan, so those programs measure it as they measure a node. A helper written
+`<path>+dispatch` attaches the dispatch-lag programs (#653) instead: a
+wakeup, a second switch program and the interrupt programs, counting the
+watched CPUs as the cluster's, so `-watched` times a cluster CPU and `-other`
+a CPU outside it. Every switch and wakeup of the host runs them; the bench's
+threads are not planned, the path every thread of the host takes.
 
 Each named helper must hold cap_bpf,cap_perfmon (`scripts/setcap_container.sh
 <dir>`); naming two (say main's build and a branch's) alternates them in every
@@ -96,8 +101,13 @@ try:
         path = path.removesuffix("+planned")
         syscalls = path.endswith("+syscalls")
         path = path.removesuffix("+syscalls")
+        dispatch = path.endswith("+dispatch")
+        path = path.removesuffix("+dispatch")
         h = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        h.stdin.write(json.dumps({"Start": {"cpus": cpus, "syscalls": syscalls}}) + "\n")
+        start = {"cpus": cpus, "syscalls": syscalls}
+        if dispatch:
+            start["dispatch"] = cpus
+        h.stdin.write(json.dumps({"Start": start}) + "\n")
         h.stdin.flush()
         line = h.stdout.readline()
         if "Ready" not in line:

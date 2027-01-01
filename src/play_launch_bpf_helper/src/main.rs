@@ -50,9 +50,14 @@ fn main() {
                     cpus,
                     syscalls,
                     syscalls_skip,
+                    dispatch,
                 }),
                 None,
-            ) => match watch::Watch::start(&cpus, syscalls.then_some(syscalls_skip)) {
+            ) => match watch::Watch::start(
+                &cpus,
+                syscalls.then_some(syscalls_skip),
+                dispatch.as_deref(),
+            ) {
                 Ok(w) => {
                     watch = Some(w);
                     Reply::Ready
@@ -62,6 +67,10 @@ fn main() {
             (Ok(Request::ReadJobs), Some(w)) => match w.read_jobs() {
                 Some(j) => Reply::Jobs(j),
                 None => Reply::Failed("`Start` did not ask for `syscalls`".into()),
+            },
+            (Ok(Request::ReadLag), Some(w)) => match w.read_lag() {
+                Some(l) => Reply::Lag(l),
+                None => Reply::Failed("`Start` did not ask for `dispatch`".into()),
             },
             (Ok(Request::Read { planned }), Some(w)) => {
                 w.set_planned(&planned);

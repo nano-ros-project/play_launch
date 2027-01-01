@@ -222,6 +222,10 @@ pub struct RunInfo {
     /// a normal run's.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub measure_middleware: bool,
+    /// #653: a dispatch-lag measurement run, whose every wakeup and switch
+    /// ran the CPU watch's dispatch-lag programs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measure_dispatch: bool,
 }
 
 impl RunInfo {
@@ -248,6 +252,7 @@ impl RunInfo {
             intra_process_off: None,
             detection: None,
             measure_middleware: false,
+            measure_dispatch: false,
         }
     }
 
@@ -405,6 +410,11 @@ pub fn record_measure_middleware() {
     update_run_info(|info| info.measure_middleware = true);
 }
 
+/// Record that this is a dispatch-lag measurement run (#653).
+pub fn record_measure_dispatch() {
+    update_run_info(|info| info.measure_dispatch = true);
+}
+
 /// Record the composables loaded with intra-process comms off (#375).
 pub fn record_intra_process_off(composables: Vec<String>) {
     update_run_info(|info| info.intra_process_off = Some(composables));
@@ -480,6 +490,7 @@ mod tests {
             intra_process_off: None,
             detection: None,
             measure_middleware: false,
+            measure_dispatch: false,
         };
         let path = attach(dir.path(), info).unwrap();
         assert_eq!(path, dir.path().join(LOG_FILE_NAME));

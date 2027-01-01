@@ -19,12 +19,21 @@ pub enum Request {
         /// short-lived threads would take the places nodes need.
         #[serde(default)]
         syscalls_skip: u32,
+        /// Also attach the programs that time the planned threads' dispatch
+        /// lag on CPU sets of more than one CPU, and the interrupt time on
+        /// these CPUs, the planned clusters' (#653). They run on every
+        /// wakeup and switch of the host, so only a measurement run asks.
+        #[serde(default)]
+        dispatch: Option<Vec<u32>>,
     },
     /// These processes are in the plan, and no others. Answered by `Usage`.
     Read { planned: Vec<u32> },
     /// The system calls and jobs of the planned processes' threads, where
     /// `Start` asked for `syscalls` (#628). Answered by `Jobs`.
     ReadJobs,
+    /// The dispatch lag and the clusters' interrupt time, where `Start`
+    /// asked for `dispatch` (#653). Answered by `Lag`.
+    ReadLag,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +41,7 @@ pub enum Reply {
     Ready,
     Usage(Vec<CpuUsage>),
     Jobs(Jobs),
+    Lag(Lag),
     Failed(String),
 }
 
@@ -154,4 +164,75 @@ pub struct ThreadUsage {
     pub runs: u32,
     pub ns: u64,
     pub longest_ns: u64,
+}
+
+/// What a measurement run saw of the dispatch lag of planned real-time
+/// threads that may run on several CPUs, and of the interrupt time on the
+/// planned clusters' CPUs (#653), since it started. A run can refute a
+/// stated lag or interrupt source; it never confirms one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lag {
+    pub threads: Vec<LagThread>,
+    /// Waits that found the table of waiting threads full: each is counted
+    /// against its thread too, whose figure is then incomplete.
+    pub overflows: u64,
+    /// Threads that found no place of their own: not in `threads` at all.
+    pub thread_overflows: u64,
+    /// Switches on a CPU numbered 64 or above, which is not watched.
+    pub high_cpu: u64,
+    /// Each interrupt source seen on a cluster CPU.
+    pub interrupts: Vec<IrqSource>,
+    /// Each cluster CPU's interrupt time.
+    pub cpus: Vec<IrqCpu>,
+    /// The bins the time is added in.
+    pub bin_ns: u64,
+}
+
+/// One planned real-time thread whose affinity held more than one CPU.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LagThread {
+    pub tid: u32,
+    pub process: u32,
+    /// Its affinity at its last wakeup (CPUs 0 to 63), and how often it
+    /// changed between wakeups.
+    pub cpus: Vec<u32>,
+    pub affinity_changes: u64,
+    pub waits: u64,
+    /// Waits in which a CPU of its set ran less urgent work or nothing, and
+    /// the longest and total time from then until it ran.
+    pub starved: u64,
+    /// Of them, waits already starved at the wakeup itself; the rest were
+    /// starved later, by a CPU of the set that freed and ran nothing or
+    /// less urgent work first.
+    #[serde(default)]
+    pub starved_at_wake: u64,
+    pub max_ns: u64,
+    pub sum_ns: u64,
+    /// Its waits that found the table full, and were not timed.
+    pub overflows: u64,
+}
+
+/// One source of interrupt time on the clusters' CPUs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrqSource {
+    /// `hard` (a handler's primary part), `soft` (a softirq), `thread` (an
+    /// irq/N thread, PREEMPT_RT's threaded handler), `ksoftirqd`, `ktimers`.
+    pub kind: String,
+    /// The irq (hard, thread) or softirq vector (soft).
+    pub number: Option<u32>,
+    pub count: u64,
+    pub max_ns: u64,
+    pub sum_ns: u64,
+}
+
+/// One cluster CPU's interrupt time, every kind together.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IrqCpu {
+    pub cpu: u32,
+    pub total_ns: u64,
+    /// The busiest bin, and the busiest two adjacent bins: any window one
+    /// bin long lies in two adjacent bins, so this is never less than the
+    /// busiest sliding window.
+    pub busiest_bin_ns: u64,
+    pub busiest_pair_ns: u64,
 }

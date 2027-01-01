@@ -38,6 +38,10 @@ struct mm_struct {
 	struct rw_semaphore mmap_lock;
 } __attribute__((preserve_access_index));
 
+struct cpumask {
+	unsigned long bits[1];
+} __attribute__((preserve_access_index));
+
 struct task_struct {
 	int pid;
 	int tgid;
@@ -45,6 +49,9 @@ struct task_struct {
 	unsigned int __state;
 	unsigned int flags;
 	struct mm_struct *mm;
+	int nr_cpus_allowed;
+	const struct cpumask *cpus_ptr;
+	char comm[16];
 } __attribute__((preserve_access_index));
 
 /* include/linux/sched.h: in direct reclaim (and kswapd), the same value from
@@ -656,6 +663,473 @@ int jobs_exit(u64 *ctx)
 	}
 out:
 	c->enter = 0;
+	return 0;
+}
+
+/* The dispatch lag of planned real-time threads that may run on several CPUs
+ * (#653), and the interrupt time on those CPUs, for a measurement run
+ * (`Start { dispatch }`). ros-contract's format 12 cluster case states a lag
+ * Delta: how late the dispatcher may see a release or a freed CPU. A run
+ * cannot prove that Delta holds; it can refute it, and that is what this
+ * records.
+ *
+ * A thread waits from its wakeup (sched_wakeup, or sched_wakeup_new for its
+ * first job), or from a switch that took it off a CPU while it could still
+ * run, until a switch puts it on one. While it waits, it is starved from the
+ * first moment a CPU of its affinity set, read at that wakeup, runs less
+ * urgent work or is idle; equal priority is NOT less urgent, as in format 12,
+ * which lets a thread of the same priority run to its end. Its lag is from
+ * then until it runs: the starved time is never ended early when the set
+ * fills again, so the figure is never shorter than format 12's lag, and can
+ * only make a check fail.
+ *
+ * Nothing is dropped silently: a wait that finds no place in the table of
+ * waiting threads is counted against its thread, and that thread's figure is
+ * incomplete. A CPU numbered 64 or above is not watched, and counted. */
+#define LAG_WAITING 16
+#define LAG_THREADS 128
+#define LAG_THREAD_PROBES 8
+#define LAG_CPUS 64
+/* What a CPU running nothing (its idle task) is, for the comparison: less
+ * urgent than any priority. src/watch.rs writes it into every slot of
+ * `cpu_prio` before the programs count, so a CPU that has not switched since
+ * they attached reads as idle (over-counting until its first switch), not
+ * as the zero a fresh map holds, the most urgent priority. */
+#define LAG_IDLE_PRIO 1000
+#define IRQS 1024
+#define SOFTIRQS 16
+/* The bins interrupt time is added up in: each CPU's busiest bin and its
+ * busiest two adjacent bins. Any 10 ms window lies in two adjacent bins, so
+ * the busiest pair is never less than the busiest sliding window. */
+#define IRQ_BIN_NS (10ULL * 1000 * 1000)
+
+/* `irq_src` kinds, as the reader names them. */
+#define IRQ_HARD 1     /* a hard interrupt's handler (its primary part) */
+#define IRQ_SOFT 2     /* a softirq, run where it was raised or on exit */
+#define IRQ_THREAD 3   /* an irq/N thread: a threaded handler (PREEMPT_RT) */
+#define IRQ_KSOFTIRQD 4 /* ksoftirqd/N: softirqs deferred to a thread */
+#define IRQ_KTIMERS 5  /* ktimers/N: PREEMPT_RT's timer softirq thread */
+
+struct waiting {
+	u32 tid;
+	u32 tgid;
+	s32 prio;
+	u32 pad;
+	u64 mask;
+	u64 ready_at;
+	u64 starved_since;
+};
+
+struct lag_thread {
+	u32 tid;
+	u32 tgid;
+	/* Its affinity at its last wakeup, and how often that changed. */
+	u64 mask;
+	u64 mask_changes;
+	u64 waits;
+	/* Waits in which it was starved, their longest and total lag. */
+	u64 starved;
+	u64 max_ns;
+	u64 sum_ns;
+	/* Waits that found the table of waiting threads full. */
+	u64 overflows;
+	/* Waits starved from their start: a CPU of the set ran less urgent work
+	 * or nothing at the wakeup itself. */
+	u64 starved_at_wake;
+};
+
+struct irq_src {
+	u64 count;
+	u64 max_ns;
+	u64 sum_ns;
+};
+
+struct irq_cpu {
+	u64 hard_since;
+	u64 soft_since;
+	u32 hard_irq;
+	u32 soft_vec;
+	/* An interrupt thread on the CPU now: since when, its kind and irq. */
+	u64 thread_since;
+	u32 thread_kind;
+	u32 thread_irq;
+	u64 bin;
+	u64 bin_ns;
+	u64 prev_ns;
+	u64 busiest_bin_ns;
+	u64 busiest_pair_ns;
+	u64 total_ns;
+};
+
+struct lag {
+	u32 on;
+	u32 pad;
+	/* The CPUs whose interrupt time counts: the planned clusters'. */
+	u64 cluster_mask;
+	/* Waits that found the waiting table full, threads that found no
+	 * place of their own, switches on a CPU numbered 64 or above. */
+	u64 overflows;
+	u64 thread_overflows;
+	u64 high_cpu;
+	s32 cpu_prio[LAG_CPUS];
+	struct waiting waiting[LAG_WAITING];
+	struct lag_thread threads[LAG_THREADS];
+	struct irq_cpu irq_cpu[LAG_CPUS];
+	struct irq_src hard[IRQS];
+	struct irq_src threaded[IRQS];
+	struct irq_src soft[SOFTIRQS];
+	/* ksoftirqd, ktimers. */
+	struct irq_src deferred[2];
+};
+
+/* src/watch.rs asserts the same numbers. */
+_Static_assert(sizeof(struct waiting) == 40, "struct waiting changed");
+_Static_assert(sizeof(struct lag_thread) == 72, "struct lag_thread changed");
+_Static_assert(sizeof(struct irq_src) == 24, "struct irq_src changed");
+_Static_assert(sizeof(struct irq_cpu) == 88, "struct irq_cpu changed");
+_Static_assert(sizeof(struct lag) == 40 + 4 * LAG_CPUS + 40 * LAG_WAITING + 72 * LAG_THREADS +
+		       88 * LAG_CPUS + 24 * (2 * IRQS + SOFTIRQS + 2),
+	       "struct lag changed");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__uint(map_flags, BPF_F_MMAPABLE);
+	__type(key, u32);
+	__type(value, struct lag);
+} lags SEC(".maps");
+
+static __attribute__((always_inline)) struct lag *lag_on(void)
+{
+	u32 zero = 0;
+	struct lag *l = bpf_map_lookup_elem(&lags, &zero);
+
+	return l && l->on ? l : 0;
+}
+
+/* The thread's figures: the first of LAG_THREAD_PROBES places from the one
+ * its id hashes to that holds it, else the first free one, claimed with a
+ * compare-and-swap since two CPUs may claim at once. */
+static __attribute__((always_inline)) struct lag_thread *lag_thread_of(struct lag *l, u32 tid,
+								      u32 tgid)
+{
+	u32 i;
+
+#pragma unroll
+	for (i = 0; i < LAG_THREAD_PROBES; i++) {
+		struct lag_thread *t = &l->threads[(tid + i) & (LAG_THREADS - 1)];
+
+		if (t->tid == tid && t->tgid == tgid)
+			return t;
+		if (!t->tid && __sync_val_compare_and_swap(&t->tid, 0, tid) == 0) {
+			t->tgid = tgid;
+			return t;
+		}
+	}
+	__sync_fetch_and_add(&l->thread_overflows, 1);
+	return 0;
+}
+
+/* Whether a CPU of `mask` runs work less urgent than `prio`, or nothing. */
+static __attribute__((always_inline)) int lag_starved(struct lag *l, u64 mask, s32 prio)
+{
+	u32 i;
+	int starved = 0;
+
+#pragma unroll
+	for (i = 0; i < LAG_CPUS; i++)
+		if (((mask >> i) & 1) && l->cpu_prio[i] > prio)
+			starved = 1;
+	return starved;
+}
+
+/* A planned real-time thread that may run on several CPUs starts to wait. */
+static __attribute__((always_inline)) void lag_ready(struct lag *l, struct task_struct *p,
+						     u64 now)
+{
+	u32 tid = p->pid, tgid = p->tgid, i, placed = 0;
+	s32 prio = p->prio;
+	struct lag_thread *t;
+	u64 mask, starved;
+
+	if (!tid || prio >= FIRST_ORDINARY_PRIO || p->nr_cpus_allowed < 2 || !is_planned(tgid))
+		return;
+	mask = p->cpus_ptr->bits[0];
+	starved = lag_starved(l, mask, prio) ? now : 0;
+	t = lag_thread_of(l, tid, tgid);
+	if (t) {
+		t->waits++;
+		if (starved)
+			t->starved_at_wake++;
+		if (t->mask && t->mask != mask)
+			t->mask_changes++;
+		t->mask = mask;
+	}
+#pragma unroll
+	for (i = 0; i < LAG_WAITING; i++) {
+		struct waiting *w = &l->waiting[i];
+
+		if (placed)
+			continue;
+		if (w->tid == tid) {
+			placed = 1; /* already waiting */
+			continue;
+		}
+		/* A switch on another CPU may read the slot between the swap and
+		 * the writes below. Then the thread was switched in at once, so the
+		 * wait that is lost had no lag. */
+		if (!w->tid && __sync_val_compare_and_swap(&w->tid, 0, tid) == 0) {
+			w->tgid = tgid;
+			w->prio = prio;
+			w->mask = mask;
+			w->ready_at = now;
+			w->starved_since = starved;
+			placed = 1;
+		}
+	}
+	if (!placed) {
+		__sync_fetch_and_add(&l->overflows, 1);
+		if (t)
+			t->overflows++;
+	}
+}
+
+SEC("tp_btf/sched_wakeup")
+int lag_wakeup(u64 *ctx)
+{
+	struct lag *l = lag_on();
+
+	if (l)
+		lag_ready(l, (struct task_struct *)ctx[0], bpf_ktime_get_ns());
+	return 0;
+}
+
+SEC("tp_btf/sched_wakeup_new")
+int lag_wakeup_new(u64 *ctx)
+{
+	struct lag *l = lag_on();
+
+	if (l)
+		lag_ready(l, (struct task_struct *)ctx[0], bpf_ktime_get_ns());
+	return 0;
+}
+
+/* Add an interval of interrupt time on a cluster CPU to its source and to
+ * the CPU's bins. Time in a hard interrupt inside a softirq or an interrupt
+ * thread is counted in both, which only makes the figure larger. */
+static __attribute__((always_inline)) void irq_add(struct irq_cpu *c, struct irq_src *src,
+						   u64 start, u64 end)
+{
+	u64 d = end - start, bin = end / IRQ_BIN_NS, bin_start = bin * IRQ_BIN_NS, before = 0;
+
+	if (src) {
+		src->count++;
+		src->sum_ns += d;
+		if (d > src->max_ns)
+			src->max_ns = d;
+	}
+	c->total_ns += d;
+	if (bin != c->bin) {
+		c->prev_ns = bin == c->bin + 1 ? c->bin_ns : 0;
+		c->bin_ns = 0;
+		c->bin = bin;
+	}
+	/* The part before this bin began goes to the bin before, up to a whole
+	 * bin (a longer interval fills both). */
+	if (start < bin_start) {
+		before = bin_start - start;
+		if (before > IRQ_BIN_NS)
+			before = IRQ_BIN_NS;
+		c->prev_ns += before;
+		if (c->prev_ns > c->busiest_bin_ns)
+			c->busiest_bin_ns = c->prev_ns;
+		d = end - bin_start;
+	}
+	c->bin_ns += d;
+	if (c->bin_ns > c->busiest_bin_ns)
+		c->busiest_bin_ns = c->bin_ns;
+	if (c->prev_ns + c->bin_ns > c->busiest_pair_ns)
+		c->busiest_pair_ns = c->prev_ns + c->bin_ns;
+}
+
+/* The interrupt CPU `id` is, where the clusters count its interrupt time. */
+static __attribute__((always_inline)) struct irq_cpu *irq_cpu_of(struct lag *l, u32 id)
+{
+	if (id >= LAG_CPUS || !((l->cluster_mask >> id) & 1))
+		return 0;
+	return &l->irq_cpu[id & (LAG_CPUS - 1)];
+}
+
+/* An interrupt thread's kind by its name, and for irq/N its irq. */
+static __attribute__((always_inline)) u32 irq_thread_kind(struct task_struct *p, u32 *irq)
+{
+	char n[16];
+	u32 i, v = 0, digits = 1;
+
+	__builtin_memcpy(n, p->comm, sizeof(n));
+	if (n[0] == 'i' && n[1] == 'r' && n[2] == 'q' && n[3] == '/') {
+#pragma unroll
+		for (i = 4; i < 8; i++) {
+			if (digits && n[i] >= '0' && n[i] <= '9')
+				v = v * 10 + (n[i] - '0');
+			else
+				digits = 0;
+		}
+		*irq = v;
+		return IRQ_THREAD;
+	}
+	if (n[0] == 'k' && n[1] == 's' && n[2] == 'o' && n[3] == 'f' && n[4] == 't' &&
+	    n[5] == 'i' && n[6] == 'r' && n[7] == 'q' && n[8] == 'd' && n[9] == '/')
+		return IRQ_KSOFTIRQD;
+	if (n[0] == 'k' && n[1] == 't' && n[2] == 'i' && n[3] == 'm' && n[4] == 'e' &&
+	    n[5] == 'r' && n[6] == 's' && n[7] == '/')
+		return IRQ_KTIMERS;
+	return 0;
+}
+
+/* Its own section, so `just check-bpf-loops` counts it apart from `watch`:
+ * aya reads only the `tp_btf` prefix and is told the tracepoint at load. */
+SEC("tp_btf/sched_switch_lag")
+int lag_switch(u64 *ctx)
+{
+	int preempted = (int)ctx[0];
+	struct task_struct *prev = (void *)ctx[1];
+	struct task_struct *next = (void *)ctx[2];
+	struct lag *l = lag_on();
+	u32 id = bpf_get_smp_processor_id(), next_tid, i;
+	struct irq_cpu *ic;
+	s32 next_prio;
+	u64 now;
+
+	if (!l)
+		return 0;
+	if (id >= LAG_CPUS) {
+		__sync_fetch_and_add(&l->high_cpu, 1);
+		return 0;
+	}
+	now = bpf_ktime_get_ns();
+	next_tid = next->pid;
+	next_prio = next_tid ? next->prio : LAG_IDLE_PRIO;
+	l->cpu_prio[id & (LAG_CPUS - 1)] = next_prio;
+
+	/* A waiting thread runs: its wait ends. */
+	if (next_tid && next_prio < FIRST_ORDINARY_PRIO) {
+		u64 since = 0;
+		u32 tgid = 0;
+
+#pragma unroll
+		for (i = 0; i < LAG_WAITING; i++) {
+			struct waiting *w = &l->waiting[i];
+
+			if (w->tid != next_tid)
+				continue;
+			if (w->starved_since) {
+				since = w->starved_since;
+				tgid = w->tgid;
+			}
+			w->starved_since = 0;
+			w->tid = 0;
+		}
+		if (since) {
+			u64 d = now - since;
+			struct lag_thread *t = lag_thread_of(l, next_tid, tgid);
+
+			if (t) {
+				t->starved++;
+				t->sum_ns += d;
+				if (d > t->max_ns)
+					t->max_ns = d;
+			}
+		}
+	}
+	/* Taken off while it could still run: it waits again. */
+	if (preempted || !prev->__state)
+		lag_ready(l, prev, now);
+	/* Less urgent work, or nothing, on a CPU of a waiting thread's set. */
+#pragma unroll
+	for (i = 0; i < LAG_WAITING; i++) {
+		struct waiting *w = &l->waiting[i];
+
+		if (w->tid && !w->starved_since && ((w->mask >> id) & 1) && next_prio > w->prio)
+			w->starved_since = now;
+	}
+
+	/* Interrupt threads on a cluster CPU: their time on it. */
+	ic = irq_cpu_of(l, id);
+	if (ic) {
+		u32 irq = 0, kind;
+
+		if (ic->thread_since) {
+			struct irq_src *src = 0;
+
+			if (ic->thread_kind == IRQ_THREAD)
+				src = &l->threaded[ic->thread_irq & (IRQS - 1)];
+			else if (ic->thread_kind == IRQ_KSOFTIRQD)
+				src = &l->deferred[0];
+			else if (ic->thread_kind == IRQ_KTIMERS)
+				src = &l->deferred[1];
+			irq_add(ic, src, ic->thread_since, now);
+			ic->thread_since = 0;
+		}
+		kind = next_tid ? irq_thread_kind(next, &irq) : 0;
+		if (kind) {
+			ic->thread_since = now;
+			ic->thread_kind = kind;
+			ic->thread_irq = irq < IRQS ? irq : IRQS - 1;
+		}
+	}
+	return 0;
+}
+
+SEC("tp_btf/irq_handler_entry")
+int lag_irq_entry(u64 *ctx)
+{
+	struct lag *l = lag_on();
+	struct irq_cpu *ic;
+
+	if (!l || !(ic = irq_cpu_of(l, bpf_get_smp_processor_id())))
+		return 0;
+	ic->hard_since = bpf_ktime_get_ns();
+	ic->hard_irq = (u32)ctx[0];
+	return 0;
+}
+
+SEC("tp_btf/irq_handler_exit")
+int lag_irq_exit(u64 *ctx)
+{
+	struct lag *l = lag_on();
+	struct irq_cpu *ic;
+
+	if (!l || !(ic = irq_cpu_of(l, bpf_get_smp_processor_id())) || !ic->hard_since)
+		return 0;
+	irq_add(ic, &l->hard[ic->hard_irq & (IRQS - 1)], ic->hard_since, bpf_ktime_get_ns());
+	ic->hard_since = 0;
+	return 0;
+}
+
+SEC("tp_btf/softirq_entry")
+int lag_softirq_entry(u64 *ctx)
+{
+	struct lag *l = lag_on();
+	struct irq_cpu *ic;
+
+	if (!l || !(ic = irq_cpu_of(l, bpf_get_smp_processor_id())))
+		return 0;
+	ic->soft_since = bpf_ktime_get_ns();
+	ic->soft_vec = (u32)ctx[0];
+	return 0;
+}
+
+SEC("tp_btf/softirq_exit")
+int lag_softirq_exit(u64 *ctx)
+{
+	struct lag *l = lag_on();
+	struct irq_cpu *ic;
+
+	if (!l || !(ic = irq_cpu_of(l, bpf_get_smp_processor_id())) || !ic->soft_since)
+		return 0;
+	irq_add(ic, &l->soft[ic->soft_vec & (SOFTIRQS - 1)], ic->soft_since, bpf_ktime_get_ns());
+	ic->soft_since = 0;
 	return 0;
 }
 

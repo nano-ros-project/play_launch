@@ -886,6 +886,12 @@ const RUN_PREMISES: [&str; 4] = ["priorities", "throttling", "suspension", "sing
 /// The run's reading of [`RANKED_TIE_PREMISE`] (play_launch #661): judged
 /// for the bounds that rest on it ([`PathResponse::rests_on_ties`]) only.
 const TIES_PREMISE: &str = "ranked_ties";
+/// A dispatch-lag measurement run's readings (play_launch #653): the
+/// longest dispatch lag of a thread on a cluster, and the clusters'
+/// interrupt time. Recorded `not_judged`; they bear on cluster bounds only,
+/// and are not judged here yet.
+const DISPATCH_LAG_PREMISE: &str = "dispatch_lag";
+const CLUSTER_INTERRUPTS_PREMISE: &str = "cluster_interrupts";
 /// One that no proof needs: the figures that count a callback's runs one by one,
 /// in the order their messages were sent (`Analysis::shorter`, #359).
 const RUN_ORDER: &str = "message_order";
@@ -6446,6 +6452,8 @@ impl Responses {
                             && q.premise != COSTS_PREMISE
                             && q.premise != SINGLE_LEVEL_PREMISE
                             && q.premise != TIES_PREMISE
+                            && q.premise != DISPATCH_LAG_PREMISE
+                            && q.premise != CLUSTER_INTERRUPTS_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
@@ -15890,6 +15898,28 @@ overrides:
         let (mut r, nodes) = proved();
         r.against_run(run.path());
         assert!(matches!(kind(&r, &nodes[0]), Kind::Proved { .. }));
+        // #653: a dispatch-lag measurement run's two readings are recorded
+        // `not_judged` and bear on cluster bounds only, so they lower nothing
+        // here, complete or not.
+        for complete in [true, false] {
+            let file = run.path().join("premises.json");
+            let text = std::fs::read_to_string(&file).unwrap().replace(
+                r#"{"premise":"ranked_ties","status":"held","detail":"d"}"#,
+                &format!(
+                    r#"{{"premise":"ranked_ties","status":"held","detail":"d"}},
+                    {{"premise":"dispatch_lag","status":"not_judged","detail":"d","complete":{complete},"threads":[]}},
+                    {{"premise":"cluster_interrupts","status":"not_judged","detail":"d","complete":{complete},"window":"binned"}}"#
+                ),
+            );
+            assert!(text.contains("dispatch_lag"));
+            std::fs::write(&file, text).unwrap();
+            let (mut r, nodes) = proved();
+            r.against_run(run.path());
+            assert!(
+                matches!(kind(&r, &nodes[0]), Kind::Proved { .. }),
+                "{complete}"
+            );
+        }
         // Not held: the tree's bound is lowered and says what of the tree it
         // rested on; single_publish is a premise of every bound, so the
         // others are lowered too, without that note.

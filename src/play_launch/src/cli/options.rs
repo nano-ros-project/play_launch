@@ -1410,6 +1410,17 @@ pub struct ContractOptions {
     #[arg(long)]
     pub measure_middleware: bool,
 
+    /// Measure the dispatch lag of real-time threads that may run on more
+    /// than one CPU, and the interrupt time on those CPUs (#653), written to
+    /// `dispatch_lag.json` and the run's `premises.json` for `check
+    /// --against`. Needs a real-time plan with such a node and the CPU watch
+    /// (`play_launch setcap --watch-cpus`). It attaches programs to every
+    /// wakeup and context switch on the host, so the run's timings are not a
+    /// normal run's. Same as `realtime.measure_dispatch`. `launch` and `up`
+    /// only.
+    #[arg(long)]
+    pub measure_dispatch: bool,
+
     /// The severity at which a violation ends a `--enforce-rules strict`
     /// run. `error` (the default): warnings such as `graph-deviation-runtime`
     /// are recorded and the run goes on, because that class exists for
@@ -1551,6 +1562,7 @@ impl Default for ContractOptions {
             interception: None,
             record_events: false,
             measure_middleware: false,
+            measure_dispatch: false,
             strict_on: StrictOn::Error,
             block_unauthorized_endpoints: false,
         }

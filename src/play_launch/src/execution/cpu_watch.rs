@@ -80,6 +80,10 @@ pub enum Finding {
     /// attached, so every system call on the host costs more and the
     /// measured threads' timings include the probe.
     Measuring,
+    /// A dispatch-lag measurement run (#653): the wakeup, switch and
+    /// interrupt programs are attached, so every switch and wakeup on the
+    /// host costs more.
+    MeasuringDispatch,
     /// A planned real-time thread was ready and did not get the CPU, though
     /// nothing more urgent ran.
     Displaced {
@@ -90,6 +94,23 @@ pub enum Finding {
 }
 
 static FINDINGS: Mutex<Vec<Finding>> = Mutex::new(Vec::new());
+
+/// What a dispatch-lag measurement run read last (#653), for the premises.
+static LAG: Mutex<Option<protocol::Lag>> = Mutex::new(None);
+
+/// What the dispatch-lag programs add to a context switch with its wakeup,
+/// warm, on host 118 (Threadripper 7960X, 6.8.0-138-generic, load 17-22):
+/// 285 ns against 110 for the switch program alone, on a watched CPU
+/// (docs/design/linux-guarantee-chain.md, the dispatch lag section).
+pub const PROBE_NS_PER_SWITCH_DISPATCH_HOST118: u64 = 175;
+
+/// The file a dispatch-lag measurement run writes in the run's directory.
+pub const DISPATCH_FILE: &str = "dispatch_lag.json";
+
+/// What the dispatch-lag measurement read last; `None` on any other run.
+pub fn lag_latest() -> Option<protocol::Lag> {
+    LAG.lock().unwrap().clone()
+}
 
 /// Why a planned thread slept inside a section it blocked in (#636), as the
 /// watch saw it.
@@ -229,7 +250,12 @@ struct Helper {
 }
 
 impl Helper {
-    async fn start(path: &Path, cpus: &BTreeSet<u32>, syscalls: bool) -> Result<Self, String> {
+    async fn start(
+        path: &Path,
+        cpus: &BTreeSet<u32>,
+        syscalls: bool,
+        dispatch: Option<&BTreeSet<u32>>,
+    ) -> Result<Self, String> {
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -252,6 +278,7 @@ impl Helper {
             cpus,
             syscalls,
             syscalls_skip: std::process::id(),
+            dispatch: dispatch.map(|d| d.iter().copied().collect()),
         };
         match helper.ask(&start).await? {
             Reply::Ready => Ok(helper),
@@ -310,10 +337,14 @@ pub struct NotStarted {
 /// when it was asked for, the Health page says so too ([`Finding::NotWatched`]).
 /// `measure`: a middleware measurement run (#628), which also attaches the
 /// system-call programs and writes [`super::middleware_jobs::FILE_NAME`].
+/// `dispatch`: a dispatch-lag measurement run over these CPUs, the planned
+/// clusters' (#653), which also attaches the wakeup, switch and interrupt
+/// programs and writes [`DISPATCH_FILE`].
 pub async fn start(
     cpus: &BTreeSet<u32>,
     log_dir: PathBuf,
     measure: bool,
+    dispatch: Option<BTreeSet<u32>>,
 ) -> Result<(), NotStarted> {
     let Some(path) = find_helper() else {
         return Err(NotStarted {
@@ -321,7 +352,7 @@ pub async fn start(
             asked: false,
         });
     };
-    let mut helper = match Helper::start(&path, cpus, measure).await {
+    let mut helper = match Helper::start(&path, cpus, measure, dispatch.as_ref()).await {
         Ok(h) => h,
         Err(why) => {
             let asked = has_capabilities(&path);
@@ -387,6 +418,21 @@ pub async fn start(
                         mj::write(&log_dir, &snapshot).await;
                     }
                     other => warn!("The middleware measurement could not be read: {other:?}"),
+                }
+            }
+            if dispatch.is_some() {
+                findings.push(Finding::MeasuringDispatch);
+                match helper.ask(&Request::ReadLag).await {
+                    Ok(Reply::Lag(lag)) => {
+                        let file = log_dir.join(DISPATCH_FILE);
+                        if let Ok(text) = serde_json::to_string_pretty(&lag)
+                            && let Err(e) = tokio::fs::write(&file, text).await
+                        {
+                            debug!("could not write {}: {e}", file.display());
+                        }
+                        *LAG.lock().unwrap() = Some(lag);
+                    }
+                    other => warn!("The dispatch-lag measurement could not be read: {other:?}"),
                 }
             }
             *FINDINGS.lock().unwrap() = findings;
@@ -646,7 +692,9 @@ impl Judge {
         let taken = |f: &Finding| match f {
             Finding::Foreign { longest, .. } | Finding::Unnamed { longest, .. } => *longest,
             Finding::Displaced { total, .. } => *total,
-            Finding::NotWatched { .. } | Finding::Measuring => Duration::MAX,
+            Finding::NotWatched { .. } | Finding::Measuring | Finding::MeasuringDispatch => {
+                Duration::MAX
+            }
         };
         out.sort_by_key(|f| std::cmp::Reverse(taken(f)));
         out

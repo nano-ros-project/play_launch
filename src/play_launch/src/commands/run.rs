@@ -260,6 +260,12 @@ async fn run_direct(
              `run` does not watch the real-time CPUs"
         );
     }
+    if common.contract_opts.measure_dispatch || runtime_config.realtime.measure_dispatch {
+        eyre::bail!(
+            "--measure-dispatch (realtime.measure_dispatch) needs `launch` or `up`: \
+             `run` does not watch the real-time CPUs"
+        );
+    }
     // `decide` takes the enforcement mode because on `launch`/`up` a non-`off`
     // mode IMPLIES interception — the hooks are the rule engine's only event
     // source (issue #0031). `run` builds no rule engine and refuses every

@@ -342,6 +342,20 @@ pub fn cpu_conditions(findings: &[CpuFinding]) -> Vec<Condition> {
                         crate::execution::middleware_jobs::PROBE_NS_PER_SWITCH_HOST118
                     ),
                 ),
+                CpuFinding::MeasuringDispatch => (
+                    "dispatch_measuring".to_string(),
+                    "dispatch_measuring",
+                    "CPU watch".to_string(),
+                    "this is a dispatch-lag measurement run".to_string(),
+                    format!(
+                        "The CPU watch's dispatch-lag programs are attached \
+                         (realtime.measure_dispatch): every wakeup and context switch on the \
+                         host costs more (on host 118 about {} ns a switch with its wakeup). \
+                         Timings in this run are not a normal run's; {} has what was measured",
+                        crate::execution::cpu_watch::PROBE_NS_PER_SWITCH_DISPATCH_HOST118,
+                        crate::execution::cpu_watch::DISPATCH_FILE
+                    ),
+                ),
                 CpuFinding::Displaced { cpu, times, total } => (
                     format!("rt_displaced:{cpu}"),
                     "rt_displaced",
