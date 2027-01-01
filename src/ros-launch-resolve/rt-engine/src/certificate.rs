@@ -615,6 +615,7 @@ impl SystemCaseExt for SystemCase {
 /// `s` without format 19's cache streams and tick gaps.
 fn strip_sampled(s: &mut SystemCase) {
     s.cache_streams = None;
+    s.curve_streams = None;
     for t in s.cases.iter_mut().flat_map(|c| &mut c.facts.tasks) {
         t.timer = None;
     }
@@ -681,6 +682,13 @@ pub fn hops_total(s: &SystemCase, start: End, hops: &[Hop]) -> Result<Ns, String
                     .saturating_add(max_gap)
                     .saturating_add(reader.jitter)
                     .saturating_add(claimed(at_)?);
+            }
+            // Format 22's curve hop (ros-contract v0.3.102): the engine
+            // writes none yet, and charges none, until #679.
+            Hop::Curve(k) => {
+                return Err(format!(
+                    "curve hop {k}: the engine does not charge a curve hop yet (format 22, #679)"
+                ));
             }
         }
     }
@@ -1443,6 +1451,23 @@ mod tests {
             name: "ros-launch-rt-engine".into(),
             version: "test".into(),
         }
+    }
+
+    #[test]
+    fn a_curve_hop_is_refused_by_name_and_charged_nothing() {
+        let core = Core {
+            threads: vec![thread("hi", 20, 2, 10, 0)],
+            loads: Vec::new(),
+            blocking: Vec::new(),
+        };
+        let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
+        let c = case(&core, &verdicts, "one", producer(), NONE).expect("fits");
+        let s = system_case("one", producer(), vec![c], Vec::new());
+        let start = End { case: 0, task: 0 };
+        let total = hops_total(&s, start, &[]).expect("the task is claimed");
+        assert!(total > 0);
+        let err = hops_total(&s, start, &[Hop::Curve(0)]).expect_err("a curve hop is not charged");
+        assert!(err.contains("format 22") && err.contains("#679"), "{err}");
     }
 
     #[test]
