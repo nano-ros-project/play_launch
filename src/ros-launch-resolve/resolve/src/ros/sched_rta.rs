@@ -574,6 +574,8 @@ pub struct ChainResponse {
     pub shape: Result<(), String>,
     /// The route's vertices in order, as format 10 needs them (#372).
     pub walk: Vec<Step>,
+    /// Where the first charged hop reads the chain's input from a cache.
+    pub cache_start: Option<CacheStart>,
     /// What ros-contract's checker said of the route, once asked.
     pub lean: Option<RouteVerdict>,
 }
@@ -588,6 +590,23 @@ pub struct Step {
     pub declared_ms: Option<f64>,
     /// The link's `max_transport` from the vertex before, ms.
     pub transport_in_ms: Option<f64>,
+    /// The cache the vertex reads the one before it through (a sampled hop,
+    /// format 19, #616): the subscription whose cache it is.
+    pub cache: Option<String>,
+}
+
+/// A chain whose first charged hop reads the chain's input from a cache
+/// (#616): the route starts at the input's one writer, a task, and crosses
+/// the cache as its first hop (format 19).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheStart {
+    /// The reader's cache: its subscription to the chain's input.
+    pub endpoint: String,
+    /// The writer's node and path.
+    pub node: String,
+    pub path: String,
+    /// The link's `max_transport` into the cache, ms.
+    pub transport_ms: Option<f64>,
 }
 
 /// What became of a chain's route on its way to ros-contract's checker
@@ -602,13 +621,16 @@ pub enum RouteVerdict {
     /// is proved where every hop's bound is proved too and it has no leg: a
     /// leg is stated, never checked. `entry` is the link the chain's input
     /// takes to its first task ([`RouteCase::entry`]), in words; `total`
-    /// counts it.
+    /// counts it. `clocks` names each cache's reader whose tick gap is its
+    /// nominal period (format 19, #616): that its clock does not drift
+    /// against the reference is assumed, not measured (#583).
     Certified {
         total: Ns,
         proved: bool,
         entry: Option<String>,
         lossless: Vec<String>,
         legs: Vec<String>,
+        clocks: Vec<String>,
     },
     /// The sum of the claimed bounds and stated deliveries is over the
     /// chain's bound.
@@ -628,7 +650,12 @@ impl ChainResponse {
         }
         match &self.lean {
             None => Word::Analysed("its route was not checked".into()),
-            Some(RouteVerdict::Certified { lossless, legs, .. }) => {
+            Some(RouteVerdict::Certified {
+                lossless,
+                legs,
+                clocks,
+                ..
+            }) => {
                 let hops: Vec<&PathResponse> = self
                     .hops
                     .iter()
@@ -677,6 +704,9 @@ impl ChainResponse {
                 });
                 if !legs.is_empty() {
                     assuming.push(format!("each stated leg holds ({})", legs.join(", ")));
+                }
+                for c in clocks {
+                    assuming.push(format!("{c}'s clock does not drift"));
                 }
                 Word::Certified { assuming }
             }
@@ -5572,7 +5602,13 @@ fn chains(
             Err(_) => continue,
         };
         let found = composed.found;
-        let shape = route_shape(&g, &found, &composed.missing);
+        let cache_start = cache_start(index, &g, &found, &moded, &sp.input_topics);
+        let shape = match &cache_start {
+            Err(why) => Err(why.clone()),
+            Ok(cs) => mid_route_writers(index, &g, &found, &moded)
+                .and_then(|()| route_shape(&g, &found, &composed.missing, cs.is_some())),
+        };
+        let cache_start = cache_start.ok().flatten();
         let walk: Vec<Step> = {
             let mut prev: Option<usize> = None;
             found
@@ -5583,19 +5619,15 @@ fn chains(
                         .vertices
                         .iter()
                         .position(|x| &x.node == node && &x.path == path)?;
-                    let transport_in_ms = prev.and_then(|p| {
-                        g.edges
-                            .iter()
-                            .find(|e| e.from == p && e.to == v)
-                            .and_then(|e| e.transport_ms)
-                    });
+                    let edge = prev.and_then(|p| g.edges.iter().find(|e| e.from == p && e.to == v));
                     prev = Some(v);
                     Some(Step {
                         node: node.clone(),
                         path: path.clone(),
                         stimulus: g.vertices[v].stimulus,
                         declared_ms: g.vertices[v].exec_ms,
-                        transport_in_ms,
+                        transport_in_ms: edge.and_then(|e| e.transport_ms),
+                        cache: edge.and_then(|e| e.cache.clone()),
                     })
                 })
                 .collect()
@@ -5624,6 +5656,7 @@ fn chains(
             assumes: Vec::new(),
             shape,
             walk,
+            cache_start,
             lean: None,
         });
     }
@@ -5669,11 +5702,39 @@ fn route_of(
     paths: &[PathResponse],
     systems: &mut [(SystemCase, Vec<Vec<String>>)],
 ) -> Result<(usize, usize, bool, Ns, Ns), String> {
+    /// The cache a task reads the task before it through, with the link's
+    /// `max_transport` (ms).
+    type CacheIn = Option<(String, Option<f64>)>;
+    /// A closed run of tasks: its first task, its streams, and its hops
+    /// where it crosses a cache.
+    type Closed = (certificate::End, Vec<Ns>, Option<Vec<certificate::Hop>>);
     enum Part {
-        Task(String),
+        Task(String, CacheIn),
         Leg { from_out: String, bound_ms: f64 },
     }
+    let one_callback = |node: &str, path: &str| -> Result<String, String> {
+        let p = paths
+            .iter()
+            .find(|p| p.node == node && p.path == path)
+            .ok_or_else(|| format!("{node}/{path} has no response time"))?;
+        let [one] = p.callbacks.as_slice() else {
+            return Err(format!(
+                "{node}/{path} is not one callback, so not one task"
+            ));
+        };
+        Ok(one.clone())
+    };
     let mut parts: Vec<Part> = Vec::new();
+    // A first hop that reads the chain's input from a cache: the route
+    // starts at its one writer (format 19, #616).
+    if let Some(cs) = &chain.cache_start {
+        parts.push(Part::Task(
+            one_callback(&cs.node, &cs.path)
+                .map_err(|w| format!("the writer of the cache {}: {w}", cs.endpoint))?,
+            None,
+        ));
+    }
+    let mut first = true;
     for step in chain.walk.iter().filter(|s| !s.stimulus) {
         let path = step.path.as_deref().unwrap_or_default();
         let analysed = paths.iter().find(|p| p.node == step.node && p.path == path);
@@ -5690,7 +5751,18 @@ fn route_of(
                         format!("the link into {} states no `max_transport`", step.node)
                     })?;
                 }
-                parts.push(Part::Task(one.clone()));
+                let cache = match (&chain.cache_start, first, &step.cache) {
+                    (Some(cs), true, _) => Some((cs.endpoint.clone(), cs.transport_ms)),
+                    (_, _, Some(c)) => Some((format!("{}/{c}", step.node), step.transport_in_ms)),
+                    _ => None,
+                };
+                parts.push(Part::Task(one.clone(), cache));
+            }
+            None if step.cache.is_some() || (first && chain.cache_start.is_some()) => {
+                return Err(format!(
+                    "{} reads a cache and is not real-time, and a cache's reader is a task",
+                    step.node
+                ));
             }
             None => {
                 let own = step.declared_ms.ok_or_else(|| {
@@ -5707,7 +5779,7 @@ fn route_of(
                         *from_out += &format!(" -> {}", step.node);
                         *bound_ms += into + own;
                     }
-                    Some(Part::Task(_)) => parts.push(Part::Leg {
+                    Some(Part::Task(..)) => parts.push(Part::Leg {
                         from_out: step.node.clone(),
                         bound_ms: into + own,
                     }),
@@ -5720,6 +5792,7 @@ fn route_of(
                 }
             }
         }
+        first = false;
     }
     match parts.last() {
         None => return Err("it has no hop that is charged".into()),
@@ -5728,7 +5801,7 @@ fn route_of(
                 "it ends at {from_out}, which is not real-time, and a route ends at a task"
             ));
         }
-        Some(Part::Task(_)) => {}
+        Some(Part::Task(..)) => {}
     }
     let place = |names: &[Vec<String>], name: &str| {
         names.iter().enumerate().find_map(|(case, n)| {
@@ -5739,7 +5812,7 @@ fn route_of(
             })
         })
     };
-    let Some(Part::Task(first)) = parts.first() else {
+    let Some(Part::Task(first, _)) = parts.first() else {
         unreachable!("parts starts with a task")
     };
     let Some(s) = systems
@@ -5752,46 +5825,106 @@ fn route_of(
     };
     let (system, names) = &mut systems[s];
     // Each run of tasks is a route leg; each leg between them is external.
+    // A run's hops are its streams, or in format 19 its streams and cache
+    // streams, where a task reads the one before it through a cache.
     let mut legs: Vec<certificate::Leg> = Vec::new();
-    let mut run: Vec<certificate::End> = Vec::new();
-    let close = |run: &mut Vec<certificate::End>,
-                 system: &SystemCase,
+    let mut run: Vec<(certificate::End, CacheIn)> = Vec::new();
+    let close = |run: &mut Vec<(certificate::End, CacheIn)>,
+                 system: &mut SystemCase,
                  names: &[Vec<String>]|
-     -> Result<certificate::RouteLeg, String> {
+     -> Result<Closed, String> {
         let mut streams = Vec::new();
-        for pair in run.windows(2) {
-            let k = system
-                .streams
-                .iter()
-                .position(|st| st.producer == pair[0] && st.consumer == pair[1])
-                .ok_or_else(|| {
-                    format!(
-                        "no stream carries {}'s messages to {}",
-                        names[ix(pair[0].case)][ix(pair[0].task)],
-                        names[ix(pair[1].case)][ix(pair[1].task)]
-                    )
-                })?;
-            streams.push(at(k));
+        let mut hops = Vec::new();
+        let name = |e: certificate::End| names[ix(e.case)][ix(e.task)].as_str();
+        // The task the route is at: a callback several streams release is
+        // one task per release (#675), and the route enters it at the task
+        // its stream releases.
+        let mut from = run[0].0;
+        for (to, cache) in &run[1..] {
+            let to = *to;
+            match cache {
+                Some((endpoint, transport_ms)) => {
+                    let dmax = up(transport_ms.ok_or_else(|| {
+                        format!("the link into the cache {endpoint} states no `max_transport`")
+                    })?);
+                    let max_gap = system.cases[ix(to.case)].facts.tasks[ix(to.task)].period;
+                    let k = system.push_cache(
+                        certificate::CacheStream {
+                            consumer: to,
+                            producer: from,
+                            best: 0,
+                            dmin: 0,
+                            dmax,
+                            endpoint: endpoint.clone(),
+                        },
+                        max_gap,
+                    );
+                    hops.push(certificate::Hop::Cache(k));
+                    from = to;
+                }
+                None => {
+                    let k = system
+                        .streams
+                        .iter()
+                        .position(|st| {
+                            st.producer == from
+                                && certificate::split_base(name(st.consumer))
+                                    == certificate::split_base(name(to))
+                        })
+                        .ok_or_else(|| {
+                            let released =
+                                system.cases[ix(to.case)].facts.tasks[ix(to.task)].releases;
+                            if released == Some(certificate::Releases::Stream) {
+                                format!(
+                                    "no stream carries {}'s messages to {}",
+                                    name(from),
+                                    name(to)
+                                )
+                            } else {
+                                format!(
+                                    "{} is released by a period and jitter of its own (an \
+                                     arrival curve or a timer), not by {}'s messages, so no \
+                                     stream carries them to it",
+                                    name(to),
+                                    name(from)
+                                )
+                            }
+                        })?;
+                    streams.push(at(k));
+                    hops.push(certificate::Hop::Stream(at(k)));
+                    from = system.streams[k].consumer;
+                }
+            }
         }
-        let leg = certificate::RouteLeg {
-            start: run[0],
-            streams,
-        };
+        let sampled = run.iter().any(|(_, c)| c.is_some());
+        let start = run[0].0;
         run.clear();
-        Ok(leg)
+        Ok((start, streams, sampled.then_some(hops)))
+    };
+    let leg_of = |(start, streams, hops): Closed| -> Result<certificate::RouteLeg, String> {
+        if hops.is_some() {
+            return Err(
+                "a sampled hop on a route through an external leg, which a chain of format 19 \
+                 does not carry"
+                    .into(),
+            );
+        }
+        Ok(certificate::RouteLeg { start, streams })
     };
     for part in &parts {
         match part {
-            Part::Task(name) => {
+            Part::Task(name, cache) => {
                 let end = place(names, name)
                     .ok_or_else(|| format!("{name} is not in the system its route starts in"))?;
                 if system.claimed(end).is_none() {
                     return Err(format!("{name} has no claim to check"));
                 }
-                run.push(end);
+                run.push((end, cache.clone()));
             }
             Part::Leg { from_out, bound_ms } => {
-                legs.push(certificate::Leg::Route(close(&mut run, system, names)?));
+                legs.push(certificate::Leg::Route(leg_of(close(
+                    &mut run, system, names,
+                )?)?));
                 legs.push(certificate::Leg::External(certificate::ExternalLeg {
                     from_out: from_out.clone(),
                     bound: up(*bound_ms),
@@ -5799,8 +5932,10 @@ fn route_of(
             }
         }
     }
-    let last = close(&mut run, system, names)?;
-    let entry = match entry_link(chain) {
+    let (start, streams, hops) = close(&mut run, system, names)?;
+    // A route from the cache's writer crosses the link into the cache as a
+    // hop, so no entry is taken off its bound.
+    let entry = match entry_link(chain).filter(|_| chain.cache_start.is_none()) {
         Some((_, to, ms)) => {
             up(ms.ok_or_else(|| format!("the link into {to} states no `max_transport`"))?)
         }
@@ -5810,22 +5945,27 @@ fn route_of(
     // bound leaves 0, which no route fits.
     let bound = ((chain.max_latency_ms * MS).floor() as Ns).saturating_sub(entry);
     if legs.is_empty() {
+        let total = match &hops {
+            Some(h) => certificate::hops_total(system, start, h)?,
+            None => system
+                .route_total(start, &streams)
+                .ok_or_else(|| "a task on it has no claim".to_string())?,
+        };
         let route = certificate::Route {
-            start: last.start,
-            streams: last.streams,
+            start,
+            streams: if hops.is_some() { Vec::new() } else { streams },
             bound,
             // Format 18's entry stream is not written yet.
             entry: None,
-            // Formats 19 and 20 (ros-contract v0.3.96) are not written yet (#616).
-            hops: None,
+            // Format 19's sampled hops (#616); format 20's silence start is
+            // not written yet: it needs the watchdog clock's drift and
+            // granularity (#583).
+            hops,
             silence: None,
         };
-        let total = system
-            .route_total(route.start, &route.streams)
-            .ok_or_else(|| "a task on it has no claim".to_string())?;
         return Ok((s, system.push_route(route), false, total, entry));
     }
-    legs.push(certificate::Leg::Route(last));
+    legs.push(certificate::Leg::Route(leg_of((start, streams, hops))?));
     let c = certificate::Chain {
         legs,
         bound,
@@ -5847,11 +5987,191 @@ fn entry_link(chain: &ChainResponse) -> Option<(&str, &str, Option<f64>)> {
     Some((&from.node, &to.node, to.transport_in_ms))
 }
 
-/// Whether ros-contract's format 7 answers `found`'s route (#372): a latest
-/// route whose total is a bound, every hop a path released by its input's
-/// message, with no clock, no wait, no `sync:` and no cache on it. Format 7
-/// sums the hops' bounds and the deliveries between them, nothing else.
-fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> Result<(), String> {
+/// The one writer of the cache `endpoint`, a subscription to `topic`: the
+/// declared path that publishes it (#616). `Err` names every writer where
+/// there is not exactly one, counting each publishing endpoint of the topic
+/// (the contracts' and the launch tree's, #76), an endpoint no declared path
+/// lists as a writer of its own, and an external publisher: a cache stream
+/// has one writer, in order, so no one of them is chosen (nros 241).
+fn cache_writer(
+    index: &ManifestIndex,
+    graph: &GlobalDataflowGraph,
+    topic: &str,
+    endpoint: &str,
+) -> Result<(String, String), String> {
+    let mut endpoints: BTreeSet<(String, String)> = graph
+        .topic_pub_endpoints
+        .get(topic)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    for fqn in index
+        .topics
+        .get(topic)
+        .into_iter()
+        .flat_map(|t| &t.publishers)
+    {
+        if let Some((n, ep)) = fqn.rsplit_once('/') {
+            endpoints.insert((n.to_string(), ep.to_string()));
+        }
+    }
+    let mut writers: Vec<String> = Vec::new();
+    let mut paths: Vec<(String, String)> = Vec::new();
+    for (n, ep) in &endpoints {
+        let by: Vec<&String> = graph
+            .nodes
+            .get(n)
+            .into_iter()
+            .flat_map(|node| &node.paths)
+            .filter(|(_, d)| d.output.iter().any(|o| o == ep))
+            .map(|(p, _)| p)
+            .collect();
+        if by.is_empty() {
+            writers.push(format!("{n}/{ep}, which no declared path publishes"));
+        }
+        for p in by {
+            writers.push(format!("{n}/{p}"));
+            paths.push((n.clone(), p.clone()));
+        }
+    }
+    if matches!(
+        index.externals.get(topic),
+        Some(
+            ros_launch_manifest_types::ExternalSide::Pub
+                | ros_launch_manifest_types::ExternalSide::Both
+        )
+    ) {
+        writers.push("a publisher outside the launch (`external`)".to_string());
+    }
+    match (writers.len(), paths.as_slice()) {
+        (1, [one]) => Ok(one.clone()),
+        _ => Err(format!(
+            "the cache {endpoint} is written by {} ({}), and a cache stream has one writer, so \
+             no one of them is the route's",
+            match writers.len() {
+                0 => "nothing the launch states".to_string(),
+                1 => "a writer that is not a declared path".to_string(),
+                n => format!("{n} writers"),
+            },
+            writers.join(", ")
+        )),
+    }
+}
+
+/// Each cache `found`'s route reads after its first hop has one writer,
+/// the path before it ([`cache_writer`]).
+fn mid_route_writers(
+    index: &ManifestIndex,
+    g: &route::Graph,
+    found: &search::Found,
+    graph: &GlobalDataflowGraph,
+) -> Result<(), String> {
+    let at = |(node, path): &search::Vertex| {
+        g.vertices
+            .iter()
+            .position(|v| &v.node == node && &v.path == path)
+    };
+    for pair in found.vertices.windows(2) {
+        let (Some(p), Some(v)) = (at(&pair[0]), at(&pair[1])) else {
+            continue;
+        };
+        let Some(sub) = g
+            .edges
+            .iter()
+            .find(|e| e.from == p && e.to == v)
+            .and_then(|e| e.cache.as_ref())
+        else {
+            continue;
+        };
+        let reader = &g.vertices[v].node;
+        let endpoint = format!("{reader}/{sub}");
+        let Some(topic) = graph
+            .edges
+            .iter()
+            .find(|e| &e.to == reader && &e.sub_endpoint == sub)
+            .map(|e| e.topic.clone())
+        else {
+            return Err(format!("the cache {endpoint} names no topic"));
+        };
+        let writer = cache_writer(index, graph, &topic, &endpoint)?;
+        let before = &g.vertices[p];
+        if Some(&writer.1) != before.path.as_ref() || writer.0 != before.node {
+            return Err(format!(
+                "the cache {endpoint}'s one writer is {}/{}, not the route's {}",
+                writer.0, writer.1, before.node
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where `found`'s first charged hop reads the chain's input from a cache
+/// (#616): its one writer in the scope and the reader's subscription, for a
+/// format 19 route that starts at the writer. `Ok(None)` where the first hop
+/// reads no cache, or does not read it on a clock of its own (format 19's
+/// readers are timer tasks; `route_shape` names that). `Err` where the
+/// cache has several writers: a cache stream has one writer, in order, and
+/// the route is refused rather than one of them chosen (nros 241).
+fn cache_start(
+    index: &ManifestIndex,
+    g: &route::Graph,
+    found: &search::Found,
+    graph: &GlobalDataflowGraph,
+    inputs: &[String],
+) -> Result<Option<CacheStart>, String> {
+    let Some(first) = found.vertices.iter().find_map(|(node, path)| {
+        g.vertices
+            .iter()
+            .find(|v| &v.node == node && &v.path == path && !v.stimulus)
+    }) else {
+        return Ok(None);
+    };
+    let Some(start) = first
+        .start
+        .filter(|s| s.before_ms > 0.0 && s.wait.is_none())
+    else {
+        return Ok(None);
+    };
+    if first.sampling_ms <= 0.0 {
+        return Ok(None);
+    }
+    let [topic] = inputs else {
+        return Err(format!(
+            "{} reads the chain's inputs from caches, {} of them, and a format 19 route starts \
+             at one writer",
+            first.node,
+            inputs.len()
+        ));
+    };
+    let sub = graph
+        .edges
+        .iter()
+        .find(|e| e.to == first.node && &e.topic == topic)
+        .map(|e| e.sub_endpoint.clone())
+        .unwrap_or_else(|| topic.clone());
+    let endpoint = format!("{}/{sub}", first.node);
+    let (node, path) = cache_writer(index, graph, topic, &endpoint)?;
+    Ok(Some(CacheStart {
+        endpoint,
+        node,
+        path,
+        transport_ms: Some(start.before_ms),
+    }))
+}
+
+/// Whether ros-contract's format 7, or 19 with its sampled hops (#616),
+/// answers `found`'s route (#372): a latest route whose total is a bound,
+/// every hop a path released by its input's message or a timer path reading
+/// the path before it through a cache (one writer), with no other clock, no
+/// wait, no `sync:`. `cache_start`: the first hop's cached input has one
+/// writer ([`cache_start`]).
+fn route_shape(
+    g: &route::Graph,
+    found: &search::Found,
+    missing: &[String],
+    cache_start: bool,
+) -> Result<(), String> {
     if g.route != route::Route::Latest {
         return Err("an earliest route, which format 7 does not answer".into());
     }
@@ -5871,8 +6191,7 @@ fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> R
     if missing.iter().any(|m| !stated.contains(m)) {
         return Err("its total is not a bound".into());
     }
-    if found.sampling_cost_ms > 0.0 || !found.assumed.is_empty() || !found.unknown_reads.is_empty()
-    {
+    if !found.assumed.is_empty() || !found.unknown_reads.is_empty() {
         return Err("a clock or a wait on its route, which format 7 does not carry".into());
     }
     let at = |(node, path): &search::Vertex| {
@@ -5882,20 +6201,50 @@ fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> R
     };
     let mut prev: Option<usize> = None;
     let mut first = true;
-    for vertex in &found.vertices {
+    for (k, vertex) in found.vertices.iter().enumerate() {
         let Some(v) = at(vertex) else {
             return Err(format!("{} is not in its graph", vertex.0));
         };
         let decl = &g.vertices[v];
-        if let Some(p) = prev
-            && g.edges
+        // What its clock charged: only a timer reading through a cache may.
+        let clocked = found.vertex_sampling_ms.get(k).is_some_and(|&c| c > 0.0);
+        let mut cached = false;
+        if let Some(p) = prev {
+            let into: Vec<&route::Edge> = g
+                .edges
                 .iter()
-                .any(|e| e.from == p && e.to == v && (e.cache.is_some() || e.wait.is_some()))
-        {
-            return Err(format!(
-                "{} reads a cache, which format 7 does not carry",
-                decl.node
-            ));
+                .filter(|e| e.from == p && e.to == v)
+                .collect();
+            if into.iter().any(|e| e.wait.is_some()) {
+                return Err(format!(
+                    "{} reads a cache and waits for its next release, and a format 19 reader \
+                     is a timer",
+                    decl.node
+                ));
+            }
+            if let Some(c) = into.iter().find_map(|e| e.cache.as_ref()) {
+                if decl.sampling_ms <= 0.0 {
+                    return Err(format!(
+                        "{} reads a cache, which format 7 does not carry, and no clock of its \
+                         own reads it",
+                        decl.node
+                    ));
+                }
+                let writers: BTreeSet<usize> = g
+                    .edges
+                    .iter()
+                    .filter(|e| e.to == v && e.cache.as_ref() == Some(c))
+                    .map(|e| e.from)
+                    .collect();
+                if writers.len() > 1 {
+                    return Err(format!(
+                        "the cache {c} is written by {} paths, and a cache stream has one \
+                         writer, so no one of them is the route's",
+                        writers.len()
+                    ));
+                }
+                cached = true;
+            }
         }
         prev = Some(v);
         if decl.stimulus {
@@ -5913,16 +6262,28 @@ fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> R
                 decl.node
             ));
         }
-        if first
-            && let Some(st) = &decl.start
-            && (st.before_ms > 0.0 || st.wait.is_some())
-        {
-            return Err(format!(
-                "{} reads the chain's input from a cache, which format 7 does not carry",
-                decl.node
-            ));
+        if first && let Some(st) = &decl.start {
+            if st.wait.is_some() {
+                return Err(format!(
+                    "{} reads the chain's input from a cache and waits for its next release, \
+                     and a format 19 reader is a timer",
+                    decl.node
+                ));
+            }
+            if st.before_ms > 0.0 {
+                if !cache_start {
+                    return Err(format!(
+                        "{} reads the chain's input from a cache, which format 7 does not carry",
+                        decl.node
+                    ));
+                }
+                cached = true;
+            }
         }
         first = false;
+        if clocked && !cached {
+            return Err("a clock or a wait on its route, which format 7 does not carry".into());
+        }
     }
     Ok(())
 }
@@ -6214,7 +6575,7 @@ impl Responses {
         // Each system judged jointly (format 13), and its routes in a format
         // 7 copy, since format 13 takes none.
         for (s, _) in &self.systems {
-            put(&s.joint())?;
+            put(&s.plain_joint())?;
             if let Some(copy) = s.routes_copy() {
                 put(&copy)?;
             }
@@ -6968,6 +7329,22 @@ impl Responses {
                         .flatten()
                         .filter_map(|k| system.streams.get(k.as_u64()? as usize))
                         .map(|s| format!("{} to {}", name(&s.producer), name(&s.consumer)))
+                        .chain(
+                            line.and_then(|v| v["assumed"]["lossless_cache"].as_array())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|k| {
+                                    system.cache_streams.as_deref()?.get(k.as_u64()? as usize)
+                                })
+                                .map(|s| {
+                                    format!(
+                                        "{} to {} (its cache {})",
+                                        name(&s.producer),
+                                        name(&s.consumer),
+                                        s.endpoint
+                                    )
+                                }),
+                        )
                         .collect();
                     let legs = line
                         .and_then(|v| v["assumed"]["legs"].as_array())
@@ -6981,6 +7358,22 @@ impl Responses {
                             )
                         })
                         .collect();
+                    // Each cache's reader, whose tick gap is written as its
+                    // nominal period: no drift of its clock is measured (#583).
+                    let clocks = (!rc.legs)
+                        .then(|| system.route_list().get(rc.route))
+                        .flatten()
+                        .and_then(|r| r.hops.as_deref())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|h| match h {
+                            certificate::Hop::Cache(k) => {
+                                system.cache_streams.as_deref()?.get(ix(*k))
+                            }
+                            certificate::Hop::Stream(_) => None,
+                        })
+                        .map(|c| name(&c.consumer))
+                        .collect();
                     RouteVerdict::Certified {
                         total: rc.total + rc.entry,
                         proved: false,
@@ -6989,6 +7382,7 @@ impl Responses {
                         }),
                         lossless,
                         legs,
+                        clocks,
                     }
                 }
                 Some(serde_json::Value::String(a)) if a == "exceeds" => RouteVerdict::Exceeds {
@@ -7059,6 +7453,7 @@ impl Responses {
                     entry,
                     lossless,
                     legs,
+                    clocks,
                     ..
                 } => {
                     // A stated leg is never checked, so a chain through one
@@ -7079,6 +7474,7 @@ impl Responses {
                         entry,
                         lossless,
                         legs,
+                        clocks,
                     }
                 }
                 v => v,
@@ -7100,7 +7496,7 @@ impl Responses {
             return String::new();
         }
         let mut note = format!(
-            "; of the event chains' routes (formats 7 and 10), {} certified, {} over their \
+            "; of the event chains' routes (formats 7, 10 and 19), {} certified, {} over their \
              bound, {} not answered, and {} not written",
             count[0], count[1], count[2], count[3]
         );
@@ -7748,7 +8144,7 @@ type Assumed = Vec<(String, usize, String)>;
 type Answers = BTreeMap<(String, usize), String>;
 
 /// Each route's or chain's answer line by (system id, `"route"` or
-/// `"chain"`, its index): formats 7 and 10.
+/// `"chain"`, its index): formats 7, 10 and 19.
 type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 
 /// Each system's joint verdict by system id, format 13.
@@ -8056,6 +8452,7 @@ fn route_words(v: &RouteVerdict) -> String {
             entry,
             lossless: _,
             legs,
+            clocks: _,
         } if !legs.is_empty() => format!(
             "certified, with stated legs, by ros-contract's checker at {:.3} ms; never proved: \
              ASSUMED: each stated leg holds ({}) and no message on it is lost{}",
@@ -8069,14 +8466,19 @@ fn route_words(v: &RouteVerdict) -> String {
             entry,
             lossless,
             legs: _,
+            clocks,
         } => format!(
-            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}",
+            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}{}",
             *total as f64 / MS,
             if lossless.is_empty() {
                 String::new()
             } else {
                 format!(" ({})", lossless.join(", "))
             },
+            clocks
+                .iter()
+                .map(|c| format!(", ASSUMED: {c}'s clock does not drift"))
+                .collect::<String>(),
             entered(entry),
             if *proved {
                 "; proved"
@@ -12390,12 +12792,14 @@ overrides:
             assumes: vec![],
             shape: Ok(()),
             walk: vec![],
+            cache_start: None,
             lean: Some(RouteVerdict::Certified {
                 total: 0,
                 proved: true,
                 entry: None,
                 lossless: vec![],
                 legs: vec![],
+                clocks: vec![],
             }),
         };
         assert!(
@@ -13343,6 +13747,231 @@ overrides:
         );
     }
 
+    /// #616, format 19: detect stores each scan and a 200 Hz timer of the
+    /// same node, watch, reads it and tells brake. The chain stop's route is
+    /// the scan's writer, lidar, then the cache into watch, then the stream
+    /// from watch to brake; the checker charges the cache hop its delivery,
+    /// watch's tick gap and jitter. Twin: lidar's period shortened below its
+    /// jitter, response and delivery, so it need not write the cache in
+    /// order, is refused by the checker (`out_of_order`), not by this file.
+    #[test]
+    fn a_sampled_hop_is_written_as_format_19() {
+        let contract = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }\n    pub: { obstacles: {} }\n    paths:\n      \
+                 detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+                "    sub: { scan: { link: local, sampled: true } }\n    pub: { obstacles: {} }\n    \
+                 paths:\n      detect: { trigger: { input: [scan] }, output: [obstacles], \
+                 max_latency: 12ms }\n      watch: { trigger: { timer: { rate: 200Hz } }, reads: \
+                 [scan], output: [obstacles], max_latency: 12ms }",
+            )
+            .replace(
+                "event_chains:\n",
+                "deviations:\n  - { rule: sampled-triggering, at: nodes.detect.sub.scan.sampled, \
+                 reason: test }\nevent_chains:\n",
+            );
+        assert_ne!(contract, CONTRACT);
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "core: 3, budget: 8ms",
+                "core: 3, budgets: { detect: 3ms, watch: 1ms }",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let fresh = || on_quiet(&contract, &apart);
+        let r = fresh();
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(stop.shape.is_ok(), "{:?} {:?}", stop.shape, stop.missing,);
+        let cs = stop
+            .cache_start
+            .as_ref()
+            .expect("the route reads /scan from a cache");
+        assert_eq!((cs.node.as_str(), cs.path.as_str()), ("/lidar", "sample"));
+        assert_eq!(r.routes.len(), 1, "{:?}", stop.lean);
+        let (system, names) = &r.systems[0];
+        let route = &system.route_list()[0];
+        let name = |e: certificate::End| names[ix(e.case)][ix(e.task)].as_str();
+        assert_eq!(name(route.start), "/lidar/sample");
+        let Some([certificate::Hop::Cache(c), certificate::Hop::Stream(k)]) = route.hops.as_deref()
+        else {
+            panic!("{route:?}")
+        };
+        let cache = &system.cache_streams.as_ref().unwrap()[ix(*c)];
+        assert_eq!(name(cache.producer), "/lidar/sample");
+        assert_eq!(name(cache.consumer), "/detect/watch");
+        assert_eq!(cache.dmax, 1_000_000);
+        assert_eq!(
+            certificate::split_base(name(system.streams[ix(*k)].consumer)),
+            "/brake/obstacles"
+        );
+        let reader = &system.cases[ix(cache.consumer.case)].facts.tasks[ix(cache.consumer.task)];
+        assert_eq!(reader.timer.map(|t| t.max_gap), Some(5_000_000));
+        // The whole bound: the route starts at the writer's release.
+        assert_eq!((route.bound, r.routes[0].entry), (60_000_000, 0));
+        assert_eq!(
+            certificate::hops_total(system, route.start, route.hops.as_deref().unwrap()),
+            Ok(r.routes[0].total)
+        );
+        // Only the routes copy is format 19; the joint line states no cache.
+        let lines = r.certificates().unwrap();
+        assert!(
+            lines
+                .lines()
+                .any(|l| l.contains("\"format\":19") && l.contains("cache_streams"))
+        );
+        assert!(
+            !lines
+                .lines()
+                .any(|l| l.contains("\"format\":13") && l.contains("cache_streams"))
+        );
+        let Some(exe) = real_checker("a_sampled_hop_is_written_as_format_19") else {
+            return;
+        };
+        let mut r = fresh();
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.lean, Some(RouteVerdict::Certified { total, lossless, clocks, .. })
+                if *total == r.routes[0].total
+                    && lossless.iter().any(|l| l.contains("its cache /detect/scan"))
+                    && clocks == &["/detect/watch"]),
+            "{:?} {:?}",
+            stop.lean,
+            r.lean_rejected
+        );
+        let table = r.render();
+        assert!(
+            table.contains("ASSUMED: /detect/watch's clock does not drift"),
+            "{table}"
+        );
+        // Twin: lidar's period below its jitter, response and delivery.
+        let mut twin = fresh();
+        let (system, _) = &mut twin.systems[0];
+        let writer = system.cache_streams.as_ref().unwrap()[0].producer;
+        let r_writer = system.cases[ix(writer.case)]
+            .claims
+            .iter()
+            .find(|c| c.task == writer.task)
+            .unwrap()
+            .r;
+        let t = &mut system.cases[ix(writer.case)].facts.tasks[ix(writer.task)];
+        t.period = t.jitter + r_writer + 1_000_000 - 1;
+        assert!(
+            certificate::hops_total(
+                &twin.systems[0].0,
+                twin.systems[0].0.route_list()[0].start,
+                twin.systems[0].0.route_list()[0].hops.as_deref().unwrap()
+            )
+            .is_err()
+        );
+        twin.check_with_lean(&Checker::Found(exe));
+        let stop = twin.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.lean, Some(RouteVerdict::Unknown(w)) if w.contains("out_of_order")),
+            "{:?}",
+            stop.lean
+        );
+    }
+
+    /// #616: a cache two paths write has no one writer, so the route that
+    /// reads it is refused, naming the cache, rather than one writer chosen.
+    #[test]
+    fn a_cache_two_paths_write_is_refused_by_name() {
+        let contract = CONTRACT
+            .replace(
+                "      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }",
+                "      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }\n      \
+                 again: { trigger: { timer: { rate: 20Hz } }, output: [scan], max_latency: 5ms }",
+            )
+            .replace(
+                "    sub: { scan: { link: local } }\n    pub: { obstacles: {} }\n    paths:\n      \
+                 detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+                "    sub: { scan: { link: local, sampled: true } }\n    pub: { obstacles: {} }\n    \
+                 paths:\n      watch: { trigger: { timer: { rate: 200Hz } }, reads: [scan], output: \
+                 [obstacles], max_latency: 12ms }",
+            );
+        assert_eq!(contract.matches("again:").count(), 1);
+        assert_eq!(contract.matches("watch:").count(), 1);
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3, budget: 1ms",
+            )
+            .replace(
+                "lidar: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 2ms",
+                "lidar: { sched_class: SCHED_FIFO, priority: 30, core: 2, budgets: { sample: 2ms, \
+                 again: 1ms }",
+            );
+        let r = on_quiet(&contract, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.shape, Err(w) if w.contains("the cache /detect/scan is written by 2 writers")
+                && w.contains("/lidar/again") && w.contains("/lidar/sample")),
+            "{:?}",
+            stop.shape
+        );
+        assert!(r.routes.is_empty());
+    }
+
+    /// #616: a second publisher of `/scan` that no declared path names
+    /// still writes the cache: the route is refused, naming it, rather than
+    /// lidar taken for the one writer; an external publisher likewise.
+    #[test]
+    fn a_cache_a_path_less_publisher_writes_is_refused_by_name() {
+        let sampled = CONTRACT.replace(
+            "    sub: { scan: { link: local } }\n    pub: { obstacles: {} }\n    paths:\n      \
+             detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+            "    sub: { scan: { link: local, sampled: true } }\n    pub: { obstacles: {} }\n    \
+             paths:\n      watch: { trigger: { timer: { rate: 200Hz } }, reads: [scan], output: \
+             [obstacles], max_latency: 12ms }",
+        );
+        assert_ne!(sampled, CONTRACT);
+        let apart = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms",
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3, budget: 1ms",
+        );
+        // The control: lidar alone writes it, and the shape is accepted.
+        let r = on_quiet(&sampled, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(stop.shape.is_ok(), "{:?}", stop.shape);
+        let spare = sampled
+            .replace("  brake:\n", "  spare:\n    pub: { scan: {} }\n  brake:\n")
+            .replace(
+                "pub: [lidar/scan], sub: [detect/scan]",
+                "pub: [lidar/scan, spare/scan], sub: [detect/scan]",
+            );
+        assert_eq!(spare.matches("spare").count(), 2);
+        let r = on_quiet(&spare, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.shape, Err(w) if w.contains("the cache /detect/scan is written by 2 writers")
+                && w.contains("/spare/scan, which no declared path publishes")
+                && w.contains("/lidar/sample")),
+            "{:?}",
+            stop.shape
+        );
+        assert!(r.routes.is_empty());
+        let outside = sampled.replace(
+            "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan] }",
+            "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan], \
+             external: { side: pub } }",
+        );
+        assert_ne!(outside, sampled);
+        let r = on_quiet(&outside, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.shape, Err(w) if w.contains("a publisher outside the launch")),
+            "{:?}",
+            stop.shape
+        );
+    }
+
     /// #234, format 6: detect on a CPU of its own is released by lidar's
     /// messages, brake on a third by detect's. Each stream holds, so both are
     /// proved, and what each takes on trust is named. Each twin is refused:
@@ -13424,7 +14053,7 @@ overrides:
         // The route is certified, and proved, since every hop is.
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, entry, lossless, legs })
+            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, entry, lossless, legs, .. })
                 if legs.is_empty() && *total == r.routes[0].total + 1_000_000
                     && entry.as_deref() == Some("/lidar to /detect within 1.000 ms") && lossless == &["/detect/scan to /brake/obstacles"]),
             "{:?}",
@@ -13748,6 +14377,7 @@ overrides:
                 proved: false,
                 lossless: Vec::new(),
                 legs: vec!["/relay within 7.000 ms".into()],
+                clocks: Vec::new(),
             })
         );
         let table = r.render();
@@ -14104,7 +14734,7 @@ overrides:
         };
         let shape = |g: Graph| {
             let found = search::longest_or_first(&g).expect("a route");
-            route_shape(&g, &found, &[])
+            route_shape(&g, &found, &[], false)
         };
         assert_eq!(
             shape(graph(Route::Latest, v("/b", false, 0.0, false))),
@@ -14118,14 +14748,14 @@ overrides:
         assert!(why(shape(graph(Route::Latest, v("/b", false, 0.0, true)))).contains("sync"));
         let g = graph(Route::Latest, v("/b", false, 0.0, false));
         let found = search::longest_or_first(&g).unwrap();
-        assert!(why(route_shape(&g, &found, &["x".into()])).contains("not a bound"));
+        assert!(why(route_shape(&g, &found, &["x".into()], false)).contains("not a bound"));
         // Each wait alone, as the search reports it (#34).
         let mut f = found.clone();
         f.assumed = vec!["a wait".into()];
-        assert!(why(route_shape(&g, &f, &[])).contains("wait"));
+        assert!(why(route_shape(&g, &f, &[], false)).contains("wait"));
         let mut f = found.clone();
         f.unknown_reads = vec!["/b".into()];
-        assert!(why(route_shape(&g, &f, &[])).contains("wait"));
+        assert!(why(route_shape(&g, &f, &[], false)).contains("wait"));
         // A cache, or a wait, on the route's own edge; a cache elsewhere is
         // not the route's.
         let edge = |g: &Graph, from: usize, cache: bool, wait: bool| {
@@ -14139,9 +14769,12 @@ overrides:
             });
             g
         };
-        assert!(why(route_shape(&edge(&g, 1, true, false), &found, &[])).contains("cache"));
-        assert!(why(route_shape(&edge(&g, 1, false, true), &found, &[])).contains("cache"));
-        assert_eq!(route_shape(&edge(&g, 0, true, true), &found, &[]), Ok(()));
+        assert!(why(route_shape(&edge(&g, 1, true, false), &found, &[], false)).contains("cache"));
+        assert!(why(route_shape(&edge(&g, 1, false, true), &found, &[], false)).contains("cache"));
+        assert_eq!(
+            route_shape(&edge(&g, 0, true, true), &found, &[], false),
+            Ok(())
+        );
         // The first charged hop reads the input from a cache: a link before
         // it, or a wait, alone.
         let start = |before_ms: f64, wait: bool| {
@@ -14152,9 +14785,9 @@ overrides:
             });
             g
         };
-        assert!(why(route_shape(&start(2.0, false), &found, &[])).contains("cache"));
-        assert!(why(route_shape(&start(0.0, true), &found, &[])).contains("cache"));
-        assert_eq!(route_shape(&start(0.0, false), &found, &[]), Ok(()));
+        assert!(why(route_shape(&start(2.0, false), &found, &[], false)).contains("cache"));
+        assert!(why(route_shape(&start(0.0, true), &found, &[], false)).contains("cache"));
+        assert_eq!(route_shape(&start(0.0, false), &found, &[], false), Ok(()));
     }
 
     /// A certificate claiming less than the busy period is refused by ros-contract's
