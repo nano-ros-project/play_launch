@@ -334,6 +334,12 @@ pub struct PathResponse {
     /// its wake-up included. The path is proved by it where it is no more
     /// than `outcome`.
     pub restated: Option<Ns>,
+    /// Proved through its system's stream trees (format 21, #663), not its
+    /// own case: the id of the one format 21 line, as written to the
+    /// certificates and checked, whose answers prove it, so the proof is
+    /// reproduced from that line alone. Its bound rests on one message per
+    /// parent job.
+    pub by_tree: Option<String>,
     /// The clients, as `<node>/cli.<endpoint>`, that the bound takes not to
     /// wait for their answer, though no contract says so (#265).
     pub assumes: Vec<String>,
@@ -732,6 +738,10 @@ pub struct Responses {
     /// Each of `systems` with its streams restated from its own claims
     /// (#206, [`joint::restate`]).
     pub restated: Vec<RestatedSystem>,
+    /// Each of `systems` with stream trees, as format 21 (#663,
+    /// [`certificate::tree_system`]), with the callback of each task of each
+    /// case: a tree member is proved where its claim is answered there.
+    pub trees: Vec<(SystemCase, Vec<Vec<String>>)>,
     /// Each callback's bound on its CPU before its thread's wake-up, which no
     /// certificate states.
     pub before_wake: BTreeMap<String, Ns>,
@@ -1210,6 +1220,8 @@ struct Builder<'a> {
     systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
     /// As [`Responses::restated`] and [`Responses::before_wake`].
     restated: std::cell::RefCell<Vec<RestatedSystem>>,
+    /// As [`Responses::trees`].
+    trees: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
     before_wake: std::cell::RefCell<BTreeMap<String, Ns>>,
     /// As [`Responses::pool_twins`].
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
@@ -1268,6 +1280,9 @@ struct Part {
     /// which `all` leaves out: one is a stream's producer's premise in a
     /// system judged jointly (format 13), never a bound reported.
     windows: Vec<certificate::Claim>,
+    /// The claims of the callbacks a stream tree bounds (#663), kept out
+    /// of `case` and `all`: only the tree's format 21 copy carries them.
+    tree_claims: Vec<certificate::Claim>,
     names: Vec<String>,
     senders: Vec<(usize, String, Ns)>,
     /// What the core states as blocking, which [`joint::restate`] needs.
@@ -1299,6 +1314,75 @@ impl<'a> Builder<'a> {
                 .flat_map(|t| &t.callbacks)
                 .map(|c| c.name.clone()),
         );
+    }
+
+    /// A CPU's stream trees alone, as format 21 (#663): `case`, the CPU as
+    /// the certificate states it, keeps only the claims of `members`, and
+    /// the streams are its callbacks' messages from each other.
+    fn tree_only(&self, mut case: Case, names: &[String], members: &BTreeSet<String>, orig: &Core) {
+        case.claims
+            .retain(|cl| names.get(ix(cl.task)).is_some_and(|n| members.contains(n)));
+        let streams: Vec<Stream> = names
+            .iter()
+            .enumerate()
+            .filter_map(|(task, n)| {
+                let cb = core_orig_callback(orig, n)?;
+                let [
+                    Release::After {
+                        callback,
+                        transit: Fact::Known(d),
+                    },
+                ] = cb.releases.as_slice()
+                else {
+                    return None;
+                };
+                let from = names.iter().position(|m| m == callback)?;
+                Some(Stream {
+                    consumer: certificate::End {
+                        case: certificate::at(0),
+                        task: certificate::at(task),
+                    },
+                    producer: certificate::End {
+                        case: certificate::at(0),
+                        task: certificate::at(from),
+                    },
+                    best: 0,
+                    dmin: 0,
+                    dmax: *d,
+                })
+            })
+            .collect();
+        let section = orig
+            .blocking
+            .iter()
+            .filter_map(|b| match &b.longest {
+                Fact::Known(l) => Some(*l),
+                Fact::Missing(_) => None,
+            })
+            .sum();
+        let producer = Producer {
+            name: "play_launch check".into(),
+            version: crate::producer::DEFAULT_VERSION.into(),
+        };
+        let id = format!("{}-alone", case.id);
+        let system = certificate::system_case(&id, producer, vec![case], streams);
+        let trees = certificate::trees_of(&system);
+        if !trees.is_empty() {
+            self.push_tree(
+                certificate::tree_system(&system, trees, &[section]),
+                vec![names.to_vec()],
+            );
+        }
+    }
+
+    /// A tree's format 21 copy, and its reading with each timer that shares
+    /// a queue slot a root of its own ([`certificate::with_slot_roots`]).
+    fn push_tree(&self, tree: SystemCase, names: Vec<Vec<String>>) {
+        let mut trees = self.trees.borrow_mut();
+        if let Some(roots) = certificate::with_slot_roots(&tree) {
+            trees.push((roots, names.clone()));
+        }
+        trees.push((tree, names));
     }
 
     fn system_of(&self, parts: Vec<Part>) {
@@ -1340,6 +1424,8 @@ impl<'a> Builder<'a> {
             return;
         }
         let names: Vec<Vec<String>> = parts.iter().map(|p| p.names.clone()).collect();
+        let tree_claims: Vec<Vec<certificate::Claim>> =
+            parts.iter().map(|p| p.tree_claims.clone()).collect();
         let shapes: Vec<joint::Shape> = parts
             .iter()
             .map(|p| joint::Shape {
@@ -1385,6 +1471,23 @@ impl<'a> Builder<'a> {
             system: joint::restate(&system, &shapes).map_err(|e| refusal_why(&e, &names)),
             names: names.clone(),
         });
+        // Its stream trees, as format 21 (#663): the tree figures the
+        // engine's claims carry are proved where the checker answers them.
+        let trees = certificate::trees_of(&system);
+        if !trees.is_empty() && tree_claims.iter().any(|c| !c.is_empty()) {
+            let sections: Vec<Ns> = shapes.iter().map(|s| s.section).collect();
+            let mut with = system.clone();
+            for (case, more) in with.cases.iter_mut().zip(tree_claims) {
+                case.claims
+                    .retain(|c| !more.iter().any(|m| m.task == c.task));
+                case.claims.extend(more);
+                case.claims.sort_by_key(|c| c.task);
+            }
+            self.push_tree(
+                certificate::tree_system(&with, trees, &sections),
+                names.clone(),
+            );
+        }
         self.systems.borrow_mut().push((system, names));
     }
 
@@ -1697,6 +1800,7 @@ impl<'a> Builder<'a> {
             cases: Default::default(),
             systems: Default::default(),
             restated: Default::default(),
+            trees: Default::default(),
             before_wake: Default::default(),
             pool_twins: Default::default(),
             loose_concurrency: Default::default(),
@@ -3636,7 +3740,19 @@ impl<'a> Builder<'a> {
             |(timed, _)| (&timed.analysis, timed.cores.as_slice()),
             |(timed, _)| &mut timed.analysis,
         );
-        let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        let ((mut timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        // The stream trees (#663), once, after the timers' ends and the
+        // pools' settling have returned, so that a tree figure feeds
+        // neither. A pool's rounds read the CPUs' verdicts, which a tree's
+        // copy does not state, so beside a pool no tree is used.
+        ros_launch_rt_engine::with_trees(
+            &timed.cores,
+            &mut timed.analysis,
+            (!pools.is_empty()).then_some(
+                "a multi-threaded executor's rounds are settled on this system, which a stream \
+                 tree's certificate does not state",
+            ),
+        );
         // Each late-set timer's jitter besides its lateness, from the cores
         // before the timers were timed (#220).
         {
@@ -4207,11 +4323,33 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
+            // The callbacks a stream tree bounds (#663): their claims are the
+            // tree's, answered only in its format 21 copy, never in this
+            // CPU's own lines, whose inequalities do not give them.
+            // Those whose figure is the tree's leave this CPU's lines; every
+            // member is claimed in the tree's copy at the tree's figure
+            // (`tree_verdicts`), so a member whose own figure is lower does
+            // not keep the tree from being shown.
+            let lowered: BTreeSet<String> = found.verdicts[c]
+                .iter()
+                .filter(|v| {
+                    v.shares
+                        .iter()
+                        .any(|s| s.name.starts_with(ros_launch_rt_engine::tree::TREE))
+                })
+                .map(|v| v.callback.clone())
+                .collect();
+            let tree_members: BTreeSet<String> = found.verdicts[c]
+                .iter()
+                .filter(|v| ros_launch_rt_engine::tree::is_member(v))
+                .map(|v| v.callback.clone())
+                .collect();
+            let tree_verdicts = ros_launch_rt_engine::tree::tree_verdicts(&found.verdicts[c]);
             let made = certificate::case(
                 core,
                 &found.verdicts[c],
                 &format!("cpu-{c}"),
-                producer,
+                producer.clone(),
                 premises,
             );
             // A CPU the certificate refuses proves nothing on it, whatever
@@ -4314,6 +4452,28 @@ impl<'a> Builder<'a> {
                     .flat_map(|t| &t.callbacks)
                     .map(|c| c.name.clone())
                     .collect();
+                let member = |cl: &certificate::Claim, set: &BTreeSet<String>| {
+                    names.get(ix(cl.task)).is_some_and(|n| set.contains(n))
+                };
+                case.claims.retain(|cl| !member(cl, &lowered));
+                let tree_claims: Vec<certificate::Claim> = if tree_members.is_empty() {
+                    Vec::new()
+                } else {
+                    certificate::case(
+                        core,
+                        &tree_verdicts,
+                        &format!("cpu-{c}"),
+                        producer.clone(),
+                        premises,
+                    )
+                    .map(|t| {
+                        t.claims
+                            .into_iter()
+                            .filter(|cl| member(cl, &tree_members))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+                };
                 if changed.is_some() {
                     let mut messages = self.messages.borrow_mut();
                     for task in case.drop_unstated() {
@@ -4373,6 +4533,7 @@ impl<'a> Builder<'a> {
                     case,
                     all,
                     windows,
+                    tree_claims,
                     names: names.clone(),
                     senders,
                     // A case is made only where each is known.
@@ -4385,6 +4546,33 @@ impl<'a> Builder<'a> {
                         })
                         .sum(),
                 });
+            } else if let Err(
+                certificate::Unfit::SeveralPairs(_) | certificate::Unfit::NotPeriodic(_),
+            ) = &made
+                && !tree_members.is_empty()
+                && let split_core = certificate::split_timers(&certificate::split_pairs(core))
+                && let Ok(split) = certificate::case(
+                    &split_core,
+                    &tree_verdicts,
+                    &format!("cpu-{c}"),
+                    producer.clone(),
+                    premises,
+                )
+            {
+                // A load of several windows that no one pair gives (#161),
+                // or a callback several timers release: the CPU's own lines
+                // are refused, but its stream tree is written with each
+                // window a task of its own, which charges more than the
+                // engine did, and each timer of such a callback a task of
+                // its own in one queue slot (ros-contract #235); only the
+                // members' claims are kept, and the tree answers them (#663).
+                let names: Vec<String> = split_core
+                    .threads
+                    .iter()
+                    .flat_map(|t| &t.callbacks)
+                    .map(|c| c.name.clone())
+                    .collect();
+                self.tree_only(split, &names, &tree_members, &cores[c]);
             } else if changed.is_some() {
                 // Several windows of a host term that no one task states.
                 self.messages.borrow_mut().retain(|n, _| {
@@ -5095,6 +5283,7 @@ pub(super) fn responses_of(
                 rests_on_ties: false,
                 message: of_message,
                 restated: None,
+                by_tree: None,
                 assumes: Vec::new(),
                 node: node.to_string(),
                 path: path.clone(),
@@ -5134,6 +5323,7 @@ pub(super) fn responses_of(
     out.cases = builder.cases.take();
     out.systems = builder.systems.take();
     out.restated = builder.restated.take();
+    out.trees = builder.trees.take();
     out.before_wake = builder.before_wake.take();
     out.wake = builder.latency().unwrap_or_default();
     attach_routes(&mut out);
@@ -5906,10 +6096,18 @@ impl Responses {
         };
         for p in &mut self.paths {
             if let Kind::Proved { row } = p.kind {
-                p.kind = Kind::Bounded {
-                    row,
-                    why: format!("a premise was not shown to hold {why}"),
-                };
+                let mut said = format!("a premise was not shown to hold {why}");
+                // A tree's bound counts its members once per root release,
+                // which is format 21's one message per parent job (#663).
+                if let Some(line) = &p.by_tree
+                    && why.contains("single_publish")
+                {
+                    said.push_str(&format!(
+                        "; its stream tree (certificate line `{line}`) counts one message from \
+                         each job of a parent (single_publish)"
+                    ));
+                }
+                p.kind = Kind::Bounded { row, why: said };
             }
         }
     }
@@ -5950,6 +6148,10 @@ impl Responses {
             if let Ok(r) = &r.system {
                 put(&r.system)?;
             }
+        }
+        // Each system's stream trees (format 21, #663).
+        for (t, _) in &self.trees {
+            put(t)?;
         }
         for (c, _) in &self.pool_twins {
             put(c)?;
@@ -6010,7 +6212,7 @@ impl Responses {
             .paths
             .iter()
             .any(|p| matches!(p.kind, Kind::Proved { .. }) || p.message == Some(Message::Claimed))
-            && !(self.restated.iter().any(|r| r.system.is_ok())
+            && !((self.restated.iter().any(|r| r.system.is_ok()) || !self.trees.is_empty())
                 && self.paths.iter().any(|p| p.message.is_some()))
             && self.pool_twins.is_empty()
             && self.pool_cases.is_empty()
@@ -6294,6 +6496,54 @@ impl Responses {
                 if !self.streams_assumed.contains(&said) {
                     self.streams_assumed.push(said);
                 }
+            }
+        }
+        // What is still left is asked of each system's stream trees (format
+        // 21, #663): a path is proved where each of its callbacks' claims is
+        // answered `bounded` there, within what is reported. A member's claim
+        // is answered from its tree (its `R` at least the tree's `R_m`), the
+        // others as format 13 answers them.
+        for (tree, names) in &self.trees {
+            let mut certified: BTreeMap<&str, Ns> = BTreeMap::new();
+            for (case, names) in tree.cases.iter().zip(names) {
+                for claim in &case.claims {
+                    if said(&case.id, ix(claim.task)) != "bounded" {
+                        continue;
+                    }
+                    if let Some(n) = names.get(ix(claim.task)) {
+                        certified.insert(n, claim.r);
+                    }
+                }
+            }
+            for p in &mut self.paths {
+                let (Kind::Bounded { row, .. }, Some(_), Outcome::Bounded(_)) =
+                    (&p.kind, p.message, &p.outcome)
+                else {
+                    continue;
+                };
+                let row = *row;
+                let within = !p.callbacks.is_empty()
+                    && p.callbacks.iter().all(|c| {
+                        let (Some(r), Some(reported)) =
+                            (certified.get(c.as_str()), self.before_wake.get(c.as_str()))
+                        else {
+                            return false;
+                        };
+                        r <= reported
+                    });
+                if !within {
+                    continue;
+                }
+                if p.message == Some(Message::Unstated) {
+                    for c in &p.callbacks {
+                        if let Some((n, _)) = certified.get_key_value(c.as_str()) {
+                            by_callback.insert(n, "bounded".into());
+                        }
+                    }
+                }
+                p.kind = Kind::Proved { row };
+                p.message = None;
+                p.by_tree = Some(tree.id.clone());
             }
         }
         // A pool's serialised core: arithmetic only, the pool stays bounded
@@ -7589,19 +7839,10 @@ fn read_answers(text: &str) -> eyre::Result<CheckerRead> {
                     l.id
                 )
             }
-            // Format 21 (ros-contract v0.3.100): no tree is written yet (#663).
-            Answer::Tree(l) => {
-                eyre::bail!(
-                    "a format 21 tree answer, which play_launch does not write yet: {}",
-                    l.id
-                )
-            }
-            Answer::TreeMember(l) => {
-                eyre::bail!(
-                    "a format 21 member answer, which play_launch does not write yet: {}",
-                    l.id
-                )
-            }
+            // Format 21 (#663): a tree's line and its members'. A member's
+            // own claim is answered on its case's line, which is what proves
+            // its bound; these say whether the tree held and at what.
+            Answer::Tree(_) | Answer::TreeMember(_) => {}
         }
     }
     Ok(read)
@@ -14348,6 +14589,71 @@ overrides:
     /// #661: `ranked_ties` not held lowers only the bounds that rest on a
     /// ranked executor yielding to its equals, and a failed premise of the
     /// others still lowers every bound.
+    #[test]
+    fn a_bound_through_a_stream_tree_is_lowered_where_single_publish_is_not_held() {
+        let plan = PLAN.to_string()
+            + "  box: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms }\n";
+        let proved = || {
+            let mut r = ranked_plan(&plan);
+            let mut proved: Vec<String> = r
+                .paths
+                .iter()
+                .filter(|p| matches!(p.kind, Kind::Proved { .. }))
+                .map(|p| p.node.clone())
+                .collect();
+            proved.dedup();
+            assert!(!proved.is_empty());
+            for p in &mut r.paths {
+                p.by_tree = (p.node == proved[0]).then(|| "t-tree".to_string());
+            }
+            (r, proved)
+        };
+        let run = tempfile::tempdir().unwrap();
+        let write = |single: &str| {
+            std::fs::write(
+                run.path().join("premises.json"),
+                format!(
+                    r#"{{"format":1,"run":{{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000}},
+                    "premises":[{{"premise":"priorities","status":"held","detail":"d"}},
+                    {{"premise":"throttling","status":"held","detail":"d"}},
+                    {{"premise":"suspension","status":"held","detail":"d"}},
+                    {{"premise":"single_publish","status":"{single}","detail":"/a sent 2"}},
+                    {{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}},
+                    {{"premise":"callback_costs","status":"held","detail":"d"}},
+                    {{"premise":"ranked_ties","status":"held","detail":"d"}}]}}"#
+                ),
+            )
+            .unwrap();
+        };
+        // Held: the tree's bound stays proved.
+        write("held");
+        let (mut r, nodes) = proved();
+        r.against_run(run.path());
+        assert!(matches!(kind(&r, &nodes[0]), Kind::Proved { .. }));
+        // Not held: the tree's bound is lowered and says what of the tree it
+        // rested on; single_publish is a premise of every bound, so the
+        // others are lowered too, without that note.
+        write("failed");
+        let (mut r, nodes) = proved();
+        r.against_run(run.path());
+        match kind(&r, &nodes[0]) {
+            Kind::Bounded { why, .. } => {
+                assert!(
+                    why.contains("single_publish")
+                        && why.contains("stream tree (certificate line `t-tree`)"),
+                    "{why}"
+                )
+            }
+            k => panic!("{k:?}"),
+        }
+        for n in &nodes[1..] {
+            match kind(&r, n) {
+                Kind::Bounded { why, .. } => assert!(!why.contains("stream tree"), "{why}"),
+                k => panic!("{n}: {k:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_run_without_ranked_ties_lowers_only_the_bounds_that_rest_on_them() {
         let plan = PLAN.to_string()

@@ -62,7 +62,7 @@ pub use ros_launch_manifest_cert::format::{
     ExternalLeg, Found, Leg, LockFacts, LockProtocol, Origin, PinnedBy, Policy, Pool as PoolHead,
     PoolCase, PoolClaim, PoolFacts, PoolJob, Priority, Producer, REnds, Releases, Route,
     RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts, Taker, TaskRef as End,
-    TaskTailCost as TailCost,
+    TaskTailCost as TailCost, Tree,
 };
 
 /// The case format this writes (`format` in rlm's document) where no
@@ -106,6 +106,290 @@ pub const FORMAT_CLUSTER_IRQ: u64 = 12;
 /// a timer on its own level and core, which format 6 refuses. No routes or
 /// chains: a format 13 line with either is a decode error.
 pub const FORMAT_JOINT: u64 = 13;
+
+/// What [`split_timers`] appends to a callback's name for its second and
+/// later releases: `t/c#timer1` is `t/c`'s second timer.
+pub const TIMER_MARK: &str = "#timer";
+
+/// The callback a task written by [`split_timers`] stands for.
+pub fn timer_base(name: &str) -> &str {
+    name.split(TIMER_MARK).next().unwrap_or(name)
+}
+
+/// `core` with each callback that several timers release, and nothing else
+/// releases, written as one callback per timer (#663, ros-contract #235):
+/// the first keeps its name, the others take [`TIMER_MARK`] and an index.
+/// [`case`] states them as tasks sharing one queue slot, each claimed at
+/// the callback's figure. Sound because the callback's jobs are exactly the
+/// union of its timers' releases, served in arrival order from one queue:
+/// each release is a job of its own costing at most the callback's cost
+/// (each copy keeps that cost, and the engine never runs two releases as
+/// one run costing more: a run it charges is one callback's cost and
+/// tail), and each task states its own timer's period and jitter. The
+/// order within a level is not what the checker's rules read, and two
+/// pending releases served in one run only remove work. A callback any
+/// message releases is left as it is, and its case refused.
+pub fn split_timers(core: &Core) -> Core {
+    let mut out = core.clone();
+    for t in &mut out.threads {
+        let mut callbacks = Vec::new();
+        for cb in &t.callbacks {
+            let timers = cb.releases.len() > 1
+                && cb
+                    .releases
+                    .iter()
+                    .all(|r| matches!(r, Release::Every(Fact::Known(_))));
+            if !timers {
+                callbacks.push(cb.clone());
+                continue;
+            }
+            for (i, r) in cb.releases.iter().enumerate() {
+                let mut one = cb.clone();
+                if i > 0 {
+                    one.name = format!("{}{TIMER_MARK}{i}", cb.name);
+                }
+                one.releases = vec![r.clone()];
+                debug_assert_eq!(one.cost, cb.cost, "a release costs the callback's cost");
+                callbacks.push(one);
+            }
+        }
+        t.callbacks = callbacks;
+    }
+    out
+}
+
+/// `core` with each load of several pairs (#161) made one load per pair,
+/// each its own task: charged together they give at least the least of
+/// them in any window. A case of it charges more than the engine did, so its
+/// claims are not the engine's figures for every callback; it is used for a
+/// stream tree's format 21 copy alone, whose members' claims the tree answers
+/// (as ros-contract's golden over seed 2741 states such a load, #663).
+pub fn split_pairs(core: &Core) -> Core {
+    let mut out = core.clone();
+    out.loads = core
+        .loads
+        .iter()
+        .flat_map(|l| {
+            let mut one = l.clone();
+            one.also.clear();
+            let rest = l.also.iter().enumerate().map(move |(k, &w)| crate::Load {
+                name: format!("{}#{}", l.name, k + 1),
+                above: l.above,
+                work: crate::Fact::Known(w),
+                also: vec![],
+                after: l.after.clone(),
+            });
+            std::iter::once(one).chain(rest)
+        })
+        .collect();
+    out
+}
+
+/// The format of a system with stream trees (ros-contract v0.3.100; a shared
+/// queue is covered since v0.3.101, #235; #663):
+/// format 13 with `trees`. Each tree is a root stated `"proved"` and the
+/// streams of its case that connect members to it, one message per parent
+/// job. `RlmProofs.Check.treeCheck_system_sound`: in every run keeping format
+/// 13's run model with the streams well formed and the tree covered, every
+/// job of a member answered at `R_m` ends within `R_m` of its own release.
+/// A member's own claim is answered `bounded` where its `R` is at least
+/// `R_m` (on a case of origin `"actual"`); the others keep format 13's
+/// answers.
+pub const FORMAT_TREES: u64 = 21;
+
+/// The id of a system's format 21 copy ([`tree_system`]).
+pub fn tree_id(id: &str) -> String {
+    format!("{id}-tree")
+}
+
+/// The stream trees of `system` (#663): on each case, every task stated
+/// `"proved"` that sends a stream to a task of the same case is a root, and
+/// the streams that reach from it within the case, each consumer fed by one
+/// stream, are its tree. A consumer fed by several streams shares its queue
+/// and is left out with its subtree, since format 21 shows no tree over one.
+pub fn trees_of(system: &SystemCase) -> Vec<Tree> {
+    let fed = |e: End| system.streams.iter().filter(|s| s.consumer == e).count();
+    let mut out = Vec::new();
+    let mut taken: Vec<u64> = Vec::new();
+    for (c, case) in system.cases.iter().enumerate() {
+        for (t, task) in case.facts.tasks.iter().enumerate() {
+            if task.releases.is_some_and(|r| r != Releases::Proved) {
+                continue;
+            }
+            let root = End {
+                case: at(c),
+                task: at(t),
+            };
+            if fed(root) > 0 {
+                continue;
+            }
+            let mut members = vec![root];
+            let mut streams = Vec::new();
+            let mut k = 0;
+            while k < members.len() {
+                let parent = members[k];
+                for (i, st) in system.streams.iter().enumerate() {
+                    let i = i as u64;
+                    if st.producer == parent
+                        && st.consumer.case == root.case
+                        && fed(st.consumer) == 1
+                        && !members.contains(&st.consumer)
+                        && !taken.contains(&i)
+                    {
+                        members.push(st.consumer);
+                        streams.push(i);
+                    }
+                }
+                k += 1;
+            }
+            if !streams.is_empty() {
+                taken.extend(&streams);
+                out.push(Tree {
+                    root,
+                    streams,
+                    one_message_per_job: true,
+                });
+            }
+        }
+    }
+    // A timer task that shares a queue slot ([`split_timers`]) is a task in
+    // no tree here, charged with its own answer; [`with_slot_roots`] writes
+    // the other reading.
+    out
+}
+
+/// `tree`, a format 21 copy, with each timer task that shares a queue slot
+/// ([`split_timers`]) and is in no tree made the root of a tree of its own,
+/// with no streams, as ros-contract's golden `tree-shared-slot-timers`
+/// states two timers on one queue; `None` where there is none. Its id takes
+/// `-roots`. Both readings are written, since neither shows what the other
+/// does: as a task in no tree such a timer is charged with its own answer,
+/// which the checker may not give beside the case's messages; as a root it
+/// is answered over its whole tree window, far above its own figure, and a
+/// claim below that keeps every tree of its case from being shown (both
+/// measured, #663).
+///
+/// Taking a proved answer from either reading is sound (nros 241) on three
+/// conditions, which this keeps: the two state the same facts, every task,
+/// period, jitter, cost, slot, stream and claim alike, and differ only in
+/// their trees and ids ([`same_facts`], asserted here); each answer is read
+/// from the one line it came from, whose id it keeps; and neither is built
+/// from the other's answers: both come from the engine's verdicts alone,
+/// and nothing a checker answers is written into either.
+pub fn with_slot_roots(tree: &SystemCase) -> Option<SystemCase> {
+    let mut out = tree.clone();
+    let trees = out.trees.get_or_insert_with(Vec::new);
+    let mut added = false;
+    for (c, case) in tree.cases.iter().enumerate() {
+        let Some(slot) = &case.facts.slot else {
+            continue;
+        };
+        for t in 0..case.facts.tasks.len() {
+            let root = End {
+                case: at(c),
+                task: at(t),
+            };
+            let shared = slot
+                .iter()
+                .enumerate()
+                .any(|(o, &s)| o != t && s == slot[t]);
+            let fed = tree.streams.iter().any(|s| s.consumer == root);
+            let placed = trees.iter().any(|tr| {
+                tr.root == root
+                    || tr
+                        .streams
+                        .iter()
+                        .any(|&i| tree.streams[ix(i)].consumer == root)
+            });
+            if shared && !fed && !placed {
+                trees.push(Tree {
+                    root,
+                    streams: Vec::new(),
+                    one_message_per_job: true,
+                });
+                added = true;
+            }
+        }
+    }
+    if !added {
+        return None;
+    }
+    out.id = format!("{}-roots", tree.id);
+    for c in &mut out.cases {
+        c.id = format!("{}-roots", c.id);
+    }
+    assert!(
+        same_facts(tree, &out),
+        "the two readings state the same facts"
+    );
+    Some(out)
+}
+
+/// Whether `a` and `b` state the same facts: their cases' tasks, slots,
+/// locks, tails, claims and origins, and their streams, all alike; only
+/// their ids and trees may differ ([`with_slot_roots`]).
+pub fn same_facts(a: &SystemCase, b: &SystemCase) -> bool {
+    let strip = |s: &SystemCase| {
+        let mut s = s.clone();
+        s.id = String::new();
+        s.trees = None;
+        for c in &mut s.cases {
+            c.id = String::new();
+        }
+        s
+    };
+    strip(a) == strip(b)
+}
+
+/// `system`'s format 21 copy with `trees` (#663): its id and its cases'
+/// suffixed ([`tree_id`]), so its answers never stand for another line's;
+/// its streams' producers stated proved where they are roots. No routes or
+/// chains. `sections` has each case's stated blocking: a tree charges every
+/// task in no tree with that task's own answer, so a task the system claims
+/// nothing for (a load) is claimed at the least bound the checker accepts
+/// ([`crate::joint::least`]).
+pub fn tree_system(system: &SystemCase, trees: Vec<Tree>, sections: &[Ns]) -> SystemCase {
+    let mut out = SystemCase {
+        format: FORMAT_TREES,
+        id: tree_id(&system.id),
+        routes: None,
+        chains: None,
+        trees: Some(trees),
+        ..system.clone()
+    };
+    for c in &mut out.cases {
+        c.id = tree_id(&c.id);
+        // Format 21 shows no tree on a case that states a tail. The engine
+        // charges each run its cost and its tail together, and its bound
+        // ends at the end of the tail, so each task's tail is folded into its
+        // cost and `R` ends at the tail, as the engine counts it.
+        if let Some(TailCosts::PerTask(tails)) = c.facts.tail_cost.take() {
+            for t in tails {
+                let task = &mut c.facts.tasks[ix(t.task)];
+                task.cost = task.cost.saturating_add(t.cost);
+            }
+        }
+        c.facts.tail_cost = None;
+        c.facts.tail = Some(false);
+        c.r_ends = Some(REnds::Tail);
+        for t in &mut c.facts.tasks {
+            t.releases.get_or_insert(Releases::Proved);
+        }
+    }
+    for (c, &section) in out.cases.iter_mut().zip(sections) {
+        let claimed: Vec<u64> = c.claims.iter().map(|cl| cl.task).collect();
+        let more: Vec<Claim> = (0..c.facts.tasks.len())
+            .filter(|&i| !claimed.contains(&at(i)))
+            .filter_map(|i| crate::joint::least(&c.facts, i, section))
+            .collect();
+        c.claims.extend(more);
+        c.claims.sort_by_key(|cl| cl.task);
+    }
+    for t in out.trees.iter().flatten() {
+        out.cases[ix(t.root.case)].facts.tasks[ix(t.root.task)].releases = Some(Releases::Proved);
+    }
+    out
+}
 
 /// The format of a core on one CPU of a pool's set, below the pool
 /// (ros-contract #208, v0.3.85): a pool case and a format 5 case of the
@@ -434,7 +718,14 @@ pub fn case(
         // not keep the level's in-order premise. Its callbacks are stated
         // `waits: true` and answered by passes (ros-contract #232,
         // `Rta/Passes.lean`).
-        let snapshot = |o: &crate::Thread| o.dispatch != Dispatch::Ranked && o.callbacks.len() > 1;
+        // A callback [`split_timers`] wrote once per timer is one callback.
+        let callbacks = |o: &crate::Thread| {
+            o.callbacks
+                .iter()
+                .filter(|c| !c.name.contains(TIMER_MARK))
+                .count()
+        };
+        let snapshot = |o: &crate::Thread| o.dispatch != Dispatch::Ranked && callbacks(o) > 1;
         // A level holding such a thread, or two threads of several callbacks
         // that take turns, is stated at one rank: any order among equal ranks
         // covers each executor's order and their interleaving (ros-contract
@@ -445,7 +736,7 @@ pub fn case(
             .filter(|o| o.priority == t.priority)
             .collect();
         let one_rank = level.iter().any(|o| snapshot(o))
-            || level.iter().filter(|o| o.callbacks.len() > 1).count() >= 2;
+            || level.iter().filter(|o| callbacks(o) > 1).count() >= 2;
         let waits = snapshot(t);
         let mut ranks: Vec<i64> = t.callbacks.iter().map(|c| c.rank).collect();
         ranks.sort_unstable_by(|a, b| b.cmp(a));
@@ -543,8 +834,23 @@ pub fn case(
         )
     });
     let tailed = tail_cost.is_some();
+    // Each task its own slot, but the tasks [`split_timers`] wrote for one
+    // callback share the first one's.
+    let slot: Vec<u64> = work
+        .iter()
+        .enumerate()
+        .map(|(i, (.., name))| {
+            name.as_deref()
+                .filter(|n| n.contains(TIMER_MARK))
+                .and_then(|n| {
+                    let base = timer_base(n);
+                    work.iter().position(|w| w.4.as_deref() == Some(base))
+                })
+                .unwrap_or(i) as u64
+        })
+        .collect();
     let facts = Facts {
-        slot: Some((0..tasks.len() as u64).collect()),
+        slot: Some(slot),
         tasks,
         locks: Some(false),
         tail: Some(tailed),
@@ -557,7 +863,7 @@ pub fn case(
     let mut claims = Vec::new();
     for (i, (.., name)) in work.iter().enumerate() {
         let Some(name) = name else { continue };
-        let Some(v) = verdicts.iter().find(|v| &v.callback == name) else {
+        let Some(v) = verdicts.iter().find(|v| v.callback == timer_base(name)) else {
             continue;
         };
         let Outcome::Bounded(r) = v.outcome else {

@@ -1084,7 +1084,7 @@ check-submodule-pins:
 # overwrite each other's binaries and the result meaningless.
 #
 # Mutation testing of the response-time arithmetic (issue #0127).
-mutants-engine jobs="6" files="lib.rs cluster.rs pool.rs":
+mutants-engine jobs="6" files="lib.rs cluster.rs pool.rs tree.rs":
     #!/usr/bin/env bash
     set -e
     command -v cargo-mutants >/dev/null || { echo "cargo-mutants is not installed: cargo install cargo-mutants"; exit 1; }

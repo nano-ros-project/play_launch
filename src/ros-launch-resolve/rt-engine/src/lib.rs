@@ -167,6 +167,7 @@ pub mod ftti;
 pub mod joint;
 pub mod pool;
 pub mod simulate;
+pub mod tree;
 
 /// The one route search and its input, from ros-contract (v0.3.74, #31).
 pub use ros_launch_manifest_route::{route, search};
@@ -181,7 +182,7 @@ pub const HORIZON: Ns = 60_000_000_000;
 pub const STREAMS: usize = 64;
 
 /// Steps of one window search before it is taken as one that never closes.
-const STEPS: u32 = 1_000_000;
+pub(crate) const STEPS: u32 = 1_000_000;
 
 /// Runs of one callback counted one by one before only the window is used.
 const RUNS: u64 = 256;
@@ -1405,6 +1406,11 @@ fn least(a: Option<End>, b: Option<End>) -> Option<End> {
 pub struct Analysis {
     /// The verdict of every callback, by core, in the order given.
     pub verdicts: Vec<Vec<Verdict>>,
+    /// Each verdict's outcome before stream trees lowered it (#663): what
+    /// [`Analysis::most_work`] reads, so a tree figure feeds nothing.
+    rounds: Vec<Vec<Outcome>>,
+    /// Whether the rounds settled, which [`with_trees`] reads.
+    settled: bool,
     /// Each core's known work, as [`Analysis::most_work`] counts it.
     work: Vec<(Vec<Pairs>, Ns)>,
     /// The period and jitter of each callback that one stream releases by a
@@ -1788,9 +1794,9 @@ impl Analysis {
     /// longest response time. Work in the window was released since then, and
     /// `d` of it, less one round of blocking, is already done.
     pub fn most_work(&self, core: usize, window: Ns) -> Option<Ns> {
-        let longest = self.verdicts[core]
+        let longest = self.rounds[core]
             .iter()
-            .map(|v| match &v.outcome {
+            .map(|o| match o {
                 Outcome::Bounded(x) => Some(*x),
                 Outcome::Unbounded { known, .. } => *known,
                 Outcome::Overloaded | Outcome::Unsettled => None,
@@ -1821,31 +1827,89 @@ impl Analysis {
 /// How late the message of a callback alone on its thread is comes from its runs
 /// one by one, where that is less than its window.
 pub fn analyse(cores: &[Core]) -> Analysis {
+    let mut analysis = analyse_rounds(cores);
+    with_trees(cores, &mut analysis, None);
+    analysis
+}
+
+/// [`analyse`] without the stream-tree pass (#663): the rounds alone. What
+/// runs the analysis again on its own verdicts (the timers' ends, a pool's
+/// settling) reads this, so a tree figure feeds none of it; the outermost
+/// caller applies [`with_trees`] once, after.
+pub fn analyse_rounds(cores: &[Core]) -> Analysis {
     analyse_ticked(cores, &BTreeMap::new())
+}
+
+/// `cores` with each run charged its tail (#234): what the rounds analyse.
+fn tail_charged(cores: &[Core]) -> Option<Vec<Core>> {
+    let tailed = |c: &Callback| c.tail > 0;
+    if !cores
+        .iter()
+        .flat_map(|c| &c.threads)
+        .flat_map(|t| &t.callbacks)
+        .any(tailed)
+    {
+        return None;
+    }
+    let mut charged = cores.to_vec();
+    for cb in charged
+        .iter_mut()
+        .flat_map(|c| &mut c.threads)
+        .flat_map(|t| &mut t.callbacks)
+    {
+        if let Fact::Known(cost) = &mut cb.cost {
+            *cost = cost.saturating_add(cb.tail);
+        }
+        cb.tail = 0;
+    }
+    Some(charged)
+}
+
+/// The stream-tree pass (#663, [`tree`]) on what the rounds found for
+/// `cores`: each member's verdict takes its tree's figure where that is
+/// less. Applied once, by the outermost caller, after everything that runs
+/// the analysis again has returned; it changes the verdicts and nothing
+/// else (`rounds`, which [`Analysis::most_work`] reads, keeps the rounds'
+/// outcomes). `refused` names why no tree is to be used, which each member
+/// left with no bound then says.
+pub fn with_trees(cores: &[Core], analysis: &mut Analysis, refused: Option<&str>) {
+    #[cfg(test)]
+    if NO_TREES.with(|n| n.get()) {
+        return;
+    }
+    let charged = tail_charged(cores);
+    let cores = charged.as_deref().unwrap_or(cores);
+    if let Some(why) = refused {
+        tree::refuse(cores, &mut analysis.verdicts, why);
+        return;
+    }
+    let outside: HashMap<&str, Seen> = analysis
+        .outside
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.clone()))
+        .collect();
+    tree::apply(
+        cores,
+        &mut analysis.verdicts,
+        analysis.settled,
+        &outside,
+        |core, thread, callback| {
+            let t = &cores[core].threads[thread];
+            Level {
+                core,
+                thread,
+                rank: (t.dispatch == Dispatch::Ranked).then(|| t.callbacks[callback].rank),
+            }
+            .blocking(cores)
+        },
+    );
 }
 
 /// [`analyse`], with the latest each late timer's run ends from its nominal
 /// tick (#549), which bounds when its messages leave.
 fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
     // #234: every run is charged its tail; see `Callback::tail`.
-    let tailed = |c: &Callback| c.tail > 0;
-    if cores
-        .iter()
-        .flat_map(|c| &c.threads)
-        .flat_map(|t| &t.callbacks)
-        .any(tailed)
-    {
-        let mut charged = cores.to_vec();
-        for cb in charged
-            .iter_mut()
-            .flat_map(|c| &mut c.threads)
-            .flat_map(|t| &mut t.callbacks)
-        {
-            if let Fact::Known(cost) = &mut cb.cost {
-                *cost = cost.saturating_add(cb.tail);
-            }
-            cb.tail = 0;
-        }
+    if let Some(charged) = tail_charged(cores) {
         return analyse_ticked(&charged, ticks);
     }
     let at = places(cores);
@@ -2013,6 +2077,12 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
             }
         }
     }
+    // The stream trees (#663) are applied by the outermost caller
+    // ([`with_trees`]); `rounds` keeps what the rounds found.
+    let rounds: Vec<Vec<Outcome>> = verdicts
+        .iter()
+        .map(|c| c.iter().map(|v| v.outcome.clone()).collect())
+        .collect();
     let work = cores
         .iter()
         .map(|core| {
@@ -2060,6 +2130,8 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
         .collect();
     Analysis {
         verdicts,
+        rounds,
+        settled,
         work,
         messages,
         outside,
@@ -2092,6 +2164,13 @@ impl Known {
             },
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Leave out the stream-tree pass (#663), for the test that it feeds
+    /// nothing back.
+    static NO_TREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2877,6 +2956,186 @@ mod tests {
             (9..=10).contains(&(seen.longest[0] / MS)),
             "{:?}",
             seen.longest
+        );
+    }
+
+    /// #663: the stream-tree pass feeds nothing back. With and without it,
+    /// on seed 2741 (whose bounds only the trees give), everything the
+    /// analysis carries besides its verdicts is the same: the rounds, the
+    /// releases seen from outside each CPU, the stated messages, the runs and
+    /// the most work, and only verdicts differ.
+    #[test]
+    fn the_tree_pass_changes_only_the_verdicts() {
+        let core = crate::tree::tests_seed_2741();
+        let with = analyse(std::slice::from_ref(&core));
+        NO_TREES.with(|n| n.set(true));
+        let without = analyse(std::slice::from_ref(&core));
+        NO_TREES.with(|n| n.set(false));
+        assert_ne!(with.verdicts, without.verdicts, "the trees lower seed 2741");
+        assert_eq!(with.rounds, without.rounds);
+        assert_eq!(with.work, without.work);
+        assert_eq!(with.messages, without.messages);
+        assert_eq!(with.outside, without.outside);
+        assert_eq!(with.runs, without.runs);
+        assert_eq!(with.from_tick, without.from_tick);
+        for w in [3_000, 20_000] {
+            assert_eq!(with.most_work(0, w), without.most_work(0, w));
+        }
+    }
+
+    /// #663: the trees feed neither loop that runs the analysis again. A
+    /// timer set late that only its tree bounds (seed 3206 of the tree
+    /// attack, with a section of 50 before its sleep): its end, which the
+    /// next round's ticks are built from, comes from the rounds alone, so
+    /// the timers' ends, lateness and the analysis they return are the same
+    /// with and without the pass, and the timer has no bound from them.
+    /// Only [`with_trees`], applied after, bounds it.
+    #[test]
+    fn a_late_timer_bounded_only_by_its_tree_gives_no_end() {
+        let every = |period, jitter| Release::Every(Fact::Known(Arrival { period, jitter }));
+        let after = |c: &str, transit| Release::After {
+            callback: c.into(),
+            transit: Fact::Known(transit),
+        };
+        let cb = |name: &str, cost, rank, release| Callback {
+            name: name.into(),
+            cost: Fact::Known(cost),
+            best: Some(cost),
+            tail: 0,
+            rank,
+            releases: vec![release],
+        };
+        let thread = |name: &str, callbacks| Thread {
+            name: name.into(),
+            priority: 2,
+            dispatch: Dispatch::Ranked,
+            callbacks,
+            missing: vec![],
+        };
+        let core = Core {
+            threads: vec![
+                thread(
+                    "t0",
+                    vec![
+                        cb("t0/c0", 226, 2, every(2000, 1709)),
+                        cb("t0/c1", 214, 2, after("t0/c0", 0)),
+                    ],
+                ),
+                thread("t1", vec![cb("t1/c0", 230, 1, after("t0/c1", 1484))]),
+                thread("t2", vec![cb("t2/c0", 229, 1, after("t1/c0", 0))]),
+            ],
+            loads: vec![Load {
+                name: "load0".into(),
+                above: None,
+                work: Fact::Known((
+                    193,
+                    Arrival {
+                        period: 30_000,
+                        jitter: 18_115,
+                    },
+                )),
+                also: vec![],
+                after: None,
+            }],
+            blocking: vec![],
+        };
+        let timers: BTreeMap<String, Fact<Ns>> = [("t0/c0".to_string(), Fact::Known(50))].into();
+        let with = analyse_timers(std::slice::from_ref(&core), &timers);
+        NO_TREES.with(|n| n.set(true));
+        let without = analyse_timers(std::slice::from_ref(&core), &timers);
+        NO_TREES.with(|n| n.set(false));
+        assert_eq!(with, without, "the timers' loop reads no tree");
+        assert!(
+            with.late.contains_key("t0/c0"),
+            "the timer is set late: {:?}",
+            with.late
+        );
+        let of = |a: &Analysis| {
+            a.verdicts[0]
+                .iter()
+                .find(|v| v.callback == "t0/c0")
+                .map(|v| v.outcome.clone())
+                .unwrap()
+        };
+        assert!(
+            !matches!(of(&with.analysis), Outcome::Bounded(_)),
+            "{:?}",
+            of(&with.analysis)
+        );
+        assert!(
+            with.analysis.from_tick.is_empty(),
+            "no end from a tree: {:?}",
+            with.analysis.from_tick
+        );
+        let mut treed = with.clone();
+        with_trees(&treed.cores.clone(), &mut treed.analysis, None);
+        assert!(
+            matches!(of(&treed.analysis), Outcome::Bounded(_)),
+            "{:?}",
+            of(&treed.analysis)
+        );
+        assert_eq!(treed.late, with.late);
+        assert_eq!(treed.ends, with.ends);
+        assert_eq!(treed.analysis.from_tick, with.analysis.from_tick);
+        assert_eq!(treed.analysis.rounds, with.analysis.rounds);
+        assert_eq!(treed.analysis.outside, with.analysis.outside);
+    }
+
+    /// #663: a pool beside a tree settles on the rounds alone. Its verdicts,
+    /// its serialised core, what is above it and the CPUs' analysis are the
+    /// same with and without the pass; the trees are applied after, by the
+    /// caller.
+    #[test]
+    fn a_pool_beside_a_tree_settles_on_the_rounds() {
+        use crate::pool::{Pool, settle};
+        let core = crate::tree::tests_seed_2741();
+        let pool = Pool {
+            set: vec![0],
+            label: "CPUs [0]".into(),
+            thread: Thread {
+                name: "pool".into(),
+                priority: 1,
+                dispatch: Dispatch::Pooled,
+                callbacks: vec![Callback {
+                    name: "pool/c".into(),
+                    cost: Fact::Known(50),
+                    best: Some(50),
+                    releases: vec![Release::Every(Fact::Known(Arrival {
+                        period: 20_000,
+                        jitter: 0,
+                    }))],
+                    rank: 0,
+                    tail: 10,
+                }],
+                missing: vec![],
+            },
+            wake: Fact::Known(0),
+            pinned: None,
+        };
+        let run = || {
+            settle(
+                std::slice::from_ref(&core),
+                std::slice::from_ref(&pool),
+                |c| analyse_timers(c, &BTreeMap::new()),
+                |t: &Timed| (&t.analysis, t.cores.as_slice()),
+                |t: &mut Timed| &mut t.analysis,
+            )
+        };
+        let with = run();
+        NO_TREES.with(|n| n.set(true));
+        let without = run();
+        NO_TREES.with(|n| n.set(false));
+        assert_eq!(with.pools, without.pools);
+        assert_eq!(with.serialised, without.serialised);
+        assert_eq!(with.above, without.above);
+        assert_eq!(with.fed, without.fed);
+        assert_eq!(with.cpus, without.cpus);
+        assert!(
+            !with.cpus.analysis.verdicts[0].iter().any(|v| v
+                .shares
+                .iter()
+                .any(|s| s.name.starts_with(crate::tree::TREE))),
+            "no tree inside the pool's settling"
         );
     }
 }
