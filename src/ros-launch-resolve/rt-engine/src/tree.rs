@@ -306,6 +306,32 @@ fn refused(core: &crate::Core) -> Option<String> {
         .map(|u| format!("its CPU is not one format 5 can state ({u:?})"))
 }
 
+/// No tree is used, for `why`: each member of a tree that is left with no
+/// bound says so.
+pub(crate) fn refuse(cores: &[crate::Core], verdicts: &mut [Vec<crate::Verdict>], why: &str) {
+    for (ci, core) in cores.iter().enumerate() {
+        let index: Vec<(usize, usize)> = core
+            .threads
+            .iter()
+            .enumerate()
+            .flat_map(|(t, th)| (0..th.callbacks.len()).map(move |c| (t, c)))
+            .collect();
+        for f in find(core) {
+            for (t, c, _) in f.members {
+                let k = index.iter().position(|&x| x == (t, c)).unwrap();
+                let v = &mut verdicts[ci][k];
+                if !matches!(v.outcome, crate::Outcome::Bounded(_)) {
+                    v.shares.push(crate::Share {
+                        name: format!("{NO_TREE}{why}"),
+                        times: 0,
+                        total: 0,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// The tree bound of each member of each tree of each CPU (#663), taken
 /// where it is less than the member's own verdict. One way only: nothing
 /// here feeds the rounds, `outside` or another callback's window.
@@ -545,6 +571,76 @@ pub(crate) fn apply(
                 }
             }
         }
+    }
+}
+
+/// Seed 32 of the tree attack: a settled tree on two threads of one
+/// priority, with a callback above it that another CPU's timer releases.
+#[cfg(test)]
+pub(crate) fn tests_seed_32() -> crate::Core {
+    use crate::{Arrival, Callback, Core, Dispatch, Fact, Load, Release, Thread};
+    let cb = |name: &str, cost, rank, release| Callback {
+        name: name.into(),
+        cost: Fact::Known(cost),
+        best: Some(cost),
+        tail: 0,
+        rank,
+        releases: vec![release],
+    };
+    let after = |c: &str, transit| Release::After {
+        callback: c.into(),
+        transit: Fact::Known(transit),
+    };
+    let thread = |name: &str, priority, dispatch, callbacks| Thread {
+        name: name.into(),
+        priority,
+        dispatch,
+        callbacks,
+        missing: vec![],
+    };
+    let every = |period, jitter| Release::Every(Fact::Known(Arrival { period, jitter }));
+    Core {
+        threads: vec![
+            thread(
+                "t0",
+                1,
+                Dispatch::Ranked,
+                vec![
+                    cb("t0/c0", 81, 0, every(5000, 4663)),
+                    cb("t0/c1", 363, 0, after("t0/c0", 0)),
+                    cb("t0/c2", 147, 1, after("t0/c1", 168)),
+                ],
+            ),
+            thread(
+                "t1",
+                1,
+                Dispatch::Ranked,
+                vec![
+                    cb("t1/c0", 128, 2, after("t0/c0", 0)),
+                    cb("t1/c1", 229, 0, after("t0/c2", 1086)),
+                ],
+            ),
+            thread(
+                "tz",
+                2,
+                Dispatch::AnyOrder,
+                vec![cb("tz/z", 5, 0, after("w/c", 0))],
+            ),
+        ],
+        loads: vec![Load {
+            name: "load0".into(),
+            above: None,
+            work: Fact::Known((
+                149,
+                Arrival {
+                    period: 10_000,
+                    jitter: 7525,
+                },
+            )),
+            also: vec![],
+            after: None,
+        }],
+        blocking: vec![],
     }
 }
 
@@ -925,9 +1021,7 @@ mod tests {
     /// released by a timer's messages on another CPU.
     #[test]
     fn a_task_released_by_a_message_beside_a_tree_is_charged_where_the_rounds_settled() {
-        use crate::{
-            Arrival, Callback, Core, Dispatch, Fact, Load, Outcome, Release, Thread, analyse,
-        };
+        use crate::{Arrival, Callback, Core, Dispatch, Fact, Outcome, Release, Thread, analyse};
         let cb = |name: &str, cost, rank, release| Callback {
             name: name.into(),
             cost: Fact::Known(cost),
@@ -935,10 +1029,6 @@ mod tests {
             tail: 0,
             rank,
             releases: vec![release],
-        };
-        let after = |c: &str, transit| Release::After {
-            callback: c.into(),
-            transit: Fact::Known(transit),
         };
         let thread = |name: &str, priority, dispatch, callbacks| Thread {
             name: name.into(),
@@ -948,49 +1038,7 @@ mod tests {
             missing: vec![],
         };
         let every = |period, jitter| Release::Every(Fact::Known(Arrival { period, jitter }));
-        let tree = Core {
-            threads: vec![
-                thread(
-                    "t0",
-                    1,
-                    Dispatch::Ranked,
-                    vec![
-                        cb("t0/c0", 81, 0, every(5000, 4663)),
-                        cb("t0/c1", 363, 0, after("t0/c0", 0)),
-                        cb("t0/c2", 147, 1, after("t0/c1", 168)),
-                    ],
-                ),
-                thread(
-                    "t1",
-                    1,
-                    Dispatch::Ranked,
-                    vec![
-                        cb("t1/c0", 128, 2, after("t0/c0", 0)),
-                        cb("t1/c1", 229, 0, after("t0/c2", 1086)),
-                    ],
-                ),
-                thread(
-                    "tz",
-                    2,
-                    Dispatch::AnyOrder,
-                    vec![cb("tz/z", 5, 0, after("w/c", 0))],
-                ),
-            ],
-            loads: vec![Load {
-                name: "load0".into(),
-                above: None,
-                work: Fact::Known((
-                    149,
-                    Arrival {
-                        period: 10_000,
-                        jitter: 7525,
-                    },
-                )),
-                also: vec![],
-                after: None,
-            }],
-            blocking: vec![],
-        };
+        let tree = tests_seed_32();
         let other = Core {
             threads: vec![thread(
                 "w",

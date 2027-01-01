@@ -252,7 +252,7 @@ pub fn pinned_all(
         let found: Vec<Option<Verdict>> = (0..n)
             .map(|k| {
                 let core = pinned(pool, k, groups, m, cpus, wake.clone(), &carry)?;
-                let mut v = crate::analyse(&[core]).verdicts.swap_remove(0);
+                let mut v = crate::analyse_rounds(&[core]).verdicts.swap_remove(0);
                 Some(v.swap_remove(0)).filter(|v| matches!(v.outcome, Outcome::Bounded(_)))
             })
             .collect();
@@ -909,7 +909,7 @@ fn busy_period(core: &Core, priority: i32) -> Fact<Ns> {
         }],
         missing: vec![],
     });
-    let analysis = crate::analyse(std::slice::from_ref(&probe));
+    let analysis = crate::analyse_rounds(std::slice::from_ref(&probe));
     match analysis.verdicts[0].last().map(|v| &v.outcome) {
         Some(Outcome::Bounded(b)) => Fact::Known(*b),
         Some(Outcome::Unbounded { missing, .. }) if !missing.is_empty() => {
@@ -991,7 +991,7 @@ fn pool_verdicts<T>(
             }
             let n = t.callbacks.len();
             let core = serialized(&t, &set, pool.wake.clone());
-            let mut v = crate::analyse(std::slice::from_ref(&core))
+            let mut v = crate::analyse_rounds(std::slice::from_ref(&core))
                 .verdicts
                 .swap_remove(0);
             v.truncate(n);

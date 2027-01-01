@@ -3725,7 +3725,19 @@ impl<'a> Builder<'a> {
             |(timed, _)| (&timed.analysis, timed.cores.as_slice()),
             |(timed, _)| &mut timed.analysis,
         );
-        let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        let ((mut timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        // The stream trees (#663), once, after the timers' ends and the
+        // pools' settling have returned, so that a tree figure feeds
+        // neither. A pool's rounds read the CPUs' verdicts, which a tree's
+        // copy does not state, so beside a pool no tree is used.
+        ros_launch_rt_engine::with_trees(
+            &timed.cores,
+            &mut timed.analysis,
+            (!pools.is_empty()).then_some(
+                "a multi-threaded executor's rounds are settled on this system, which a stream \
+                 tree's certificate does not state",
+            ),
+        );
         // Each late-set timer's jitter besides its lateness, from the cores
         // before the timers were timed (#220).
         {
