@@ -510,7 +510,8 @@ const OTHER_BLOCKING_SHARE: f64 = 0.1;
 /// - a futex wait that always timed out: `timer`, since no other thread woke
 ///   it; one that another thread woke (a condition variable, or a
 ///   shared-memory transport's signal) is not a task (nros 241 on
-///   ros-contract #171: the signaler's link is not stated).
+///   ros-contract #171: the signaler's link is not stated), nor is one that
+///   ever failed (an interrupted or refused wait, a wake-up no tick made).
 ///
 /// Anything else is unclassified, never guessed.
 pub fn classify(t: &Thread) -> Class {
@@ -565,8 +566,18 @@ pub fn classify(t: &Thread) -> Class {
     } else if SLEEPS.contains(&call) {
         task(Unit::Timer)
     } else if call == "futex_wait" {
-        if b.returned_zero == 0 && b.timed_out > 0 {
+        if b.returned_zero == 0 && b.failed == 0 && b.timed_out > 0 {
             task(Unit::Timer)
+        } else if b.returned_zero == 0 && b.failed > 0 {
+            Class::Unclassified {
+                why: format!(
+                    "its futex wait failed {} time{} ({} timed out): a wake-up that is neither \
+                     a tick nor another thread's, so it is not a timer (#690)",
+                    b.failed,
+                    if b.failed == 1 { "" } else { "s" },
+                    b.timed_out
+                ),
+            }
         } else {
             Class::Unclassified {
                 why: format!(
@@ -682,6 +693,54 @@ pub fn render(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePar
     }
 }
 
+/// A receive role's wake-ups that no message released (#690): its boundary
+/// call's returns of 0, timeouts and failures over every thread of the role,
+/// and the shortest gap between any two of its returns.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Woken {
+    zero: u64,
+    timed_out: u64,
+    failed: u64,
+    gap_min: Option<u64>,
+}
+
+impl Woken {
+    fn total(&self) -> u64 {
+        self.zero + self.timed_out + self.failed
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "{} time(s) ({} returned 0, {} timed out, {} failed)",
+            self.total(),
+            self.zero,
+            self.timed_out,
+            self.failed
+        )
+    }
+}
+
+/// [`Woken`] for `role`, and how many gaps its threads' boundary cuts timed.
+fn no_message_wakeups(role: &Role) -> (Woken, u64) {
+    let mut w = Woken::default();
+    let mut gaps = 0;
+    for c in role
+        .by_process
+        .values()
+        .flatten()
+        .filter_map(|t| t.cuts.iter().find(|c| c.call == role.boundary))
+    {
+        w.zero += c.returned_zero;
+        w.timed_out += c.timed_out;
+        w.failed += c.failed;
+        gaps += c.jobs;
+        if c.gap_min_ns > 0 {
+            w.gap_min = Some(w.gap_min.map_or(c.gap_min_ns, |g| g.min(c.gap_min_ns)));
+        }
+    }
+    (w, gaps)
+}
+
 /// The fragment as comments throughout, the key lines included.
 fn render_text(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePart>>>) -> String {
     use std::fmt::Write;
@@ -758,6 +817,24 @@ fn render_text(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePa
         }
         let _ = write!(o, "{}", render_premises(p, &tasks, premises));
     }
+    // #690: a receive's wake-ups that no message released (its boundary
+    // returned 0, timed out or failed) are releases `per_message` does not
+    // count. Where no two returns were timed, no `extra` can be stated, so
+    // the role is left out.
+    roles.retain(|(rmw, name), role| {
+        let (woken, _) = no_message_wakeups(role);
+        if role.unit != Unit::Receive || woken.total() == 0 || woken.gap_min.is_some() {
+            return true;
+        }
+        let _ = writeln!(
+            o,
+            "#   not stated: {rmw} {name}: its {} woke {} without a message, and no gap \
+             between two of its returns was timed, so no extra release can be stated",
+            role.boundary,
+            woken.text()
+        );
+        false
+    });
     if roles.is_empty() {
         let _ = writeln!(o, "#   No thread is a task, so there is nothing to state.");
         return o;
@@ -801,6 +878,23 @@ fn render_text(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePa
         let _ = writeln!(o, "#           cost: {}", term("max", cost, jobs));
         let _ = writeln!(o, "#           releases:");
         match role.unit {
+            Unit::Receive if no_message_wakeups(role).0.total() > 0 => {
+                let (woken, gaps) = no_message_wakeups(role);
+                let gap = woken.gap_min.expect("a role without a gap was left out");
+                let _ = writeln!(o, "#             per_message: true");
+                let _ = writeln!(o, "#             extra:");
+                let _ = writeln!(o, "#               period: {}", term("min", gap, gaps));
+                let _ = writeln!(o, "#               jitter: {}", term("max", 0, gaps));
+                let _ = writeln!(
+                    o,
+                    "#             # extra: its {} woke {} without a message (#690). Their \
+                     own gaps were not timed apart from the others', so the period is the \
+                     shortest gap between any two returns: sound, since any two wake-ups are \
+                     at least that far apart, and pessimistic.",
+                    role.boundary,
+                    woken.text()
+                );
+            }
             Unit::Receive => {
                 let _ = writeln!(o, "#             per_message: true");
                 let _ = writeln!(
@@ -1069,6 +1163,83 @@ mod classify_tests {
             panic!("a woken wait is a task");
         };
         assert!(why.contains("woke its futex wait 1 time"), "{why}");
+    }
+
+    /// #690: a futex wait that failed is no timer, though none woke it.
+    #[test]
+    fn a_futex_wait_that_failed_is_not_a_timer() {
+        let mut f = cut("futex_wait", 900);
+        f.timed_out = 9;
+        assert_eq!(unit(&thread(vec![f.clone()])), Some(Unit::Timer));
+        f.failed = 2;
+        let Class::Unclassified { why } = classify(&thread(vec![f])) else {
+            panic!("a failed wait is a timer");
+        };
+        assert!(
+            why.contains("futex wait failed 2 times (9 timed out)"),
+            "{why}"
+        );
+    }
+
+    /// #690: a receive whose boundary woke without a message states those
+    /// wake-ups as `extra`, at the shortest gap between its returns; with no
+    /// gap timed, the role is left out, naming them. With none, as before.
+    #[test]
+    fn a_receive_woken_without_a_message_states_them_as_extra() {
+        let snap = |recv: Cut| Snapshot {
+            run: "r".into(),
+            processes: vec![Process {
+                pid: 1,
+                member: "/a".into(),
+                threads: vec![thread(vec![recv])],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let task = |f: &Fragment| {
+            let yaml = f.standalone("posix");
+            let yaml = &yaml[yaml.find("measured:").expect(&yaml)..];
+            let m: ros_launch_manifest_types::measured::Measured =
+                serde_yaml_ng::from_str(yaml.trim_start_matches("measured:\n").trim_end())
+                    .unwrap_or_else(|e| panic!("{e}:\n{yaml}"));
+            m.targets["posix"].middleware_tasks["rmw_fastrtps_cpp"]["receive_recvUC"]
+                .releases
+                .clone()
+        };
+        use ros_launch_manifest_types::host_facts::TaskReleases;
+        // None: per message, no extra.
+        let plain = render(&snap(cut("recvmsg", 900)), None);
+        assert!(
+            matches!(task(&plain), TaskReleases::PerMessage { extra: None }),
+            "{}",
+            plain.lines
+        );
+        // Woken without a message: extra at the shortest gap, 9 ms here.
+        let mut woken = cut("recvmsg", 900);
+        (woken.returned_zero, woken.timed_out, woken.failed) = (3, 1, 2);
+        let f = render(&snap(woken.clone()), None);
+        let TaskReleases::PerMessage { extra: Some(extra) } = task(&f) else {
+            panic!("{}", f.lines)
+        };
+        assert!(f.lines.contains("period: { min: 9000.0us"), "{}", f.lines);
+        let _ = extra;
+        assert!(
+            f.lines
+                .contains("woke 6 time(s) (3 returned 0, 1 timed out, 2 failed)"),
+            "{}",
+            f.lines
+        );
+        // No gap timed: left out, naming them.
+        woken.gap_min_ns = 0;
+        let f = render(&snap(woken), None);
+        assert!(f.lines.is_empty(), "{}", f.lines);
+        assert!(
+            f.comments.contains(
+                "not stated: rmw_fastrtps_cpp receive_recvUC: its recvmsg woke 6 time(s)"
+            ),
+            "{}",
+            f.comments
+        );
     }
 
     #[test]
