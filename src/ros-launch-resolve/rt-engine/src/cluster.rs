@@ -1971,4 +1971,29 @@ mod irq_tests {
             on(0)
         );
     }
+
+    /// The middleware's hand-over is bounded up to the horizon and no
+    /// further: a window of exactly the horizon is a bound, one past it is
+    /// not, even where the window would close there.
+    #[test]
+    fn the_hand_over_is_bounded_up_to_the_horizon() {
+        let middleware = |cost: Ns| Load {
+            name: "middleware".into(),
+            above: None,
+            also: Vec::new(),
+            work: Fact::Known((
+                cost,
+                Arrival {
+                    period: 100 * HORIZON,
+                    jitter: 0,
+                },
+            )),
+            after: None,
+        };
+        assert_eq!(
+            hand_over(1, &[], &[middleware(HORIZON)], &[], 0),
+            Ok(HORIZON)
+        );
+        assert!(hand_over(1, &[], &[middleware(HORIZON + 1)], &[], 0).is_err());
+    }
 }
