@@ -1996,4 +1996,77 @@ mod irq_tests {
         );
         assert!(hand_over(1, &[], &[middleware(HORIZON + 1)], &[], 0).is_err());
     }
+
+    /// The measurement behind #34's account of the search's surviving
+    /// mutants: over 20000 seeded clusters, every bound found is the least
+    /// claim that passes, scanned claim by claim from the cost to the period
+    /// less the jitter, and it counts the threads whose passing claims are
+    /// not one range (a claim passes with a larger one refused). At 88c27570
+    /// it read 65633 bounds, 1779 such threads, every bound the least. Run it
+    /// with a step of the search mutated to see whether the mutant moves a
+    /// bound. Ignored: it takes seconds, and test 4 keeps the same check on
+    /// 2000 clusters.
+    #[test]
+    #[ignore = "a measurement, run by hand: cargo test -p ros-launch-rt-engine --release \
+                every_bound_is_the_least_passing_claim -- --ignored --nocapture"]
+    fn every_bound_is_the_least_passing_claim() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut not_one_range, mut not_least, mut bounds) = (0, 0, 0);
+        for _ in 0..20000 {
+            let cpus = 1 + below(3) as u32;
+            let n = 2 + below(4) as usize;
+            let tasks: Vec<LevelTask> = (0..n)
+                .map(|i| {
+                    let period = 100 + below(400);
+                    task(i as u32, 1 + below(60), period, below(2) * below(50))
+                })
+                .collect();
+            let lag = below(3);
+            let sources: Vec<IrqSource> = (0..below(3))
+                .map(|_| {
+                    let c = 1 + below(10);
+                    irq(c, 50 + below(250), below(2) * below(20), c)
+                })
+                .collect();
+            let found = global_fp_lag_irq(cpus, &tasks, lag, &sources);
+            let mut r: Vec<Ns> = found
+                .iter()
+                .zip(&tasks)
+                .map(|(b, t)| b.unwrap_or(t.period.saturating_sub(t.jitter)))
+                .collect();
+            for k in 0..n {
+                let (floor, limit) = (
+                    tasks[k].cost.max(1),
+                    tasks[k].period.saturating_sub(tasks[k].jitter),
+                );
+                let passes: Vec<bool> = (floor..=limit)
+                    .map(|x| {
+                        r[k] = x;
+                        claim_test_irq(cpus, &tasks, lag, &sources, &r, k)
+                    })
+                    .collect();
+                r[k] = found[k].unwrap_or(limit);
+                let first = passes.iter().position(|p| *p);
+                if let Some(f) = first
+                    && passes[f..].iter().any(|p| !*p)
+                {
+                    not_one_range += 1;
+                }
+                if found[k].is_some() {
+                    bounds += 1;
+                    if found[k] != first.map(|i| floor + i as Ns) {
+                        not_least += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("bounds {bounds}, not one range {not_one_range}, not the least {not_least}");
+        assert_eq!(not_least, 0);
+    }
 }
