@@ -40,7 +40,9 @@ pub fn handle_measure(args: &MeasureArgs) -> eyre::Result<()> {
     // #628: the middleware threads as tasks, from a measurement run's
     // `middleware_jobs.json` (`--measure-middleware`).
     let middleware = render_middleware(&args.run_dir);
-    print!("{middleware}");
+    if let Some(m) = &middleware {
+        print!("{}", m.comments);
+    }
     // Phase 95: the service calls the run made, from `calls.json`, which is
     // written whenever interception ran (no `--record-events` needed).
     let calls = find_calls(&args.run_dir);
@@ -49,7 +51,12 @@ pub fn handle_measure(args: &MeasureArgs) -> eyre::Result<()> {
         Err(e) => {
             let Some((calls_path, snap)) = calls else {
                 // A middleware measurement run needs no events.
-                if !middleware.is_empty() {
+                if let Some(m) = &middleware {
+                    let target = read_model(&args.model)
+                        .ok()
+                        .and_then(|m| m.meta.target.clone())
+                        .unwrap_or_else(|| "posix".into());
+                    print!("{}", with_lines(String::new(), &m.lines, &target));
                     return Ok(());
                 }
                 return Err(e);
@@ -129,6 +136,11 @@ pub fn handle_measure(args: &MeasureArgs) -> eyre::Result<()> {
     // #583 (ros-contract K59): the silence monitor's and the clock's facts,
     // under the same `measured.<target>` block as the alarm.
     let alarm = with_k59(alarm, &args.run_dir, target);
+    // #628: the middleware threads as tasks, under the same target.
+    let alarm = match &middleware {
+        Some(m) => with_lines(alarm, &m.lines, target),
+        None => alarm,
+    };
     print!("{}", under_measured(&alarm, target, &mut opened));
     print!(
         "{}",
@@ -1175,6 +1187,20 @@ fn interception_dir(run_arg: &Path) -> PathBuf {
 
 /// `alarm` (a `measured.<target>` block, or comments only) with the K59
 /// facts this run gives (#583) added under the same target.
+/// `lines` under `measured.<target>`: appended to `alarm`'s block for the
+/// target where it has one, else under a block of their own.
+fn with_lines(alarm: String, lines: &str, target: &str) -> String {
+    if lines.is_empty() {
+        return alarm;
+    }
+    let head = format!("\nmeasured:\n  {target}:\n");
+    if alarm.contains(&head) {
+        format!("{alarm}{lines}")
+    } else {
+        format!("{alarm}{head}{lines}")
+    }
+}
+
 fn with_k59(alarm: String, run_arg: &Path, target: &str) -> String {
     let (notes, lines) = render_k59(run_arg);
     if lines.is_empty() {
@@ -1792,27 +1818,27 @@ fn header(run: &Run, events_path: &Path, model_path: &Path) -> String {
 /// The `middleware_tasks` comment block from `middleware_jobs.json` (#628),
 /// with `single_level_locks`' parts from `premises.json`; empty for a run
 /// that did not measure the middleware.
-fn render_middleware(run_dir: &Path) -> String {
+fn render_middleware(run_dir: &Path) -> Option<crate::execution::middleware_jobs::Fragment> {
     use crate::execution::middleware_jobs as mj;
-    let Some(dir) = run_dir
+    let dir = run_dir
         .ancestors()
         .take(3)
-        .find(|d| d.join(mj::FILE_NAME).is_file())
-    else {
-        return String::new();
-    };
-    let Ok(text) = std::fs::read_to_string(dir.join(mj::FILE_NAME)) else {
-        return String::new();
-    };
+        .find(|d| d.join(mj::FILE_NAME).is_file())?;
+    let text = std::fs::read_to_string(dir.join(mj::FILE_NAME)).ok()?;
     let snap: mj::Snapshot = match serde_json::from_str(&text) {
         Ok(s) => s,
-        Err(e) => return format!("# middleware_tasks: {} is unreadable: {e}\n", mj::FILE_NAME),
+        Err(e) => {
+            return Some(mj::Fragment {
+                comments: format!("# middleware_tasks: {} is unreadable: {e}\n", mj::FILE_NAME),
+                lines: String::new(),
+            });
+        }
     };
     let premises = std::fs::read_to_string(dir.join(crate::health::premises::FILE_NAME))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .map(|v| mj::premise_parts(&v));
-    mj::render(&snap, premises.as_ref())
+    Some(mj::render(&snap, premises.as_ref()))
 }
 
 #[cfg(test)]

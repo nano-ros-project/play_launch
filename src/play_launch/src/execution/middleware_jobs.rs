@@ -641,10 +641,49 @@ struct Role<'a> {
     by_process: BTreeMap<u32, Vec<&'a Thread>>,
 }
 
-/// The `middleware_tasks` fragment `play_launch measure` prints (ros-contract
-/// #171, `measured.<target>.middleware_tasks`, host-facts.md 3.7): every line
-/// a comment until the pinned ros-contract parses the key.
-pub fn render(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePart>>>) -> String {
+/// What `play_launch measure` prints of a measurement run: comments (what is
+/// not a task and why, the premises), and the lines of
+/// `measured.<target>.middleware_tasks` (ros-contract #171, host-facts.md
+/// 3.7), indented to sit under `measured:` / `  <target>:`; empty where no
+/// thread is a task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fragment {
+    pub comments: String,
+    pub lines: String,
+}
+
+impl Fragment {
+    /// The fragment alone, under `measured.<target>`.
+    pub fn standalone(&self, target: &str) -> String {
+        if self.lines.is_empty() {
+            self.comments.clone()
+        } else {
+            format!("{}\nmeasured:\n  {target}:\n{}", self.comments, self.lines)
+        }
+    }
+}
+
+pub fn render(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePart>>>) -> Fragment {
+    let o = render_text(snap, premises);
+    let Some(at) = o.find("# measured:\n") else {
+        return Fragment {
+            comments: o,
+            lines: String::new(),
+        };
+    };
+    let lines = o[at..]
+        .lines()
+        .skip(2) // `# measured:` and `#   <target>:`
+        .map(|l| format!("{}\n", l.get(2..).unwrap_or("")))
+        .collect();
+    Fragment {
+        comments: o[..at].to_string(),
+        lines,
+    }
+}
+
+/// The fragment as comments throughout, the key lines included.
+fn render_text(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePart>>>) -> String {
     use std::fmt::Write;
     let mut o = String::new();
     let secs = snap.read_ns.saturating_sub(snap.since_ns) as f64 / 1e9;
@@ -659,8 +698,7 @@ pub fn render(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePar
         "#   Taken under the system-call probe, which adds to every system call and context \
          switch of these threads (host 118: about {PROBE_NS_PER_CALL_HOST118} ns and \
          {PROBE_NS_PER_SWITCH_HOST118} ns): a cost includes it, and a gap is not the \
-         unprobed one. A maximum is evidence from this run, not a bound. Commented out: the \
-         key is in ros-contract v0.3.102, newer than the one play_launch pins."
+         unprobed one. A maximum is evidence from this run, not a bound."
     );
     if snap.clashes > 0 {
         let _ = writeln!(
@@ -1105,6 +1143,12 @@ mod classify_tests {
                 threads: vec![
                     thread(vec![cut("recvmsg", 900)]),
                     Thread {
+                        tid: 4,
+                        comm: "periodic".into(),
+                        cuts: vec![cut("clock_nanosleep", 900)],
+                        ..Default::default()
+                    },
+                    Thread {
                         tid: 3,
                         comm: "dq".into(),
                         cuts: vec![{
@@ -1129,15 +1173,14 @@ mod classify_tests {
             }],
         )]
         .into();
-        let text = render(&snap, Some(&parts));
+        let fragment = render(&snap, Some(&parts));
+        let text = &fragment.comments;
+        let lines = &fragment.lines;
         assert!(
             text.contains("OBSERVED in run 2027-01-01_00-00-00 on host118"),
             "{text}"
         );
         assert!(text.contains("under the system-call probe"), "{text}");
-        assert!(text.contains("#         receive_recvUC:\n#           match: { comm: \"recvUC\" }\n#           count: 1\n#           unit: receive\n#           cost: { max: 2.0us, source: measured, n: 9, run: \"2027-01-01_00-00-00\""), "{text}");
-        assert!(text.contains("#             per_message: true"), "{text}");
-        assert!(text.contains("#       rmw_fastrtps_cpp:"), "{text}");
         assert!(text.contains("not a task: \"dq\" (tid 3)"), "{text}");
         assert!(text.contains("takers_complete: failed"), "{text}");
         assert!(text.contains("not a task: [3]"), "{text}");
@@ -1149,7 +1192,23 @@ mod classify_tests {
             text.contains("one_level: unknown: not in premises.json"),
             "{text}"
         );
-        // Every line is a comment: nothing the parser refuses.
+        // The comments are comments; the key's lines sit under a target.
         assert!(text.lines().all(|l| l.starts_with('#')), "{text}");
+        assert!(lines.starts_with("    middleware_tasks:\n      rmw_fastrtps_cpp:\n"), "{lines}");
+
+        // The key parses as ros-contract's `measured.<target>` terms
+        // (v0.3.102, #171), with what the run observed.
+        let yaml = fragment.standalone("posix");
+        let yaml = &yaml[yaml.find("measured:").expect(&yaml)..];
+        let measured: ros_launch_manifest_types::measured::Measured =
+            serde_yaml_ng::from_str(yaml.trim_start_matches("measured:\n").trim_end())
+                .unwrap_or_else(|e| panic!("{e}:\n{yaml}"));
+        let task = &measured.targets["posix"].middleware_tasks["rmw_fastrtps_cpp"]["receive_recvUC"];
+        assert_eq!(task.count, 1);
+        assert_eq!(task.matcher.comm, "recvUC");
+        let timer = &measured.targets["posix"].middleware_tasks["rmw_fastrtps_cpp"]["timer_periodic"];
+        assert_eq!(timer.count, 1);
+        assert!(lines.contains("period: { min: 9.000ms"), "{lines}");
+        assert!(lines.contains("jitter: { max: 1000.0us"), "{lines}");
     }
 }
