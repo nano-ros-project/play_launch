@@ -1779,11 +1779,6 @@ impl Analysis {
         (run.end < window).then_some(run)
     }
 
-    /// `core` with each callback that a message releases released by a
-    /// period and a jitter instead, as [`certificate::case`] states it. The
-    /// jitter holds how late what sends the message can end and how long the
-    /// message is on its way. That a run keeps it is not proved. A callback
-    /// released by several streams, or with a fact missing, stays as it is.
     /// The period and jitter a message releases `callback` with, as
     /// [`Self::stated`] states it, where nothing about it is missing.
     pub fn stated_release(&self, callback: &str) -> Option<Arrival> {
@@ -1861,6 +1856,11 @@ impl Analysis {
             .collect()
     }
 
+    /// `core` with each callback that a message releases released by a
+    /// period and a jitter instead, as [`certificate::case`] states it. The
+    /// jitter holds how late what sends the message can end and how long the
+    /// message is on its way. That a run keeps it is not proved. A callback
+    /// released by several streams, or with a fact missing, stays as it is.
     pub fn stated(&self, core: &Core) -> Core {
         let mut core = core.clone();
         for c in core.threads.iter_mut().flat_map(|t| &mut t.callbacks) {
