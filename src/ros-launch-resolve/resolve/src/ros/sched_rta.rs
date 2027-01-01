@@ -4958,6 +4958,16 @@ fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> 
     None
 }
 
+/// Records `answer` for callback `n` unless one of its other tasks
+/// (`split_timers`, `Analysis::split_streams`) was answered otherwise than
+/// `bounded`: a callback stated as several tasks is answered by the least
+/// of them.
+fn keep_least<'a>(answers: &mut BTreeMap<&'a str, String>, n: &'a str, answer: String) {
+    if answers.get(n).is_none_or(|a| a == "bounded") {
+        answers.insert(n, answer);
+    }
+}
+
 /// Whether callback `name` of `core` is released by several timers and
 /// nothing else: [`certificate::split_timers`] states it.
 fn several_timers(core: &Core, name: &str) -> bool {
@@ -6421,9 +6431,7 @@ impl Responses {
                 if let Some(n) = names.get(ix(claim.task)) {
                     // A callback stated as several tasks (`split_timers`) is
                     // answered by the least of them: `bounded` only where all are.
-                    if by_callback.get(n.as_str()).is_none_or(|a| a == "bounded") {
-                        by_callback.insert(n, answer);
-                    }
+                    keep_least(&mut by_callback, n, answer);
                 }
             }
         }
@@ -6440,20 +6448,14 @@ impl Responses {
                     let answer = said(&case.id, ix(claim.task));
                     if let Some(n) = names.get(ix(claim.task)) {
                         // The least of a callback's tasks (`split_timers`).
-                        if by_stream.get(n.as_str()).is_none_or(|a| a == "bounded") {
-                            by_stream.insert(n, answer.clone());
-                        }
+                        keep_least(&mut by_stream, n, answer.clone());
                         // A case's answer stands; among a system's tasks
                         // for one callback, the least.
-                        match by_callback.get(n.as_str()) {
-                            None => {
-                                by_callback.insert(n, answer);
-                                from_systems.insert(n);
-                            }
-                            Some(a) if from_systems.contains(n.as_str()) && a == "bounded" => {
-                                by_callback.insert(n, answer);
-                            }
-                            Some(_) => {}
+                        if !by_callback.contains_key(n.as_str()) {
+                            from_systems.insert(n);
+                        }
+                        if from_systems.contains(n.as_str()) {
+                            keep_least(&mut by_callback, n, answer);
                         }
                     }
                 }
@@ -8695,8 +8697,25 @@ overrides:
             kind(&tampered, "/brake")
         );
     }
+    /// Whichever of a callback's tasks is answered first, a refusal of any
+    /// one of them is the callback's answer.
+    #[test]
+    fn a_callback_of_several_tasks_keeps_the_least_answer() {
+        for order in [["bounded", "not_shown"], ["not_shown", "bounded"]] {
+            let mut answers = BTreeMap::new();
+            for a in order {
+                keep_least(&mut answers, "/brake/obstacles", a.to_string());
+            }
+            assert_eq!(answers["/brake/obstacles"], "not_shown", "{order:?}");
+        }
+        let mut answers = BTreeMap::new();
+        keep_least(&mut answers, "/x", "bounded".into());
+        keep_least(&mut answers, "/x", "bounded".into());
+        assert_eq!(answers["/x"], "bounded");
+    }
+
     /// A callback stated as several tasks is answered by the least of them:
-    /// where the checker refuses one of `/brake/obstacles`' two tasks and
+    /// where the checker refuses either of `/brake/obstacles`' two tasks and
     /// accepts the other, brake is neither proved nor `lean`.
     #[test]
     fn a_callback_of_several_tasks_is_refused_where_one_task_is() {
@@ -8720,48 +8739,52 @@ overrides:
             "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
             "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
         );
-        let mut r = on_quiet(&fan_in, &plan);
-        let (system, names) = &r.systems[0];
-        let (at, second) = system
-            .cases
-            .iter()
-            .zip(names)
-            .enumerate()
-            .find_map(|(k, (_, n))| {
-                let brake: Vec<usize> = (0..n.len())
-                    .filter(|&i| n[i] == "/brake/obstacles")
-                    .collect();
-                (brake.len() == 2).then(|| (k, brake[1]))
-            })
-            .unwrap();
-        let id = system.cases[at].id.clone();
-        // Every claim bounded but brake's second task's.
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("rta-check-one-refused");
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(
-                &exe,
-                format!(
-                    "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+        // Either task refused, whichever order the answers are read in.
+        for which in [0, 1] {
+            let mut r = on_quiet(&fan_in, &plan);
+            let (system, names) = &r.systems[0];
+            let (at, refused) = system
+                .cases
+                .iter()
+                .zip(names)
+                .enumerate()
+                .find_map(|(k, (_, n))| {
+                    let brake: Vec<usize> = (0..n.len())
+                        .filter(|&i| n[i] == "/brake/obstacles")
+                        .collect();
+                    (brake.len() == 2).then(|| (k, brake[which]))
+                })
+                .unwrap();
+            let id = system.cases[at].id.clone();
+            // Every claim bounded but that one of brake's tasks, in each line that
+            // states its CPU (the case and its `-given` twin).
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join(format!("rta-check-refuses-{which}"));
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(
+                    &exe,
+                    format!(
+                        "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
                      json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
-                     c['claims']:\n            a = 'not_shown' if (c['id'], k['task']) == \
-                     ('{id}', {second}) else 'bounded'\n            \
+                     c['claims']:\n            a = 'not_shown' if c['id'].startswith('{id}') \
+                     and k['task'] == {refused} else 'bounded'\n            \
                      print(json.dumps({{'id': c['id'], 'task': k['task'], 'answer': a}}))\n"
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-            executable(&exe);
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                executable(&exe);
+            }
+            r.check_with_lean(&Checker::Found(exe));
+            let brake = r.paths.iter().find(|p| p.node == "/brake").unwrap();
+            assert!(
+                !matches!(brake.kind, Kind::Proved { .. }),
+                "{:?}",
+                brake.kind
+            );
+            assert!(!brake.lean, "task {which}: {:?}", brake.kind);
         }
-        r.check_with_lean(&Checker::Found(exe));
-        let brake = r.paths.iter().find(|p| p.node == "/brake").unwrap();
-        assert!(
-            !matches!(brake.kind, Kind::Proved { .. }),
-            "{:?}",
-            brake.kind
-        );
-        assert!(!brake.lean, "{:?}", brake.kind);
     }
 
     /// #429: a set of one CPU confines a thread to it, as `core` does.
