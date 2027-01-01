@@ -167,6 +167,7 @@ pub mod ftti;
 pub mod joint;
 pub mod pool;
 pub mod simulate;
+pub mod tree;
 
 /// The one route search and its input, from ros-contract (v0.3.74, #31).
 pub use ros_launch_manifest_route::{route, search};
@@ -181,7 +182,7 @@ pub const HORIZON: Ns = 60_000_000_000;
 pub const STREAMS: usize = 64;
 
 /// Steps of one window search before it is taken as one that never closes.
-const STEPS: u32 = 1_000_000;
+pub(crate) const STEPS: u32 = 1_000_000;
 
 /// Runs of one callback counted one by one before only the window is used.
 const RUNS: u64 = 256;
@@ -1405,6 +1406,9 @@ fn least(a: Option<End>, b: Option<End>) -> Option<End> {
 pub struct Analysis {
     /// The verdict of every callback, by core, in the order given.
     pub verdicts: Vec<Vec<Verdict>>,
+    /// Each verdict's outcome before stream trees lowered it (#663): what
+    /// [`Analysis::most_work`] reads, so a tree figure feeds nothing.
+    rounds: Vec<Vec<Outcome>>,
     /// Each core's known work, as [`Analysis::most_work`] counts it.
     work: Vec<(Vec<Pairs>, Ns)>,
     /// The period and jitter of each callback that one stream releases by a
@@ -1788,9 +1792,9 @@ impl Analysis {
     /// longest response time. Work in the window was released since then, and
     /// `d` of it, less one round of blocking, is already done.
     pub fn most_work(&self, core: usize, window: Ns) -> Option<Ns> {
-        let longest = self.verdicts[core]
+        let longest = self.rounds[core]
             .iter()
-            .map(|v| match &v.outcome {
+            .map(|o| match o {
                 Outcome::Bounded(x) => Some(*x),
                 Outcome::Unbounded { known, .. } => *known,
                 Outcome::Overloaded | Outcome::Unsettled => None,
@@ -2013,6 +2017,34 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
             }
         }
     }
+    // #663: a tree of messages from a timer on one CPU, counted by its
+    // root's releases (ros-contract's format 21). One way: it may lower a
+    // member's figure and feeds nothing back.
+    let rounds: Vec<Vec<Outcome>> = verdicts
+        .iter()
+        .map(|c| c.iter().map(|v| v.outcome.clone()).collect())
+        .collect();
+    #[cfg(test)]
+    let skip = NO_TREES.with(|n| n.get());
+    #[cfg(not(test))]
+    let skip = false;
+    if !skip {
+        tree::apply(
+            cores,
+            &mut verdicts,
+            settled,
+            &outside,
+            |core, thread, callback| {
+                let t = &cores[core].threads[thread];
+                Level {
+                    core,
+                    thread,
+                    rank: (t.dispatch == Dispatch::Ranked).then(|| t.callbacks[callback].rank),
+                }
+                .blocking(cores)
+            },
+        );
+    }
     let work = cores
         .iter()
         .map(|core| {
@@ -2060,6 +2092,7 @@ fn analyse_ticked(cores: &[Core], ticks: &BTreeMap<String, Ns>) -> Analysis {
         .collect();
     Analysis {
         verdicts,
+        rounds,
         work,
         messages,
         outside,
@@ -2092,6 +2125,13 @@ impl Known {
             },
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Leave out the stream-tree pass (#663), for the test that it feeds
+    /// nothing back.
+    static NO_TREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -2878,5 +2918,29 @@ mod tests {
             "{:?}",
             seen.longest
         );
+    }
+
+    /// #663: the stream-tree pass feeds nothing back. With and without it,
+    /// on seed 2741 (whose bounds only the trees give), everything the
+    /// analysis carries besides its verdicts is the same: the rounds, the
+    /// releases seen from outside each CPU, the stated messages, the runs and
+    /// the most work, and only verdicts differ.
+    #[test]
+    fn the_tree_pass_changes_only_the_verdicts() {
+        let core = crate::tree::tests_seed_2741();
+        let with = analyse(std::slice::from_ref(&core));
+        NO_TREES.with(|n| n.set(true));
+        let without = analyse(std::slice::from_ref(&core));
+        NO_TREES.with(|n| n.set(false));
+        assert_ne!(with.verdicts, without.verdicts, "the trees lower seed 2741");
+        assert_eq!(with.rounds, without.rounds);
+        assert_eq!(with.work, without.work);
+        assert_eq!(with.messages, without.messages);
+        assert_eq!(with.outside, without.outside);
+        assert_eq!(with.runs, without.runs);
+        assert_eq!(with.from_tick, without.from_tick);
+        for w in [3_000, 20_000] {
+            assert_eq!(with.most_work(0, w), without.most_work(0, w));
+        }
     }
 }

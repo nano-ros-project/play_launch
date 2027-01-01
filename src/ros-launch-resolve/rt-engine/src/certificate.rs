@@ -62,7 +62,7 @@ pub use ros_launch_manifest_cert::format::{
     ExternalLeg, Found, Leg, LockFacts, LockProtocol, Origin, PinnedBy, Policy, Pool as PoolHead,
     PoolCase, PoolClaim, PoolFacts, PoolJob, Priority, Producer, REnds, Releases, Route,
     RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts, Taker, TaskRef as End,
-    TaskTailCost as TailCost,
+    TaskTailCost as TailCost, Tree,
 };
 
 /// The case format this writes (`format` in rlm's document) where no
@@ -106,6 +106,152 @@ pub const FORMAT_CLUSTER_IRQ: u64 = 12;
 /// a timer on its own level and core, which format 6 refuses. No routes or
 /// chains: a format 13 line with either is a decode error.
 pub const FORMAT_JOINT: u64 = 13;
+
+/// `core` with each load of several pairs (#161) made one load per pair,
+/// each its own task: charged together they give at least the least of
+/// them in any window. A case of it charges more than the engine did, so its
+/// claims are not the engine's figures for every callback; it is used for a
+/// stream tree's format 21 copy alone, whose members' claims the tree answers
+/// (as ros-contract's golden over seed 2741 states such a load, #663).
+pub fn split_pairs(core: &Core) -> Core {
+    let mut out = core.clone();
+    out.loads = core
+        .loads
+        .iter()
+        .flat_map(|l| {
+            let mut one = l.clone();
+            one.also.clear();
+            let rest = l.also.iter().enumerate().map(move |(k, &w)| crate::Load {
+                name: format!("{}#{}", l.name, k + 1),
+                above: l.above,
+                work: crate::Fact::Known(w),
+                also: vec![],
+                after: l.after.clone(),
+            });
+            std::iter::once(one).chain(rest)
+        })
+        .collect();
+    out
+}
+
+/// The format of a system with stream trees (ros-contract v0.3.100, #663):
+/// format 13 with `trees`. Each tree is a root stated `"proved"` and the
+/// streams of its case that connect members to it, one message per parent
+/// job. `RlmProofs.Check.treeCheck_system_sound`: in every run keeping format
+/// 13's run model with the streams well formed and the tree covered, every
+/// job of a member answered at `R_m` ends within `R_m` of its own release.
+/// A member's own claim is answered `bounded` where its `R` is at least
+/// `R_m` (on a case of origin `"actual"`); the others keep format 13's
+/// answers.
+pub const FORMAT_TREES: u64 = 21;
+
+/// The id of a system's format 21 copy ([`tree_system`]).
+pub fn tree_id(id: &str) -> String {
+    format!("{id}-tree")
+}
+
+/// The stream trees of `system` (#663): on each case, every task stated
+/// `"proved"` that sends a stream to a task of the same case is a root, and
+/// the streams that reach from it within the case, each consumer fed by one
+/// stream, are its tree. A consumer fed by several streams shares its queue
+/// and is left out with its subtree, since format 21 shows no tree over one.
+pub fn trees_of(system: &SystemCase) -> Vec<Tree> {
+    let fed = |e: End| system.streams.iter().filter(|s| s.consumer == e).count();
+    let mut out = Vec::new();
+    let mut taken: Vec<u64> = Vec::new();
+    for (c, case) in system.cases.iter().enumerate() {
+        for (t, task) in case.facts.tasks.iter().enumerate() {
+            if task.releases.is_some_and(|r| r != Releases::Proved) {
+                continue;
+            }
+            let root = End {
+                case: at(c),
+                task: at(t),
+            };
+            if fed(root) > 0 {
+                continue;
+            }
+            let mut members = vec![root];
+            let mut streams = Vec::new();
+            let mut k = 0;
+            while k < members.len() {
+                let parent = members[k];
+                for (i, st) in system.streams.iter().enumerate() {
+                    let i = i as u64;
+                    if st.producer == parent
+                        && st.consumer.case == root.case
+                        && fed(st.consumer) == 1
+                        && !members.contains(&st.consumer)
+                        && !taken.contains(&i)
+                    {
+                        members.push(st.consumer);
+                        streams.push(i);
+                    }
+                }
+                k += 1;
+            }
+            if !streams.is_empty() {
+                taken.extend(&streams);
+                out.push(Tree {
+                    root,
+                    streams,
+                    one_message_per_job: true,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// `system`'s format 21 copy with `trees` (#663): its id and its cases'
+/// suffixed ([`tree_id`]), so its answers never stand for another line's;
+/// its streams' producers stated proved where they are roots. No routes or
+/// chains. `sections` has each case's stated blocking: a tree charges every
+/// task in no tree with that task's own answer, so a task the system claims
+/// nothing for (a load) is claimed at the least bound the checker accepts
+/// ([`crate::joint::least`]).
+pub fn tree_system(system: &SystemCase, trees: Vec<Tree>, sections: &[Ns]) -> SystemCase {
+    let mut out = SystemCase {
+        format: FORMAT_TREES,
+        id: tree_id(&system.id),
+        routes: None,
+        chains: None,
+        trees: Some(trees),
+        ..system.clone()
+    };
+    for c in &mut out.cases {
+        c.id = tree_id(&c.id);
+        // Format 21 shows no tree on a case that states a tail. The engine
+        // charges each run its cost and its tail together, and its bound
+        // ends at the end of the tail, so each task's tail is folded into its
+        // cost and `R` ends at the tail, as the engine counts it.
+        if let Some(TailCosts::PerTask(tails)) = c.facts.tail_cost.take() {
+            for t in tails {
+                let task = &mut c.facts.tasks[ix(t.task)];
+                task.cost = task.cost.saturating_add(t.cost);
+            }
+        }
+        c.facts.tail_cost = None;
+        c.facts.tail = Some(false);
+        c.r_ends = Some(REnds::Tail);
+        for t in &mut c.facts.tasks {
+            t.releases.get_or_insert(Releases::Proved);
+        }
+    }
+    for (c, &section) in out.cases.iter_mut().zip(sections) {
+        let claimed: Vec<u64> = c.claims.iter().map(|cl| cl.task).collect();
+        let more: Vec<Claim> = (0..c.facts.tasks.len())
+            .filter(|&i| !claimed.contains(&at(i)))
+            .filter_map(|i| crate::joint::least(&c.facts, i, section))
+            .collect();
+        c.claims.extend(more);
+        c.claims.sort_by_key(|cl| cl.task);
+    }
+    for t in out.trees.iter().flatten() {
+        out.cases[ix(t.root.case)].facts.tasks[ix(t.root.task)].releases = Some(Releases::Proved);
+    }
+    out
+}
 
 /// The format of a core on one CPU of a pool's set, below the pool
 /// (ros-contract #208, v0.3.85): a pool case and a format 5 case of the

@@ -830,3 +830,218 @@ fn levels_that_were_refused_are_stated_and_proved_where_the_checker_answers() {
     );
     assert!(proved > 0, "no claim on such a level was proved");
 }
+
+/// Seed 2741 of the attack generator (#659, #663): three threads at one
+/// priority on one CPU, a timer's messages releasing the other five
+/// callbacks in a tree, and the rclcpp threads' callbacks waiting a pass.
+/// Counted one by one, its bounds raise each other without end.
+fn seed_2741() -> ros_launch_rt_engine::Core {
+    use ros_launch_rt_engine::{
+        Arrival, Blocking, Callback, Core, Dispatch, Fact, Load, Release, Thread,
+    };
+    let after = |callback: &str, transit| Release::After {
+        callback: callback.into(),
+        transit: Fact::Known(transit),
+    };
+    let cb = |name: &str, cost, rank, tail, releases| Callback {
+        name: name.into(),
+        cost: Fact::Known(cost),
+        best: Some(cost),
+        releases: vec![releases],
+        rank,
+        tail,
+    };
+    let thread = |name: &str, dispatch, callbacks| Thread {
+        name: name.into(),
+        priority: 2,
+        dispatch,
+        callbacks,
+        missing: vec![],
+    };
+    Core {
+        threads: vec![
+            thread(
+                "t2",
+                Dispatch::Ranked,
+                vec![
+                    cb("t2/c0", 451, 0, 0, after("t1/c0", 1212)),
+                    cb("t2/c1", 46, 2, 0, after("t0/c0", 526)),
+                    cb("t2/c2", 1126, 0, 14, after("t1/c0", 0)),
+                ],
+            ),
+            thread(
+                "t1",
+                Dispatch::AnyOrder,
+                vec![cb("t1/c0", 68, 0, 0, after("t0/c1", 202))],
+            ),
+            thread(
+                "t0",
+                Dispatch::AnyOrder,
+                vec![
+                    cb(
+                        "t0/c0",
+                        255,
+                        2,
+                        0,
+                        Release::Every(Fact::Known(Arrival {
+                            period: 7000,
+                            jitter: 3922,
+                        })),
+                    ),
+                    cb("t0/c1", 91, 0, 0, after("t0/c0", 0)),
+                ],
+            ),
+        ],
+        loads: vec![Load {
+            name: "load0".into(),
+            above: None,
+            work: Fact::Known((
+                41,
+                Arrival {
+                    period: 10_000,
+                    jitter: 4368,
+                },
+            )),
+            also: vec![(
+                164,
+                Arrival {
+                    period: 30_000,
+                    jitter: 29_836,
+                },
+            )],
+            after: None,
+        }],
+        blocking: vec![Blocking {
+            name: "section0".into(),
+            longest: Fact::Known(608),
+        }],
+    }
+}
+
+/// #663: seed 2741's tree bounds, written as ros-contract's format 21 and
+/// judged by its checker. Every member is claimed at the engine's figure
+/// and answered `bounded` from the tree, and the tree holds. Control: each
+/// member claimed at a figure below what the tree gives is refused.
+#[test]
+fn seed_2741_is_proved_through_its_stream_tree() {
+    use ros_launch_rt_engine::{
+        Fact, Outcome, Release,
+        certificate::{End, Stream, at, system_case, tree_system, trees_of},
+        tree::TREE,
+    };
+    let core = seed_2741();
+    let analysis = analyse(std::slice::from_ref(&core));
+    let verdicts = &analysis.verdicts[0];
+    for v in verdicts {
+        assert!(
+            matches!(v.outcome, Outcome::Bounded(_))
+                && v.shares.iter().any(|s| s.name.starts_with(TREE)),
+            "{v:?}"
+        );
+    }
+    let stated = analysis.stated(&core);
+    let producer = || Producer {
+        name: "ros-launch-rt-engine".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let premises = Premises {
+        budgeted: false,
+        suspends: false,
+    };
+    // Its load states two windows, which no one task gives: each is a task
+    // of its own for the tree's copy (`split_pairs`).
+    let c = case(
+        &ros_launch_rt_engine::certificate::split_pairs(&stated),
+        verdicts,
+        "seed-2741",
+        producer(),
+        premises,
+    )
+    .unwrap();
+    let names: Vec<&str> = core
+        .threads
+        .iter()
+        .flat_map(|t| t.callbacks.iter().map(|c| c.name.as_str()))
+        .collect();
+    let streams: Vec<Stream> = core
+        .threads
+        .iter()
+        .flat_map(|t| &t.callbacks)
+        .enumerate()
+        .filter_map(|(i, c)| match c.releases.as_slice() {
+            [
+                Release::After {
+                    callback,
+                    transit: Fact::Known(d),
+                },
+            ] => Some(Stream {
+                consumer: End {
+                    case: at(0),
+                    task: at(i),
+                },
+                producer: End {
+                    case: at(0),
+                    task: at(names.iter().position(|n| n == callback).unwrap()),
+                },
+                best: 0,
+                dmin: 0,
+                dmax: *d,
+            }),
+            _ => None,
+        })
+        .collect();
+    let system = system_case("seed-2741", producer(), vec![c], streams);
+    let trees = trees_of(&system);
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    assert_eq!(trees[0].streams.len(), 5);
+    let tree = tree_system(&system, trees, &[608]);
+    let members: Vec<u64> = (0..names.len() as u64).collect();
+    for m in &members {
+        let claim = tree.cases[0].claims.iter().find(|c| c.task == *m).unwrap();
+        assert_eq!(
+            Outcome::Bounded(claim.r),
+            verdicts[*m as usize].outcome,
+            "the engine's figure is claimed"
+        );
+    }
+    let mut below = tree.clone();
+    for cl in &mut below.cases[0].claims {
+        if members.contains(&cl.task) {
+            cl.r = 1000;
+        }
+    }
+    line(&tree).unwrap();
+    line(&below).unwrap();
+    let Ok(exe) = std::env::var("RTA_CHECK") else {
+        eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable (seed 2741's tree)");
+        return;
+    };
+    let answers = ask(&exe, line(&tree).unwrap() + "\n");
+    let bounded: Vec<u64> = answers
+        .iter()
+        .filter(|a| a["answer"] == "bounded")
+        .filter_map(|a| a["task"].as_u64())
+        .filter(|t| members.contains(t))
+        .collect();
+    let held = answers
+        .iter()
+        .any(|a| a.get("tree").is_some() && a["holds"] == true && a.get("member").is_none());
+    eprintln!(
+        "lean-rta: seed 2741: {} of {} members proved through the tree; tree holds: {held}",
+        bounded.len(),
+        members.len()
+    );
+    assert!(held, "{answers:#?}");
+    assert_eq!(bounded.len(), members.len(), "{answers:#?}");
+    let low = ask(&exe, line(&below).unwrap() + "\n");
+    let low_bounded = low
+        .iter()
+        .filter(|a| a["answer"] == "bounded")
+        .filter_map(|a| a["task"].as_u64())
+        .filter(|t| members.contains(t))
+        .count();
+    assert_eq!(
+        low_bounded, 0,
+        "a claim below the tree's figure is refused: {low:#?}"
+    );
+}
