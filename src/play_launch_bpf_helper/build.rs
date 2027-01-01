@@ -29,9 +29,19 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("watch.bpf.o");
     let clang = env::var("CLANG").unwrap_or_else(|_| "clang".into());
     // -g: the kernel's type information (BTF) comes from the debug info.
+    // The system-call programs read call numbers and argument registers,
+    // which differ by architecture: watch.bpf.c has a table for each, and
+    // refuses to build for any other.
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86_64") => "-D__TARGET_ARCH_x86",
+        Ok("aarch64") => "-D__TARGET_ARCH_arm64",
+        other => {
+            panic!("watch.bpf.c knows the system calls of x86_64 and aarch64 only, not {other:?}")
+        }
+    };
     let status = Command::new(&clang)
         .args([
-            "-O2", "-g", "-target", "bpf", "-mcpu=v3", "-Wall", "-Werror",
+            "-O2", "-g", "-target", "bpf", "-mcpu=v3", "-Wall", "-Werror", arch,
         ])
         // Relative, as before: cargo runs this in the package directory, and
         // the path is what the object's debug info names.

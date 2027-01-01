@@ -22,6 +22,12 @@ pub struct RealtimeSettings {
     /// Watch the real-time nodes' CPUs for threads the plan does not have.
     #[serde(default)]
     pub watch_cpus: super::cpu_watch::WatchCpus,
+    /// Measure the real-time processes' middleware threads as tasks (#628,
+    /// ros-contract #171): attach the CPU watch's system-call programs and
+    /// write `middleware_jobs.json`. They run on every system call of the
+    /// host and slow the measured threads, so only a measurement run asks.
+    #[serde(default)]
+    pub measure_middleware: bool,
     /// Keep other programs off the real-time nodes' CPUs.
     #[serde(default)]
     pub partition_cpus: super::partition::PartitionCpus,

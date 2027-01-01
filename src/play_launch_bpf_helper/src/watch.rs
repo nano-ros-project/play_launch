@@ -1,6 +1,6 @@
 //! Loads `watch.bpf.c`, gives up the capabilities, and reads the totals.
 
-use crate::protocol::{CpuUsage, Sleep, ThreadUsage};
+use crate::protocol::{CpuUsage, Cut, Jobs, Sleep, ThreadJobs, ThreadUsage};
 use aya::{Btf, Ebpf, include_bytes_aligned, maps::Map, programs::BtfTracePoint};
 use std::{
     collections::BTreeSet,
@@ -73,6 +73,70 @@ struct Sleeps {
 const _: () = assert!(size_of::<Slot>() == 40 && size_of::<Cpu>() == 72 + 40 * SLOTS);
 const _: () = assert!(size_of::<Sleeps>() == 8 + 16 * SLEEPS);
 
+/// `CALL_SLOTS` in watch.bpf.c, and its candidates' names in the order of
+/// `candidate()` there, whose numbers are the target's (x86_64 or aarch64,
+/// picked by build.rs; `syscall_table_tests` pins each).
+const CALL_SLOTS: usize = 4096;
+const CANDIDATES: [&str; 12] = [
+    "recvmsg",
+    "recvfrom",
+    "recvmmsg",
+    "epoll_wait",
+    "epoll_pwait",
+    "poll",
+    "ppoll",
+    "select",
+    "pselect6",
+    "clock_nanosleep",
+    "nanosleep",
+    "futex_wait",
+];
+
+/// `struct cut` in watch.bpf.c.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CutRecord {
+    entered: u64,
+    blocked_ns: u64,
+    jobs: u64,
+    cost_sum: u64,
+    cost_max: u64,
+    calls_max: u64,
+    gap_max: u64,
+    gap_min: u64,
+    ret_at: u64,
+    ret_cpu: u64,
+    ret_calls: u64,
+    received: u64,
+    ret_positive: u64,
+    ret_zero: u64,
+    ret_timed_out: u64,
+    ret_error: u64,
+}
+
+/// `struct call` in watch.bpf.c.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CallRecord {
+    tid: u32,
+    tgid: u32,
+    nr: u32,
+    cand: u32,
+    enter: u64,
+    calls: u64,
+    other: u64,
+    cpu_ns: u64,
+    on_since: u64,
+    fd: i32,
+    fd_pad: u32,
+    fds: [u32; 4],
+    fd_received: [u64; 4],
+    fd_overflow: u64,
+    cut: [CutRecord; 12],
+}
+
+const _: () = assert!(size_of::<CutRecord>() == 128 && size_of::<CallRecord>() == 120 + 128 * 12);
+
 pub struct Watch {
     cpus: Vec<u32>,
     table: *const Cpu,
@@ -83,12 +147,16 @@ pub struct Watch {
     /// was.
     taken: Vec<u64>,
     last_read: u64,
+    /// The threads' system calls, where a measurement run asked (#628).
+    calls: Option<(*const CallRecord, *const AtomicU64)>,
     /// Holds the program attached.
     _bpf: Ebpf,
 }
 
 impl Watch {
-    pub fn start(cpus: &[u32]) -> Result<Self, String> {
+    /// `syscalls`: attach the system-call programs, leaving out the process
+    /// it names (0 for none).
+    pub fn start(cpus: &[u32], syscalls: Option<u32>) -> Result<Self, String> {
         if let Some(cpu) = cpus.iter().find(|&&c| c as usize >= CPUS) {
             return Err(format!("CPU {cpu} is out of range"));
         }
@@ -133,6 +201,35 @@ impl Watch {
         program
             .attach()
             .map_err(|e| text("cannot attach", &with_causes(&e)))?;
+        let calls = if let Some(skip) = syscalls {
+            let records =
+                map(&mut bpf, "calls", CALL_SLOTS * size_of::<CallRecord>())? as *const CallRecord;
+            let measuring = map(&mut bpf, "measuring", 3 * 8)? as *const AtomicU64;
+            // SAFETY: within the mapping, before anything is attached.
+            unsafe { (*measuring.add(2)).store(u64::from(skip), Relaxed) };
+            for (name, event) in [("jobs_enter", "sys_enter"), ("jobs_exit", "sys_exit")] {
+                let p: &mut BtfTracePoint = bpf
+                    .program_mut(name)
+                    .ok_or("the system-call program is missing from this build")?
+                    .try_into()
+                    .map_err(|e| text("wrong program type", &e))?;
+                p.load(event, &btf)
+                    .map_err(|e| text("the kernel refused the program", &with_causes(&e)))?;
+                p.attach()
+                    .map_err(|e| text("cannot attach", &with_causes(&e)))?;
+            }
+            // The switch program keeps the threads' CPU time from now on.
+            for cpu in 0..CPUS {
+                // SAFETY: within the map; the program reads the field only.
+                unsafe {
+                    let w = &raw mut (*table.add(cpu)).watched;
+                    w.write_volatile(w.read_volatile() | 2);
+                }
+            }
+            Some((records, measuring))
+        } else {
+            None
+        };
         drop_capabilities()?;
         let started = now();
         Ok(Self {
@@ -144,6 +241,7 @@ impl Watch {
             // SAFETY: the mapping lives until the process ends.
             planned: unsafe { std::slice::from_raw_parts(planned, PLANNED_WORDS) },
             now_planned: BTreeSet::new(),
+            calls,
             _bpf: bpf,
         })
     }
@@ -161,6 +259,61 @@ impl Watch {
             self.planned[p as usize / 64].fetch_and(!(1 << (p % 64)), Relaxed);
         }
         self.now_planned = next;
+    }
+
+    /// The threads' system calls and jobs, where `start` asked for them.
+    pub fn read_jobs(&self) -> Option<Jobs> {
+        let (records, measuring) = self.calls?;
+        let mut threads = Vec::new();
+        for k in 0..CALL_SLOTS {
+            // SAFETY: within the map; the programs write plain integers, and
+            // a torn copy is corrected by the next reading.
+            let c = unsafe { records.add(k).read_volatile() };
+            if c.tid == 0 || !self.now_planned.contains(&c.tgid) {
+                continue;
+            }
+            threads.push(ThreadJobs {
+                tid: c.tid,
+                process: c.tgid,
+                calls: c.calls,
+                other_calls: c.other,
+                cpu_ns: c.cpu_ns,
+                received_on: c
+                    .fds
+                    .iter()
+                    .zip(c.fd_received)
+                    .filter(|(fd, _)| **fd != 0)
+                    .map(|(fd, n)| (fd - 1, n))
+                    .collect(),
+                received_elsewhere: c.fd_overflow,
+                cuts: c
+                    .cut
+                    .iter()
+                    .zip(CANDIDATES)
+                    .filter(|(u, _)| u.entered > 0)
+                    .map(|(u, name)| Cut {
+                        call: name.to_string(),
+                        entered: u.entered,
+                        blocked_ns: u.blocked_ns,
+                        jobs: u.jobs,
+                        cost_sum_ns: u.cost_sum,
+                        cost_max_ns: u.cost_max,
+                        calls_per_job_max: u.calls_max,
+                        gap_max_ns: u.gap_max,
+                        gap_min_ns: u.gap_min,
+                        received: u.received,
+                        returned_positive: u.ret_positive,
+                        returned_zero: u.ret_zero,
+                        timed_out: u.ret_timed_out,
+                        failed: u.ret_error,
+                    })
+                    .collect(),
+            });
+        }
+        threads.sort_by_key(|t| (t.process, t.tid));
+        // SAFETY: as above.
+        let clashes = unsafe { (*measuring.add(1)).load(Relaxed) };
+        Some(Jobs { threads, clashes })
     }
 
     pub fn read(&mut self) -> Vec<CpuUsage> {
@@ -448,5 +601,150 @@ mod tests {
         c.prio = 120;
         let u = usage(3, &c, 5_000);
         assert_eq!((u.ordinary_ns, u.real_time[0].ns), (4_000, 100));
+    }
+}
+
+#[cfg(test)]
+mod syscall_table_tests {
+    //! The system-call numbers in watch.bpf.c's `candidate()` are the
+    //! architecture's: on another, 47 is not `recvmsg` (aarch64's is
+    //! `fallocate`), and a measurement run would cut jobs at the wrong calls
+    //! with nothing to say so.
+
+    use super::CANDIDATES;
+
+    const SOURCE: &str = include_str!("watch.bpf.c");
+
+    /// `(number, candidate index + 1, name)` of one architecture's block.
+    fn block(arch: &str) -> Vec<(u32, u32, String)> {
+        let begin = format!("/* BEGIN {arch}");
+        let start = SOURCE.find(&begin).unwrap_or_else(|| panic!("no {begin}"));
+        let end = SOURCE[start..]
+            .find(&format!("/* END {arch} */"))
+            .unwrap_or_else(|| panic!("no END {arch}"));
+        SOURCE[start..start + end]
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim().strip_prefix("case ")?;
+                let (nr, rest) = l.split_once(':')?;
+                let rest = rest.trim().strip_prefix("return ")?;
+                let (ix, rest) = rest.split_once(';')?;
+                let name = rest.trim().strip_prefix("/*")?.strip_suffix("*/")?.trim();
+                Some((
+                    nr.trim().parse().ok()?,
+                    ix.trim().parse().ok()?,
+                    name.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Each row names the candidate its index is, and no number or index
+    /// appears twice.
+    fn consistent(rows: &[(u32, u32, String)]) {
+        for (nr, ix, name) in rows {
+            let expected = CANDIDATES[(*ix - 1) as usize];
+            let expected = expected
+                .strip_suffix("_wait")
+                .filter(|_| *ix == 12)
+                .unwrap_or(expected);
+            assert_eq!(
+                name, expected,
+                "case {nr} returns {ix}, which is {expected}"
+            );
+        }
+        let mut nrs: Vec<_> = rows.iter().map(|r| r.0).collect();
+        nrs.sort();
+        nrs.dedup();
+        assert_eq!(nrs.len(), rows.len(), "a number appears twice");
+    }
+
+    /// x86_64 (arch/x86/entry/syscalls/syscall_64.tbl).
+    const X86_64: [(&str, u32); 12] = [
+        ("recvmsg", 47),
+        ("recvfrom", 45),
+        ("recvmmsg", 299),
+        ("epoll_wait", 232),
+        ("epoll_pwait", 281),
+        ("poll", 7),
+        ("ppoll", 271),
+        ("select", 23),
+        ("pselect6", 270),
+        ("clock_nanosleep", 230),
+        ("nanosleep", 35),
+        ("futex", 202),
+    ];
+
+    /// aarch64 (include/uapi/asm-generic/unistd.h): no epoll_wait, poll or
+    /// select.
+    const AARCH64: [(&str, u32); 9] = [
+        ("recvmsg", 212),
+        ("recvfrom", 207),
+        ("recvmmsg", 243),
+        ("epoll_pwait", 22),
+        ("ppoll", 73),
+        ("pselect6", 72),
+        ("clock_nanosleep", 115),
+        ("nanosleep", 101),
+        ("futex", 98),
+    ];
+
+    fn matches(rows: &[(u32, u32, String)], table: &[(&str, u32)]) {
+        let got: Vec<(String, u32)> = rows.iter().map(|r| (r.2.clone(), r.0)).collect();
+        let want: Vec<(String, u32)> = table.iter().map(|(n, nr)| (n.to_string(), *nr)).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn each_block_is_its_architectures_table() {
+        let x86 = block("x86_64");
+        let arm = block("aarch64");
+        consistent(&x86);
+        consistent(&arm);
+        matches(&x86, &X86_64);
+        matches(&arm, &AARCH64);
+    }
+
+    /// The block for the architecture this is built for agrees with the C
+    /// library's own numbers, so the tables above are checked against
+    /// something other than themselves on each target we build.
+    #[test]
+    fn the_targets_block_agrees_with_libc() {
+        #[cfg(target_arch = "x86_64")]
+        let (rows, libc_nrs) = (
+            block("x86_64"),
+            vec![
+                libc::SYS_recvmsg,
+                libc::SYS_recvfrom,
+                libc::SYS_recvmmsg,
+                libc::SYS_epoll_wait,
+                libc::SYS_epoll_pwait,
+                libc::SYS_poll,
+                libc::SYS_ppoll,
+                libc::SYS_select,
+                libc::SYS_pselect6,
+                libc::SYS_clock_nanosleep,
+                libc::SYS_nanosleep,
+                libc::SYS_futex,
+            ],
+        );
+        #[cfg(target_arch = "aarch64")]
+        let (rows, libc_nrs) = (
+            block("aarch64"),
+            vec![
+                libc::SYS_recvmsg,
+                libc::SYS_recvfrom,
+                libc::SYS_recvmmsg,
+                libc::SYS_epoll_pwait,
+                libc::SYS_ppoll,
+                libc::SYS_pselect6,
+                libc::SYS_clock_nanosleep,
+                libc::SYS_nanosleep,
+                libc::SYS_futex,
+            ],
+        );
+        let got: Vec<i64> = rows.iter().map(|r| i64::from(r.0)).collect();
+        let want: Vec<i64> = libc_nrs;
+        assert_eq!(got, want);
     }
 }

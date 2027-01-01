@@ -45,12 +45,23 @@ fn main() {
             Ok(_) => {}
         }
         let reply = match (serde_json::from_str(&line), &mut watch) {
-            (Ok(Request::Start { cpus }), None) => match watch::Watch::start(&cpus) {
+            (
+                Ok(Request::Start {
+                    cpus,
+                    syscalls,
+                    syscalls_skip,
+                }),
+                None,
+            ) => match watch::Watch::start(&cpus, syscalls.then_some(syscalls_skip)) {
                 Ok(w) => {
                     watch = Some(w);
                     Reply::Ready
                 }
                 Err(e) => Reply::Failed(e),
+            },
+            (Ok(Request::ReadJobs), Some(w)) => match w.read_jobs() {
+                Some(j) => Reply::Jobs(j),
+                None => Reply::Failed("`Start` did not ask for `syscalls`".into()),
             },
             (Ok(Request::Read { planned }), Some(w)) => {
                 w.set_planned(&planned);

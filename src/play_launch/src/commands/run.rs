@@ -253,6 +253,13 @@ async fn run_direct(
     if common.contract_opts.record_events {
         runtime_config.interception.events = true;
     }
+    // A single-node run watches no CPUs, so it has nothing to measure with.
+    if common.contract_opts.measure_middleware || runtime_config.realtime.measure_middleware {
+        eyre::bail!(
+            "--measure-middleware (realtime.measure_middleware) needs `launch` or `up`: \
+             `run` does not watch the real-time CPUs"
+        );
+    }
     // `decide` takes the enforcement mode because on `launch`/`up` a non-`off`
     // mode IMPLIES interception — the hooks are the rule engine's only event
     // source (issue #0031). `run` builds no rule engine and refuses every

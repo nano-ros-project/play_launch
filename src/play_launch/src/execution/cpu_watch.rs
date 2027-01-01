@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 
 /// The helper's own file, so the two sides cannot differ.
 #[path = "../../../play_launch_bpf_helper/src/protocol.rs"]
-mod protocol;
+pub mod protocol;
 use protocol::{CpuUsage, Reply, Request, ThreadUsage};
 
 pub const HELPER: &str = "play_launch_bpf_helper";
@@ -76,6 +76,10 @@ pub enum Finding {
     /// that is not watched is never reported as one that found nothing
     /// (play_launch #229).
     NotWatched { why: String },
+    /// A middleware measurement run (#628): the system-call programs are
+    /// attached, so every system call on the host costs more and the
+    /// measured threads' timings include the probe.
+    Measuring,
     /// A planned real-time thread was ready and did not get the CPU, though
     /// nothing more urgent ran.
     Displaced {
@@ -225,7 +229,7 @@ struct Helper {
 }
 
 impl Helper {
-    async fn start(path: &Path, cpus: &BTreeSet<u32>) -> Result<Self, String> {
+    async fn start(path: &Path, cpus: &BTreeSet<u32>, syscalls: bool) -> Result<Self, String> {
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -244,7 +248,12 @@ impl Helper {
             from,
         };
         let cpus = cpus.iter().copied().collect();
-        match helper.ask(&Request::Start { cpus }).await? {
+        let start = Request::Start {
+            cpus,
+            syscalls,
+            syscalls_skip: std::process::id(),
+        };
+        match helper.ask(&start).await? {
             Reply::Ready => Ok(helper),
             other => Err(format!("unexpected answer {other:?}")),
         }
@@ -299,14 +308,20 @@ pub struct NotStarted {
 
 /// Watch `cpus` until play_launch ends. `Err` says why nothing is watched;
 /// when it was asked for, the Health page says so too ([`Finding::NotWatched`]).
-pub async fn start(cpus: &BTreeSet<u32>, log_dir: PathBuf) -> Result<(), NotStarted> {
+/// `measure`: a middleware measurement run (#628), which also attaches the
+/// system-call programs and writes [`super::middleware_jobs::FILE_NAME`].
+pub async fn start(
+    cpus: &BTreeSet<u32>,
+    log_dir: PathBuf,
+    measure: bool,
+) -> Result<(), NotStarted> {
     let Some(path) = find_helper() else {
         return Err(NotStarted {
             why: format!("{HELPER} was not found"),
             asked: false,
         });
     };
-    let mut helper = match Helper::start(&path, cpus).await {
+    let mut helper = match Helper::start(&path, cpus, measure).await {
         Ok(h) => h,
         Err(why) => {
             let asked = has_capabilities(&path);
@@ -316,6 +331,12 @@ pub async fn start(cpus: &BTreeSet<u32>, log_dir: PathBuf) -> Result<(), NotStar
             return Err(NotStarted { why, asked });
         }
     };
+    let since = now_ns();
+    let host = super::middleware_jobs::host();
+    let run = log_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     tokio::spawn(async move {
         let mut judge = Judge::default();
         let mut tick = tokio::time::interval(AUDIT_PERIOD);
@@ -343,7 +364,32 @@ pub async fn start(cpus: &BTreeSet<u32>, log_dir: PathBuf) -> Result<(), NotStar
             };
             SLEEP_BOOK.lock().unwrap().add(&usage, threads_of(&planned));
             judge.observe(Instant::now(), &planned, usage, &thread_name);
-            *FINDINGS.lock().unwrap() = judge.findings(Instant::now());
+            let mut findings = judge.findings(Instant::now());
+            if measure {
+                findings.push(Finding::Measuring);
+                match helper.ask(&Request::ReadJobs).await {
+                    Ok(Reply::Jobs(jobs)) => {
+                        use super::middleware_jobs as mj;
+                        let snapshot = mj::Snapshot {
+                            note: mj::NOTE.into(),
+                            run: run.clone(),
+                            host: host.clone(),
+                            read_ns: now_ns(),
+                            since_ns: since,
+                            clashes: jobs.clashes,
+                            processes: mj::assemble(
+                                &jobs,
+                                &mj::planned(),
+                                &mj::census_processes(),
+                                &mj::Proc,
+                            ),
+                        };
+                        mj::write(&log_dir, &snapshot).await;
+                    }
+                    other => warn!("The middleware measurement could not be read: {other:?}"),
+                }
+            }
+            *FINDINGS.lock().unwrap() = findings;
             let file = log_dir.join(FILE_NAME);
             if let Ok(text) = serde_json::to_string_pretty(&judge.report())
                 && let Err(e) = tokio::fs::write(&file, text).await
@@ -353,6 +399,17 @@ pub async fn start(cpus: &BTreeSet<u32>, log_dir: PathBuf) -> Result<(), NotStar
         }
     });
     Ok(())
+}
+
+/// `CLOCK_MONOTONIC`, ns, the clock the helper's figures are in.
+fn now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 /// Whether the helper's file holds the capabilities it needs, as `getcap`
@@ -589,7 +646,7 @@ impl Judge {
         let taken = |f: &Finding| match f {
             Finding::Foreign { longest, .. } | Finding::Unnamed { longest, .. } => *longest,
             Finding::Displaced { total, .. } => *total,
-            Finding::NotWatched { .. } => Duration::MAX,
+            Finding::NotWatched { .. } | Finding::Measuring => Duration::MAX,
         };
         out.sort_by_key(|f| std::cmp::Reverse(taken(f)));
         out

@@ -217,6 +217,11 @@ pub struct RunInfo {
     /// a contract (play_launch #142).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detection: Option<serde_json::Value>,
+    /// #628: a middleware measurement run, whose real-time threads were
+    /// slowed by the CPU watch's system-call programs. Their timings are not
+    /// a normal run's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub measure_middleware: bool,
 }
 
 impl RunInfo {
@@ -242,6 +247,7 @@ impl RunInfo {
             accepted_errors: None,
             intra_process_off: None,
             detection: None,
+            measure_middleware: false,
         }
     }
 
@@ -394,6 +400,11 @@ pub fn record_accepted_errors(errors: Vec<String>) {
     update_run_info(|info| info.accepted_errors = Some(errors));
 }
 
+/// Record that this is a middleware measurement run (#628).
+pub fn record_measure_middleware() {
+    update_run_info(|info| info.measure_middleware = true);
+}
+
 /// Record the composables loaded with intra-process comms off (#375).
 pub fn record_intra_process_off(composables: Vec<String>) {
     update_run_info(|info| info.intra_process_off = Some(composables));
@@ -468,6 +479,7 @@ mod tests {
             accepted_errors: None,
             intra_process_off: None,
             detection: None,
+            measure_middleware: false,
         };
         let path = attach(dir.path(), info).unwrap();
         assert_eq!(path, dir.path().join(LOG_FILE_NAME));

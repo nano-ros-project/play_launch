@@ -9,6 +9,11 @@ touched between switches), with this CPU watched and with another one watched.
 usage: drive.py <ordinary|fifo> <name=helper[,name=helper...]> <bench> <cpu>
                 <other-cpu> <reps> <out.json>
 
+A helper written `<path>+syscalls` also attaches its system-call programs
+(#628), which run at every system call, the bench's pipe reads and writes
+included; `<path>+syscalls+planned` also enters the bench's process in the
+plan, so those programs measure it as they measure a node.
+
 Each named helper must hold cap_bpf,cap_perfmon (`scripts/setcap_container.sh
 <dir>`); naming two (say main's build and a branch's) alternates them in every
 round, so drift on the host falls on both. `fifo` runs the bench as a node of
@@ -84,15 +89,26 @@ try:
         if cpus is None:
             return fn()
         path, cpus, full = cpus
+        # `<path>+syscalls`: the helper with its system-call programs (#628);
+        # `+planned` after it: the bench's process planned, as a measured
+        # node's is.
+        planned = path.endswith("+planned")
+        path = path.removesuffix("+planned")
+        syscalls = path.endswith("+syscalls")
+        path = path.removesuffix("+syscalls")
         h = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        h.stdin.write(json.dumps({"Start": {"cpus": cpus}}) + "\n")
+        h.stdin.write(json.dumps({"Start": {"cpus": cpus, "syscalls": syscalls}}) + "\n")
         h.stdin.flush()
         line = h.stdout.readline()
         if "Ready" not in line:
             sys.exit(f"helper: {line!r}")
+        if planned:
+            h.stdin.write(json.dumps({"Read": {"planned": [proc.pid]}}) + "\n")
+            h.stdin.flush()
+            h.stdout.readline()
         try:
             result = fn()
-            h.stdin.write(json.dumps({"Read": {"planned": []}}) + "\n")
+            h.stdin.write(json.dumps({"Read": {"planned": [proc.pid] if planned else []}}) + "\n")
             h.stdin.flush()
             u = json.loads(h.stdout.readline())["Usage"][0]
             named = sum(t["ns"] for t in u["real_time"])

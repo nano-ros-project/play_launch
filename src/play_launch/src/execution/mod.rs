@@ -9,6 +9,7 @@ pub mod intra_process_off;
 pub mod isolation;
 pub mod lifecycle_autostart;
 pub mod memory_lock;
+pub mod middleware_jobs;
 pub mod middleware_transport;
 pub mod node_cmdline;
 pub mod partition;

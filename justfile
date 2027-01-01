@@ -396,10 +396,16 @@ check-bpf-loops:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p tmp
-    obj=tmp/watch.bpf.check.o
-    clang -O2 -g -target bpf -mcpu=v3 -Wall -Werror \
-        -c src/play_launch_bpf_helper/src/watch.bpf.c -o "$obj"
-    python3 scripts/bpf_cfg_acyclic.py "$obj" tp_btf/sched_switch
+    # Both architectures it has system-call tables for, each program.
+    for arch in x86 arm64; do
+        obj=tmp/watch.bpf.check.$arch.o
+        clang -O2 -g -target bpf -mcpu=v3 -Wall -Werror -D__TARGET_ARCH_$arch \
+            -c src/play_launch_bpf_helper/src/watch.bpf.c -o "$obj"
+        for prog in tp_btf/sched_switch tp_btf/sys_enter tp_btf/sys_exit; do
+            echo -n "$arch $prog: "
+            python3 scripts/bpf_cfg_acyclic.py "$obj" "$prog"
+        done
+    done
 
 # The helper that keeps other programs off the real-time CPUs. No ROS needed.
 build-partition-helper:
