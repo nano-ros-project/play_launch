@@ -57,12 +57,12 @@ use crate::{Arrival, Core, Dispatch, Fact, Ns, Outcome, Release, Verdict};
 // the names this crate has always used. Their integers are unit-free; here
 // they are nanoseconds, and an index is a task's or a case's place.
 pub use ros_launch_manifest_cert::format::{
-    AboveLoad as PoolAbove, BelowCase, Chain, Check, Cluster, ClusterCase, ClusterClaim,
-    ClusterFacts, CoreCase as Case, CoreClaim as Claim, CoreFacts as Facts, CoreTask as Task,
-    ExternalLeg, Found, Leg, LockFacts, LockProtocol, Origin, PinnedBy, Policy, Pool as PoolHead,
-    PoolCase, PoolClaim, PoolFacts, PoolJob, Priority, Producer, REnds, Releases, Route,
-    RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts, Taker, TaskRef as End,
-    TaskTailCost as TailCost,
+    AboveLoad as PoolAbove, BelowCase, CacheStream, Chain, Check, Cluster, ClusterCase,
+    ClusterClaim, ClusterFacts, CoreCase as Case, CoreClaim as Claim, CoreFacts as Facts,
+    CoreTask as Task, ExternalLeg, Found, Hop, Leg, LockFacts, LockProtocol, Origin, PinnedBy,
+    Policy, Pool as PoolHead, PoolCase, PoolClaim, PoolFacts, PoolJob, Priority, Producer, REnds,
+    Releases, Route, RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts, Taker,
+    TaskRef as End, TaskTailCost as TailCost, Timer, Tree,
 };
 
 /// The case format this writes (`format` in rlm's document) where no
@@ -106,6 +106,308 @@ pub const FORMAT_CLUSTER_IRQ: u64 = 12;
 /// a timer on its own level and core, which format 6 refuses. No routes or
 /// chains: a format 13 line with either is a decode error.
 pub const FORMAT_JOINT: u64 = 13;
+
+/// What [`split_timers`] and [`crate::Analysis::split_streams`] append to a
+/// callback's name for its second and later releases: `t/c#release1` is
+/// `t/c`'s second release.
+pub const SPLIT_MARK: &str = "#release";
+
+/// The index among its callback's releases of the release the task `name`
+/// stands for ([`SPLIT_MARK`]): 0 for a callback's own name.
+pub fn split_index(name: &str) -> usize {
+    name.split_once(SPLIT_MARK)
+        .and_then(|(_, i)| i.parse().ok())
+        .unwrap_or(0)
+}
+
+/// The callback a task written by [`split_timers`] stands for.
+pub fn split_base(name: &str) -> &str {
+    name.split(SPLIT_MARK).next().unwrap_or(name)
+}
+
+/// `core` with each callback that several timers release, and nothing else
+/// releases, written as one callback per timer (#663, ros-contract #235):
+/// the first keeps its name, the others take [`SPLIT_MARK`] and an index.
+/// [`case`] states them as tasks sharing one queue slot, each claimed at
+/// the callback's figure. Sound because the callback's jobs are exactly the
+/// union of its timers' releases, served in arrival order from one queue:
+/// each release is a job of its own costing at most the callback's cost
+/// (each copy keeps that cost, and the engine never runs two releases as
+/// one run costing more: a run it charges is one callback's cost and
+/// tail), and each task states its own timer's period and jitter. The
+/// order within a level is not what the checker's rules read, and two
+/// pending releases served in one run only remove work. A callback any
+/// message releases is left as it is, and its case refused.
+pub fn split_timers(core: &Core) -> Core {
+    let mut out = core.clone();
+    for t in &mut out.threads {
+        let mut callbacks = Vec::new();
+        for cb in &t.callbacks {
+            let timers = cb.releases.len() > 1
+                && cb
+                    .releases
+                    .iter()
+                    .all(|r| matches!(r, Release::Every(Fact::Known(_))));
+            if !timers {
+                callbacks.push(cb.clone());
+                continue;
+            }
+            for (i, r) in cb.releases.iter().enumerate() {
+                let mut one = cb.clone();
+                if i > 0 {
+                    one.name = format!("{}{SPLIT_MARK}{i}", cb.name);
+                }
+                one.releases = vec![r.clone()];
+                debug_assert_eq!(one.cost, cb.cost, "a release costs the callback's cost");
+                callbacks.push(one);
+            }
+        }
+        t.callbacks = callbacks;
+    }
+    out
+}
+
+/// `core` with each load of several pairs (#161) made one load per pair,
+/// each its own task: charged together they give at least the least of
+/// them in any window. A case of it charges more than the engine did, so its
+/// claims are not the engine's figures for every callback; it is used for a
+/// stream tree's format 21 copy alone, whose members' claims the tree answers
+/// (as ros-contract's golden over seed 2741 states such a load, #663).
+pub fn split_pairs(core: &Core) -> Core {
+    let mut out = core.clone();
+    out.loads = core
+        .loads
+        .iter()
+        .flat_map(|l| {
+            let mut one = l.clone();
+            one.also.clear();
+            let rest = l.also.iter().enumerate().map(move |(k, &w)| crate::Load {
+                name: format!("{}#{}", l.name, k + 1),
+                above: l.above,
+                work: crate::Fact::Known(w),
+                also: vec![],
+                after: l.after.clone(),
+            });
+            std::iter::once(one).chain(rest)
+        })
+        .collect();
+    out
+}
+
+/// The format of a system with stream trees (ros-contract v0.3.100; a shared
+/// queue is covered since v0.3.101, #235; #663):
+/// format 13 with `trees`. Each tree is a root stated `"proved"` and the
+/// streams of its case that connect members to it, one message per parent
+/// job. `RlmProofs.Check.treeCheck_system_sound`: in every run keeping format
+/// 13's run model with the streams well formed and the tree covered, every
+/// job of a member answered at `R_m` ends within `R_m` of its own release.
+/// A member's own claim is answered `bounded` where its `R` is at least
+/// `R_m` (on a case of origin `"actual"`); the others keep format 13's
+/// answers.
+pub const FORMAT_TREES: u64 = 21;
+
+/// The format of a system whose routes cross sampled hops (ros-contract
+/// v0.3.96, #225; play_launch #616): format 18 with `cache_streams`, each a
+/// stream into a cache that a timer task reads, a reader's `timer:
+/// {max_gap}`, and a route's `hops` in place of `streams`. A cache hop is
+/// charged `R + dmax + Tmax + J` of the reader (`walkS`,
+/// `sampled_route_sound`), and the producer must emit in order into it
+/// (`J + R + dmax <= T + best + dmin`).
+pub const FORMAT_SAMPLED: u64 = 19;
+
+/// The id of a system's format 21 copy ([`tree_system`]).
+pub fn tree_id(id: &str) -> String {
+    format!("{id}-tree")
+}
+
+/// The stream trees of `system` (#663): on each case, every task stated
+/// `"proved"` that sends a stream to a task of the same case is a root, and
+/// the streams that reach from it within the case, each consumer fed by one
+/// stream, are its tree. A consumer fed by several streams shares its queue
+/// and is left out with its subtree, since format 21 shows no tree over one.
+pub fn trees_of(system: &SystemCase) -> Vec<Tree> {
+    let fed = |e: End| system.streams.iter().filter(|s| s.consumer == e).count();
+    let mut out = Vec::new();
+    let mut taken: Vec<u64> = Vec::new();
+    for (c, case) in system.cases.iter().enumerate() {
+        for (t, task) in case.facts.tasks.iter().enumerate() {
+            if task.releases.is_some_and(|r| r != Releases::Proved) {
+                continue;
+            }
+            let root = End {
+                case: at(c),
+                task: at(t),
+            };
+            if fed(root) > 0 {
+                continue;
+            }
+            let mut members = vec![root];
+            let mut streams = Vec::new();
+            let mut k = 0;
+            while k < members.len() {
+                let parent = members[k];
+                for (i, st) in system.streams.iter().enumerate() {
+                    let i = i as u64;
+                    if st.producer == parent
+                        && st.consumer.case == root.case
+                        && fed(st.consumer) == 1
+                        && !members.contains(&st.consumer)
+                        && !taken.contains(&i)
+                    {
+                        members.push(st.consumer);
+                        streams.push(i);
+                    }
+                }
+                k += 1;
+            }
+            if !streams.is_empty() {
+                taken.extend(&streams);
+                out.push(Tree {
+                    root,
+                    streams,
+                    one_message_per_job: true,
+                });
+            }
+        }
+    }
+    // A timer task that shares a queue slot ([`split_timers`]) is a task in
+    // no tree here, charged with its own answer; [`with_slot_roots`] writes
+    // the other reading.
+    out
+}
+
+/// `tree`, a format 21 copy, with each timer task that shares a queue slot
+/// ([`split_timers`]) and is in no tree made the root of a tree of its own,
+/// with no streams, as ros-contract's golden `tree-shared-slot-timers`
+/// states two timers on one queue; `None` where there is none. Its id takes
+/// `-roots`. Both readings are written, since neither shows what the other
+/// does: as a task in no tree such a timer is charged with its own answer,
+/// which the checker may not give beside the case's messages; as a root it
+/// is answered over its whole tree window, far above its own figure, and a
+/// claim below that keeps every tree of its case from being shown (both
+/// measured, #663).
+///
+/// Taking a proved answer from either reading is sound (nros 241) on three
+/// conditions, which this keeps: the two state the same facts, every task,
+/// period, jitter, cost, slot, stream and claim alike, and differ only in
+/// their trees and ids ([`same_facts`], asserted here); each answer is read
+/// from the one line it came from, whose id it keeps; and neither is built
+/// from the other's answers: both come from the engine's verdicts alone,
+/// and nothing a checker answers is written into either.
+pub fn with_slot_roots(tree: &SystemCase) -> Option<SystemCase> {
+    let mut out = tree.clone();
+    let trees = out.trees.get_or_insert_with(Vec::new);
+    let mut added = false;
+    for (c, case) in tree.cases.iter().enumerate() {
+        let Some(slot) = &case.facts.slot else {
+            continue;
+        };
+        for t in 0..case.facts.tasks.len() {
+            let root = End {
+                case: at(c),
+                task: at(t),
+            };
+            let shared = slot
+                .iter()
+                .enumerate()
+                .any(|(o, &s)| o != t && s == slot[t]);
+            let fed = tree.streams.iter().any(|s| s.consumer == root);
+            let placed = trees.iter().any(|tr| {
+                tr.root == root
+                    || tr
+                        .streams
+                        .iter()
+                        .any(|&i| tree.streams[ix(i)].consumer == root)
+            });
+            if shared && !fed && !placed {
+                trees.push(Tree {
+                    root,
+                    streams: Vec::new(),
+                    one_message_per_job: true,
+                });
+                added = true;
+            }
+        }
+    }
+    if !added {
+        return None;
+    }
+    out.id = format!("{}-roots", tree.id);
+    for c in &mut out.cases {
+        c.id = format!("{}-roots", c.id);
+    }
+    assert!(
+        same_facts(tree, &out),
+        "the two readings state the same facts"
+    );
+    Some(out)
+}
+
+/// Whether `a` and `b` state the same facts: their cases' tasks, slots,
+/// locks, tails, claims and origins, and their streams, all alike; only
+/// their ids and trees may differ ([`with_slot_roots`]).
+pub fn same_facts(a: &SystemCase, b: &SystemCase) -> bool {
+    let strip = |s: &SystemCase| {
+        let mut s = s.clone();
+        s.id = String::new();
+        s.trees = None;
+        for c in &mut s.cases {
+            c.id = String::new();
+        }
+        s
+    };
+    strip(a) == strip(b)
+}
+
+/// `system`'s format 21 copy with `trees` (#663): its id and its cases'
+/// suffixed ([`tree_id`]), so its answers never stand for another line's;
+/// its streams' producers stated proved where they are roots. No routes or
+/// chains. `sections` has each case's stated blocking: a tree charges every
+/// task in no tree with that task's own answer, so a task the system claims
+/// nothing for (a load) is claimed at the least bound the checker accepts
+/// ([`crate::joint::least`]).
+pub fn tree_system(system: &SystemCase, trees: Vec<Tree>, sections: &[Ns]) -> SystemCase {
+    let mut out = SystemCase {
+        format: FORMAT_TREES,
+        id: tree_id(&system.id),
+        routes: None,
+        chains: None,
+        trees: Some(trees),
+        ..system.clone()
+    };
+    for c in &mut out.cases {
+        c.id = tree_id(&c.id);
+        // Format 21 shows no tree on a case that states a tail. The engine
+        // charges each run its cost and its tail together, and its bound
+        // ends at the end of the tail, so each task's tail is folded into its
+        // cost and `R` ends at the tail, as the engine counts it.
+        if let Some(TailCosts::PerTask(tails)) = c.facts.tail_cost.take() {
+            for t in tails {
+                let task = &mut c.facts.tasks[ix(t.task)];
+                task.cost = task.cost.saturating_add(t.cost);
+            }
+        }
+        c.facts.tail_cost = None;
+        c.facts.tail = Some(false);
+        c.r_ends = Some(REnds::Tail);
+        for t in &mut c.facts.tasks {
+            t.releases.get_or_insert(Releases::Proved);
+        }
+    }
+    for (c, &section) in out.cases.iter_mut().zip(sections) {
+        let claimed: Vec<u64> = c.claims.iter().map(|cl| cl.task).collect();
+        let more: Vec<Claim> = (0..c.facts.tasks.len())
+            .filter(|&i| !claimed.contains(&at(i)))
+            .filter_map(|i| crate::joint::least(&c.facts, i, section))
+            .collect();
+        c.claims.extend(more);
+        c.claims.sort_by_key(|cl| cl.task);
+    }
+    for t in out.trees.iter().flatten() {
+        out.cases[ix(t.root.case)].facts.tasks[ix(t.root.task)].releases = Some(Releases::Proved);
+    }
+    out
+}
 
 /// The format of a core on one CPU of a pool's set, below the pool
 /// (ros-contract #208, v0.3.85): a pool case and a format 5 case of the
@@ -217,6 +519,12 @@ pub fn system_case(
         streams,
         routes: None,
         chains: None,
+        // Format 19's cache streams (ros-contract v0.3.96): none yet (#616).
+        cache_streams: None,
+        // Format 21's stream trees (ros-contract v0.3.100): none yet (#663).
+        trees: None,
+        // Format 22's curve streams (ros-contract v0.3.102): none yet (#679).
+        curve_streams: None,
     }
 }
 
@@ -234,6 +542,13 @@ pub trait SystemCaseExt {
     fn routes_copy(&self) -> Option<SystemCase>;
     /// Its routes, none where it has none.
     fn route_list(&self) -> &[Route];
+    /// Add a cache stream, once, and state its reader a timer with tick gap
+    /// `max_gap`; the stream's index. Only the routes copy states them
+    /// (format 19, [`FORMAT_SAMPLED`]).
+    fn push_cache(&mut self, stream: CacheStream, max_gap: Ns) -> u64;
+    /// [`SystemCase::joint`] without what only format 19 reads: its cache
+    /// streams and its readers' tick gaps.
+    fn plain_joint(&self) -> SystemCase;
     /// Its chains, none where it has none.
     fn chain_list(&self) -> &[Chain];
 }
@@ -256,6 +571,11 @@ impl SystemCaseExt for SystemCase {
             return None;
         }
         let mut copy = self.clone();
+        if copy.route_list().iter().any(|r| r.hops.is_some()) {
+            copy.format = FORMAT_SAMPLED;
+        } else {
+            strip_sampled(&mut copy);
+        }
         copy.id = routes_id(&self.id);
         for c in &mut copy.cases {
             c.id = routes_id(&c.id);
@@ -267,9 +587,112 @@ impl SystemCaseExt for SystemCase {
         self.routes.as_deref().unwrap_or_default()
     }
 
+    fn push_cache(&mut self, stream: CacheStream, max_gap: Ns) -> u64 {
+        let reader =
+            &mut self.cases[ix(stream.consumer.case)].facts.tasks[ix(stream.consumer.task)];
+        reader.timer = Some(Timer { max_gap });
+        let list = self.cache_streams.get_or_insert_with(Vec::new);
+        match list.iter().position(|c| c == &stream) {
+            Some(k) => at(k),
+            None => {
+                list.push(stream);
+                at(list.len() - 1)
+            }
+        }
+    }
+
+    fn plain_joint(&self) -> SystemCase {
+        let mut j = self.joint();
+        strip_sampled(&mut j);
+        j
+    }
+
     fn chain_list(&self) -> &[Chain] {
         self.chains.as_deref().unwrap_or_default()
     }
+}
+
+/// `s` without format 19's cache streams and tick gaps.
+fn strip_sampled(s: &mut SystemCase) {
+    s.cache_streams = None;
+    s.curve_streams = None;
+    for t in s.cases.iter_mut().flat_map(|c| &mut c.facts.tasks) {
+        t.timer = None;
+    }
+}
+
+/// The total ros-contract's checker finds for a format 19 route from
+/// `start` over `hops` (`walkS`): each task's claimed `R`, each releasing
+/// stream's `dmax`, and for each cache stream its `dmax` and its reader's
+/// tick gap and jitter. `Err` says why the walk does not go through, where
+/// the checker answers `unknown`: a task with no claim, a stream that is not
+/// from the task before it, a reader with no tick gap, or a producer that
+/// need not emit into the cache in order.
+pub fn hops_total(s: &SystemCase, start: End, hops: &[Hop]) -> Result<Ns, String> {
+    let task = |e: End| &s.cases[ix(e.case)].facts.tasks[ix(e.task)];
+    let claimed = |e: End| {
+        s.claimed(e)
+            .ok_or_else(|| format!("task {} of case {} has no claim", e.task, e.case))
+    };
+    let mut at_ = start;
+    let mut total = claimed(at_)?;
+    for hop in hops {
+        match *hop {
+            Hop::Stream(k) => {
+                let st = s
+                    .streams
+                    .get(ix(k))
+                    .ok_or_else(|| format!("no stream {k}"))?;
+                if st.producer != at_ {
+                    return Err(format!("stream {k} is not from the task before it"));
+                }
+                at_ = st.consumer;
+                total = total.saturating_add(st.dmax).saturating_add(claimed(at_)?);
+            }
+            Hop::Cache(k) => {
+                let st = s
+                    .cache_streams
+                    .as_deref()
+                    .and_then(|c| c.get(ix(k)))
+                    .ok_or_else(|| format!("no cache stream {k}"))?;
+                if st.producer != at_ {
+                    return Err(format!("cache stream {k} is not from the task before it"));
+                }
+                let r = claimed(at_)?;
+                let p = task(at_);
+                if p.period == 0
+                    || p.jitter.saturating_add(r).saturating_add(st.dmax)
+                        > p.period.saturating_add(st.best).saturating_add(st.dmin)
+                {
+                    return Err(format!(
+                        "the writer of {} can emit out of order: its jitter, response and \
+                         delivery ({} ns) pass its period ({} ns)",
+                        st.endpoint,
+                        p.jitter.saturating_add(r).saturating_add(st.dmax),
+                        p.period
+                    ));
+                }
+                let reader = task(st.consumer);
+                let Some(Timer { max_gap }) = reader.timer else {
+                    return Err(format!("the reader of {} states no tick gap", st.endpoint));
+                };
+                at_ = st.consumer;
+                total = total
+                    .saturating_add(st.dmax)
+                    .saturating_add(max_gap)
+                    .saturating_add(reader.jitter)
+                    .saturating_add(claimed(at_)?);
+            }
+            // Format 22's curve hop (ros-contract v0.3.102): the engine
+            // writes none yet, and charges none, until #679.
+            Hop::Curve(k) => {
+                return Err(format!(
+                    "curve hop {k}: the engine does not charge a curve hop yet (format 22, #679)"
+                ));
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// The tasks with each one's tail charged to its cost: what the checker
@@ -347,13 +770,6 @@ pub fn below_case(
 /// Why a core cannot be stated in the checker's model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unfit {
-    /// A thread runs several callbacks in an order nothing states: rclcpp's
-    /// own executor.
-    SeveralCallbacks(String),
-    /// A thread that runs its callbacks by rank shares its priority with
-    /// another. The model orders a whole level by rank, and no rank relates
-    /// the callbacks of two threads.
-    RanksInTie(String),
     /// Released by several streams, or by another callback's message that
     /// [`crate::Analysis::stated`] did not turn into a period and a jitter.
     NotPeriodic(String),
@@ -423,6 +839,8 @@ pub fn case(
     let mut work: Vec<(i64, u32, Ns, Arrival, Option<String>)> = Vec::new();
     // Each task's tail, by task.
     let mut tails: Vec<Ns> = Vec::new();
+    // Each task's `waits`, by task.
+    let mut waiting: Vec<bool> = Vec::new();
     if let Some(t) = core.threads.iter().find(|t| t.dispatch == Dispatch::Pooled) {
         return Err(Unfit::Pooled(t.name.clone()));
     }
@@ -430,9 +848,31 @@ pub fn case(
         if let Some(m) = t.missing.first() {
             return Err(Unfit::Missing(m.clone()));
         }
-        if t.dispatch != Dispatch::Ranked && t.callbacks.len() > 1 {
-            return Err(Unfit::SeveralCallbacks(t.name.clone()));
-        }
+        // rclcpp's executor serves a snapshot of what was ready: a callback
+        // made ready during a pass waits for the next one, so its runs do
+        // not keep the level's in-order premise. Its callbacks are stated
+        // `waits: true` and answered by passes (ros-contract #232,
+        // `Rta/Passes.lean`).
+        // A callback [`split_timers`] wrote once per timer is one callback.
+        let callbacks = |o: &crate::Thread| {
+            o.callbacks
+                .iter()
+                .filter(|c| !c.name.contains(SPLIT_MARK))
+                .count()
+        };
+        let snapshot = |o: &crate::Thread| o.dispatch != Dispatch::Ranked && callbacks(o) > 1;
+        // A level holding such a thread, or two threads of several callbacks
+        // that take turns, is stated at one rank: any order among equal ranks
+        // covers each executor's order and their interleaving (ros-contract
+        // #232), and so claims no order across them.
+        let level: Vec<&crate::Thread> = core
+            .threads
+            .iter()
+            .filter(|o| o.priority == t.priority)
+            .collect();
+        let one_rank = level.iter().any(|o| snapshot(o))
+            || level.iter().filter(|o| callbacks(o) > 1).count() >= 2;
+        let waits = snapshot(t);
         let mut ranks: Vec<i64> = t.callbacks.iter().map(|c| c.rank).collect();
         ranks.sort_unstable_by(|a, b| b.cmp(a));
         ranks.dedup();
@@ -445,10 +885,7 @@ pub fn case(
         // (ros-contract's equal ranks, #139), and the ranked thread's ranks
         // come after. Two threads that both run by rank take turns, which no
         // rank order states.
-        let ranked_tie = ranks.len() > 1 && !ties.is_empty();
-        if ranked_tie && ties.iter().any(|o| o.callbacks.len() > 1) {
-            return Err(Unfit::RanksInTie(t.name.clone()));
-        }
+        let ranked_tie = ranks.len() > 1 && !ties.is_empty() && !one_rank;
         // A one-callback thread tied with a thread that runs by rank.
         let beside_ranked = ties.iter().any(|o| {
             let mut r: Vec<i64> = o.callbacks.iter().map(|c| c.rank).collect();
@@ -466,7 +903,7 @@ pub fn case(
                 [Release::Every(Fact::Missing(m))] => return Err(Unfit::Missing(m.clone())),
                 _ => return Err(Unfit::NotPeriodic(cb.name.clone())),
             };
-            let rank = if beside_ranked {
+            let rank = if beside_ranked || one_rank {
                 0
             } else {
                 ranks.iter().position(|&r| r == cb.rank).unwrap() as u32 + u32::from(ranked_tie)
@@ -474,6 +911,7 @@ pub fn case(
             let urgency = 2 * t.priority as i64;
             work.push((urgency, rank, cost, arrival, Some(cb.name.clone())));
             tails.push(cb.tail);
+            waiting.push(waits);
         }
     }
     for l in &core.loads {
@@ -484,6 +922,7 @@ pub fn case(
         let urgency = l.above.map_or(i64::MAX, |p| 2 * p as i64 + 1);
         work.push((urgency, 0, cost, arrival, None));
         tails.push(0);
+        waiting.push(false);
     }
     let blocking = core
         .blocking
@@ -499,7 +938,8 @@ pub fn case(
     let level_of = |u: i64| urgencies.iter().position(|&x| x == u).unwrap() as u64;
     let tasks: Vec<Task> = work
         .iter()
-        .map(|&(u, rank, cost, a, _)| Task {
+        .zip(&waiting)
+        .map(|(&(u, rank, cost, a, _), &waits)| Task {
             level: level_of(u),
             rank: u64::from(rank),
             threshold: level_of(u),
@@ -508,10 +948,11 @@ pub fn case(
             jitter: a.jitter,
             budgeted: Some(premises.budgeted),
             suspends: Some(premises.suspends),
-            waits: Some(false),
+            waits: Some(waits),
             bursts: Some(false),
             set_late: None,
             releases: None,
+            timer: None,
         })
         .collect();
     let tail_cost: Option<TailCosts> = tails.iter().any(|&t| t > 0).then(|| {
@@ -528,8 +969,23 @@ pub fn case(
         )
     });
     let tailed = tail_cost.is_some();
+    // Each task its own slot, but the tasks [`split_timers`] wrote for one
+    // callback share the first one's.
+    let slot: Vec<u64> = work
+        .iter()
+        .enumerate()
+        .map(|(i, (.., name))| {
+            name.as_deref()
+                .filter(|n| n.contains(SPLIT_MARK))
+                .and_then(|n| {
+                    let base = split_base(n);
+                    work.iter().position(|w| w.4.as_deref() == Some(base))
+                })
+                .unwrap_or(i) as u64
+        })
+        .collect();
     let facts = Facts {
-        slot: Some((0..tasks.len() as u64).collect()),
+        slot: Some(slot),
         tasks,
         locks: Some(false),
         tail: Some(tailed),
@@ -542,7 +998,7 @@ pub fn case(
     let mut claims = Vec::new();
     for (i, (.., name)) in work.iter().enumerate() {
         let Some(name) = name else { continue };
-        let Some(v) = verdicts.iter().find(|v| &v.callback == name) else {
+        let Some(v) = verdicts.iter().find(|v| v.callback == split_base(name)) else {
             continue;
         };
         let Outcome::Bounded(r) = v.outcome else {
@@ -691,6 +1147,7 @@ impl CaseExt for Case {
             bursts: Some(false),
             releases: Some(Releases::Unproved),
             set_late: None,
+            timer: None,
         });
         self.facts.slot.get_or_insert_with(Vec::new).push(at(below));
         self.facts.locks = Some(true);
@@ -997,6 +1454,23 @@ mod tests {
     }
 
     #[test]
+    fn a_curve_hop_is_refused_by_name_and_charged_nothing() {
+        let core = Core {
+            threads: vec![thread("hi", 20, 2, 10, 0)],
+            loads: Vec::new(),
+            blocking: Vec::new(),
+        };
+        let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
+        let c = case(&core, &verdicts, "one", producer(), NONE).expect("fits");
+        let s = system_case("one", producer(), vec![c], Vec::new());
+        let start = End { case: 0, task: 0 };
+        let total = hops_total(&s, start, &[]).expect("the task is claimed");
+        assert!(total > 0);
+        let err = hops_total(&s, start, &[Hop::Curve(0)]).expect_err("a curve hop is not charged");
+        assert!(err.contains("format 22") && err.contains("#679"), "{err}");
+    }
+
+    #[test]
     fn a_bounded_verdict_becomes_a_claim_the_inequalities_accept() {
         let core = Core {
             threads: vec![thread("hi", 20, 2, 10, 0), thread("lo", 10, 3, 20, 1)],
@@ -1083,6 +1557,7 @@ mod tests {
             bursts: Some(false),
             set_late: None,
             releases: None,
+            timer: None,
         };
         let tasks = [
             Task {
@@ -1252,18 +1727,26 @@ mod tests {
         }
     }
 
+    /// rclcpp's executor serves a snapshot of what was ready, so a thread of
+    /// several callbacks run by it is stated at one rank with `waits: true`
+    /// on each of its callbacks: their runs may wait a pass, and ros-contract
+    /// answers such a level by passes (#232). It used to be refused.
     #[test]
-    fn a_core_the_model_cannot_state_is_refused_with_its_reason() {
+    fn an_rclcpp_thread_of_several_callbacks_waits_a_pass() {
         let mut two = thread("t", 5, 1, 4, 0);
-        two.callbacks.push(two.callbacks[0].clone());
+        let mut second = two.callbacks[0].clone();
+        second.name = "t/2".into();
+        second.rank = 3;
+        two.callbacks.push(second);
         let core = Core {
-            threads: vec![two],
+            threads: vec![two, thread("u", 4, 1, 10, 0)],
             ..Default::default()
         };
-        assert!(matches!(
-            case(&core, &[], "x", producer(), NONE),
-            Err(Unfit::SeveralCallbacks(_))
-        ));
+        let case = case(&core, &[], "x", producer(), NONE).unwrap();
+        let t: Vec<(u64, Option<bool>)> =
+            case.facts.tasks.iter().map(|t| (t.rank, t.waits)).collect();
+        assert_eq!(t, [(0, Some(true)), (0, Some(true)), (0, Some(false))]);
+        crate::cert_line::round_trip(&case).unwrap();
     }
 
     /// #35: a thread of several workers is standard analysis, not proved, so
@@ -1358,7 +1841,9 @@ mod tests {
     /// #234: beside a thread of one callback at its priority, a thread that
     /// runs by rank is stated with that callback at rank 0, ahead of its
     /// own, since its executor yields to it before each look. Beside one of
-    /// several callbacks it is refused: two such take turns.
+    /// several callbacks the two take turns, which no rank order states: every
+    /// callback of the level is stated at one rank, in any order (#232), and
+    /// an rclcpp thread's callbacks wait a pass.
     #[test]
     fn ranks_beside_a_tied_thread_come_after_it() {
         let two = |ranks: [i64; 2], equal: Thread| Core {
@@ -1387,10 +1872,38 @@ mod tests {
                 .all(|t| t.level == ok.facts.tasks[0].level)
         );
         let several = ranked("equal", 5, &[(1, 1, 10), (0, 1, 20)]);
-        assert!(matches!(
-            case(&two([1, 0], several), &[], "x", producer(), NONE),
-            Err(Unfit::RanksInTie(n)) if n == "box"
-        ));
+        let turns = case(&two([1, 0], several.clone()), &[], "x", producer(), NONE).unwrap();
+        let t: Vec<(u64, Option<bool>)> = turns
+            .facts
+            .tasks
+            .iter()
+            .map(|t| (t.rank, t.waits))
+            .collect();
+        assert_eq!(
+            t,
+            [(0, Some(false)); 4],
+            "two ranked executors: one rank, in order"
+        );
+        let mut rclcpp = several;
+        rclcpp.dispatch = Dispatch::AnyOrder;
+        let mixed = case(&two([1, 0], rclcpp), &[], "x", producer(), NONE).unwrap();
+        let t: Vec<(u64, Option<bool>)> = mixed
+            .facts
+            .tasks
+            .iter()
+            .map(|t| (t.rank, t.waits))
+            .collect();
+        assert_eq!(
+            t,
+            [
+                (0, Some(false)),
+                (0, Some(false)),
+                (0, Some(true)),
+                (0, Some(true))
+            ],
+            "the rclcpp thread's callbacks wait a pass, the ranked one's do not"
+        );
+        crate::cert_line::round_trip(&mixed).unwrap();
         // With one rank there is no order to state.
         let flat = case(
             &two([1, 1], thread("equal", 5, 1, 10, 0)),
@@ -1525,6 +2038,7 @@ mod tests {
             bursts: Some(false),
             set_late: None,
             releases: None,
+            timer: None,
         };
         let case = |id: &str, claims: Vec<(usize, Ns)>| Case {
             format: FORMAT_RELEASES,
@@ -1589,6 +2103,9 @@ mod tests {
             start,
             streams,
             bound: 100,
+            entry: None,
+            hops: None,
+            silence: None,
         };
         // 3 + 11 + 7.
         assert_eq!(sys.route_total(end(0, 0), &[1]), Some(21));

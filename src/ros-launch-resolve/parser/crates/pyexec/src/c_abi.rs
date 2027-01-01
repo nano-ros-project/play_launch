@@ -249,13 +249,13 @@ impl play_launch_parser::exchange::IncludeHost for CallbackHost {
             .to_string_lossy()
             .into_owned();
         unsafe { (self.free)(self.data, raw) };
-        let v: serde_json::Value = serde_json::from_str(&text)
+        // Not through `serde_json::Value`, which sorts the environment (#665).
+        let answer: play_launch_parser::exchange::IncludeAnswer = serde_json::from_str(&text)
             .map_err(|e| format!("pyexec: malformed include answer: {e}"))?;
-        if v["ok"].as_bool().unwrap_or(false) {
-            serde_json::from_value(v["state"].clone())
-                .map_err(|e| format!("pyexec: malformed state in include answer: {e}"))
-        } else {
-            Err(v["error"].as_str().unwrap_or("include failed").to_string())
+        match (answer.ok, answer.state) {
+            (true, Some(state)) => Ok(state),
+            (true, None) => Err("pyexec: malformed state in include answer: none".to_string()),
+            (false, _) => Err(answer.error.unwrap_or_else(|| "include failed".to_string())),
         }
     }
 }
@@ -291,15 +291,26 @@ pub unsafe extern "C" fn play_launch_py_exec(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         exec_inner(req, include, free, data)
     }));
+    use play_launch_parser::exchange::ExecAnswer;
     let value = match outcome {
-        Ok(Ok(result)) => serde_json::json!({"ok": true, "result": result}),
-        Ok(Err(error)) => serde_json::json!({"ok": false, "error": error}),
-        Err(payload) => serde_json::json!({
-            "ok": false,
-            "error": format!("pyexec: panicked: {}", panic_message(&payload)),
-        }),
+        Ok(Ok(result)) => ExecAnswer {
+            ok: true,
+            result: Some(result),
+            error: None,
+        },
+        Ok(Err(error)) => ExecAnswer {
+            ok: false,
+            result: None,
+            error: Some(error),
+        },
+        Err(payload) => ExecAnswer {
+            ok: false,
+            result: None,
+            error: Some(format!("pyexec: panicked: {}", panic_message(&payload))),
+        },
     };
-    let text = value.to_string();
+    // Not through `serde_json::Value`, which sorts the environment (#665).
+    let text = serde_json::to_string(&value).unwrap_or_default();
     CString::new(text)
         .unwrap_or_else(|_| {
             CString::new(r#"{"ok":false,"error":"pyexec: NUL in response"}"#)

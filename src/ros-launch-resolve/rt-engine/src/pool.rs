@@ -252,7 +252,7 @@ pub fn pinned_all(
         let found: Vec<Option<Verdict>> = (0..n)
             .map(|k| {
                 let core = pinned(pool, k, groups, m, cpus, wake.clone(), &carry)?;
-                let mut v = crate::analyse(&[core]).verdicts.swap_remove(0);
+                let mut v = crate::analyse_rounds(&[core]).verdicts.swap_remove(0);
                 Some(v.swap_remove(0)).filter(|v| matches!(v.outcome, Outcome::Bounded(_)))
             })
             .collect();
@@ -909,7 +909,7 @@ fn busy_period(core: &Core, priority: i32) -> Fact<Ns> {
         }],
         missing: vec![],
     });
-    let analysis = crate::analyse(std::slice::from_ref(&probe));
+    let analysis = crate::analyse_rounds(std::slice::from_ref(&probe));
     match analysis.verdicts[0].last().map(|v| &v.outcome) {
         Some(Outcome::Bounded(b)) => Fact::Known(*b),
         Some(Outcome::Unbounded { missing, .. }) if !missing.is_empty() => {
@@ -991,7 +991,7 @@ fn pool_verdicts<T>(
             }
             let n = t.callbacks.len();
             let core = serialized(&t, &set, pool.wake.clone());
-            let mut v = crate::analyse(std::slice::from_ref(&core))
+            let mut v = crate::analyse_rounds(std::slice::from_ref(&core))
                 .verdicts
                 .swap_remove(0);
             v.truncate(n);
@@ -1526,6 +1526,251 @@ mod tests {
                 .iter()
                 .any(|m| m.contains("how long an interrupt can run into pool's window")),
             "{named:?}"
+        );
+    }
+
+    fn load(name: &str, above: Option<i32>, cost: Ns, period: Ns) -> Load {
+        Load {
+            name: name.into(),
+            above,
+            also: Vec::new(),
+            work: Fact::Known((cost, Arrival { period, jitter: 0 })),
+            after: None,
+        }
+    }
+
+    fn jitter_of(r: &Release) -> Option<Ns> {
+        match r {
+            Release::Every(Fact::Known(a)) => Some(a.jitter),
+            Release::After {
+                transit: Fact::Known(w),
+                ..
+            } => Some(*w),
+            _ => None,
+        }
+    }
+
+    /// What a pool's certificate states of the work that can delay it
+    /// (format 11's `above`): each thread of the set at the pool's priority
+    /// or above, with its cost and tail, its release, whether it is at the
+    /// pool's priority, its bound there, and the callback whose message
+    /// releases it; each load that delays the pool. Nothing less urgent.
+    #[test]
+    fn above_states_the_work_that_can_delay_the_pool() {
+        let mut cpu0 = Core::default();
+        let mut hi = thread("hi", 20, Fact::Known(3), every(100, 0));
+        hi.callbacks[0].tail = 1;
+        cpu0.threads.push(hi);
+        cpu0.threads
+            .push(thread("eq", 10, Fact::Known(2), every(50, 0)));
+        cpu0.threads
+            .push(thread("lo", 5, Fact::Known(2), every(50, 0)));
+        cpu0.threads.push(thread(
+            "unknown",
+            15,
+            Fact::Missing("its cost".into()),
+            every(100, 0),
+        ));
+        cpu0.loads.push(load("irq", None, 1, 1000));
+        cpu0.loads.push(load("eqload", Some(10), 1, 1000));
+        cpu0.loads.push(load("lowload", Some(5), 1, 1000));
+        // Released by the pool's own message (#528): `above` names its
+        // sender, and its release is the one the analysis states for it.
+        cpu0.threads.push(thread(
+            "fed",
+            15,
+            Fact::Known(1),
+            Release::After {
+                callback: "a".into(),
+                transit: Fact::Known(0),
+            },
+        ));
+        let p = pool(vec![0, 1], vec![("a", 10, every(200, 0))]);
+        let s = run(&[cpu0, Core::default()], std::slice::from_ref(&p), 64);
+        let above = &s.above[0];
+        let names: BTreeSet<&str> = above.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["hi", "eq", "unknown", "irq", "eqload", "fed"].into(),
+            "{above:#?}"
+        );
+        let get = |n: &str| above.iter().find(|a| a.name == n).unwrap();
+        let hi = get("hi");
+        assert_eq!(
+            hi.work,
+            Fact::Known((
+                4,
+                Arrival {
+                    period: 100,
+                    jitter: 0
+                }
+            ))
+        );
+        assert_eq!((hi.cpu, hi.equal, hi.from.as_deref()), (0, false, None));
+        let hi_bound = s.cpus.0.verdicts[0]
+            .iter()
+            .find(|v| v.callback == "hi")
+            .and_then(bounded);
+        assert!(hi_bound.is_some());
+        assert_eq!(hi.bound, hi_bound);
+        assert_ne!(get("eq").bound, hi_bound, "each its own bound");
+        assert!(get("eq").equal && get("eqload").equal);
+        assert!(!get("irq").equal);
+        assert!(matches!(get("unknown").work, Fact::Missing(ref m) if m == "its cost"));
+        let fed = get("fed");
+        assert_eq!((fed.cpu, fed.from.as_deref()), (0, Some("a")));
+        let stated = match s.cpus.0.stated_release("fed") {
+            Some(a) => Fact::Known((1, a)),
+            None => Fact::Missing("how often fed is released".into()),
+        };
+        assert_eq!(fed.work, stated);
+    }
+
+    /// The carry-in raises the releases of the work that delays the pool,
+    /// timer and message alike, by its bound less its cost, and of the
+    /// loads that delay it; nothing less urgent, and not the pool's own work.
+    #[test]
+    fn the_carry_in_raises_only_what_delays_the_pool() {
+        let mut k = Core::default();
+        k.threads
+            .push(thread("hi", 20, Fact::Known(3), every(100, 0)));
+        k.threads.push(thread(
+            "msg",
+            15,
+            Fact::Known(2),
+            Release::After {
+                callback: "hi".into(),
+                transit: Fact::Known(1),
+            },
+        ));
+        k.threads
+            .push(thread("lo", 5, Fact::Known(2), every(100, 0)));
+        k.loads.push(load("irq", None, 1, 1000));
+        k.loads.push(load("lowload", Some(5), 1, 1000));
+        k.loads
+            .push(load(&format!("a{}", work_name("x")), None, 1, 1000));
+        let bound = |n: &str, b| Verdict {
+            callback: n.into(),
+            outcome: Outcome::Bounded(b),
+            best: 0,
+            shares: vec![],
+        };
+        let verdicts = vec![bound("hi", 7), bound("msg", 6), bound("lo", 9)];
+        let whole = k.clone();
+        let p = pool(vec![0], vec![("a", 10, every(200, 0))]).thread;
+        let missing = carry_in(&mut k, &verdicts, &whole, &p);
+        assert!(missing.is_empty(), "{missing:?}");
+        let rel = |n: &str| {
+            jitter_of(&k.threads.iter().find(|t| t.name == n).unwrap().callbacks[0].releases[0])
+        };
+        assert_eq!(rel("hi"), Some(4));
+        assert_eq!(rel("msg"), Some(1 + 4));
+        assert_eq!(rel("lo"), Some(0));
+        let load_jitter = |n: &str| match &k.loads.iter().find(|l| l.name == n).unwrap().work {
+            Fact::Known((_, a)) => a.jitter,
+            _ => unreachable!(),
+        };
+        assert!(load_jitter("irq") > 0);
+        assert_eq!(load_jitter("lowload"), 0);
+        assert_eq!(load_jitter(&format!("a{}", work_name("x"))), 0);
+    }
+
+    /// A busy period that does not end says why: the fact missing where one
+    /// is, else that the CPU is overloaded.
+    #[test]
+    fn a_busy_period_without_an_end_says_why() {
+        let mut k = Core::default();
+        k.threads.push(thread(
+            "hi",
+            20,
+            Fact::Missing("hi's cost".into()),
+            every(100, 0),
+        ));
+        assert!(matches!(busy_period(&k, 10), Fact::Missing(m) if m.contains("hi's cost")));
+        let mut k = Core::default();
+        k.threads
+            .push(thread("hi", 20, Fact::Known(100), every(100, 0)));
+        assert!(matches!(busy_period(&k, 10), Fact::Missing(m) if m.contains("overloaded")));
+        let mut k = Core::default();
+        k.threads
+            .push(thread("hi", 20, Fact::Known(3), every(100, 0)));
+        assert_eq!(busy_period(&k, 10), Fact::Known(4));
+    }
+
+    /// Pinned, a message from another of the pool's callbacks releases as
+    /// often as its producer, late by the producer's jitter, its carry and
+    /// the transit.
+    #[test]
+    fn pinned_releases_an_internal_message_as_often_as_its_producer() {
+        let p = pool(
+            vec![0, 1],
+            vec![
+                ("a", 10, every(100, 2)),
+                (
+                    "b",
+                    5,
+                    Release::After {
+                        callback: "a".into(),
+                        transit: Fact::Known(1),
+                    },
+                ),
+            ],
+        );
+        let cpus = [Core::default(), Core::default()];
+        let core = pinned(
+            &p.thread,
+            1,
+            &[0, 1],
+            2,
+            &cpus,
+            Fact::Known(0),
+            &[Some(7), Some(7)],
+        )
+        .expect("every release known");
+        let b = core
+            .threads
+            .iter()
+            .flat_map(|t| &t.callbacks)
+            .find(|c| c.name == "b")
+            .unwrap();
+        assert_eq!(
+            b.releases,
+            [Release::Every(Fact::Known(Arrival {
+                period: 100,
+                jitter: 2 + 7 + 1
+            }))]
+        );
+    }
+
+    /// A thread of the set that the pool's own message releases keeps that
+    /// release in the pool's serialised core (#528), found by its own name
+    /// among the cores given.
+    #[test]
+    fn a_thread_the_pool_releases_keeps_its_message_in_the_serialised_core() {
+        let mut cpu0 = Core::default();
+        cpu0.threads
+            .push(thread("first", 30, Fact::Known(1), every(100, 0)));
+        cpu0.threads.push(thread(
+            "hi",
+            20,
+            Fact::Known(1),
+            Release::After {
+                callback: "a".into(),
+                transit: Fact::Known(0),
+            },
+        ));
+        let p = pool(vec![0], vec![("a", 10, every(200, 0))]);
+        let s = run(&[cpu0], std::slice::from_ref(&p), 64);
+        let hi = s.serialised[0]
+            .threads
+            .iter()
+            .flat_map(|t| &t.callbacks)
+            .find(|c| c.name == "hi")
+            .unwrap();
+        assert!(
+            matches!(hi.releases.as_slice(), [Release::After { callback, .. }] if callback == "a"),
+            "{:?}",
+            hi.releases
         );
     }
 }

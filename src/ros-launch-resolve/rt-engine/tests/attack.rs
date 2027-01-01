@@ -7,6 +7,9 @@ use ros_launch_rt_engine::{
     simulate::{Picks, Random, longest_from_arrival, longest_responses},
 };
 
+/// A placeholder second release that `random_core` replaces (#673).
+const FAN_IN: Release = Release::Every(Fact::Missing(String::new()));
+
 fn random_core(r: &mut Random) -> Core {
     let arrival = |r: &mut Random| {
         let period = [20, 50, 70, 100, 130, 200][r.below(6) as usize] * 100;
@@ -35,8 +38,21 @@ fn random_core(r: &mut Random) -> Core {
                         cost: Fact::Known(cost),
                         best: Some(cost),
                         rank: r.below(3) as i64,
+                        // One timer at most: ROS gives a timer a callback of its
+                        // own (#673). The second draw is kept, so that the
+                        // random stream, and every system without such a
+                        // callback, stays as it was; it marks a callback
+                        // that, where it follows others below, is fed by two
+                        // of them (a topic of two publishers).
                         releases: (0..1 + r.below(2))
-                            .map(|_| Release::Every(Fact::Known(arrival(r))))
+                            .map(|i| {
+                                let a = arrival(r);
+                                if i == 0 {
+                                    Release::Every(Fact::Known(a))
+                                } else {
+                                    FAN_IN.clone()
+                                }
+                            })
                             .collect(),
                     }
                 })
@@ -45,13 +61,26 @@ fn random_core(r: &mut Random) -> Core {
         })
         .collect();
     // Some callbacks follow an earlier one instead.
+    // A callback marked `FAN_IN` that follows is fed by two earlier ones,
+    // the one drawn and the one before it, with no draw of its own (#673);
+    // one that does not follow keeps its one timer.
     let mut before: Vec<String> = Vec::new();
     for c in threads.iter_mut().flat_map(|t| &mut t.callbacks) {
+        let fan_in = c.releases.len() > 1;
+        c.releases.truncate(1);
         if !before.is_empty() && r.below(2) == 0 {
+            let k = r.below(before.len() as u64) as usize;
+            let transit = Fact::Known(r.below(3) * r.below(1500));
             c.releases = vec![Release::After {
-                callback: before[r.below(before.len() as u64) as usize].clone(),
-                transit: Fact::Known(r.below(3) * r.below(1500)),
+                callback: before[k].clone(),
+                transit: transit.clone(),
             }];
+            if fan_in && before.len() > 1 {
+                c.releases.push(Release::After {
+                    callback: before[(k + before.len() - 1) % before.len()].clone(),
+                    transit,
+                });
+            }
         }
         before.push(c.name.clone());
     }
@@ -122,22 +151,27 @@ fn attack(
         let core = random_core(&mut r);
         let analysis = analyse(&[weaken(&core)]);
         let bounds = &analysis.verdicts[0];
-        if bounds
+        // Every Bounded verdict is judged, beside Overloaded or Unsettled ones
+        // too (#658): skipping those systems hid a simulator harsher than
+        // SCHED_FIFO, and would hide an engine that undercharged them.
+        if !bounds
             .iter()
-            .any(|v| !matches!(v.outcome, Outcome::Bounded(_)))
+            .any(|v| matches!(v.outcome, Outcome::Bounded(_)))
         {
             continue;
         }
         for picks in PICKS {
             for dense in [true, false] {
                 let seen = longest_responses(&core, picks, dense, 150_000, &mut r);
+                // A CPU with an Overloaded verdict states no most work.
                 for window in [3_000, 20_000] {
-                    let most = analysis.most_work(0, window).unwrap();
-                    assert!(weakened || seen.most_work(window) <= most, "seed {seed}");
+                    if let Some(most) = analysis.most_work(0, window) {
+                        assert!(weakened || seen.most_work(window) <= most, "seed {seed}");
+                    }
                 }
                 for ((v, seen), least) in bounds.iter().zip(seen.longest).zip(seen.shortest) {
                     let Outcome::Bounded(window) = v.outcome else {
-                        unreachable!()
+                        continue;
                     };
                     let run = analysis.shorter(v).filter(|_| picks.keeps_order());
                     let bound = run.map_or(window, |run| run.end);

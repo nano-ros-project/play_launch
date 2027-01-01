@@ -269,6 +269,26 @@ struct MiddlewareThreads {
     #[serde(skip)]
     jitter: Option<Duration>,
     threads: Option<Vec<ThreadRow>>,
+    /// The most participants the domain will hold (#628 P3, design 2.5):
+    /// a stated requirement of the deployment, which a run's
+    /// `single_level_locks` is judged against by `check --against`.
+    participants: Option<ParticipantsBound>,
+    /// Discovery's arrival curve: at most `max` graph changes in any `in`.
+    graph_changes: Option<GraphChangesBound>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParticipantsBound {
+    max: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphChangesBound {
+    max: u32,
+    #[serde(rename = "in")]
+    within: Duration,
 }
 
 /// One thread of the middleware's, under `SCHED_FIFO` at its process's
@@ -311,7 +331,13 @@ fn member_of(thread: &str) -> &str {
 impl MiddlewareThreads {
     /// Stated together; `None` where each thread is stated.
     fn work(&self) -> Option<Work> {
-        self.threads.is_none().then(|| Work {
+        // A block that states only the participants or the graph changes
+        // states no work; one that states nothing is refused as before.
+        let only_bounds = self.cost.is_none()
+            && self.period.is_none()
+            && self.windows.is_none()
+            && (self.participants.is_some() || self.graph_changes.is_some());
+        (self.threads.is_none() && !only_bounds).then(|| Work {
             cost: self.cost,
             period: self.period,
             windows: self.windows.clone(),
@@ -357,6 +383,8 @@ impl From<Work> for MiddlewareThreads {
             source: w.source,
             jitter: w.jitter,
             threads: None,
+            participants: None,
+            graph_changes: None,
         }
     }
 }
@@ -1749,6 +1777,14 @@ pub fn stated_lock_longest(
 // transport and flags a real-time topic past either bound
 // (`rt_transport_unmeasured`). Kept apart from the lock and thread terms.
 
+/// See [`Host::run_facts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunFacts {
+    pub nested: Option<bool>,
+    pub participants: Option<u32>,
+    pub graph_changes: Option<(u32, Ns)>,
+}
+
 /// The measured range, read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MiddlewareTransport {
@@ -1771,6 +1807,21 @@ fn transport_range(b: &hf::MiddlewareTransportBounds) -> MiddlewareTransport {
 }
 
 impl Host {
+    /// What the `--host` terms state that a run's `single_level_locks`
+    /// records without judging (#628 P3): whether a middleware lock may be
+    /// taken inside another, the most participants, and the graph-change
+    /// curve `(max, in)`.
+    pub fn run_facts(&self) -> RunFacts {
+        let threads = self.terms.middleware_threads.as_ref();
+        RunFacts {
+            nested: self.terms.middleware_locks.as_ref().and_then(|l| l.nested),
+            participants: threads.and_then(|t| t.participants).map(|p| p.max),
+            graph_changes: threads
+                .and_then(|t| t.graph_changes.as_ref())
+                .map(|g| (g.max, nanos(&g.within))),
+        }
+    }
+
     /// The size and rate the real-time processes' transport was measured
     /// for: a `--host` file's, else the platform file's.
     pub fn middleware_transport(&self) -> Option<MiddlewareTransport> {
@@ -1923,6 +1974,39 @@ mod transport_tests {
             .unwrap();
             assert!(Host::read(&[&file]).is_err(), "{why} is refused");
         }
+    }
+
+    /// #628 P3: the participant ceiling and the graph-change curve are read
+    /// beside the lock terms' `nested`, and a block that states only them
+    /// states no work of the middleware's threads.
+    #[test]
+    fn the_stated_facts_a_runs_single_level_premise_is_judged_against_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.yaml");
+        std::fs::write(
+            &file,
+            "terms:\n  middleware_threads: { source: design, participants: { max: 12 }, \
+             graph_changes: { max: 1, in: 10s } }\n  middleware_locks: { longest: 40us, \
+             source: x, protocol: plain, nested: true }\n",
+        )
+        .unwrap();
+        let h = Host::read(&[&file]).unwrap();
+        assert_eq!(
+            h.run_facts(),
+            RunFacts {
+                nested: Some(true),
+                participants: Some(12),
+                graph_changes: Some((1, 10_000_000_000)),
+            }
+        );
+        assert!(h.middleware_rows().is_none());
+        assert_eq!(Host::default().run_facts(), RunFacts::default());
+        std::fs::write(
+            &file,
+            "terms:\n  middleware_threads: { source: d, participants: { max: 12, min: 1 } }\n",
+        )
+        .unwrap();
+        assert!(Host::read(&[&file]).is_err(), "an unknown key is refused");
     }
 
     /// The platform file's two keys, found through the model it resolved.

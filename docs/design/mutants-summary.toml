@@ -1,7 +1,7 @@
 # Recorded by `scripts/rule_trace.py --record-mutants <out dir>...` from
 # `just mutants-engine` / `just mutants-resolve`. Read by the rule-trace page.
-date = "2026-12-30"
-commit = "b4996292"
+date = "2026-12-31"
+commit = "01874703"
 
 [[file]]
 path = "src/ros-launch-resolve/rt-engine/src/cluster.rs"
@@ -9,13 +9,17 @@ caught = 186
 missed = 74
 timeout = 6
 unviable = 12
+date = "2026-12-30"
+commit = "b4996292"
 
 [[file]]
 path = "src/ros-launch-resolve/rt-engine/src/lib.rs"
-caught = 253
-missed = 74
-timeout = 4
+caught = 254
+missed = 72
+timeout = 5
 unviable = 31
+date = "2026-12-31"
+commit = "01874703"
 
 [[file]]
 path = "src/ros-launch-resolve/rt-engine/src/pool.rs"
@@ -23,3 +27,5 @@ caught = 75
 missed = 22
 timeout = 1
 unviable = 50
+date = "2026-12-30"
+commit = "b4996292"

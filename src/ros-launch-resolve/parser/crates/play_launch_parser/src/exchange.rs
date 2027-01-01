@@ -50,8 +50,10 @@ pub struct ContextState {
     pub remaps: Option<SharedListState>,
     /// `global_params`; `None` when unset.
     pub global_parameters: Option<SharedListState>,
-    /// Environment variables set by `<set_env>` / `SetEnvironmentVariable`.
-    pub environment: BTreeMap<String, String>,
+    /// Environment variables set by `<set_env>` / `SetEnvironmentVariable`,
+    /// in the order launch set them (#665). On the wire a JSON object, as
+    /// before, so the C ABI is unchanged.
+    pub environment: indexmap::IndexMap<String, String>,
     /// Environment variables unset by `<unset_env>` / `UnsetEnvironmentVariable`
     /// and not set again (C ABI 12, play_launch #0085). Kept apart from
     /// [`Self::environment`] because an unset is not an absent key: it removes
@@ -150,4 +152,36 @@ pub trait IncludeHost {
     /// Take in what the file produced so far and its state, run the include,
     /// and return the state the file continues with.
     fn include(&mut self, request: IncludeRequest) -> Result<ContextState, String>;
+}
+
+/// What crosses the C boundary beside a [`ContextState`], built and read as
+/// these types and never through `serde_json::Value`, whose map sorts its
+/// keys and so lost the order of [`ContextState::environment`] (#665). The
+/// wire format is unchanged: `{"ok": true, "state": ...}` or
+/// `{"ok": false, "error": ...}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IncludeAnswer {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ContextState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The answer to `play_launch_py_exec`, as [`IncludeAnswer`]:
+/// `{"ok": true, "result": ...}` or `{"ok": false, "error": ...}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExecAnswer {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ExecResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The request of `play_launch_py_exec`: `{"path": ..., "state": ...}`.
+#[derive(Debug, Serialize)]
+pub struct ExecRequestRef<'a> {
+    pub path: &'a str,
+    pub state: &'a ContextState,
 }

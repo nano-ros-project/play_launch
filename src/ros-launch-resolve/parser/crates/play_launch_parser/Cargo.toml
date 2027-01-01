@@ -38,7 +38,7 @@ dashmap = "5.5"           # Concurrent HashMap for caching
 lru = "0.16.3"            # LRU cache for substitution parsing
 
 # Parser parity fixes
-indexmap = "2.0"          # Preserves insertion order for configurations
+indexmap = { version = "2.0", features = ["serde"] }  # Preserves insertion order: configurations, the environment (#665)
 shlex = "1.3.0"
 
 [features]

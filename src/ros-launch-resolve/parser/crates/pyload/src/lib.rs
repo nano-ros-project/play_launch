@@ -385,12 +385,26 @@ unsafe extern "C" fn include_trampoline(
             .map_err(|e| format!("malformed include request from the Python half: {e}"))?;
         slot.host.include(request)
     }));
+    use play_launch_parser::exchange::IncludeAnswer;
     let value = match answer {
-        Ok(Ok(state)) => serde_json::json!({"ok": true, "state": state}),
-        Ok(Err(error)) => serde_json::json!({"ok": false, "error": error}),
-        Err(_) => serde_json::json!({"ok": false, "error": "the include panicked"}),
+        Ok(Ok(state)) => IncludeAnswer {
+            ok: true,
+            state: Some(state),
+            error: None,
+        },
+        Ok(Err(error)) => IncludeAnswer {
+            ok: false,
+            state: None,
+            error: Some(error),
+        },
+        Err(_) => IncludeAnswer {
+            ok: false,
+            state: None,
+            error: Some("the include panicked".into()),
+        },
     };
-    CString::new(value.to_string())
+    // Not through `serde_json::Value`, which sorts the environment (#665).
+    CString::new(serde_json::to_string(&value).unwrap_or_default())
         .unwrap_or_else(|_| CString::new(r#"{"ok":false,"error":"NUL in answer"}"#).unwrap())
         .into_raw()
 }
@@ -489,6 +503,21 @@ impl Loaded {
     /// its captures out of it.
     /// Read a response this library owns and release it.
     fn take_response(&self, raw: *mut std::ffi::c_char) -> Result<serde_json::Value, String> {
+        let out = self.take_text(raw)?;
+        let v: serde_json::Value =
+            serde_json::from_str(&out).map_err(|e| format!("malformed response: {e}"))?;
+        if v["ok"].as_bool().unwrap_or(false) {
+            Ok(v)
+        } else {
+            Err(v["error"]
+                .as_str()
+                .unwrap_or("unspecified error")
+                .to_string())
+        }
+    }
+
+    /// Read a response this library owns as text, and release it.
+    fn take_text(&self, raw: *mut std::ffi::c_char) -> Result<String, String> {
         use std::ffi::CStr;
         if raw.is_null() {
             return Err("the Python half returned null, which its contract forbids".into());
@@ -503,16 +532,7 @@ impl Loaded {
                 .map_err(|e| format!("`play_launch_py_free` is missing: {e}"))?;
             free(raw);
         }
-        let v: serde_json::Value =
-            serde_json::from_str(&out).map_err(|e| format!("malformed response: {e}"))?;
-        if v["ok"].as_bool().unwrap_or(false) {
-            Ok(v)
-        } else {
-            Err(v["error"]
-                .as_str()
-                .unwrap_or("unspecified error")
-                .to_string())
-        }
+        Ok(out)
     }
 
     fn call(&self, op: &str, arg: &str) -> Result<serde_json::Value, String> {
@@ -554,7 +574,12 @@ impl play_launch_parser::python_backend::PythonBackend for Loaded {
         // The state crosses as JSON, and every include the file reaches comes
         // BACK through `include_trampoline` to `host` while the call is still
         // running — the traverser runs it there and then (C ABI 7).
-        let req = serde_json::json!({ "path": path, "state": state }).to_string();
+        // Not through `serde_json::Value`, which sorts the environment (#665).
+        let req = serde_json::to_string(&play_launch_parser::exchange::ExecRequestRef {
+            path,
+            state: &state,
+        })
+        .map_err(|e| format!("request serialisation failed: {e}"))?;
         let req = CString::new(req).map_err(|e| format!("request contains a NUL byte: {e}"))?;
         let mut slot = HostSlot { host };
         let raw = unsafe {
@@ -569,9 +594,14 @@ impl play_launch_parser::python_backend::PythonBackend for Loaded {
                 &mut slot as *mut HostSlot<'_> as *mut std::ffi::c_void,
             )
         };
-        let v = self.take_response(raw)?;
-        serde_json::from_value(v["result"].clone())
-            .map_err(|e| format!("malformed result from the Python half: {e}"))
+        let text = self.take_text(raw)?;
+        let answer: play_launch_parser::exchange::ExecAnswer = serde_json::from_str(&text)
+            .map_err(|e| format!("malformed result from the Python half: {e}"))?;
+        match (answer.ok, answer.result) {
+            (true, Some(result)) => Ok(result),
+            (true, None) => Err("the Python half answered ok with no result".into()),
+            (false, _) => Err(answer.error.unwrap_or_else(|| "unspecified error".into())),
+        }
     }
 
     fn eval_expr(&self, expr: &str) -> Result<String, String> {

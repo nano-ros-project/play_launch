@@ -1376,6 +1376,7 @@ impl RuleEngine {
                 | EventKind::LockNest
                 | EventKind::ThreadStart
                 | EventKind::LockBlocked
+                | EventKind::YieldTally
         ) {
             return;
         }
@@ -1881,6 +1882,7 @@ impl RuleEngine {
             | EventKind::LockNest
             | EventKind::ThreadStart
             | EventKind::LockBlocked
+            | EventKind::YieldTally
             | EventKind::FirstSpin
             | EventKind::ServiceClientInit
             | EventKind::ServiceServerInit

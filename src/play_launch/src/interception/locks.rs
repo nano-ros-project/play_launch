@@ -137,6 +137,14 @@ pub struct ProcessHold {
     pub yields_holding: Option<u64>,
     /// What `single_level_locks` reads of the process's threads (#124 B).
     pub levels: Levels,
+    /// Of the middleware's locks, counted as `off_cpu` is (#628 P3): takes
+    /// made while another lock was held, condition waits made while one
+    /// was held, and holds off the CPU in which the holder blocked or was
+    /// preempted (the last two only with `interception.locks: cpu`).
+    pub nested: u64,
+    pub cond_waits_holding: u64,
+    pub off_cpu_blocked: u64,
+    pub off_cpu_preempted: u64,
 }
 
 /// The middleware's libraries (`library`): Fast DDS, Cyclone DDS, rmw,
@@ -617,7 +625,10 @@ impl LockBook {
                    the term is max(steady, graph_change). A second whose longest hold is \
                    where the middleware records a graph change is counted as one, however \
                    late the process saw it. With `steady_suspects` above 0, `steady` itself \
-                   may include a graph change. A site's symbol is the nearest exported one.",
+                   may include a graph change. `graph_changes` counts the changes after \
+                   startup; the one startup ended on is startup's, yet holds in the second \
+                   after it are filed under `graph_change`, so that phase can have holds with \
+                   `graph_changes` at 0. A site's symbol is the nearest exported one.",
             cpu_time,
             startup_completed: self.phases.startup_is_done(),
             graph_changes: self.phases.graph_changes(),
@@ -829,6 +840,15 @@ impl LockBook {
                         most.add(t);
                     }
                 }
+                let nest = |f: &dyn Fn(&NestCount) -> u64| -> u64 {
+                    self.nest
+                        .iter()
+                        .filter(|((r, _), n)| *r == ring && middleware(n.lib))
+                        .flat_map(|(_, n)| n.phases.iter())
+                        .filter(|(p, _)| counted(p))
+                        .map(|(_, c)| f(c))
+                        .sum()
+                };
                 ProcessHold {
                     member: member(ring),
                     largest_ns: (most.holds > 0).then_some(most.max_wall),
@@ -852,6 +872,10 @@ impl LockBook {
                         c.saturating_sub(self.yields_startup.get(&ring).copied().unwrap_or(0))
                     }),
                     levels: self.users.levels(ring),
+                    nested: nest(&|c| c.nested),
+                    cond_waits_holding: nest(&|c| c.cond_waits_holding),
+                    off_cpu_blocked: nest(&|c| c.off_cpu_blocked),
+                    off_cpu_preempted: nest(&|c| c.off_cpu_preempted),
                 }
             })
             .collect();

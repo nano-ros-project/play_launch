@@ -668,3 +668,569 @@ fn a_claim_above_every_message_is_judged_and_one_beside_a_message_is_not() {
         "lean-rta: releases: {judged} judged above every message, {refused} refused beside one"
     );
 }
+
+/// ros-contract #232: a level holding rclcpp's executor running several
+/// callbacks, or two threads of several callbacks that take turns, is stated
+/// at one rank, with `waits: true` on the rclcpp thread's callbacks. Such a
+/// level was refused (`SeveralCallbacks`, `RanksInTie`). The engine's figure
+/// is proved only where the checker answers it `bounded`; where the
+/// pass-counting bound is looser, it is refused, and the bound play_launch
+/// reports stays bounded. Prints how many are proved and, for the refused,
+/// how much more than the engine's figure the checker accepts.
+#[test]
+fn levels_that_were_refused_are_stated_and_proved_where_the_checker_answers() {
+    use ros_launch_rt_engine::{
+        Arrival, Callback, Core, Dispatch, Fact, Outcome, Release, Thread, simulate::Random,
+    };
+    let mut cases = Vec::new();
+    for seed in 0..3_000u64 {
+        let mut r = Random::new(seed);
+        let threads: Vec<Thread> = (0..1 + r.below(3))
+            .map(|t| Thread {
+                name: format!("t{t}"),
+                priority: 1 + r.below(2) as i32,
+                dispatch: [Dispatch::AnyOrder, Dispatch::Ranked][r.below(2) as usize],
+                callbacks: (0..1 + r.below(3))
+                    .map(|c| {
+                        let period = [20, 50, 100, 200][r.below(4) as usize] * 100;
+                        let cost = 1 + r.below(period / 8);
+                        Callback {
+                            name: format!("t{t}/c{c}"),
+                            cost: Fact::Known(cost),
+                            best: Some(cost),
+                            tail: 0,
+                            rank: r.below(3) as i64,
+                            releases: vec![Release::Every(Fact::Known(Arrival {
+                                period,
+                                jitter: r.below(2) * r.below(period),
+                            }))],
+                        }
+                    })
+                    .collect(),
+                missing: vec![],
+            })
+            .collect();
+        // Only the levels that used to be refused.
+        let was_refused = threads.iter().any(|t| {
+            let level: Vec<&Thread> = threads
+                .iter()
+                .filter(|o| o.priority == t.priority)
+                .collect();
+            (t.dispatch != Dispatch::Ranked && t.callbacks.len() > 1)
+                || level.iter().filter(|o| o.callbacks.len() > 1).count() >= 2
+        });
+        if !was_refused {
+            continue;
+        }
+        let core = Core {
+            threads,
+            ..Default::default()
+        };
+        let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
+        if !verdicts
+            .iter()
+            .any(|v| matches!(v.outcome, Outcome::Bounded(_)))
+        {
+            continue;
+        }
+        let c = case(
+            &core,
+            &verdicts,
+            &format!("level-{seed:04}"),
+            Producer {
+                name: "ros-launch-rt-engine".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
+            Premises {
+                budgeted: false,
+                suspends: false,
+            },
+        )
+        .unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
+        line(&c).unwrap();
+        cases.push(c);
+    }
+    let claims: usize = cases.iter().map(|c| c.claims.len()).sum();
+    assert!(
+        cases.len() > 500 && claims > 1000,
+        "{} cases, {claims} claims",
+        cases.len()
+    );
+    let Ok(exe) = std::env::var("RTA_CHECK") else {
+        eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable; {claims} not checked");
+        return;
+    };
+    let answer = |cases: &[ros_launch_rt_engine::certificate::Case]| -> Vec<bool> {
+        let lines: Vec<String> = cases.iter().map(|c| line(c).unwrap()).collect();
+        let answers = ask(&exe, lines.join("\n") + "\n");
+        assert_eq!(
+            answers.len(),
+            cases.iter().map(|c| c.claims.len()).sum::<usize>()
+        );
+        answers.iter().map(|a| a["answer"] == "bounded").collect()
+    };
+    let first = answer(&cases);
+    let proved = first.iter().filter(|&&b| b).count();
+    // For each refused claim, the least multiple of the engine's figure the
+    // checker accepts, on a doubling then halving search.
+    let mut refused: Vec<(usize, usize)> = Vec::new();
+    let mut k = 0;
+    for (ci, c) in cases.iter().enumerate() {
+        for cl in 0..c.claims.len() {
+            if !first[k] {
+                refused.push((ci, cl));
+            }
+            k += 1;
+        }
+    }
+    let mut factors: Vec<f64> = Vec::new();
+    for factor in [1.1, 1.25, 1.5, 2.0, 3.0, 5.0, 10.0] {
+        if refused.is_empty() {
+            break;
+        }
+        let asked: Vec<_> = refused
+            .iter()
+            .map(|&(ci, cl)| {
+                let mut one = cases[ci].clone();
+                let mut claim = one.claims[cl].clone();
+                claim.r = (claim.r as f64 * factor).ceil() as u64;
+                one.claims = vec![claim];
+                one
+            })
+            .collect();
+        let got = answer(&asked);
+        let mut still = Vec::new();
+        for (i, ok) in got.into_iter().enumerate() {
+            if ok {
+                factors.push(factor);
+            } else {
+                still.push(refused[i]);
+            }
+        }
+        refused = still;
+    }
+    factors.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = factors.get(factors.len() / 2).copied().unwrap_or(1.0);
+    let waits: usize = cases
+        .iter()
+        .map(|c| {
+            c.claims
+                .iter()
+                .filter(|cl| c.facts.tasks[ix(cl.task)].waits == Some(true))
+                .count()
+        })
+        .sum();
+    eprintln!(
+        "lean-rta: levels that were refused: {} cases, {claims} claims ({waits} on a task that waits); \
+         {proved} proved at the engine's figure; of the rest, {} accepted within 10x (median {median}x), \
+         {} not within 10x",
+        cases.len(),
+        factors.len(),
+        refused.len()
+    );
+    assert!(proved > 0, "no claim on such a level was proved");
+}
+
+/// Seed 2741 of the attack generator (#659, #663): three threads at one
+/// priority on one CPU, a timer's messages releasing the other five
+/// callbacks in a tree, and the rclcpp threads' callbacks waiting a pass.
+/// Counted one by one, its bounds raise each other without end.
+fn seed_2741() -> ros_launch_rt_engine::Core {
+    use ros_launch_rt_engine::{
+        Arrival, Blocking, Callback, Core, Dispatch, Fact, Load, Release, Thread,
+    };
+    let after = |callback: &str, transit| Release::After {
+        callback: callback.into(),
+        transit: Fact::Known(transit),
+    };
+    let cb = |name: &str, cost, rank, tail, releases| Callback {
+        name: name.into(),
+        cost: Fact::Known(cost),
+        best: Some(cost),
+        releases: vec![releases],
+        rank,
+        tail,
+    };
+    let thread = |name: &str, dispatch, callbacks| Thread {
+        name: name.into(),
+        priority: 2,
+        dispatch,
+        callbacks,
+        missing: vec![],
+    };
+    Core {
+        threads: vec![
+            thread(
+                "t2",
+                Dispatch::Ranked,
+                vec![
+                    cb("t2/c0", 451, 0, 0, after("t1/c0", 1212)),
+                    cb("t2/c1", 46, 2, 0, after("t0/c0", 526)),
+                    cb("t2/c2", 1126, 0, 14, after("t1/c0", 0)),
+                ],
+            ),
+            thread(
+                "t1",
+                Dispatch::AnyOrder,
+                vec![cb("t1/c0", 68, 0, 0, after("t0/c1", 202))],
+            ),
+            thread(
+                "t0",
+                Dispatch::AnyOrder,
+                vec![
+                    cb(
+                        "t0/c0",
+                        255,
+                        2,
+                        0,
+                        Release::Every(Fact::Known(Arrival {
+                            period: 7000,
+                            jitter: 3922,
+                        })),
+                    ),
+                    cb("t0/c1", 91, 0, 0, after("t0/c0", 0)),
+                ],
+            ),
+        ],
+        loads: vec![Load {
+            name: "load0".into(),
+            above: None,
+            work: Fact::Known((
+                41,
+                Arrival {
+                    period: 10_000,
+                    jitter: 4368,
+                },
+            )),
+            also: vec![(
+                164,
+                Arrival {
+                    period: 30_000,
+                    jitter: 29_836,
+                },
+            )],
+            after: None,
+        }],
+        blocking: vec![Blocking {
+            name: "section0".into(),
+            longest: Fact::Known(608),
+        }],
+    }
+}
+
+/// #663: seed 2741's tree bounds, written as ros-contract's format 21 and
+/// judged by its checker. Every member is claimed at the engine's figure
+/// and answered `bounded` from the tree, and the tree holds. Control: each
+/// member claimed at a figure below what the tree gives is refused.
+#[test]
+fn seed_2741_is_proved_through_its_stream_tree() {
+    use ros_launch_rt_engine::{
+        Fact, Outcome, Release,
+        certificate::{End, Stream, at, system_case, tree_system, trees_of},
+        tree::TREE,
+    };
+    let core = seed_2741();
+    let analysis = analyse(std::slice::from_ref(&core));
+    let verdicts = &analysis.verdicts[0];
+    for v in verdicts {
+        assert!(
+            matches!(v.outcome, Outcome::Bounded(_))
+                && v.shares.iter().any(|s| s.name.starts_with(TREE)),
+            "{v:?}"
+        );
+    }
+    let stated = analysis.stated(&core);
+    let producer = || Producer {
+        name: "ros-launch-rt-engine".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let premises = Premises {
+        budgeted: false,
+        suspends: false,
+    };
+    // Its load states two windows, which no one task gives: each is a task
+    // of its own for the tree's copy (`split_pairs`).
+    let c = case(
+        &ros_launch_rt_engine::certificate::split_pairs(&stated),
+        verdicts,
+        "seed-2741",
+        producer(),
+        premises,
+    )
+    .unwrap();
+    let names: Vec<&str> = core
+        .threads
+        .iter()
+        .flat_map(|t| t.callbacks.iter().map(|c| c.name.as_str()))
+        .collect();
+    let streams: Vec<Stream> = core
+        .threads
+        .iter()
+        .flat_map(|t| &t.callbacks)
+        .enumerate()
+        .filter_map(|(i, c)| match c.releases.as_slice() {
+            [
+                Release::After {
+                    callback,
+                    transit: Fact::Known(d),
+                },
+            ] => Some(Stream {
+                consumer: End {
+                    case: at(0),
+                    task: at(i),
+                },
+                producer: End {
+                    case: at(0),
+                    task: at(names.iter().position(|n| n == callback).unwrap()),
+                },
+                best: 0,
+                dmin: 0,
+                dmax: *d,
+            }),
+            _ => None,
+        })
+        .collect();
+    let system = system_case("seed-2741", producer(), vec![c], streams);
+    let trees = trees_of(&system);
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    assert_eq!(trees[0].streams.len(), 5);
+    let tree = tree_system(&system, trees, &[608]);
+    let members: Vec<u64> = (0..names.len() as u64).collect();
+    for m in &members {
+        let claim = tree.cases[0].claims.iter().find(|c| c.task == *m).unwrap();
+        assert_eq!(
+            Outcome::Bounded(claim.r),
+            verdicts[*m as usize].outcome,
+            "the engine's figure is claimed"
+        );
+    }
+    let mut below = tree.clone();
+    for cl in &mut below.cases[0].claims {
+        if members.contains(&cl.task) {
+            cl.r = 1000;
+        }
+    }
+    line(&tree).unwrap();
+    line(&below).unwrap();
+    let Ok(exe) = std::env::var("RTA_CHECK") else {
+        eprintln!("SKIP: lean-rta: $RTA_CHECK names no rta-check executable (seed 2741's tree)");
+        return;
+    };
+    let answers = ask(&exe, line(&tree).unwrap() + "\n");
+    let bounded: Vec<u64> = answers
+        .iter()
+        .filter(|a| a["answer"] == "bounded")
+        .filter_map(|a| a["task"].as_u64())
+        .filter(|t| members.contains(t))
+        .collect();
+    let held = answers
+        .iter()
+        .any(|a| a.get("tree").is_some() && a["holds"] == true && a.get("member").is_none());
+    eprintln!(
+        "lean-rta: seed 2741: {} of {} members proved through the tree; tree holds: {held}",
+        bounded.len(),
+        members.len()
+    );
+    assert!(held, "{answers:#?}");
+    assert_eq!(bounded.len(), members.len(), "{answers:#?}");
+    let low = ask(&exe, line(&below).unwrap() + "\n");
+    let low_bounded = low
+        .iter()
+        .filter(|a| a["answer"] == "bounded")
+        .filter_map(|a| a["task"].as_u64())
+        .filter(|t| members.contains(t))
+        .count();
+    assert_eq!(
+        low_bounded, 0,
+        "a claim below the tree's figure is refused: {low:#?}"
+    );
+}
+
+/// Seed 2741 beside a callback two timers release, above it (#663,
+/// ros-contract #235): the tree's copy writes that callback one task per
+/// timer in one queue slot (`split_timers`), each a task in no tree, and
+/// v0.3.101's checker proves seed 2741's six members through their
+/// tree. The control claims them at the engine's figures with the callback
+/// released by its first timer alone, which the checker refuses: both
+/// timers' releases are charged. Writing the two tasks each in a slot of
+/// its own is no control: a shared slot only makes its sharers wait behind
+/// each other, so a claim that holds with it holds without it, and the
+/// members are proved either way (printed, not asserted).
+#[test]
+fn seed_2741_beside_two_timers_on_one_queue_is_proved_through_its_tree() {
+    use ros_launch_rt_engine::{
+        Arrival, Callback, Fact, Outcome, Release,
+        certificate::{
+            End, Stream, at, split_pairs, split_timers, system_case, tree_system, trees_of,
+        },
+        tree::TREE,
+    };
+    let with = |periods: &[u64]| {
+        let mut core = seed_2741();
+        let mut above = core.threads[1].clone();
+        above.name = "t3".into();
+        above.priority = 3;
+        above.callbacks = vec![Callback {
+            name: "t3/z".into(),
+            cost: Fact::Known(300),
+            best: Some(300),
+            tail: 0,
+            rank: 0,
+            releases: periods
+                .iter()
+                .map(|&period| Release::Every(Fact::Known(Arrival { period, jitter: 0 })))
+                .collect(),
+        }];
+        core.threads.push(above);
+        core
+    };
+    let core = with(&[20_000, 30_000]);
+    let analysis = analyse(std::slice::from_ref(&core));
+    let first_alone = analyse(&[with(&[20_000])]).verdicts.remove(0);
+    let verdicts = &analysis.verdicts[0];
+    for v in verdicts.iter().filter(|v| v.callback != "t3/z") {
+        assert!(
+            matches!(v.outcome, Outcome::Bounded(_))
+                && v.shares.iter().any(|s| s.name.starts_with(TREE)),
+            "{v:?}"
+        );
+    }
+    let producer = || Producer {
+        name: "ros-launch-rt-engine".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let premises = Premises {
+        budgeted: false,
+        suspends: false,
+    };
+    let split = split_timers(&split_pairs(&analysis.stated(&core)));
+    let c = case(&split, verdicts, "seed-2741-z", producer(), premises).unwrap();
+    let names: Vec<&str> = split
+        .threads
+        .iter()
+        .flat_map(|t| t.callbacks.iter().map(|c| c.name.as_str()))
+        .collect();
+    let z: Vec<usize> = (0..names.len())
+        .filter(|&i| names[i].starts_with("t3/z"))
+        .collect();
+    assert_eq!(z.len(), 2);
+    let slot = c.facts.slot.clone().unwrap();
+    assert_eq!(slot[z[0]], slot[z[1]], "one queue: {slot:?}");
+    // The messages as the core states them: the stated core restates each
+    // as a period.
+    let original = |n: &str| {
+        core.threads
+            .iter()
+            .flat_map(|t| &t.callbacks)
+            .find(|c| c.name == n)
+            .map(|c| c.releases.clone())
+            .unwrap_or_default()
+    };
+    let streams: Vec<Stream> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| match original(n).as_slice() {
+            [
+                Release::After {
+                    callback,
+                    transit: Fact::Known(d),
+                },
+            ] => Some(Stream {
+                consumer: End {
+                    case: at(0),
+                    task: at(i),
+                },
+                producer: End {
+                    case: at(0),
+                    task: at(names.iter().position(|n| n == callback).unwrap()),
+                },
+                best: 0,
+                dmin: 0,
+                dmax: *d,
+            }),
+            _ => None,
+        })
+        .collect();
+    let system = system_case("seed-2741-z", producer(), vec![c], streams);
+    let trees = trees_of(&system);
+    assert_eq!(trees.len(), 1, "seed 2741's alone: {trees:?}");
+    let tree = tree_system(&system, trees, &[608]);
+    let members: Vec<u64> = (0..names.len() as u64)
+        .filter(|&i| !names[i as usize].starts_with("t3/z"))
+        .collect();
+    // The members claimed at their figures with the first timer alone.
+    let mut one_timer = tree.clone();
+    let mut lower = 0;
+    for cl in &mut one_timer.cases[0].claims {
+        if members.contains(&cl.task)
+            && let Outcome::Bounded(b) = first_alone[cl.task as usize].outcome
+            && b < cl.r
+        {
+            cl.r = b;
+            lower += 1;
+        }
+    }
+    assert!(lower > 0, "the second timer raises some member's figure");
+    // Both readings state the same facts, and only their trees differ; a
+    // reading that changed a fact would not be the other one's.
+    let both = ros_launch_rt_engine::certificate::with_slot_roots(&tree).unwrap();
+    assert!(ros_launch_rt_engine::certificate::same_facts(&tree, &both));
+    assert_ne!(tree.trees, both.trees);
+    let mut moved = both.clone();
+    moved.cases[0].facts.tasks[z[1]].period += 1;
+    assert!(!ros_launch_rt_engine::certificate::same_facts(
+        &tree, &moved
+    ));
+    line(&tree).unwrap();
+    let Ok(exe) = std::env::var("RTA_CHECK") else {
+        eprintln!(
+            "SKIP: lean-rta: $RTA_CHECK names no rta-check executable (two timers, one queue)"
+        );
+        return;
+    };
+    let proved = |answers: &[serde_json::Value]| {
+        answers
+            .iter()
+            .filter(|a| a["answer"] == "bounded")
+            .filter_map(|a| a["task"].as_u64())
+            .filter(|t| members.contains(t))
+            .count()
+    };
+    // Both readings of the timers that share a slot: tasks in no tree, and
+    // roots of trees of their own (`with_slot_roots`); each is answered.
+    let roots = ros_launch_rt_engine::certificate::with_slot_roots(&tree).unwrap();
+    let as_tasks = ask(&exe, line(&tree).unwrap() + "\n");
+    let as_roots = ask(&exe, line(&roots).unwrap() + "\n");
+    eprintln!(
+        "lean-rta: two timers on one queue: {} proved with them as tasks in no tree, {} as roots",
+        proved(&as_tasks),
+        proved(&as_roots)
+    );
+    let answers = if proved(&as_roots) > proved(&as_tasks) {
+        as_roots
+    } else {
+        as_tasks
+    };
+    let one_timer = ros_launch_rt_engine::certificate::with_slot_roots(&one_timer).unwrap();
+    // The same roots, each timer in a queue of its own.
+    let mut apart = roots.clone();
+    let n = apart.cases[0].facts.tasks.len() as u64;
+    apart.cases[0].facts.slot = Some((0..n).collect());
+
+    let apart_answers = ask(&exe, line(&apart).unwrap() + "\n");
+    eprintln!(
+        "lean-rta: seed 2741 beside two timers on one queue: {} of {} members proved; \
+         written as two queues: {} proved",
+        proved(&answers),
+        members.len(),
+        proved(&apart_answers)
+    );
+    assert_eq!(proved(&answers), members.len(), "{answers:#?}");
+    let one = ask(&exe, line(&one_timer).unwrap() + "\n");
+    eprintln!(
+        "lean-rta: claimed as if the first timer alone released it ({lower} lower): {} of {} proved",
+        proved(&one),
+        members.len()
+    );
+    assert!(proved(&one) < members.len(), "{one:#?}");
+}

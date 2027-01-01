@@ -1,0 +1,1 @@
+- **Changed:** ros-contract is pinned at v0.3.97. It adds format 19 (a route hop through a cache that a timer task samples) and format 20 (a route that starts where a watchdog notices a stream's silence). play_launch does not write either yet (#616).

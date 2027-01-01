@@ -1,0 +1,1 @@
+- **Fixed:** a node's environment came out in a different order on every resolve, so two models of one launch differed. It now comes out in the order the launch file sets the variables, as stock `ros2 launch` keeps them, across a `.launch.py` include too (#665).

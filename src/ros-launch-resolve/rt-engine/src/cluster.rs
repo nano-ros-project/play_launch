@@ -1711,3 +1711,362 @@ pub fn global_fp_lag_irq(
     }
     out
 }
+
+/// The interrupt-aware global test and its search (#34): refusals of what
+/// the bound does not apply to, the boundaries of `claim_test_irq`, and
+/// that `global_fp_lag_irq` skips no smaller passing claim.
+#[cfg(test)]
+mod irq_tests {
+    use super::*;
+
+    fn task(level: u32, cost: Ns, period: Ns, jitter: Ns) -> LevelTask {
+        LevelTask {
+            level,
+            cost,
+            period,
+            jitter,
+        }
+    }
+
+    fn irq(cost: Ns, period: Ns, jitter: Ns, response: Ns) -> IrqSource {
+        IrqSource {
+            name: "irq".into(),
+            cost,
+            period,
+            jitter,
+            response,
+        }
+    }
+
+    /// A small cluster whose every thread is bounded.
+    fn base() -> (Vec<LevelTask>, Vec<IrqSource>) {
+        (
+            vec![task(0, 10, 100, 0), task(1, 20, 200, 10)],
+            vec![irq(2, 50, 0, 2)],
+        )
+    }
+
+    #[test]
+    fn what_the_bound_does_not_apply_to_is_refused() {
+        let (tasks, sources) = base();
+        let found = global_fp_lag_irq(2, &tasks, 1, &sources);
+        assert!(found.iter().all(Option::is_some), "{found:?}");
+        let r: Vec<Ns> = found.iter().map(|b| b.unwrap()).collect();
+        assert!(claim_test_irq(2, &tasks, 1, &sources, &r, 1));
+        // No CPU.
+        assert!(
+            global_fp_lag_irq(0, &tasks, 1, &sources)
+                .iter()
+                .all(Option::is_none)
+        );
+        assert!(!claim_test_irq(0, &tasks, 1, &sources, &r, 1));
+        // A thread of period 0.
+        let mut zero = tasks.clone();
+        zero[0].period = 0;
+        assert!(
+            global_fp_lag_irq(2, &zero, 1, &sources)
+                .iter()
+                .all(Option::is_none)
+        );
+        assert!(!claim_test_irq(2, &zero, 1, &sources, &r, 0));
+        // A source the bound does not apply to, each way `IrqSource.ok`
+        // fails; and one at each limit it allows.
+        for (bad, why) in [
+            (irq(2, 0, 0, 2), "period 0"),
+            (irq(0, 0, 0, 0), "period 0, with nothing past it"),
+            (irq(60, 50, 0, 60), "cost past its period"),
+            (irq(2, 50, 0, 1), "cost past its response"),
+        ] {
+            assert!(!bad.ok(), "{why}");
+            let s = vec![bad];
+            assert!(
+                global_fp_lag_irq(2, &tasks, 1, &s)
+                    .iter()
+                    .all(Option::is_none),
+                "{why}"
+            );
+            assert!(!claim_test_irq(2, &tasks, 1, &s, &r, 1), "{why}");
+        }
+        assert!(irq(50, 50, 0, 50).ok(), "cost at its period and response");
+        assert!(irq(1, 1, 0, 1).ok());
+    }
+
+    #[test]
+    fn a_claim_at_its_period_less_its_jitter_passes_and_one_past_it_does_not() {
+        // One thread alone on one CPU, no lag, no source: it passes at any
+        // `R` from its cost to its period less its jitter.
+        let tasks = vec![task(0, 10, 100, 30)];
+        assert!(claim_test_irq(1, &tasks, 0, &[], &[70], 0));
+        assert!(!claim_test_irq(1, &tasks, 0, &[], &[71], 0));
+        // At its cost exactly, and one below.
+        assert!(claim_test_irq(1, &tasks, 0, &[], &[10], 0));
+        assert!(!claim_test_irq(1, &tasks, 0, &[], &[9], 0));
+        assert_eq!(global_fp_lag_irq(1, &tasks, 0, &[]), [Some(10)]);
+        // A thread whose cost is its period less its jitter is bounded there,
+        // at the first claim the search tries.
+        assert_eq!(
+            global_fp_lag_irq(1, &[task(0, 70, 100, 30)], 0, &[]),
+            [Some(70)]
+        );
+    }
+
+    #[test]
+    fn eta_counts_the_releases_in_a_window() {
+        assert_eq!(eta_of(10, 0, 0), 0);
+        assert_eq!(eta_of(10, 0, 1), 1);
+        assert_eq!(eta_of(10, 0, 10), 1);
+        assert_eq!(eta_of(10, 0, 11), 2);
+        assert_eq!(eta_of(10, 5, 6), 2);
+        assert_eq!(eta_of(1, 0, 7), 7);
+    }
+
+    /// On seeded clusters of one thread per level, no claim below the one
+    /// found passes the test, given the others' claims as found: the steps
+    /// that skip ahead never skip a passing claim. The test is not monotone
+    /// in the claim: over 20000 such clusters, 1779 threads had a claim that
+    /// passes with a larger one refused. 2000 clusters, since 400
+    /// did not catch a step that divides the work by the CPUs' count the
+    /// wrong way round.
+    #[test]
+    fn the_search_skips_no_smaller_passing_claim() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut checked = 0;
+        for _ in 0..2000 {
+            let cpus = 1 + below(3) as u32;
+            let n = 2 + below(4) as usize;
+            let tasks: Vec<LevelTask> = (0..n)
+                .map(|i| {
+                    let period = 100 + below(400);
+                    task(i as u32, 1 + below(60), period, below(2) * below(50))
+                })
+                .collect();
+            let lag = below(3);
+            let sources: Vec<IrqSource> = (0..below(3))
+                .map(|_| {
+                    let c = 1 + below(10);
+                    irq(c, 50 + below(250), below(2) * below(20), c)
+                })
+                .collect();
+            let found = global_fp_lag_irq(cpus, &tasks, lag, &sources);
+            let mut r: Vec<Ns> = found
+                .iter()
+                .zip(&tasks)
+                .map(|(b, t)| b.unwrap_or(t.period.saturating_sub(t.jitter)))
+                .collect();
+            for k in 0..n {
+                let Some(b) = found[k] else { continue };
+                checked += 1;
+                for x in tasks[k].cost.max(1)..b {
+                    r[k] = x;
+                    assert!(
+                        !claim_test_irq(cpus, &tasks, lag, &sources, &r, k),
+                        "{tasks:?} lag {lag} {sources:?}: {x} passes below {b}"
+                    );
+                }
+                r[k] = b;
+                assert!(claim_test_irq(cpus, &tasks, lag, &sources, &r, k));
+            }
+        }
+        assert!(checked > 1500, "{checked}");
+    }
+
+    fn every(period: Ns, jitter: Ns) -> Arrival {
+        Arrival { period, jitter }
+    }
+
+    /// Work that takes every CPU is overload, even where a run would still
+    /// fit in the period; and a run that fits exactly in its period less its
+    /// jitter is bounded there.
+    #[test]
+    fn solve_calls_a_full_cpu_overloaded_and_bounds_a_run_at_its_limit() {
+        let full = [(100, every(100, 0), 100)];
+        assert_eq!(
+            solve(1, 10, every(100, 0), &full, 0, Weaken::Nothing),
+            Outcome::Overloaded
+        );
+        let two = [(100, every(100, 0), 100), (100, every(100, 0), 100)];
+        assert_eq!(
+            solve(2, 10, every(100, 0), &two, 0, Weaken::Nothing),
+            Outcome::Overloaded
+        );
+        assert!(matches!(
+            solve(2, 10, every(100, 0), &full, 0, Weaken::Nothing),
+            Outcome::Bounded(_)
+        ));
+        assert_eq!(
+            solve(1, 70, every(100, 30), &[], 0, Weaken::Nothing),
+            Outcome::Bounded(70)
+        );
+        assert!(matches!(
+            solve(1, 71, every(100, 30), &[], 0, Weaken::Nothing),
+            Outcome::Unbounded { .. }
+        ));
+    }
+
+    /// A thread whose section is missing has no facts, even with its cost
+    /// and arrival known.
+    #[test]
+    fn a_missing_section_is_a_missing_fact() {
+        let t = Task {
+            name: "t".into(),
+            priority: 1,
+            cost: Fact::Known(10),
+            arrival: Fact::Known(every(100, 0)),
+            section: Some(Fact::Missing("its section".into())),
+        };
+        assert_eq!(facts(&t), Err(vec!["its section".to_string()]));
+        let known = Task {
+            section: Some(Fact::Known(5)),
+            ..t
+        };
+        assert_eq!(facts(&known), Ok((10, every(100, 0))));
+    }
+
+    /// A timer set late whose release, lateness and own bound just fit
+    /// before the next period is bounded by its own deadline and lateness;
+    /// one nanosecond more and a period is added.
+    #[test]
+    fn a_late_timer_that_just_fits_keeps_its_own_bound() {
+        let r = |jitter| Reservation {
+            name: "r".into(),
+            runtime: 5,
+            deadline: 20,
+            period: 30,
+            cost: Fact::Known(5),
+            arrival: Fact::Known(every(100, jitter)),
+            release_delay: 0,
+        };
+        // 30 + 10 + (20 + 10) = 70 = 100 - 30.
+        assert_eq!(r(30).set_late(None, 10), Some(30));
+        assert_eq!(r(31).set_late(None, 10), Some(30 + 30 + 10));
+    }
+
+    /// No CPU schedules nothing.
+    #[test]
+    fn global_edf_on_no_cpu_schedules_nothing() {
+        let r = Reservation {
+            name: "r".into(),
+            runtime: 1,
+            deadline: 100,
+            period: 100,
+            cost: Fact::Known(1),
+            arrival: Fact::Known(every(100, 0)),
+            release_delay: 0,
+        };
+        let on = |cpus| global_edf(cpus, std::slice::from_ref(&r), &[], 0);
+        assert!(
+            matches!(on(1)[0].outcome, Outcome::Bounded(_)),
+            "{:?}",
+            on(1)
+        );
+        assert!(
+            !matches!(on(0)[0].outcome, Outcome::Bounded(_)),
+            "{:?}",
+            on(0)
+        );
+    }
+
+    /// The middleware's hand-over is bounded up to the horizon and no
+    /// further: a window of exactly the horizon is a bound, one past it is
+    /// not, even where the window would close there.
+    #[test]
+    fn the_hand_over_is_bounded_up_to_the_horizon() {
+        let middleware = |cost: Ns| Load {
+            name: "middleware".into(),
+            above: None,
+            also: Vec::new(),
+            work: Fact::Known((
+                cost,
+                Arrival {
+                    period: 100 * HORIZON,
+                    jitter: 0,
+                },
+            )),
+            after: None,
+        };
+        assert_eq!(
+            hand_over(1, &[], &[middleware(HORIZON)], &[], 0),
+            Ok(HORIZON)
+        );
+        assert!(hand_over(1, &[], &[middleware(HORIZON + 1)], &[], 0).is_err());
+    }
+
+    /// The measurement behind #34's account of the search's surviving
+    /// mutants: over 20000 seeded clusters, every bound found is the least
+    /// claim that passes, scanned claim by claim from the cost to the period
+    /// less the jitter, and it counts the threads whose passing claims are
+    /// not one range (a claim passes with a larger one refused). At 88c27570
+    /// it read 65633 bounds, 1779 such threads, every bound the least. Run it
+    /// with a step of the search mutated to see whether the mutant moves a
+    /// bound. Ignored: it takes seconds, and test 4 keeps the same check on
+    /// 2000 clusters.
+    #[test]
+    #[ignore = "a measurement, run by hand: cargo test -p ros-launch-rt-engine --release \
+                every_bound_is_the_least_passing_claim -- --ignored --nocapture"]
+    fn every_bound_is_the_least_passing_claim() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut not_one_range, mut not_least, mut bounds) = (0, 0, 0);
+        for _ in 0..20000 {
+            let cpus = 1 + below(3) as u32;
+            let n = 2 + below(4) as usize;
+            let tasks: Vec<LevelTask> = (0..n)
+                .map(|i| {
+                    let period = 100 + below(400);
+                    task(i as u32, 1 + below(60), period, below(2) * below(50))
+                })
+                .collect();
+            let lag = below(3);
+            let sources: Vec<IrqSource> = (0..below(3))
+                .map(|_| {
+                    let c = 1 + below(10);
+                    irq(c, 50 + below(250), below(2) * below(20), c)
+                })
+                .collect();
+            let found = global_fp_lag_irq(cpus, &tasks, lag, &sources);
+            let mut r: Vec<Ns> = found
+                .iter()
+                .zip(&tasks)
+                .map(|(b, t)| b.unwrap_or(t.period.saturating_sub(t.jitter)))
+                .collect();
+            for k in 0..n {
+                let (floor, limit) = (
+                    tasks[k].cost.max(1),
+                    tasks[k].period.saturating_sub(tasks[k].jitter),
+                );
+                let passes: Vec<bool> = (floor..=limit)
+                    .map(|x| {
+                        r[k] = x;
+                        claim_test_irq(cpus, &tasks, lag, &sources, &r, k)
+                    })
+                    .collect();
+                r[k] = found[k].unwrap_or(limit);
+                let first = passes.iter().position(|p| *p);
+                if let Some(f) = first
+                    && passes[f..].iter().any(|p| !*p)
+                {
+                    not_one_range += 1;
+                }
+                if found[k].is_some() {
+                    bounds += 1;
+                    if found[k] != first.map(|i| floor + i as Ns) {
+                        not_least += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("bounds {bounds}, not one range {not_one_range}, not the least {not_least}");
+        assert_eq!(not_least, 0);
+    }
+}

@@ -334,6 +334,12 @@ pub struct PathResponse {
     /// its wake-up included. The path is proved by it where it is no more
     /// than `outcome`.
     pub restated: Option<Ns>,
+    /// Proved through its system's stream trees (format 21, #663), not its
+    /// own case: the id of the one format 21 line, as written to the
+    /// certificates and checked, whose answers prove it, so the proof is
+    /// reproduced from that line alone. Its bound rests on one message per
+    /// parent job.
+    pub by_tree: Option<String>,
     /// The clients, as `<node>/cli.<endpoint>`, that the bound takes not to
     /// wait for their answer, though no contract says so (#265).
     pub assumes: Vec<String>,
@@ -347,6 +353,11 @@ pub struct PathResponse {
     /// Where a cluster's analysis bounds it (format 12): the cluster's CPUs,
     /// and what backs the bound there (#648).
     pub cluster: Vec<ClusterBacking>,
+    /// Whether the bound rests on [`RANKED_TIE_PREMISE`] (#661): a node it
+    /// depends on runs on a CPU where callbacks run by rank beside a thread
+    /// of their priority. `check --against` lowers it, and only it, where the
+    /// run did not show the premise.
+    pub rests_on_ties: bool,
 }
 
 /// One callback of a path that a cluster's analysis bounds (#648): the
@@ -563,6 +574,8 @@ pub struct ChainResponse {
     pub shape: Result<(), String>,
     /// The route's vertices in order, as format 10 needs them (#372).
     pub walk: Vec<Step>,
+    /// Where the first charged hop reads the chain's input from a cache.
+    pub cache_start: Option<CacheStart>,
     /// What ros-contract's checker said of the route, once asked.
     pub lean: Option<RouteVerdict>,
 }
@@ -577,6 +590,23 @@ pub struct Step {
     pub declared_ms: Option<f64>,
     /// The link's `max_transport` from the vertex before, ms.
     pub transport_in_ms: Option<f64>,
+    /// The cache the vertex reads the one before it through (a sampled hop,
+    /// format 19, #616): the subscription whose cache it is.
+    pub cache: Option<String>,
+}
+
+/// A chain whose first charged hop reads the chain's input from a cache
+/// (#616): the route starts at the input's one writer, a task, and crosses
+/// the cache as its first hop (format 19).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CacheStart {
+    /// The reader's cache: its subscription to the chain's input.
+    pub endpoint: String,
+    /// The writer's node and path.
+    pub node: String,
+    pub path: String,
+    /// The link's `max_transport` into the cache, ms.
+    pub transport_ms: Option<f64>,
 }
 
 /// What became of a chain's route on its way to ros-contract's checker
@@ -589,12 +619,18 @@ pub enum RouteVerdict {
     /// lists as assumed to lose no message (`assumed.lossless`), `legs` each
     /// external leg it took as stated (`assumed.legs`, format 10). The chain
     /// is proved where every hop's bound is proved too and it has no leg: a
-    /// leg is stated, never checked.
+    /// leg is stated, never checked. `entry` is the link the chain's input
+    /// takes to its first task ([`RouteCase::entry`]), in words; `total`
+    /// counts it. `clocks` names each cache's reader whose tick gap is its
+    /// nominal period (format 19, #616): that its clock does not drift
+    /// against the reference is assumed, not measured (#583).
     Certified {
         total: Ns,
         proved: bool,
+        entry: Option<String>,
         lossless: Vec<String>,
         legs: Vec<String>,
+        clocks: Vec<String>,
     },
     /// The sum of the claimed bounds and stated deliveries is over the
     /// chain's bound.
@@ -614,7 +650,12 @@ impl ChainResponse {
         }
         match &self.lean {
             None => Word::Analysed("its route was not checked".into()),
-            Some(RouteVerdict::Certified { lossless, legs, .. }) => {
+            Some(RouteVerdict::Certified {
+                lossless,
+                legs,
+                clocks,
+                ..
+            }) => {
                 let hops: Vec<&PathResponse> = self
                     .hops
                     .iter()
@@ -664,6 +705,9 @@ impl ChainResponse {
                 if !legs.is_empty() {
                     assuming.push(format!("each stated leg holds ({})", legs.join(", ")));
                 }
+                for c in clocks {
+                    assuming.push(format!("{c}'s clock does not drift"));
+                }
                 Word::Certified { assuming }
             }
             Some(v) => Word::Analysed(route_words(v)),
@@ -682,6 +726,13 @@ pub struct RouteCase {
     /// Written as a format 10 chain, through external legs.
     pub legs: bool,
     pub total: Ns,
+    /// The longest delivery of the chain's input to the route's first task,
+    /// where a node of the scope publishes it. A chain counts from that
+    /// publication and a route from its first task's take, so the bound
+    /// written is the chain's less this, and the total reported is `total`
+    /// and this. 0 where the input comes from outside the scope: the chain
+    /// counts from the take there.
+    pub entry: Ns,
 }
 
 /// A system on its way to the joint check with jitters that follow from its
@@ -717,6 +768,10 @@ pub struct Responses {
     /// Each of `systems` with its streams restated from its own claims
     /// (#206, [`joint::restate`]).
     pub restated: Vec<RestatedSystem>,
+    /// Each of `systems` with stream trees, as format 21 (#663,
+    /// [`certificate::tree_system`]), with the callback of each task of each
+    /// case: a tree member is proved where its claim is answered there.
+    pub trees: Vec<(SystemCase, Vec<Vec<String>>)>,
     /// Each callback's bound on its CPU before its thread's wake-up, which no
     /// certificate states.
     pub before_wake: BTreeMap<String, Ns>,
@@ -790,6 +845,9 @@ pub struct Responses {
     /// Some figure counts a callback's runs one by one, so those that are not
     /// proved rest on [`RUN_ORDER`]: what is released by it is later or sooner.
     pub in_order: bool,
+    /// What the `--host` terms state that a run's [`SINGLE_LEVEL_PREMISE`]
+    /// records without judging (#628 P3).
+    pub run_facts: super::host_terms::RunFacts,
 }
 
 /// What the real-time work of one CPU leaves of a period for best-effort
@@ -818,6 +876,9 @@ pub enum ShareVerdict {
 
 /// The premises only a run can show, by their names in `premises.json`.
 const RUN_PREMISES: [&str; 4] = ["priorities", "throttling", "suspension", "single_publish"];
+/// The run's reading of [`RANKED_TIE_PREMISE`] (play_launch #661): judged
+/// for the bounds that rest on it ([`PathResponse::rests_on_ties`]) only.
+const TIES_PREMISE: &str = "ranked_ties";
 /// One that no proof needs: the figures that count a callback's runs one by one,
 /// in the order their messages were sent (`Analysis::shorter`, #359).
 const RUN_ORDER: &str = "message_order";
@@ -851,6 +912,192 @@ struct RunPremise {
     /// `callback_costs` only: each real-time node's own status.
     #[serde(default)]
     nodes: Option<BTreeMap<String, RunNode>>,
+    /// `single_level_locks` only (#628 P3): each process's parts, the
+    /// run's own, and when each graph change was seen.
+    #[serde(default)]
+    processes: Option<BTreeMap<String, Vec<RunPart>>>,
+    #[serde(default)]
+    run_parts: Option<Vec<RunPart>>,
+    #[serde(default)]
+    graph_changes_unix_ms: Option<Vec<i64>>,
+    /// The longest time between the run's readings, ms: a change's time is
+    /// its reading's.
+    #[serde(default)]
+    reading_interval_ms: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RunPart {
+    part: String,
+    status: String,
+    #[serde(default)]
+    count: Option<u64>,
+}
+
+#[cfg(test)]
+mod single_level_tests {
+    use super::*;
+
+    fn premise(json: &str) -> RunPremise {
+        serde_json::from_str(json).unwrap()
+    }
+
+    const RECORDED: &str = r#"{"premise":"single_level_locks","status":"not_judged",
+        "detail":"d","processes":{"/lidar":[{"part":"nesting","status":"not_judged",
+        "detail":"d","count":NESTED}]},
+        "run_parts":[{"part":"participants","status":"not_judged","detail":"d","count":11},
+        {"part":"graph_changes","status":"not_judged","detail":"d","count":2}],
+        "graph_changes_unix_ms":[1000,TIME],"reading_interval_ms":5000}"#;
+
+    /// #628 P3: what the run records without judging is judged here against
+    /// the `--host` terms, and an unstated fact never passes.
+    #[test]
+    fn the_stated_parts_of_a_runs_single_level_premise_are_judged_against_the_terms() {
+        let run = |nested: u64, second: i64| {
+            premise(
+                &RECORDED
+                    .replace("NESTED", &nested.to_string())
+                    .replace("TIME", &second.to_string()),
+            )
+        };
+        let stated = super::super::host_terms::RunFacts {
+            nested: Some(false),
+            participants: Some(12),
+            graph_changes: Some((1, 10_000_000_000)),
+        };
+        // Two graph changes 20 s apart, one allowed in any 10 s, read 5 s
+        // apart: held.
+        assert_eq!(judge_single_level(&run(0, 21_000), &stated), None);
+        let why = |q: &RunPremise, s: &super::super::host_terms::RunFacts| {
+            judge_single_level(q, s).unwrap_or_default()
+        };
+        // Two inside 10 s.
+        let w = why(&run(0, 6_000), &stated);
+        assert!(w.contains("2 graph changes read 5.0 s apart"), "{w}");
+        // Read just over 10 s apart: their readings may hide that they were
+        // closer, so it fails; one reading interval further, it holds.
+        let w = why(&run(0, 11_001), &stated);
+        assert!(w.contains("read 10.0 s apart"), "{w}");
+        assert_eq!(judge_single_level(&run(0, 16_000), &stated), None);
+        // No interval recorded: not held.
+        let mut bare = run(0, 21_000);
+        bare.reading_interval_ms = None;
+        assert!(why(&bare, &stated).contains("no reading interval"));
+        // Nested takes where `nested: false` is stated, or nothing is.
+        let w = why(&run(3, 21_000), &stated);
+        assert!(
+            w.contains("3 middleware lock take(s) inside another"),
+            "{w}"
+        );
+        let free = super::super::host_terms::RunFacts {
+            nested: Some(true),
+            ..stated
+        };
+        assert_eq!(judge_single_level(&run(3, 21_000), &free), None);
+        // More participants than stated.
+        let few = super::super::host_terms::RunFacts {
+            participants: Some(10),
+            ..stated
+        };
+        assert!(
+            why(&run(0, 21_000), &few)
+                .contains("11 participants in the domain, past the stated 10")
+        );
+        // Nothing stated: not held, naming each key.
+        let w = why(&run(0, 21_000), &Default::default());
+        assert!(w.contains("participants is not stated"), "{w}");
+        assert!(w.contains("graph_changes is not stated"), "{w}");
+        // A part the run judged and that failed is reported as the run did.
+        let failed = premise(
+            r#"{"premise":"single_level_locks","status":"failed","detail":"not held by /lidar"}"#,
+        );
+        assert!(why(&failed, &stated).contains("failed (not held by /lidar)"));
+    }
+}
+
+/// A part of [`SINGLE_LEVEL_PREMISE`] the run recorded without judging.
+const NOT_JUDGED: &str = "not_judged";
+
+/// Judge the parts of a run's [`SINGLE_LEVEL_PREMISE`] that rest on stated
+/// facts (#628 P3): `None` where they hold, else why not.
+fn judge_single_level(q: &RunPremise, stated: &super::host_terms::RunFacts) -> Option<String> {
+    // The parts the run judged itself must have held.
+    if q.status != "held" && q.status != NOT_JUDGED {
+        return Some(format!(
+            "{SINGLE_LEVEL_PREMISE} {} ({})",
+            q.status, q.detail
+        ));
+    }
+    let Some(run_parts) = &q.run_parts else {
+        return Some(format!(
+            "{SINGLE_LEVEL_PREMISE}: the run recorded no nesting, participants or graph \
+             changes (it is older than #628 P3)"
+        ));
+    };
+    let mut why = Vec::new();
+    let nested: u64 = q
+        .processes
+        .iter()
+        .flat_map(|ps| ps.values())
+        .flatten()
+        .filter(|p| p.part == "nesting")
+        .filter_map(|p| p.count)
+        .sum();
+    match stated.nested {
+        _ if nested == 0 => {}
+        Some(true) => {}
+        Some(false) => why.push(format!(
+            "{nested} middleware lock take(s) inside another, where \
+             terms.middleware_locks.nested is false"
+        )),
+        None => why.push(format!(
+            "{nested} middleware lock take(s) inside another, and \
+             terms.middleware_locks.nested is not stated"
+        )),
+    }
+    let count = |name: &str| {
+        run_parts
+            .iter()
+            .find(|p| p.part == name && p.status == NOT_JUDGED)
+            .and_then(|p| p.count)
+    };
+    match (count("participants"), stated.participants) {
+        (None, _) => why.push("the domain's participants were not read".into()),
+        (Some(_), None) => why.push("terms.middleware_threads.participants is not stated".into()),
+        (Some(n), Some(max)) if n > u64::from(max) => why.push(format!(
+            "{n} participants in the domain, past the stated {max}"
+        )),
+        _ => {}
+    }
+    match stated.graph_changes {
+        None => why.push("terms.middleware_threads.graph_changes is not stated".into()),
+        Some((max, within)) => match q.reading_interval_ms {
+            None => why.push("the run recorded no reading interval for its graph changes".into()),
+            Some(interval) => {
+                let times = q.graph_changes_unix_ms.clone().unwrap_or_default();
+                // More than `max` changes inside any span of `within`. Each
+                // time is its reading's, so changes up to one reading
+                // interval apart may have been closer: the span is widened
+                // by it, erring toward failing.
+                let within_ms = (within / 1_000_000) as i64;
+                let past = times
+                    .windows(max as usize + 1)
+                    .find(|w| w.last().unwrap() - w.first().unwrap() < within_ms + interval.max(0));
+                if let Some(w) = past {
+                    why.push(format!(
+                        "{} graph changes read {:.1} s apart from unix ms {}, which may be \
+                         within the stated {max} in {:.1} s (readings {:.1} s apart)",
+                        w.len(),
+                        (w.last().unwrap() - w.first().unwrap()) as f64 / 1e3,
+                        w.first().unwrap(),
+                        within as f64 / 1e9,
+                        interval as f64 / 1e3
+                    ));
+                }
+            }
+        },
+    }
+    (!why.is_empty()).then(|| format!("{SINGLE_LEVEL_PREMISE} failed ({})", why.join("; ")))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1003,6 +1250,8 @@ struct Builder<'a> {
     systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
     /// As [`Responses::restated`] and [`Responses::before_wake`].
     restated: std::cell::RefCell<Vec<RestatedSystem>>,
+    /// As [`Responses::trees`].
+    trees: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
     before_wake: std::cell::RefCell<BTreeMap<String, Ns>>,
     /// As [`Responses::pool_twins`].
     pool_twins: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
@@ -1015,6 +1264,9 @@ struct Builder<'a> {
     /// A case states a thread that runs by rank beside threads of its
     /// priority (#234), which rests on [`RANKED_TIE_PREMISE`].
     ranked_ties: std::cell::Cell<bool>,
+    /// The callbacks of every CPU of that shape (#661): a bound that rests on
+    /// one of their nodes rests on the premise.
+    tied: std::cell::RefCell<BTreeSet<String>>,
     /// Each late-set timer's release jitter besides its lateness (#220).
     base_jitter: std::cell::RefCell<BTreeMap<String, Ns>>,
     /// A case states a timer set late (#220), which rests on
@@ -1058,6 +1310,9 @@ struct Part {
     /// which `all` leaves out: one is a stream's producer's premise in a
     /// system judged jointly (format 13), never a bound reported.
     windows: Vec<certificate::Claim>,
+    /// The claims of the callbacks a stream tree bounds (#663), kept out
+    /// of `case` and `all`: only the tree's format 21 copy carries them.
+    tree_claims: Vec<certificate::Claim>,
     names: Vec<String>,
     senders: Vec<(usize, String, Ns)>,
     /// What the core states as blocking, which [`joint::restate`] needs.
@@ -1081,6 +1336,85 @@ impl<'a> Builder<'a> {
     /// proved through a stream that holds, and the claims it holds up with it.
     /// Where no callback's sender has a case, each case is written alone, as
     /// format 5 gives it.
+    /// Notes `core`'s callbacks as resting on [`RANKED_TIE_PREMISE`] (#661).
+    fn tie_callbacks(&self, core: &Core) {
+        self.tied.borrow_mut().extend(
+            core.threads
+                .iter()
+                .flat_map(|t| &t.callbacks)
+                .map(|c| c.name.clone()),
+        );
+    }
+
+    /// A CPU's stream trees alone, as format 21 (#663): `case`, the CPU as
+    /// the certificate states it, keeps only the claims of `members`, and
+    /// the streams are its callbacks' messages from each other.
+    fn tree_only(&self, mut case: Case, names: &[String], members: &BTreeSet<String>, orig: &Core) {
+        case.claims
+            .retain(|cl| names.get(ix(cl.task)).is_some_and(|n| members.contains(n)));
+        let streams: Vec<Stream> = names
+            .iter()
+            .enumerate()
+            .filter_map(|(task, n)| {
+                let cb = core_orig_callback(orig, n)?;
+                let [
+                    Release::After {
+                        callback,
+                        transit: Fact::Known(d),
+                    },
+                ] = cb.releases.as_slice()
+                else {
+                    return None;
+                };
+                let from = names.iter().position(|m| m == callback)?;
+                Some(Stream {
+                    consumer: certificate::End {
+                        case: certificate::at(0),
+                        task: certificate::at(task),
+                    },
+                    producer: certificate::End {
+                        case: certificate::at(0),
+                        task: certificate::at(from),
+                    },
+                    best: 0,
+                    dmin: 0,
+                    dmax: *d,
+                })
+            })
+            .collect();
+        let section = orig
+            .blocking
+            .iter()
+            .filter_map(|b| match &b.longest {
+                Fact::Known(l) => Some(*l),
+                Fact::Missing(_) => None,
+            })
+            .sum();
+        let producer = Producer {
+            name: "play_launch check".into(),
+            version: crate::producer::DEFAULT_VERSION.into(),
+        };
+        let id = format!("{}-alone", case.id);
+        let system = certificate::system_case(&id, producer, vec![case], streams);
+        let trees = certificate::trees_of(&system);
+        if !trees.is_empty() {
+            self.push_tree(
+                certificate::tree_system(&system, trees, &[section]),
+                vec![names.to_vec()],
+            );
+        }
+    }
+
+    /// A tree's format 21 copy, and its reading with each timer that shares
+    /// a queue slot a root of its own ([`certificate::with_slot_roots`]).
+    fn push_tree(&self, tree: SystemCase, names: Vec<Vec<String>>) {
+        let mut trees = self.trees.borrow_mut();
+        if let Some(roots) = certificate::with_slot_roots(&tree) {
+            trees.push((roots, names.clone()));
+        }
+        trees.push((tree, names));
+    }
+
     fn system_of(&self, parts: Vec<Part>) {
         let mut streams = Vec::new();
         for (p, part) in parts.iter().enumerate() {
@@ -1120,6 +1454,8 @@ impl<'a> Builder<'a> {
             return;
         }
         let names: Vec<Vec<String>> = parts.iter().map(|p| p.names.clone()).collect();
+        let tree_claims: Vec<Vec<certificate::Claim>> =
+            parts.iter().map(|p| p.tree_claims.clone()).collect();
         let shapes: Vec<joint::Shape> = parts
             .iter()
             .map(|p| joint::Shape {
@@ -1165,6 +1501,23 @@ impl<'a> Builder<'a> {
             system: joint::restate(&system, &shapes).map_err(|e| refusal_why(&e, &names)),
             names: names.clone(),
         });
+        // Its stream trees, as format 21 (#663): the tree figures the
+        // engine's claims carry are proved where the checker answers them.
+        let trees = certificate::trees_of(&system);
+        if !trees.is_empty() && tree_claims.iter().any(|c| !c.is_empty()) {
+            let sections: Vec<Ns> = shapes.iter().map(|s| s.section).collect();
+            let mut with = system.clone();
+            for (case, more) in with.cases.iter_mut().zip(tree_claims) {
+                case.claims
+                    .retain(|c| !more.iter().any(|m| m.task == c.task));
+                case.claims.extend(more);
+                case.claims.sort_by_key(|c| c.task);
+            }
+            self.push_tree(
+                certificate::tree_system(&with, trees, &sections),
+                names.clone(),
+            );
+        }
         self.systems.borrow_mut().push((system, names));
     }
 
@@ -1483,12 +1836,14 @@ impl<'a> Builder<'a> {
             cases: Default::default(),
             systems: Default::default(),
             restated: Default::default(),
+            trees: Default::default(),
             before_wake: Default::default(),
             pool_twins: Default::default(),
             loose_concurrency: Default::default(),
             clusters: Default::default(),
             cluster_callbacks: Default::default(),
             ranked_ties: Default::default(),
+            tied: Default::default(),
             base_jitter: Default::default(),
             set_late: Default::default(),
             ceiling_lock: Default::default(),
@@ -1636,38 +1991,15 @@ impl<'a> Builder<'a> {
                 .map(|t| t.priority)
         };
         // What the certificate can state (`certificate::case`): callbacks
-        // released periodically, of a known cost, one per thread or ordered
-        // by rank on a priority of the thread's own.
-        let several = |t: &Thread| t.callbacks.len() > 1;
+        // released periodically, of a known cost. A thread of several
+        // callbacks in rclcpp's order waits a pass, and a priority with two
+        // threads of several is stated at one rank (ros-contract #232).
         let unfit = core.threads.iter().find_map(|t| {
             if t.dispatch == Dispatch::Pooled {
                 return Some(format!(
                     "{} is a multi-threaded executor, which is analysed by standard \
                      analysis and not proved",
                     t.name
-                ));
-            }
-            if several(t) && t.dispatch != Dispatch::Ranked {
-                return Some(format!(
-                    "{} runs several callbacks in rclcpp's order, and the certificate states \
-                     one per thread, or several that run by rank",
-                    t.name
-                ));
-            }
-            // Beside threads of one callback each, a thread that runs by rank
-            // is stated with them ranked ahead (#234): its executor yields to
-            // them before each look. Beside another that runs several, no
-            // rank order states which runs first.
-            let ordered = t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank);
-            let several_equal = core
-                .threads
-                .iter()
-                .find(|o| o.name != t.name && o.priority == t.priority && o.callbacks.len() > 1);
-            if let (true, Some(o)) = (ordered, several_equal) {
-                return Some(format!(
-                    "{} runs its callbacks by rank at the priority of {}, which runs several, \
-                     and no rank relates the two",
-                    t.name, o.name
                 ));
             }
             // What keeps a callback from the certificate, named as it is
@@ -1691,9 +2023,21 @@ impl<'a> Builder<'a> {
                          jitter here, and the certificate states one for each callback",
                         c.name
                     )),
+                    // Several timers, or several streams each of one known
+                    // arrival: one task per release, in one queue slot
+                    // (`split_timers`, `Analysis::split_streams`, ros-contract
+                    // #235). The message's premise is noted with the others.
+                    (_, rs)
+                        if rs
+                            .iter()
+                            .all(|r| matches!(r, Release::Every(Fact::Known(_))))
+                            || messages.contains(&c.name.as_str()) =>
+                    {
+                        None
+                    }
                     _ => Some(format!(
-                        "{} is released by several streams, and the certificate states one \
-                         period and jitter for each callback",
+                        "{} is released by several streams, not all of them with a period \
+                         and jitter, and the certificate states one for each task",
                         c.name
                     )),
                 })
@@ -1738,6 +2082,7 @@ impl<'a> Builder<'a> {
             let lock = b.name == lock_name;
             (lock && unstated) || matches!(b.longest, Fact::Known(x) if x > 0) && !(judged && lock)
         });
+        let several = |t: &Thread| t.callbacks.len() > 1;
         for t in &core.threads {
             let equals: Vec<&Thread> = core
                 .threads
@@ -3488,7 +3833,19 @@ impl<'a> Builder<'a> {
             |(timed, _)| (&timed.analysis, timed.cores.as_slice()),
             |(timed, _)| &mut timed.analysis,
         );
-        let ((timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        let ((mut timed, limited), pool_verdicts) = (settled.cpus, settled.pools);
+        // The stream trees (#663), once, after the timers' ends and the
+        // pools' settling have returned, so that a tree figure feeds
+        // neither. A pool's rounds read the CPUs' verdicts, which a tree's
+        // copy does not state, so beside a pool no tree is used.
+        ros_launch_rt_engine::with_trees(
+            &timed.cores,
+            &mut timed.analysis,
+            (!pools.is_empty()).then_some(
+                "a multi-threaded executor's rounds are settled on this system, which a stream \
+                 tree's certificate does not state",
+            ),
+        );
         // Each late-set timer's jitter besides its lateness, from the cores
         // before the timers were timed (#220).
         {
@@ -3990,13 +4347,19 @@ impl<'a> Builder<'a> {
                 .map(|cb| cb.name.as_str());
             // The callbacks a message releases, which `stated` gave a period
             // and a jitter.
+            // And each callback several streams release, a message among them,
+            // which the certificate states one task per stream in one queue
+            // slot (`Analysis::split_streams`, ros-contract #235).
+            let streamed = found.split_by_streams(&stated);
             let messages: Vec<&str> = stated
                 .threads
                 .iter()
                 .zip(&core.threads)
                 .flat_map(|(s, t)| s.callbacks.iter().zip(&t.callbacks))
                 // A pool's message too, which the cores already state (#527).
-                .filter(|(s, c)| s.releases != c.releases || fed.contains(&c.name))
+                .filter(|(s, c)| {
+                    s.releases != c.releases || fed.contains(&c.name) || streamed.contains(&c.name)
+                })
                 .map(|(_, c)| c.name.as_str())
                 .collect();
             let changed = messages.first().copied();
@@ -4059,13 +4422,57 @@ impl<'a> Builder<'a> {
                 }
                 continue;
             }
-            let made = certificate::case(
+            // The callbacks a stream tree bounds (#663): their claims are the
+            // tree's, answered only in its format 21 copy, never in this
+            // CPU's own lines, whose inequalities do not give them.
+            // Those whose figure is the tree's leave this CPU's lines; every
+            // member is claimed in the tree's copy at the tree's figure
+            // (`tree_verdicts`), so a member whose own figure is lower does
+            // not keep the tree from being shown.
+            let lowered: BTreeSet<String> = found.verdicts[c]
+                .iter()
+                .filter(|v| {
+                    v.shares
+                        .iter()
+                        .any(|s| s.name.starts_with(ros_launch_rt_engine::tree::TREE))
+                })
+                .map(|v| v.callback.clone())
+                .collect();
+            let tree_members: BTreeSet<String> = found.verdicts[c]
+                .iter()
+                .filter(|v| ros_launch_rt_engine::tree::is_member(v))
+                .map(|v| v.callback.clone())
+                .collect();
+            let tree_verdicts = ros_launch_rt_engine::tree::tree_verdicts(&found.verdicts[c]);
+            let mut made = certificate::case(
                 core,
                 &found.verdicts[c],
                 &format!("cpu-{c}"),
-                producer,
+                producer.clone(),
                 premises,
             );
+            // A callback that several timers release is stated one task per
+            // timer, the tasks sharing one queue slot (`split_timers`), which
+            // formats 5 and 13 accept (ros-contract #235). Its tasks are named
+            // after the callback (`split_base`), and it is proved only where
+            // every one of them is answered `bounded` (`Builder::answers`).
+            let given = core;
+            let split_core;
+            let core = if let Err(certificate::Unfit::NotPeriodic(n)) = &made
+                && (several_timers(core, n) || streamed.contains(n))
+            {
+                split_core = found.split_streams(core);
+                made = certificate::case(
+                    &split_core,
+                    &found.verdicts[c],
+                    &format!("cpu-{c}"),
+                    producer.clone(),
+                    premises,
+                );
+                &split_core
+            } else {
+                core
+            };
             // A CPU the certificate refuses proves nothing on it, whatever
             // its rows said: an unknown load below a callback leaves that
             // callback's bound known, and no case to check it (#34). A host
@@ -4155,22 +4562,46 @@ impl<'a> Builder<'a> {
                     case.r_ends.get_or_insert(certificate::REnds::Tail);
                     self.set_late.set(true);
                 }
-                if core.threads.iter().any(|t| {
-                    t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank)
-                        && core
-                            .threads
-                            .iter()
-                            .any(|o| o.name != t.name && o.priority == t.priority)
-                }) {
+                if ranked_beside_equals(given) {
                     self.ranked_ties.set(true);
+                    self.tie_callbacks(given);
                 }
                 // `case` lists the callbacks first, in order.
                 let names: Vec<String> = core
                     .threads
                     .iter()
                     .flat_map(|t| &t.callbacks)
-                    .map(|c| c.name.clone())
+                    .map(|c| certificate::split_base(&c.name).to_string())
                     .collect();
+                // The release each task stands for.
+                let split_of: Vec<usize> = core
+                    .threads
+                    .iter()
+                    .flat_map(|t| &t.callbacks)
+                    .map(|c| certificate::split_index(&c.name))
+                    .collect();
+                let member = |cl: &certificate::Claim, set: &BTreeSet<String>| {
+                    names.get(ix(cl.task)).is_some_and(|n| set.contains(n))
+                };
+                case.claims.retain(|cl| !member(cl, &lowered));
+                let tree_claims: Vec<certificate::Claim> = if tree_members.is_empty() {
+                    Vec::new()
+                } else {
+                    certificate::case(
+                        core,
+                        &tree_verdicts,
+                        &format!("cpu-{c}"),
+                        producer.clone(),
+                        premises,
+                    )
+                    .map(|t| {
+                        t.claims
+                            .into_iter()
+                            .filter(|cl| member(cl, &tree_members))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+                };
                 if changed.is_some() {
                     let mut messages = self.messages.borrow_mut();
                     for task in case.drop_unstated() {
@@ -4210,13 +4641,17 @@ impl<'a> Builder<'a> {
                     .iter()
                     .filter_map(|&task| {
                         let cb = core_orig_callback(&cores[c], &names[task])?;
-                        match cb.releases.as_slice() {
-                            [
-                                Release::After {
-                                    callback,
-                                    transit: Fact::Known(t),
-                                },
-                            ] => Some((task, callback.clone(), *t)),
+                        // A task per stream (`split_streams`) consumes its own
+                        // release's stream, and only that one.
+                        let one = match cb.releases.as_slice() {
+                            [one] => Some(one),
+                            several => several.get(split_of[task]),
+                        };
+                        match one {
+                            Some(Release::After {
+                                callback,
+                                transit: Fact::Known(t),
+                            }) => Some((task, callback.clone(), *t)),
                             _ => None,
                         }
                     })
@@ -4230,6 +4665,7 @@ impl<'a> Builder<'a> {
                     case,
                     all,
                     windows,
+                    tree_claims,
                     names: names.clone(),
                     senders,
                     // A case is made only where each is known.
@@ -4242,6 +4678,33 @@ impl<'a> Builder<'a> {
                         })
                         .sum(),
                 });
+            } else if let Err(
+                certificate::Unfit::SeveralPairs(_) | certificate::Unfit::NotPeriodic(_),
+            ) = &made
+                && !tree_members.is_empty()
+                && let split_core = certificate::split_timers(&certificate::split_pairs(core))
+                && let Ok(split) = certificate::case(
+                    &split_core,
+                    &tree_verdicts,
+                    &format!("cpu-{c}"),
+                    producer.clone(),
+                    premises,
+                )
+            {
+                // A load of several windows that no one pair gives (#161),
+                // or a callback several timers release: the CPU's own lines
+                // are refused, but its stream tree is written with each
+                // window a task of its own, which charges more than the
+                // engine did, and each timer of such a callback a task of
+                // its own in one queue slot (ros-contract #235); only the
+                // members' claims are kept, and the tree answers them (#663).
+                let names: Vec<String> = split_core
+                    .threads
+                    .iter()
+                    .flat_map(|t| &t.callbacks)
+                    .map(|c| c.name.clone())
+                    .collect();
+                self.tree_only(split, &names, &tree_members, &cores[c]);
             } else if changed.is_some() {
                 // Several windows of a host term that no one task states.
                 self.messages.borrow_mut().retain(|n, _| {
@@ -4251,6 +4714,14 @@ impl<'a> Builder<'a> {
                         .any(|t| t.callbacks.iter().any(|c| &c.name == n))
                 });
             }
+        }
+        // #658: a thread that runs by rank counts its less urgent callbacks
+        // once, which beside another thread of its priority holds only because
+        // its executor yields to that thread before each look. That is so
+        // for every verdict of such a CPU, analysed as well as certified.
+        for core in cores.iter().filter(|c| ranked_beside_equals(c)) {
+            self.ranked_ties.set(true);
+            self.tie_callbacks(core);
         }
         self.system_of(parts);
         *self.shares.borrow_mut() = self.shares_of(cpus, cores, found, &limited);
@@ -4430,13 +4901,6 @@ fn unfit_why(u: &ros_launch_rt_engine::certificate::Unfit) -> String {
             "nothing on this CPU is certified while a fact of it is missing ({m}), since a \
              certificate states every task and load of the CPU"
         ),
-        Unfit::SeveralCallbacks(t) => format!(
-            "{t} runs several callbacks in rclcpp's order, and the certificate states one per \
-             thread, or several that run by rank"
-        ),
-        Unfit::RanksInTie(t) => {
-            format!("{t} runs its callbacks by rank at another thread's priority")
-        }
         Unfit::NotPeriodic(c) => {
             format!("{c} is released with no period and jitter the certificate can state")
         }
@@ -4592,16 +5056,58 @@ fn pool_window(jobs: &[PoolJob], above: &[PoolAbove], handoff: Ns, wake: Ns) -> 
     None
 }
 
-/// What a thread that runs by rank beside one-callback threads of its
-/// priority rests on, where a case states them ranked ahead of its callbacks
-/// (#234): its executor yields before each look, so a ready thread of its
-/// priority runs before its next callback.
+/// Records `answer` for callback `n` unless one of its other tasks
+/// (`split_timers`, `Analysis::split_streams`) was answered otherwise than
+/// `bounded`: a callback stated as several tasks is answered by the least
+/// of them.
+fn keep_least<'a>(answers: &mut BTreeMap<&'a str, String>, n: &'a str, answer: String) {
+    if answers.get(n).is_none_or(|a| a == "bounded") {
+        answers.insert(n, answer);
+    }
+}
+
+/// Whether callback `name` of `core` is released by several timers and
+/// nothing else: [`certificate::split_timers`] states it.
+fn several_timers(core: &Core, name: &str) -> bool {
+    core.threads
+        .iter()
+        .flat_map(|t| &t.callbacks)
+        .find(|c| c.name == name)
+        .is_some_and(|c| {
+            c.releases.len() > 1
+                && c.releases
+                    .iter()
+                    .all(|r| matches!(r, Release::Every(Fact::Known(_))))
+        })
+}
+
+/// Whether `core` has a thread that runs by rank, with callbacks of more
+/// than one rank, beside another thread of its priority: the shape whose
+/// verdicts rest on [`RANKED_TIE_PREMISE`] (#234, #658).
+fn ranked_beside_equals(core: &Core) -> bool {
+    core.threads.iter().any(|t| {
+        t.dispatch == Dispatch::Ranked
+            && t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank)
+            && core
+                .threads
+                .iter()
+                .any(|o| o.name != t.name && o.priority == t.priority)
+    })
+}
+
+/// What a thread that runs by rank beside threads of its priority rests on
+/// (#234, #658): its executor yields before each look, so a ready thread of
+/// its priority runs before its next callback. The analysis then counts the
+/// thread's less urgent callbacks once, and a case states one-callback
+/// threads of that priority ranked ahead of it.
 pub(crate) const RANKED_TIE_PREMISE: &str = "a thread that runs its callbacks by rank beside \
-     threads of its priority, each running one callback, is stated with them ranked ahead: \
-     play_launch_container's RankedExecutor yields before each look under SCHED_FIFO, which a \
-     ready thread of that priority on its CPU then runs before its next callback (pinned by \
-     play_launch_container test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; \
-     a SCHED_RR tie is not stated, and none under SCHED_DEADLINE, where it does not yield)";
+     threads of its priority counts its less urgent callbacks once, and a case states a thread \
+     of that priority that runs one callback ranked ahead of it, or, where one runs several, \
+     every callback of that priority at one rank: play_launch_container's \
+     RankedExecutor yields before each look under SCHED_FIFO, which a ready thread of that \
+     priority on its CPU then runs before its next callback (pinned by play_launch_container \
+     test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; a SCHED_RR tie is not \
+     stated, and none under SCHED_DEADLINE, where it does not yield)";
 
 /// How late `timer`'s executor can set it as ros-contract's checker computes
 /// it (#220): its read-to-sleep `section`, plus every more urgent callback
@@ -4860,6 +5366,7 @@ pub(super) fn responses_of(
     let verdicts = builder.solve();
     let mut out = Responses {
         lock_longest: host.lock_longest().map(|(ns, _)| ns),
+        run_facts: host.run_facts(),
         ..Responses::default()
     };
     for (&node, callbacks) in &builder.callbacks {
@@ -4947,8 +5454,10 @@ pub(super) fn responses_of(
                 depends_on,
                 callbacks: names,
                 lean: false,
+                rests_on_ties: false,
                 message: of_message,
                 restated: None,
+                by_tree: None,
                 assumes: Vec::new(),
                 node: node.to_string(),
                 path: path.clone(),
@@ -4988,6 +5497,7 @@ pub(super) fn responses_of(
     out.cases = builder.cases.take();
     out.systems = builder.systems.take();
     out.restated = builder.restated.take();
+    out.trees = builder.trees.take();
     out.before_wake = builder.before_wake.take();
     out.wake = builder.latency().unwrap_or_default();
     attach_routes(&mut out);
@@ -5030,6 +5540,16 @@ pub(super) fn responses_of(
     }
     if builder.ranked_ties.get() {
         out.premises.insert(RANKED_TIE_PREMISE.to_string());
+        let tied = builder.tied.borrow();
+        let nodes: BTreeSet<String> = out
+            .paths
+            .iter()
+            .filter(|p| p.callbacks.iter().any(|c| tied.contains(c)))
+            .map(|p| p.node.clone())
+            .collect();
+        for p in &mut out.paths {
+            p.rests_on_ties = p.depends_on.iter().any(|n| nodes.contains(n));
+        }
     }
     let lock_premises = builder.lock_premises.take();
     out.ceiling_lock = builder.ceiling_lock.get();
@@ -5150,7 +5670,13 @@ fn chains(
             Err(_) => continue,
         };
         let found = composed.found;
-        let shape = route_shape(&g, &found, &composed.missing);
+        let cache_start = cache_start(index, &g, &found, &moded, &sp.input_topics);
+        let shape = match &cache_start {
+            Err(why) => Err(why.clone()),
+            Ok(cs) => mid_route_writers(index, &g, &found, &moded)
+                .and_then(|()| route_shape(&g, &found, &composed.missing, cs.is_some())),
+        };
+        let cache_start = cache_start.ok().flatten();
         let walk: Vec<Step> = {
             let mut prev: Option<usize> = None;
             found
@@ -5161,19 +5687,15 @@ fn chains(
                         .vertices
                         .iter()
                         .position(|x| &x.node == node && &x.path == path)?;
-                    let transport_in_ms = prev.and_then(|p| {
-                        g.edges
-                            .iter()
-                            .find(|e| e.from == p && e.to == v)
-                            .and_then(|e| e.transport_ms)
-                    });
+                    let edge = prev.and_then(|p| g.edges.iter().find(|e| e.from == p && e.to == v));
                     prev = Some(v);
                     Some(Step {
                         node: node.clone(),
                         path: path.clone(),
                         stimulus: g.vertices[v].stimulus,
                         declared_ms: g.vertices[v].exec_ms,
-                        transport_in_ms,
+                        transport_in_ms: edge.and_then(|e| e.transport_ms),
+                        cache: edge.and_then(|e| e.cache.clone()),
                     })
                 })
                 .collect()
@@ -5202,6 +5724,7 @@ fn chains(
             assumes: Vec::new(),
             shape,
             walk,
+            cache_start,
             lean: None,
         });
     }
@@ -5220,12 +5743,13 @@ fn attach_routes(out: &mut Responses) {
         }
         let written = route_of(chain, &out.paths, &mut out.systems);
         match written {
-            Ok((system, route, legs, total)) => out.routes.push(RouteCase {
+            Ok((system, route, legs, total, entry)) => out.routes.push(RouteCase {
                 chain: c,
                 system,
                 route,
                 legs,
                 total,
+                entry,
             }),
             Err(why) => chain.lean = Some(RouteVerdict::NotWritten(why)),
         }
@@ -5233,7 +5757,8 @@ fn attach_routes(out: &mut Responses) {
 }
 
 /// `chain`'s route in one of `systems`: (system, its index, whether it is a
-/// format 10 chain, the total the checker is to find).
+/// format 10 chain, the total the checker is to find, the delivery into its
+/// first task, [`RouteCase::entry`]).
 ///
 /// A hop the analysis bounds is a task. A run of hops it does not (a node that
 /// is not real-time) between two such tasks is an external leg (format 10),
@@ -5244,12 +5769,40 @@ fn route_of(
     chain: &ChainResponse,
     paths: &[PathResponse],
     systems: &mut [(SystemCase, Vec<Vec<String>>)],
-) -> Result<(usize, usize, bool, Ns), String> {
+) -> Result<(usize, usize, bool, Ns, Ns), String> {
+    /// The cache a task reads the task before it through, with the link's
+    /// `max_transport` (ms).
+    type CacheIn = Option<(String, Option<f64>)>;
+    /// A closed run of tasks: its first task, its streams, and its hops
+    /// where it crosses a cache.
+    type Closed = (certificate::End, Vec<Ns>, Option<Vec<certificate::Hop>>);
     enum Part {
-        Task(String),
+        Task(String, CacheIn),
         Leg { from_out: String, bound_ms: f64 },
     }
+    let one_callback = |node: &str, path: &str| -> Result<String, String> {
+        let p = paths
+            .iter()
+            .find(|p| p.node == node && p.path == path)
+            .ok_or_else(|| format!("{node}/{path} has no response time"))?;
+        let [one] = p.callbacks.as_slice() else {
+            return Err(format!(
+                "{node}/{path} is not one callback, so not one task"
+            ));
+        };
+        Ok(one.clone())
+    };
     let mut parts: Vec<Part> = Vec::new();
+    // A first hop that reads the chain's input from a cache: the route
+    // starts at its one writer (format 19, #616).
+    if let Some(cs) = &chain.cache_start {
+        parts.push(Part::Task(
+            one_callback(&cs.node, &cs.path)
+                .map_err(|w| format!("the writer of the cache {}: {w}", cs.endpoint))?,
+            None,
+        ));
+    }
+    let mut first = true;
     for step in chain.walk.iter().filter(|s| !s.stimulus) {
         let path = step.path.as_deref().unwrap_or_default();
         let analysed = paths.iter().find(|p| p.node == step.node && p.path == path);
@@ -5266,7 +5819,18 @@ fn route_of(
                         format!("the link into {} states no `max_transport`", step.node)
                     })?;
                 }
-                parts.push(Part::Task(one.clone()));
+                let cache = match (&chain.cache_start, first, &step.cache) {
+                    (Some(cs), true, _) => Some((cs.endpoint.clone(), cs.transport_ms)),
+                    (_, _, Some(c)) => Some((format!("{}/{c}", step.node), step.transport_in_ms)),
+                    _ => None,
+                };
+                parts.push(Part::Task(one.clone(), cache));
+            }
+            None if step.cache.is_some() || (first && chain.cache_start.is_some()) => {
+                return Err(format!(
+                    "{} reads a cache and is not real-time, and a cache's reader is a task",
+                    step.node
+                ));
             }
             None => {
                 let own = step.declared_ms.ok_or_else(|| {
@@ -5283,7 +5847,7 @@ fn route_of(
                         *from_out += &format!(" -> {}", step.node);
                         *bound_ms += into + own;
                     }
-                    Some(Part::Task(_)) => parts.push(Part::Leg {
+                    Some(Part::Task(..)) => parts.push(Part::Leg {
                         from_out: step.node.clone(),
                         bound_ms: into + own,
                     }),
@@ -5296,6 +5860,7 @@ fn route_of(
                 }
             }
         }
+        first = false;
     }
     match parts.last() {
         None => return Err("it has no hop that is charged".into()),
@@ -5304,7 +5869,7 @@ fn route_of(
                 "it ends at {from_out}, which is not real-time, and a route ends at a task"
             ));
         }
-        Some(Part::Task(_)) => {}
+        Some(Part::Task(..)) => {}
     }
     let place = |names: &[Vec<String>], name: &str| {
         names.iter().enumerate().find_map(|(case, n)| {
@@ -5315,7 +5880,7 @@ fn route_of(
             })
         })
     };
-    let Some(Part::Task(first)) = parts.first() else {
+    let Some(Part::Task(first, _)) = parts.first() else {
         unreachable!("parts starts with a task")
     };
     let Some(s) = systems
@@ -5328,79 +5893,353 @@ fn route_of(
     };
     let (system, names) = &mut systems[s];
     // Each run of tasks is a route leg; each leg between them is external.
+    // A run's hops are its streams, or in format 19 its streams and cache
+    // streams, where a task reads the one before it through a cache.
     let mut legs: Vec<certificate::Leg> = Vec::new();
-    let mut run: Vec<certificate::End> = Vec::new();
-    let close = |run: &mut Vec<certificate::End>,
-                 system: &SystemCase,
+    let mut run: Vec<(certificate::End, CacheIn)> = Vec::new();
+    let close = |run: &mut Vec<(certificate::End, CacheIn)>,
+                 system: &mut SystemCase,
                  names: &[Vec<String>]|
-     -> Result<certificate::RouteLeg, String> {
+     -> Result<Closed, String> {
         let mut streams = Vec::new();
-        for pair in run.windows(2) {
-            let k = system
-                .streams
-                .iter()
-                .position(|st| st.producer == pair[0] && st.consumer == pair[1])
-                .ok_or_else(|| {
-                    format!(
-                        "no stream carries {}'s messages to {}",
-                        names[ix(pair[0].case)][ix(pair[0].task)],
-                        names[ix(pair[1].case)][ix(pair[1].task)]
-                    )
-                })?;
-            streams.push(at(k));
+        let mut hops = Vec::new();
+        let name = |e: certificate::End| names[ix(e.case)][ix(e.task)].as_str();
+        // The task the route is at: a callback several streams release is
+        // one task per release (#675), and the route enters it at the task
+        // its stream releases.
+        let mut from = run[0].0;
+        for (to, cache) in &run[1..] {
+            let to = *to;
+            match cache {
+                Some((endpoint, transport_ms)) => {
+                    let dmax = up(transport_ms.ok_or_else(|| {
+                        format!("the link into the cache {endpoint} states no `max_transport`")
+                    })?);
+                    let max_gap = system.cases[ix(to.case)].facts.tasks[ix(to.task)].period;
+                    let k = system.push_cache(
+                        certificate::CacheStream {
+                            consumer: to,
+                            producer: from,
+                            best: 0,
+                            dmin: 0,
+                            dmax,
+                            endpoint: endpoint.clone(),
+                        },
+                        max_gap,
+                    );
+                    hops.push(certificate::Hop::Cache(k));
+                    from = to;
+                }
+                None => {
+                    let k = system
+                        .streams
+                        .iter()
+                        .position(|st| {
+                            st.producer == from
+                                && certificate::split_base(name(st.consumer))
+                                    == certificate::split_base(name(to))
+                        })
+                        .ok_or_else(|| {
+                            let released =
+                                system.cases[ix(to.case)].facts.tasks[ix(to.task)].releases;
+                            if released == Some(certificate::Releases::Stream) {
+                                format!(
+                                    "no stream carries {}'s messages to {}",
+                                    name(from),
+                                    name(to)
+                                )
+                            } else {
+                                format!(
+                                    "{} is released by a period and jitter of its own (an \
+                                     arrival curve or a timer), not by {}'s messages, so no \
+                                     stream carries them to it",
+                                    name(to),
+                                    name(from)
+                                )
+                            }
+                        })?;
+                    streams.push(at(k));
+                    hops.push(certificate::Hop::Stream(at(k)));
+                    from = system.streams[k].consumer;
+                }
+            }
         }
-        let leg = certificate::RouteLeg {
-            start: run[0],
-            streams,
-        };
+        let sampled = run.iter().any(|(_, c)| c.is_some());
+        let start = run[0].0;
         run.clear();
-        Ok(leg)
+        Ok((start, streams, sampled.then_some(hops)))
+    };
+    let leg_of = |(start, streams, hops): Closed| -> Result<certificate::RouteLeg, String> {
+        if hops.is_some() {
+            return Err(
+                "a sampled hop on a route through an external leg, which a chain of format 19 \
+                 does not carry"
+                    .into(),
+            );
+        }
+        Ok(certificate::RouteLeg { start, streams })
     };
     for part in &parts {
         match part {
-            Part::Task(name) => {
+            Part::Task(name, cache) => {
                 let end = place(names, name)
                     .ok_or_else(|| format!("{name} is not in the system its route starts in"))?;
                 if system.claimed(end).is_none() {
                     return Err(format!("{name} has no claim to check"));
                 }
-                run.push(end);
+                run.push((end, cache.clone()));
             }
             Part::Leg { from_out, bound_ms } => {
-                legs.push(certificate::Leg::Route(close(&mut run, system, names)?));
+                legs.push(certificate::Leg::Route(leg_of(close(
+                    &mut run, system, names,
+                )?)?));
                 legs.push(certificate::Leg::External(certificate::ExternalLeg {
                     from_out: from_out.clone(),
-                    bound: (bound_ms * MS).round() as Ns,
+                    bound: up(*bound_ms),
                 }));
             }
         }
     }
-    let last = close(&mut run, system, names)?;
-    let bound = (chain.max_latency_ms * MS).round() as Ns;
+    let (start, streams, hops) = close(&mut run, system, names)?;
+    // A route from the cache's writer crosses the link into the cache as a
+    // hop, so no entry is taken off its bound.
+    let entry = match entry_link(chain).filter(|_| chain.cache_start.is_none()) {
+        Some((_, to, ms)) => {
+            up(ms.ok_or_else(|| format!("the link into {to} states no `max_transport`"))?)
+        }
+        None => 0,
+    };
+    // Rounded down, never past the bound stated. A link longer than the whole
+    // bound leaves 0, which no route fits.
+    let bound = ((chain.max_latency_ms * MS).floor() as Ns).saturating_sub(entry);
     if legs.is_empty() {
-        let route = certificate::Route {
-            start: last.start,
-            streams: last.streams,
-            bound,
+        let total = match &hops {
+            Some(h) => certificate::hops_total(system, start, h)?,
+            None => system
+                .route_total(start, &streams)
+                .ok_or_else(|| "a task on it has no claim".to_string())?,
         };
-        let total = system
-            .route_total(route.start, &route.streams)
-            .ok_or_else(|| "a task on it has no claim".to_string())?;
-        return Ok((s, system.push_route(route), false, total));
+        let route = certificate::Route {
+            start,
+            streams: if hops.is_some() { Vec::new() } else { streams },
+            bound,
+            // Format 18's entry stream is not written yet.
+            entry: None,
+            // Format 19's sampled hops (#616); format 20's silence start is
+            // not written yet: it needs the watchdog clock's drift and
+            // granularity (#583).
+            hops,
+            silence: None,
+        };
+        return Ok((s, system.push_route(route), false, total, entry));
     }
-    legs.push(certificate::Leg::Route(last));
-    let c = certificate::Chain { legs, bound };
+    legs.push(certificate::Leg::Route(leg_of((start, streams, hops))?));
+    let c = certificate::Chain {
+        legs,
+        bound,
+        entry: None,
+    };
     let total = system
         .chain_total(&c)
         .ok_or_else(|| "a task on it has no claim".to_string())?;
-    Ok((s, system.push_chain(c), true, total))
+    Ok((s, system.push_chain(c), true, total, entry))
 }
 
-/// Whether ros-contract's format 7 answers `found`'s route (#372): a latest
-/// route whose total is a bound, every hop a path released by its input's
-/// message, with no clock, no wait, no `sync:` and no cache on it. Format 7
-/// sums the hops' bounds and the deliveries between them, nothing else.
-fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> Result<(), String> {
+/// The link the chain's input takes to its first charged hop: (the node that
+/// publishes it in the scope, the hop's node, the link's `max_transport`).
+/// None where no node of the scope publishes it.
+fn entry_link(chain: &ChainResponse) -> Option<(&str, &str, Option<f64>)> {
+    let first = chain.walk.iter().position(|s| !s.stimulus)?;
+    let from = &chain.walk[first.checked_sub(1)?];
+    let to = &chain.walk[first];
+    Some((&from.node, &to.node, to.transport_in_ms))
+}
+
+/// The one writer of the cache `endpoint`, a subscription to `topic`: the
+/// declared path that publishes it (#616). `Err` names every writer where
+/// there is not exactly one, counting each publishing endpoint of the topic
+/// (the contracts' and the launch tree's, #76), an endpoint no declared path
+/// lists as a writer of its own, and an external publisher: a cache stream
+/// has one writer, in order, so no one of them is chosen (nros 241).
+fn cache_writer(
+    index: &ManifestIndex,
+    graph: &GlobalDataflowGraph,
+    topic: &str,
+    endpoint: &str,
+) -> Result<(String, String), String> {
+    let mut endpoints: BTreeSet<(String, String)> = graph
+        .topic_pub_endpoints
+        .get(topic)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    for fqn in index
+        .topics
+        .get(topic)
+        .into_iter()
+        .flat_map(|t| &t.publishers)
+    {
+        if let Some((n, ep)) = fqn.rsplit_once('/') {
+            endpoints.insert((n.to_string(), ep.to_string()));
+        }
+    }
+    let mut writers: Vec<String> = Vec::new();
+    let mut paths: Vec<(String, String)> = Vec::new();
+    for (n, ep) in &endpoints {
+        let by: Vec<&String> = graph
+            .nodes
+            .get(n)
+            .into_iter()
+            .flat_map(|node| &node.paths)
+            .filter(|(_, d)| d.output.iter().any(|o| o == ep))
+            .map(|(p, _)| p)
+            .collect();
+        if by.is_empty() {
+            writers.push(format!("{n}/{ep}, which no declared path publishes"));
+        }
+        for p in by {
+            writers.push(format!("{n}/{p}"));
+            paths.push((n.clone(), p.clone()));
+        }
+    }
+    if matches!(
+        index.externals.get(topic),
+        Some(
+            ros_launch_manifest_types::ExternalSide::Pub
+                | ros_launch_manifest_types::ExternalSide::Both
+        )
+    ) {
+        writers.push("a publisher outside the launch (`external`)".to_string());
+    }
+    match (writers.len(), paths.as_slice()) {
+        (1, [one]) => Ok(one.clone()),
+        _ => Err(format!(
+            "the cache {endpoint} is written by {} ({}), and a cache stream has one writer, so \
+             no one of them is the route's",
+            match writers.len() {
+                0 => "nothing the launch states".to_string(),
+                1 => "a writer that is not a declared path".to_string(),
+                n => format!("{n} writers"),
+            },
+            writers.join(", ")
+        )),
+    }
+}
+
+/// Each cache `found`'s route reads after its first hop has one writer,
+/// the path before it ([`cache_writer`]).
+fn mid_route_writers(
+    index: &ManifestIndex,
+    g: &route::Graph,
+    found: &search::Found,
+    graph: &GlobalDataflowGraph,
+) -> Result<(), String> {
+    let at = |(node, path): &search::Vertex| {
+        g.vertices
+            .iter()
+            .position(|v| &v.node == node && &v.path == path)
+    };
+    for pair in found.vertices.windows(2) {
+        let (Some(p), Some(v)) = (at(&pair[0]), at(&pair[1])) else {
+            continue;
+        };
+        let Some(sub) = g
+            .edges
+            .iter()
+            .find(|e| e.from == p && e.to == v)
+            .and_then(|e| e.cache.as_ref())
+        else {
+            continue;
+        };
+        let reader = &g.vertices[v].node;
+        let endpoint = format!("{reader}/{sub}");
+        let Some(topic) = graph
+            .edges
+            .iter()
+            .find(|e| &e.to == reader && &e.sub_endpoint == sub)
+            .map(|e| e.topic.clone())
+        else {
+            return Err(format!("the cache {endpoint} names no topic"));
+        };
+        let writer = cache_writer(index, graph, &topic, &endpoint)?;
+        let before = &g.vertices[p];
+        if Some(&writer.1) != before.path.as_ref() || writer.0 != before.node {
+            return Err(format!(
+                "the cache {endpoint}'s one writer is {}/{}, not the route's {}",
+                writer.0, writer.1, before.node
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where `found`'s first charged hop reads the chain's input from a cache
+/// (#616): its one writer in the scope and the reader's subscription, for a
+/// format 19 route that starts at the writer. `Ok(None)` where the first hop
+/// reads no cache, or does not read it on a clock of its own (format 19's
+/// readers are timer tasks; `route_shape` names that). `Err` where the
+/// cache has several writers: a cache stream has one writer, in order, and
+/// the route is refused rather than one of them chosen (nros 241).
+fn cache_start(
+    index: &ManifestIndex,
+    g: &route::Graph,
+    found: &search::Found,
+    graph: &GlobalDataflowGraph,
+    inputs: &[String],
+) -> Result<Option<CacheStart>, String> {
+    let Some(first) = found.vertices.iter().find_map(|(node, path)| {
+        g.vertices
+            .iter()
+            .find(|v| &v.node == node && &v.path == path && !v.stimulus)
+    }) else {
+        return Ok(None);
+    };
+    let Some(start) = first
+        .start
+        .filter(|s| s.before_ms > 0.0 && s.wait.is_none())
+    else {
+        return Ok(None);
+    };
+    if first.sampling_ms <= 0.0 {
+        return Ok(None);
+    }
+    let [topic] = inputs else {
+        return Err(format!(
+            "{} reads the chain's inputs from caches, {} of them, and a format 19 route starts \
+             at one writer",
+            first.node,
+            inputs.len()
+        ));
+    };
+    let sub = graph
+        .edges
+        .iter()
+        .find(|e| e.to == first.node && &e.topic == topic)
+        .map(|e| e.sub_endpoint.clone())
+        .unwrap_or_else(|| topic.clone());
+    let endpoint = format!("{}/{sub}", first.node);
+    let (node, path) = cache_writer(index, graph, topic, &endpoint)?;
+    Ok(Some(CacheStart {
+        endpoint,
+        node,
+        path,
+        transport_ms: Some(start.before_ms),
+    }))
+}
+
+/// Whether ros-contract's format 7, or 19 with its sampled hops (#616),
+/// answers `found`'s route (#372): a latest route whose total is a bound,
+/// every hop a path released by its input's message or a timer path reading
+/// the path before it through a cache (one writer), with no other clock, no
+/// wait, no `sync:`. `cache_start`: the first hop's cached input has one
+/// writer ([`cache_start`]).
+fn route_shape(
+    g: &route::Graph,
+    found: &search::Found,
+    missing: &[String],
+    cache_start: bool,
+) -> Result<(), String> {
     if g.route != route::Route::Latest {
         return Err("an earliest route, which format 7 does not answer".into());
     }
@@ -5420,8 +6259,7 @@ fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> R
     if missing.iter().any(|m| !stated.contains(m)) {
         return Err("its total is not a bound".into());
     }
-    if found.sampling_cost_ms > 0.0 || !found.assumed.is_empty() || !found.unknown_reads.is_empty()
-    {
+    if !found.assumed.is_empty() || !found.unknown_reads.is_empty() {
         return Err("a clock or a wait on its route, which format 7 does not carry".into());
     }
     let at = |(node, path): &search::Vertex| {
@@ -5431,20 +6269,50 @@ fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> R
     };
     let mut prev: Option<usize> = None;
     let mut first = true;
-    for vertex in &found.vertices {
+    for (k, vertex) in found.vertices.iter().enumerate() {
         let Some(v) = at(vertex) else {
             return Err(format!("{} is not in its graph", vertex.0));
         };
         let decl = &g.vertices[v];
-        if let Some(p) = prev
-            && g.edges
+        // What its clock charged: only a timer reading through a cache may.
+        let clocked = found.vertex_sampling_ms.get(k).is_some_and(|&c| c > 0.0);
+        let mut cached = false;
+        if let Some(p) = prev {
+            let into: Vec<&route::Edge> = g
+                .edges
                 .iter()
-                .any(|e| e.from == p && e.to == v && (e.cache.is_some() || e.wait.is_some()))
-        {
-            return Err(format!(
-                "{} reads a cache, which format 7 does not carry",
-                decl.node
-            ));
+                .filter(|e| e.from == p && e.to == v)
+                .collect();
+            if into.iter().any(|e| e.wait.is_some()) {
+                return Err(format!(
+                    "{} reads a cache and waits for its next release, and a format 19 reader \
+                     is a timer",
+                    decl.node
+                ));
+            }
+            if let Some(c) = into.iter().find_map(|e| e.cache.as_ref()) {
+                if decl.sampling_ms <= 0.0 {
+                    return Err(format!(
+                        "{} reads a cache, which format 7 does not carry, and no clock of its \
+                         own reads it",
+                        decl.node
+                    ));
+                }
+                let writers: BTreeSet<usize> = g
+                    .edges
+                    .iter()
+                    .filter(|e| e.to == v && e.cache.as_ref() == Some(c))
+                    .map(|e| e.from)
+                    .collect();
+                if writers.len() > 1 {
+                    return Err(format!(
+                        "the cache {c} is written by {} paths, and a cache stream has one \
+                         writer, so no one of them is the route's",
+                        writers.len()
+                    ));
+                }
+                cached = true;
+            }
         }
         prev = Some(v);
         if decl.stimulus {
@@ -5462,16 +6330,28 @@ fn route_shape(g: &route::Graph, found: &search::Found, missing: &[String]) -> R
                 decl.node
             ));
         }
-        if first
-            && let Some(st) = &decl.start
-            && (st.before_ms > 0.0 || st.wait.is_some())
-        {
-            return Err(format!(
-                "{} reads the chain's input from a cache, which format 7 does not carry",
-                decl.node
-            ));
+        if first && let Some(st) = &decl.start {
+            if st.wait.is_some() {
+                return Err(format!(
+                    "{} reads the chain's input from a cache and waits for its next release, \
+                     and a format 19 reader is a timer",
+                    decl.node
+                ));
+            }
+            if st.before_ms > 0.0 {
+                if !cache_start {
+                    return Err(format!(
+                        "{} reads the chain's input from a cache, which format 7 does not carry",
+                        decl.node
+                    ));
+                }
+                cached = true;
+            }
         }
         first = false;
+        if clocked && !cached {
+            return Err("a clock or a wait on its route, which format 7 does not carry".into());
+        }
     }
     Ok(())
 }
@@ -5514,10 +6394,22 @@ impl Responses {
                             && q.premise != RUN_ORDER
                             && q.premise != LOCK_PREMISE
                             && q.premise != COSTS_PREMISE
-                            && (self.plain_lock || q.premise != SINGLE_LEVEL_PREMISE)
+                            && q.premise != SINGLE_LEVEL_PREMISE
+                            && q.premise != TIES_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
+                // The parts that rest on stated facts are judged here,
+                // against what these terms state (#628 P3).
+                if self.plain_lock
+                    && let Some(q) = p
+                        .premises
+                        .iter()
+                        .find(|q| q.premise == SINGLE_LEVEL_PREMISE)
+                    && let Some(why) = judge_single_level(q, &self.run_facts)
+                {
+                    not_held.push(why);
+                }
                 let mut missing: Vec<&str> = RUN_PREMISES
                     .into_iter()
                     .filter(|n| !p.premises.iter().any(|q| q.premise == *n))
@@ -5607,6 +6499,54 @@ impl Responses {
                 }
             }
         }
+        // A bound that rests on a ranked executor yielding to its equals
+        // needs the run to have shown it; the others do not (#661).
+        let ties = read
+            .as_ref()
+            .ok()
+            .filter(|_| self.paths.iter().any(|p| p.rests_on_ties))
+            .map(|p| {
+                let window = format!(
+                    "the run at {} ({} to {})",
+                    run.display(),
+                    utc(p.run.start_unix_ms),
+                    utc(p.run.end_unix_ms)
+                );
+                let status = match p.premises.iter().find(|q| q.premise == TIES_PREMISE) {
+                    None => Some("not recorded".to_string()),
+                    Some(q) if q.status == "held" => None,
+                    Some(q) => Some(format!("{} ({})", q.status, q.detail)),
+                };
+                (window, status)
+            });
+        if let Some((window, Some(status))) = ties {
+            let mut lowered = 0;
+            for p in self.paths.iter_mut().filter(|p| p.rests_on_ties) {
+                if let Kind::Proved { row } = p.kind {
+                    lowered += 1;
+                    p.kind = Kind::Bounded {
+                        row,
+                        why: format!(
+                            "a premise was not shown to hold on {window}: {TIES_PREMISE} {status}"
+                        ),
+                    };
+                } else if let Kind::Bounded { why, .. } = &mut p.kind {
+                    why.push_str(&format!(
+                        "; and it counts a ranked thread's less urgent callbacks once, which \
+                         that run does not show: {TIES_PREMISE} {status}"
+                    ));
+                }
+            }
+            if lowered > 0
+                && let Some(backed) = &mut self.backed_by
+            {
+                backed.push_str(&format!(
+                    ", except {lowered} bound{} that rest on a ranked executor yielding to its \
+                     equals ({TIES_PREMISE})",
+                    if lowered == 1 { "" } else { "s" }
+                ));
+            }
+        }
         let Some(why) = why else {
             // Each bound needs the costs of the nodes it rests on.
             let Some((window, nodes)) = read.as_ref().ok().and_then(|p| {
@@ -5661,10 +6601,18 @@ impl Responses {
         };
         for p in &mut self.paths {
             if let Kind::Proved { row } = p.kind {
-                p.kind = Kind::Bounded {
-                    row,
-                    why: format!("a premise was not shown to hold {why}"),
-                };
+                let mut said = format!("a premise was not shown to hold {why}");
+                // A tree's bound counts its members once per root release,
+                // which is format 21's one message per parent job (#663).
+                if let Some(line) = &p.by_tree
+                    && why.contains("single_publish")
+                {
+                    said.push_str(&format!(
+                        "; its stream tree (certificate line `{line}`) counts one message from \
+                         each job of a parent (single_publish)"
+                    ));
+                }
+                p.kind = Kind::Bounded { row, why: said };
             }
         }
     }
@@ -5695,7 +6643,7 @@ impl Responses {
         // Each system judged jointly (format 13), and its routes in a format
         // 7 copy, since format 13 takes none.
         for (s, _) in &self.systems {
-            put(&s.joint())?;
+            put(&s.plain_joint())?;
             if let Some(copy) = s.routes_copy() {
                 put(&copy)?;
             }
@@ -5705,6 +6653,10 @@ impl Responses {
             if let Ok(r) = &r.system {
                 put(&r.system)?;
             }
+        }
+        // Each system's stream trees (format 21, #663).
+        for (t, _) in &self.trees {
+            put(t)?;
         }
         for (c, _) in &self.pool_twins {
             put(c)?;
@@ -5765,7 +6717,7 @@ impl Responses {
             .paths
             .iter()
             .any(|p| matches!(p.kind, Kind::Proved { .. }) || p.message == Some(Message::Claimed))
-            && !(self.restated.iter().any(|r| r.system.is_ok())
+            && !((self.restated.iter().any(|r| r.system.is_ok()) || !self.trees.is_empty())
                 && self.paths.iter().any(|p| p.message.is_some()))
             && self.pool_twins.is_empty()
             && self.pool_cases.is_empty()
@@ -5906,7 +6858,9 @@ impl Responses {
             for claim in &case.claims {
                 let answer = said(&case.id, ix(claim.task));
                 if let Some(n) = names.get(ix(claim.task)) {
-                    by_callback.insert(n, answer);
+                    // A callback stated as several tasks (`split_timers`) is
+                    // answered by the least of them: `bounded` only where all are.
+                    keep_least(&mut by_callback, n, answer);
                 }
             }
         }
@@ -5915,13 +6869,23 @@ impl Responses {
         // a stream can prove keeps its arithmetic answer (its `-given` twin)
         // in `by_callback`.
         let mut by_stream: BTreeMap<&str, String> = BTreeMap::new();
+        // The callbacks whose answer in `by_callback` came from a system.
+        let mut from_systems: BTreeSet<&str> = BTreeSet::new();
         for (system, names) in &self.systems {
             for (case, names) in system.cases.iter().zip(names) {
                 for claim in &case.claims {
                     let answer = said(&case.id, ix(claim.task));
                     if let Some(n) = names.get(ix(claim.task)) {
-                        by_stream.insert(n, answer.clone());
-                        by_callback.entry(n).or_insert(answer);
+                        // The least of a callback's tasks (`split_timers`).
+                        keep_least(&mut by_stream, n, answer.clone());
+                        // A case's answer stands; among a system's tasks
+                        // for one callback, the least.
+                        if !by_callback.contains_key(n.as_str()) {
+                            from_systems.insert(n);
+                        }
+                        if from_systems.contains(n.as_str()) {
+                            keep_least(&mut by_callback, n, answer);
+                        }
                     }
                 }
             }
@@ -5973,9 +6937,15 @@ impl Responses {
                 continue;
             }
             let mut certified: BTreeMap<&str, Ns> = BTreeMap::new();
+            // A callback stated as several tasks (`split_timers`) is
+            // certified only where every one of them is.
+            let mut refused: BTreeSet<&str> = BTreeSet::new();
             for (case, names) in restated.system.cases.iter().zip(&sys.names) {
                 for claim in &case.claims {
                     if said(&case.id, ix(claim.task)) != "bounded" {
+                        if let Some(n) = names.get(ix(claim.task)) {
+                            refused.insert(n);
+                        }
                         continue;
                     }
                     let Some(n) = names.get(ix(claim.task)) else {
@@ -5991,6 +6961,7 @@ impl Responses {
                     certified.insert(n, claim.r.saturating_add(late));
                 }
             }
+            certified.retain(|n, _| !refused.contains(n));
             let mut proved_one = false;
             for p in &mut self.paths {
                 let (Kind::Bounded { row, .. }, Some(_), Outcome::Bounded(_)) =
@@ -6049,6 +7020,58 @@ impl Responses {
                 if !self.streams_assumed.contains(&said) {
                     self.streams_assumed.push(said);
                 }
+            }
+        }
+        // What is still left is asked of each system's stream trees (format
+        // 21, #663): a path is proved where each of its callbacks' claims is
+        // answered `bounded` there, within what is reported. A member's claim
+        // is answered from its tree (its `R` at least the tree's `R_m`), the
+        // others as format 13 answers them.
+        for (tree, names) in &self.trees {
+            let mut certified: BTreeMap<&str, Ns> = BTreeMap::new();
+            let mut refused: BTreeSet<&str> = BTreeSet::new();
+            for (case, names) in tree.cases.iter().zip(names) {
+                for claim in &case.claims {
+                    let Some(n) = names.get(ix(claim.task)) else {
+                        continue;
+                    };
+                    if said(&case.id, ix(claim.task)) != "bounded" {
+                        refused.insert(n);
+                        continue;
+                    }
+                    certified.insert(n, claim.r);
+                }
+            }
+            certified.retain(|n, _| !refused.contains(n));
+            for p in &mut self.paths {
+                let (Kind::Bounded { row, .. }, Some(_), Outcome::Bounded(_)) =
+                    (&p.kind, p.message, &p.outcome)
+                else {
+                    continue;
+                };
+                let row = *row;
+                let within = !p.callbacks.is_empty()
+                    && p.callbacks.iter().all(|c| {
+                        let (Some(r), Some(reported)) =
+                            (certified.get(c.as_str()), self.before_wake.get(c.as_str()))
+                        else {
+                            return false;
+                        };
+                        r <= reported
+                    });
+                if !within {
+                    continue;
+                }
+                if p.message == Some(Message::Unstated) {
+                    for c in &p.callbacks {
+                        if let Some((n, _)) = certified.get_key_value(c.as_str()) {
+                            by_callback.insert(n, "bounded".into());
+                        }
+                    }
+                }
+                p.kind = Kind::Proved { row };
+                p.message = None;
+                p.by_tree = Some(tree.id.clone());
             }
         }
         // A pool's serialised core: arithmetic only, the pool stays bounded
@@ -6374,6 +7397,22 @@ impl Responses {
                         .flatten()
                         .filter_map(|k| system.streams.get(k.as_u64()? as usize))
                         .map(|s| format!("{} to {}", name(&s.producer), name(&s.consumer)))
+                        .chain(
+                            line.and_then(|v| v["assumed"]["lossless_cache"].as_array())
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|k| {
+                                    system.cache_streams.as_deref()?.get(k.as_u64()? as usize)
+                                })
+                                .map(|s| {
+                                    format!(
+                                        "{} to {} (its cache {})",
+                                        name(&s.producer),
+                                        name(&s.consumer),
+                                        s.endpoint
+                                    )
+                                }),
+                        )
                         .collect();
                     let legs = line
                         .and_then(|v| v["assumed"]["legs"].as_array())
@@ -6387,16 +7426,36 @@ impl Responses {
                             )
                         })
                         .collect();
+                    // Each cache's reader, whose tick gap is written as its
+                    // nominal period: no drift of its clock is measured (#583).
+                    let clocks = (!rc.legs)
+                        .then(|| system.route_list().get(rc.route))
+                        .flatten()
+                        .and_then(|r| r.hops.as_deref())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|h| match h {
+                            certificate::Hop::Cache(k) => {
+                                system.cache_streams.as_deref()?.get(ix(*k))
+                            }
+                            certificate::Hop::Stream(_) | certificate::Hop::Curve(_) => None,
+                        })
+                        .map(|c| name(&c.consumer))
+                        .collect();
                     RouteVerdict::Certified {
-                        total: rc.total,
+                        total: rc.total + rc.entry,
                         proved: false,
+                        entry: entry_link(chain).map(|(from, to, _)| {
+                            format!("{from} to {to} within {:.3} ms", rc.entry as f64 / MS)
+                        }),
                         lossless,
                         legs,
+                        clocks,
                     }
                 }
-                Some(serde_json::Value::String(a)) if a == "exceeds" => {
-                    RouteVerdict::Exceeds { total: rc.total }
-                }
+                Some(serde_json::Value::String(a)) if a == "exceeds" => RouteVerdict::Exceeds {
+                    total: rc.total + rc.entry,
+                },
                 Some(serde_json::Value::Object(o)) if o.contains_key("unknown") => {
                     // Format 10 names the route at fault: `{segment, why}`.
                     let segment = o["unknown"]["segment"].as_u64();
@@ -6459,8 +7518,10 @@ impl Responses {
             let verdict = match verdict {
                 RouteVerdict::Certified {
                     total,
+                    entry,
                     lossless,
                     legs,
+                    clocks,
                     ..
                 } => {
                     // A stated leg is never checked, so a chain through one
@@ -6478,8 +7539,10 @@ impl Responses {
                     RouteVerdict::Certified {
                         total,
                         proved,
+                        entry,
                         lossless,
                         legs,
+                        clocks,
                     }
                 }
                 v => v,
@@ -6501,15 +7564,17 @@ impl Responses {
             return String::new();
         }
         let mut note = format!(
-            "; of the event chains' routes (formats 7 and 10), {} certified, {} over their \
+            "; of the event chains' routes (formats 7, 10 and 19), {} certified, {} over their \
              bound, {} not answered, and {} not written",
             count[0], count[1], count[2], count[3]
         );
         // What the certified routes take on trust, together: no message lost
         // on a stream, and each stated leg (#372).
         let (mut lossless, mut legs) = (BTreeSet::new(), BTreeSet::new());
+        let mut entries = BTreeSet::new();
         for c in &self.chains {
             if let Some(RouteVerdict::Certified {
+                entry,
                 lossless: l,
                 legs: g,
                 ..
@@ -6517,6 +7582,7 @@ impl Responses {
             {
                 lossless.extend(l.iter().cloned());
                 legs.extend(g.iter().cloned());
+                entries.extend(entry.iter().cloned());
             }
         }
         if !lossless.is_empty() || !legs.is_empty() {
@@ -6534,6 +7600,13 @@ impl Responses {
                     legs.into_iter().collect::<Vec<_>>().join(", ")
                 );
             }
+        }
+        if !entries.is_empty() {
+            note += &format!(
+                "; each chain's input is assumed to reach its first task, and not be lost, which \
+                 the checker does not see: {}",
+                entries.into_iter().collect::<Vec<_>>().join(", ")
+            );
         }
         note
     }
@@ -7139,7 +8212,7 @@ type Assumed = Vec<(String, usize, String)>;
 type Answers = BTreeMap<(String, usize), String>;
 
 /// Each route's or chain's answer line by (system id, `"route"` or
-/// `"chain"`, its index): formats 7 and 10.
+/// `"chain"`, its index): formats 7, 10 and 19.
 type RouteAnswers = BTreeMap<(String, &'static str, usize), serde_json::Value>;
 
 /// Each system's joint verdict by system id, format 13.
@@ -7329,6 +8402,10 @@ fn read_answers(text: &str) -> eyre::Result<CheckerRead> {
                     l.id
                 )
             }
+            // Format 21 (#663): a tree's line and its members'. A member's
+            // own claim is answered on its case's line, which is what proves
+            // its bound; these say whether the tree held and at what.
+            Answer::Tree(_) | Answer::TreeMember(_) => {}
         }
     }
     Ok(read)
@@ -7428,32 +8505,49 @@ fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyr
 
 /// A chain's route verdict as `check --explain` prints it.
 fn route_words(v: &RouteVerdict) -> String {
+    let entered = |entry: &Option<String>| match entry {
+        Some(e) => format!(
+            "; that counts its input's way to its first task, which the checker does not see, \
+             ASSUMED: {e}, and not lost"
+        ),
+        None => String::new(),
+    };
     match v {
         RouteVerdict::NotWritten(why) => format!("not checked by format 7: {why}"),
         RouteVerdict::Certified {
             total,
             proved: _,
+            entry,
             lossless: _,
             legs,
+            clocks: _,
         } if !legs.is_empty() => format!(
             "certified, with stated legs, by ros-contract's checker at {:.3} ms; never proved: \
-             ASSUMED: each stated leg holds ({}) and no message on it is lost",
+             ASSUMED: each stated leg holds ({}) and no message on it is lost{}",
             *total as f64 / MS,
-            legs.join(", ")
+            legs.join(", "),
+            entered(entry)
         ),
         RouteVerdict::Certified {
             total,
             proved,
+            entry,
             lossless,
             legs: _,
+            clocks,
         } => format!(
-            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}",
+            "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}{}",
             *total as f64 / MS,
             if lossless.is_empty() {
                 String::new()
             } else {
                 format!(" ({})", lossless.join(", "))
             },
+            clocks
+                .iter()
+                .map(|c| format!(", ASSUMED: {c}'s clock does not drift"))
+                .collect::<String>(),
+            entered(entry),
             if *proved {
                 "; proved"
             } else {
@@ -7971,6 +9065,198 @@ overrides:
         assert!(w.contains("released by several streams"), "{w}");
     }
 
+    /// A callback two topics release from another CPU, `/brake/obstacles`
+    /// fed by `/detect/scan` and `/detect/also`, is stated one task per
+    /// stream in one queue slot (`Analysis::split_streams`, ros-contract
+    /// #235): each task takes its own producer's period and jitter and
+    /// consumes only that producer's stream. It used to refuse its CPU's
+    /// case (no period for a callback of several streams), taking `/lidar`
+    /// with it; now `/lidar` is proved as with one input, and with
+    /// ros-contract's checker so are `/detect` and `/brake` through their
+    /// streams.
+    #[test]
+    fn a_callback_two_topics_release_from_another_cpu_is_one_queue() {
+        let fan_in = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }",
+                "    sub: { scan: { link: local }, also: { link: local } }",
+            )
+            .replace("input: [scan] }", "input: [scan, also] }")
+            .replace(
+                "  lidar:\n    pub: { scan: {} }",
+                "  lidar:\n    pub: { scan: {}, also: {} }",
+            )
+            .replace(
+                "output: [scan], max_latency: 5ms }",
+                "output: [scan], max_latency: 5ms }\n      \
+                 again: { trigger: { timer: { rate: 20Hz } }, output: [also], max_latency: 5ms }",
+            )
+            + "  /also: { type: std_msgs/msg/Header, pub: [lidar/also], sub: [detect/also] }\n";
+        let plan = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+        );
+        let mut r = on_quiet(&fan_in, &plan);
+        // One system, one slot for brake's two tasks, each consuming one of
+        // detect's streams.
+        let (system, names) = &r.systems[0];
+        let case = system
+            .cases
+            .iter()
+            .zip(names)
+            .find(|(_, n)| n.iter().filter(|n| *n == "/brake/obstacles").count() == 2)
+            .expect("brake's two tasks");
+        let tasks: Vec<usize> = (0..case.1.len())
+            .filter(|&i| case.1[i] == "/brake/obstacles")
+            .collect();
+        let slot = case.0.facts.slot.as_ref().unwrap();
+        assert_eq!(slot[tasks[0]], slot[tasks[1]], "{slot:?}");
+        let producers: Vec<String> = tasks
+            .iter()
+            .map(|&t| {
+                let at = system.cases.iter().position(|c| c.id == case.0.id).unwrap();
+                let s: Vec<_> = system
+                    .streams
+                    .iter()
+                    .filter(|s| ix(s.consumer.case) == at && ix(s.consumer.task) == t)
+                    .collect();
+                assert_eq!(s.len(), 1, "one stream into each task");
+                names[ix(s[0].producer.case)][ix(s[0].producer.task)].clone()
+            })
+            .collect();
+        assert_eq!(producers, ["/detect/scan", "/detect/also"]);
+        assert!(matches!(kind(&r, "/lidar"), Kind::Proved { .. }));
+        let Some(exe) = real_checker("a_callback_two_topics_release_from_another_cpu_is_one_queue")
+        else {
+            return;
+        };
+        let mut tampered = on_quiet(&fan_in, &plan);
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        for node in ["/lidar", "/detect", "/brake"] {
+            assert!(
+                matches!(kind(&r, node), Kind::Proved { .. }),
+                "{node}: {:?}",
+                kind(&r, node)
+            );
+        }
+        // The control: brake's second task stated with no more jitter than
+        // its producer's own fails the hop check against that stream, in
+        // every line that states it, and brake is not proved.
+        let tamper = |system: &mut SystemCase, names: &[Vec<String>]| {
+            for (case, names) in system.cases.iter_mut().zip(names) {
+                let brake: Vec<usize> = (0..names.len())
+                    .filter(|&i| names[i] == "/brake/obstacles")
+                    .collect();
+                if let [_, second] = brake[..] {
+                    case.facts.tasks[second].jitter = 0;
+                }
+            }
+        };
+        for (system, names) in &mut tampered.systems {
+            tamper(system, names);
+        }
+        for r in &mut tampered.restated {
+            if let Ok(x) = &mut r.system {
+                tamper(&mut x.system, &r.names);
+            }
+        }
+        tampered.check_with_lean(&Checker::Found(exe));
+        assert!(
+            !matches!(kind(&tampered, "/brake"), Kind::Proved { .. }),
+            "{:?}",
+            kind(&tampered, "/brake")
+        );
+    }
+    /// Whichever of a callback's tasks is answered first, a refusal of any
+    /// one of them is the callback's answer.
+    #[test]
+    fn a_callback_of_several_tasks_keeps_the_least_answer() {
+        for order in [["bounded", "not_shown"], ["not_shown", "bounded"]] {
+            let mut answers = BTreeMap::new();
+            for a in order {
+                keep_least(&mut answers, "/brake/obstacles", a.to_string());
+            }
+            assert_eq!(answers["/brake/obstacles"], "not_shown", "{order:?}");
+        }
+        let mut answers = BTreeMap::new();
+        keep_least(&mut answers, "/x", "bounded".into());
+        keep_least(&mut answers, "/x", "bounded".into());
+        assert_eq!(answers["/x"], "bounded");
+    }
+
+    /// A callback stated as several tasks is answered by the least of them:
+    /// where the checker refuses either of `/brake/obstacles`' two tasks and
+    /// accepts the other, brake is neither proved nor `lean`.
+    #[test]
+    fn a_callback_of_several_tasks_is_refused_where_one_task_is() {
+        let fan_in = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }",
+                "    sub: { scan: { link: local }, also: { link: local } }",
+            )
+            .replace("input: [scan] }", "input: [scan, also] }")
+            .replace(
+                "  lidar:\n    pub: { scan: {} }",
+                "  lidar:\n    pub: { scan: {}, also: {} }",
+            )
+            .replace(
+                "output: [scan], max_latency: 5ms }",
+                "output: [scan], max_latency: 5ms }\n      \
+                 again: { trigger: { timer: { rate: 20Hz } }, output: [also], max_latency: 5ms }",
+            )
+            + "  /also: { type: std_msgs/msg/Header, pub: [lidar/also], sub: [detect/also] }\n";
+        let plan = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+        );
+        // Either task refused, whichever order the answers are read in.
+        for which in [0, 1] {
+            let mut r = on_quiet(&fan_in, &plan);
+            let (system, names) = &r.systems[0];
+            let (at, refused) = system
+                .cases
+                .iter()
+                .zip(names)
+                .enumerate()
+                .find_map(|(k, (_, n))| {
+                    let brake: Vec<usize> = (0..n.len())
+                        .filter(|&i| n[i] == "/brake/obstacles")
+                        .collect();
+                    (brake.len() == 2).then(|| (k, brake[which]))
+                })
+                .unwrap();
+            let id = system.cases[at].id.clone();
+            // Every claim bounded but that one of brake's tasks, in each line that
+            // states its CPU (the case and its `-given` twin).
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join(format!("rta-check-refuses-{which}"));
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(
+                    &exe,
+                    format!(
+                        "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    s = \
+                     json.loads(line)\n    for c in s.get('cases', [s]):\n        for k in \
+                     c['claims']:\n            a = 'not_shown' if c['id'].startswith('{id}') \
+                     and k['task'] == {refused} else 'bounded'\n            \
+                     print(json.dumps({{'id': c['id'], 'task': k['task'], 'answer': a}}))\n"
+                    ),
+                )
+                .unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+                executable(&exe);
+            }
+            r.check_with_lean(&Checker::Found(exe));
+            let brake = r.paths.iter().find(|p| p.node == "/brake").unwrap();
+            assert!(
+                !matches!(brake.kind, Kind::Proved { .. }),
+                "{:?}",
+                brake.kind
+            );
+            assert!(!brake.lean, "task {which}: {:?}", brake.kind);
+        }
+    }
+
     /// #429: a set of one CPU confines a thread to it, as `core` does.
     #[test]
     fn a_set_of_one_cpu_is_that_cpu() {
@@ -8183,9 +9469,10 @@ topics:
     }
 
     /// #429: a bound that a message keeps from a proof is marked so only where
-    /// the message is all that keeps it: on a CPU where a thread runs several
-    /// callbacks in rclcpp's order, that is named instead, and the bound is
-    /// not one Lean is asked about.
+    /// the message is all that keeps it. A CPU where a thread runs several
+    /// callbacks in rclcpp's order used to be such a reason; since ros-contract
+    /// #232 that thread is stated (its callbacks wait a pass), so the message
+    /// is named there too, and nothing about the CPU is.
     #[test]
     fn a_message_is_named_only_where_it_alone_keeps_a_proof_away() {
         let two = CONTRACT.replace(
@@ -8198,13 +9485,17 @@ topics:
         // Alone, detect's message is what keeps its bound from a proof.
         let r = on_quiet(CONTRACT, PLAN);
         assert!(path(&r, "/detect").message.is_some());
-        // With brake's two callbacks on the CPU, that is the reason.
+        // With brake's two callbacks on the CPU, stated as waiting a pass,
+        // the message is still what keeps it.
         let r = on_quiet(&two, PLAN);
         let d = path(&r, "/detect");
-        assert_eq!(d.message, None, "{:?}", d.kind);
+        assert!(d.message.is_some(), "{:?}", d.kind);
         match d.kind {
             Kind::Bounded { why, .. } => {
-                assert!(why.contains("several callbacks in rclcpp's order"), "{why}")
+                assert!(
+                    !why.contains("several callbacks in rclcpp's order"),
+                    "{why}"
+                )
             }
             k => panic!("{k:?}"),
         }
@@ -8559,6 +9850,37 @@ topics:
             |r: &Responses| -> Vec<Outcome> { r.paths.iter().map(|p| p.outcome.clone()).collect() };
         let before = outcomes(&r);
         assert!(!clustered(&r).is_empty(), "the cluster bounds a path");
+        // #653: each callback's bound before its wake-up is exactly its
+        // task's claim in the written case, and a path of one callback
+        // reports that claim plus its own thread's wake-up, no more.
+        let claim = |k: usize| {
+            case.claims
+                .iter()
+                .find(|c| ix(c.task) == k)
+                .map(|c| c.r)
+                .expect("every task is claimed")
+        };
+        for (cb, (_, _, k)) in &r.cluster_callbacks {
+            assert_eq!(r.before_wake.get(cb), Some(&claim(*k)), "{cb}");
+        }
+        for p in clustered(&r) {
+            let [cb] = p.callbacks.as_slice() else {
+                continue;
+            };
+            let (_, _, k) = r.cluster_callbacks[cb];
+            assert_eq!(p.outcome, Outcome::Bounded(claim(k) + r.wake), "{cb}");
+        }
+        // The case's lag is the Δ the word names.
+        let [(_, Ok((_, _, said)))] = &r.clusters[..] else {
+            panic!("{:?}", r.clusters)
+        };
+        assert!(
+            said.contains(&format!(
+                "a dispatch lag of {} ms",
+                case.facts.cluster.lag.unwrap() as f64 / MS
+            )),
+            "{said}"
+        );
         // Each reports its task's claim, plus its thread's wake-up: not
         // checked yet, so Analysed, and --require fails it.
         for p in clustered(&r) {
@@ -11625,11 +12947,14 @@ overrides:
             assumes: vec![],
             shape: Ok(()),
             walk: vec![],
+            cache_start: None,
             lean: Some(RouteVerdict::Certified {
                 total: 0,
                 proved: true,
+                entry: None,
                 lossless: vec![],
                 legs: vec![],
+                clocks: vec![],
             }),
         };
         assert!(
@@ -12055,9 +13380,7 @@ topics:
                         .collect(),
                     Kind::Bounded { why, .. } => {
                         let why = why.as_str();
-                        if why.contains("no rank relates") {
-                            "bounded: ranked thread tied with another (RanksInTie)".into()
-                        } else if why.contains("set late") {
+                        if why.contains("set late") {
                             "bounded: a timer can be set late (sleep_setup)".into()
                         } else if why.contains("released by a message")
                             || why.contains("is released when")
@@ -12136,6 +13459,9 @@ topics:
             !r.premises.contains(RANKED_TIE_PREMISE),
             "no tie, no premise"
         );
+        // #661: each bound of the tied CPU rests on it; none without a tie.
+        assert!(tied.paths.iter().all(|p| p.rests_on_ties));
+        assert!(r.paths.iter().all(|p| !p.rests_on_ties));
         let tasks = &tied.cases[0].0.facts.tasks;
         let names = tied.cases[0].1.clone();
         let rank_of = |n: &str| tasks[names.iter().position(|x| x.starts_with(n)).unwrap()].rank;
@@ -12190,11 +13516,13 @@ topics:
         );
     }
 
-    /// #234's control: two threads that both run by rank at one priority
-    /// take turns, which no rank order states, so neither is proved and the
-    /// reason names the other.
+    /// Two threads that both run by rank at one priority take turns, which
+    /// no rank order states. Since ros-contract #232 the case states every
+    /// callback of that priority at one rank, which covers the turns, so each
+    /// is proved; each still counts its less urgent callback once, which rests
+    /// on the yield (#658), and the premise is named.
     #[test]
-    fn two_ranked_threads_at_one_priority_are_not_proved() {
+    fn two_ranked_threads_at_one_priority_are_proved_at_one_rank() {
         const TWO: &str = r#"<launch>
   <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
     <composable_node pkg="p" plugin="p::A" name="a"/>
@@ -12231,12 +13559,97 @@ overrides:
         let r = run_in(TWO, &contract, plan, &q, false, false);
         for n in ["/a", "/b", "/c", "/d"] {
             assert!(
-                matches!(kind(&r, n), Kind::Bounded { why, .. } if why.contains("no rank relates")),
+                matches!(kind(&r, n), Kind::Proved { .. }),
                 "{n}: {:?}",
                 kind(&r, n)
             );
         }
-        assert!(!r.premises.contains(RANKED_TIE_PREMISE));
+        assert!(r.premises.contains(RANKED_TIE_PREMISE));
+    }
+
+    /// #658: a thread that runs by rank beside a thread of its priority that
+    /// runs several callbacks in rclcpp's order. Since ros-contract #232 the
+    /// case states the two at one rank, the rclcpp thread's callbacks waiting
+    /// a pass, so the bound is proved; it still counts the ranked thread's
+    /// less urgent callback once, which holds only because its executor
+    /// yields: the premise is named. The same container under SCHED_DEADLINE
+    /// gets no bound from the ranked window, and no premise.
+    #[test]
+    fn an_analysed_ranked_bound_beside_an_equal_names_the_yield() {
+        const BESIDE: &str = r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
+    <composable_node pkg="p" plugin="p::A" name="a"/>
+    <composable_node pkg="p" plugin="p::B" name="b"/>
+  </node_container>
+  <node pkg="p" exec="c" name="c"/>
+</launch>"#;
+        let mut contract = String::from("nodes:\n");
+        for (n, hz) in [("a", 50), ("b", 20)] {
+            contract += &format!(
+                "  {n}:\n    pub: {{ {n}o: {{}} }}\n    paths: {{ run: {{ trigger: {{ timer: {{ rate: {hz}Hz }} }}, output: [{n}o], max_latency: 50ms }} }}\n"
+            );
+        }
+        contract += "  c:\n    pub: { co: {}, cp: {} }\n    paths:\n      fast: { trigger: { timer: { rate: 50Hz } }, output: [co], max_latency: 50ms }\n      slow: { trigger: { timer: { rate: 20Hz } }, output: [cp], max_latency: 50ms }\n";
+        contract += "topics:\n";
+        for (t, p) in [
+            ("ao", "a/ao"),
+            ("bo", "b/bo"),
+            ("co", "c/co"),
+            ("cp", "c/cp"),
+        ] {
+            contract += &format!("  /{t}: {{ type: std_msgs/msg/Header, pub: [{p}] }}\n");
+        }
+        let plan = |one: &str| {
+            format!(
+                "target: posix
+priority_assignment: manual
+resources: {{ rt_priority_band: {{ min: 10, max: 40 }} }}
+overrides:
+  one: {one}
+  c: {{ sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 1ms }}
+  a: {{ budget: 1ms }}
+  b: {{ budget: 2ms }}
+"
+            )
+        };
+        let q = quiet();
+        let q: Vec<&str> = q.iter().map(String::as_str).collect();
+        let fifo = run_in(
+            BESIDE,
+            &contract,
+            &plan("{ sched_class: SCHED_FIFO, priority: 20, core: 2 }"),
+            &q,
+            false,
+            false,
+        );
+        for n in ["/a", "/b"] {
+            assert!(
+                matches!(kind(&fifo, n), Kind::Proved { .. }),
+                "{n}: {:?}",
+                kind(&fifo, n)
+            );
+        }
+        assert!(fifo.premises.contains(RANKED_TIE_PREMISE));
+
+        let reserved = run_in(
+            BESIDE,
+            &contract,
+            &plan("{ sched_class: SCHED_DEADLINE, budget: 3ms }"),
+            &q,
+            false,
+            false,
+        );
+        for n in ["/a", "/b"] {
+            assert!(
+                !matches!(
+                    kind(&reserved, n),
+                    Kind::Proved { .. } | Kind::Bounded { .. }
+                ),
+                "{n}: {:?}",
+                kind(&reserved, n)
+            );
+        }
+        assert!(!reserved.premises.contains(RANKED_TIE_PREMISE));
     }
 
     /// #234: detect and brake are released by messages, on lidar's CPU.
@@ -12489,6 +13902,231 @@ overrides:
         );
     }
 
+    /// #616, format 19: detect stores each scan and a 200 Hz timer of the
+    /// same node, watch, reads it and tells brake. The chain stop's route is
+    /// the scan's writer, lidar, then the cache into watch, then the stream
+    /// from watch to brake; the checker charges the cache hop its delivery,
+    /// watch's tick gap and jitter. Twin: lidar's period shortened below its
+    /// jitter, response and delivery, so it need not write the cache in
+    /// order, is refused by the checker (`out_of_order`), not by this file.
+    #[test]
+    fn a_sampled_hop_is_written_as_format_19() {
+        let contract = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }\n    pub: { obstacles: {} }\n    paths:\n      \
+                 detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+                "    sub: { scan: { link: local, sampled: true } }\n    pub: { obstacles: {} }\n    \
+                 paths:\n      detect: { trigger: { input: [scan] }, output: [obstacles], \
+                 max_latency: 12ms }\n      watch: { trigger: { timer: { rate: 200Hz } }, reads: \
+                 [scan], output: [obstacles], max_latency: 12ms }",
+            )
+            .replace(
+                "event_chains:\n",
+                "deviations:\n  - { rule: sampled-triggering, at: nodes.detect.sub.scan.sampled, \
+                 reason: test }\nevent_chains:\n",
+            );
+        assert_ne!(contract, CONTRACT);
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "core: 3, budget: 8ms",
+                "core: 3, budgets: { detect: 3ms, watch: 1ms }",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let fresh = || on_quiet(&contract, &apart);
+        let r = fresh();
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(stop.shape.is_ok(), "{:?} {:?}", stop.shape, stop.missing,);
+        let cs = stop
+            .cache_start
+            .as_ref()
+            .expect("the route reads /scan from a cache");
+        assert_eq!((cs.node.as_str(), cs.path.as_str()), ("/lidar", "sample"));
+        assert_eq!(r.routes.len(), 1, "{:?}", stop.lean);
+        let (system, names) = &r.systems[0];
+        let route = &system.route_list()[0];
+        let name = |e: certificate::End| names[ix(e.case)][ix(e.task)].as_str();
+        assert_eq!(name(route.start), "/lidar/sample");
+        let Some([certificate::Hop::Cache(c), certificate::Hop::Stream(k)]) = route.hops.as_deref()
+        else {
+            panic!("{route:?}")
+        };
+        let cache = &system.cache_streams.as_ref().unwrap()[ix(*c)];
+        assert_eq!(name(cache.producer), "/lidar/sample");
+        assert_eq!(name(cache.consumer), "/detect/watch");
+        assert_eq!(cache.dmax, 1_000_000);
+        assert_eq!(
+            certificate::split_base(name(system.streams[ix(*k)].consumer)),
+            "/brake/obstacles"
+        );
+        let reader = &system.cases[ix(cache.consumer.case)].facts.tasks[ix(cache.consumer.task)];
+        assert_eq!(reader.timer.map(|t| t.max_gap), Some(5_000_000));
+        // The whole bound: the route starts at the writer's release.
+        assert_eq!((route.bound, r.routes[0].entry), (60_000_000, 0));
+        assert_eq!(
+            certificate::hops_total(system, route.start, route.hops.as_deref().unwrap()),
+            Ok(r.routes[0].total)
+        );
+        // Only the routes copy is format 19; the joint line states no cache.
+        let lines = r.certificates().unwrap();
+        assert!(
+            lines
+                .lines()
+                .any(|l| l.contains("\"format\":19") && l.contains("cache_streams"))
+        );
+        assert!(
+            !lines
+                .lines()
+                .any(|l| l.contains("\"format\":13") && l.contains("cache_streams"))
+        );
+        let Some(exe) = real_checker("a_sampled_hop_is_written_as_format_19") else {
+            return;
+        };
+        let mut r = fresh();
+        r.check_with_lean(&Checker::Found(exe.clone()));
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.lean, Some(RouteVerdict::Certified { total, lossless, clocks, .. })
+                if *total == r.routes[0].total
+                    && lossless.iter().any(|l| l.contains("its cache /detect/scan"))
+                    && clocks == &["/detect/watch"]),
+            "{:?} {:?}",
+            stop.lean,
+            r.lean_rejected
+        );
+        let table = r.render();
+        assert!(
+            table.contains("ASSUMED: /detect/watch's clock does not drift"),
+            "{table}"
+        );
+        // Twin: lidar's period below its jitter, response and delivery.
+        let mut twin = fresh();
+        let (system, _) = &mut twin.systems[0];
+        let writer = system.cache_streams.as_ref().unwrap()[0].producer;
+        let r_writer = system.cases[ix(writer.case)]
+            .claims
+            .iter()
+            .find(|c| c.task == writer.task)
+            .unwrap()
+            .r;
+        let t = &mut system.cases[ix(writer.case)].facts.tasks[ix(writer.task)];
+        t.period = t.jitter + r_writer + 1_000_000 - 1;
+        assert!(
+            certificate::hops_total(
+                &twin.systems[0].0,
+                twin.systems[0].0.route_list()[0].start,
+                twin.systems[0].0.route_list()[0].hops.as_deref().unwrap()
+            )
+            .is_err()
+        );
+        twin.check_with_lean(&Checker::Found(exe));
+        let stop = twin.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.lean, Some(RouteVerdict::Unknown(w)) if w.contains("out_of_order")),
+            "{:?}",
+            stop.lean
+        );
+    }
+
+    /// #616: a cache two paths write has no one writer, so the route that
+    /// reads it is refused, naming the cache, rather than one writer chosen.
+    #[test]
+    fn a_cache_two_paths_write_is_refused_by_name() {
+        let contract = CONTRACT
+            .replace(
+                "      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }",
+                "      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }\n      \
+                 again: { trigger: { timer: { rate: 20Hz } }, output: [scan], max_latency: 5ms }",
+            )
+            .replace(
+                "    sub: { scan: { link: local } }\n    pub: { obstacles: {} }\n    paths:\n      \
+                 detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+                "    sub: { scan: { link: local, sampled: true } }\n    pub: { obstacles: {} }\n    \
+                 paths:\n      watch: { trigger: { timer: { rate: 200Hz } }, reads: [scan], output: \
+                 [obstacles], max_latency: 12ms }",
+            );
+        assert_eq!(contract.matches("again:").count(), 1);
+        assert_eq!(contract.matches("watch:").count(), 1);
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3, budget: 1ms",
+            )
+            .replace(
+                "lidar: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 2ms",
+                "lidar: { sched_class: SCHED_FIFO, priority: 30, core: 2, budgets: { sample: 2ms, \
+                 again: 1ms }",
+            );
+        let r = on_quiet(&contract, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.shape, Err(w) if w.contains("the cache /detect/scan is written by 2 writers")
+                && w.contains("/lidar/again") && w.contains("/lidar/sample")),
+            "{:?}",
+            stop.shape
+        );
+        assert!(r.routes.is_empty());
+    }
+
+    /// #616: a second publisher of `/scan` that no declared path names
+    /// still writes the cache: the route is refused, naming it, rather than
+    /// lidar taken for the one writer; an external publisher likewise.
+    #[test]
+    fn a_cache_a_path_less_publisher_writes_is_refused_by_name() {
+        let sampled = CONTRACT.replace(
+            "    sub: { scan: { link: local } }\n    pub: { obstacles: {} }\n    paths:\n      \
+             detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+            "    sub: { scan: { link: local, sampled: true } }\n    pub: { obstacles: {} }\n    \
+             paths:\n      watch: { trigger: { timer: { rate: 200Hz } }, reads: [scan], output: \
+             [obstacles], max_latency: 12ms }",
+        );
+        assert_ne!(sampled, CONTRACT);
+        let apart = PLAN.replace(
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms",
+            "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3, budget: 1ms",
+        );
+        // The control: lidar alone writes it, and the shape is accepted.
+        let r = on_quiet(&sampled, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(stop.shape.is_ok(), "{:?}", stop.shape);
+        let spare = sampled
+            .replace("  brake:\n", "  spare:\n    pub: { scan: {} }\n  brake:\n")
+            .replace(
+                "pub: [lidar/scan], sub: [detect/scan]",
+                "pub: [lidar/scan, spare/scan], sub: [detect/scan]",
+            );
+        assert_eq!(spare.matches("spare").count(), 2);
+        let r = on_quiet(&spare, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.shape, Err(w) if w.contains("the cache /detect/scan is written by 2 writers")
+                && w.contains("/spare/scan, which no declared path publishes")
+                && w.contains("/lidar/sample")),
+            "{:?}",
+            stop.shape
+        );
+        assert!(r.routes.is_empty());
+        let outside = sampled.replace(
+            "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan] }",
+            "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan], \
+             external: { side: pub } }",
+        );
+        assert_ne!(outside, sampled);
+        let r = on_quiet(&outside, &apart);
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&stop.shape, Err(w) if w.contains("a publisher outside the launch")),
+            "{:?}",
+            stop.shape
+        );
+    }
+
     /// #234, format 6: detect on a CPU of its own is released by lidar's
     /// messages, brake on a third by detect's. Each stream holds, so both are
     /// proved, and what each takes on trust is named. Each twin is refused:
@@ -12536,7 +14174,10 @@ overrides:
             names[ix(system.streams[ix(k)].consumer.case)][ix(system.streams[ix(k)].consumer.task)],
             "/brake/obstacles"
         );
-        assert_eq!(route.bound, 60_000_000);
+        // The chain counts from the publication of /scan and the route from
+        // detect's take of it, so the 1 ms between them is off the bound.
+        assert_eq!(route.bound, 59_000_000);
+        assert_eq!(r.routes[0].entry, 1_000_000);
         assert_eq!(
             system.route_total(route.start, &route.streams),
             Some(r.routes[0].total)
@@ -12567,8 +14208,9 @@ overrides:
         // The route is certified, and proved, since every hop is.
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
-            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, lossless, legs })
-                if legs.is_empty() && *total == r.routes[0].total && lossless == &["/detect/scan to /brake/obstacles"]),
+            matches!(&stop.lean, Some(RouteVerdict::Certified { proved: true, total, entry, lossless, legs, .. })
+                if legs.is_empty() && *total == r.routes[0].total + 1_000_000
+                    && entry.as_deref() == Some("/lidar to /detect within 1.000 ms") && lossless == &["/detect/scan to /brake/obstacles"]),
             "{:?}",
             stop.lean
         );
@@ -12591,7 +14233,12 @@ overrides:
         let tight = checked(tight);
         assert!(tight.lean_rejected.is_empty(), "{:?}", tight.lean_rejected);
         let stop = tight.chains.iter().find(|c| c.name == "stop").unwrap();
-        assert_eq!(stop.lean, Some(RouteVerdict::Exceeds { total }));
+        assert_eq!(
+            stop.lean,
+            Some(RouteVerdict::Exceeds {
+                total: total + 1_000_000
+            })
+        );
         assert!(
             tight
                 .diagnostics()
@@ -12680,6 +14327,113 @@ overrides:
         );
     }
 
+    /// A chain counts from the publication of its input, and format 7's route
+    /// from its first task's take of it. The link between them is off the
+    /// bound the checker is given and in the total reported.
+    ///
+    /// - A bound under the engine's total (13 ms) and over the route's
+    ///   (12 ms) was certified: it is exceeded.
+    /// - An input nobody in the scope publishes has no such link: its route
+    ///   keeps the chain's whole bound.
+    #[test]
+    fn a_chain_is_certified_from_its_inputs_publication() {
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let within = |contract: &str, bound: &str| {
+            on_quiet(
+                &contract.replace(
+                    "output: [/cmd], max_latency: 60ms",
+                    &format!("output: [/cmd], max_latency: {bound}"),
+                ),
+                &apart,
+            )
+        };
+        let outside = CONTRACT
+            .replace(
+                "    pub: { scan: {} }\n    paths:\n      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan],",
+                "    pub: { other: {} }\n    paths:\n      sample: { trigger: { timer: { rate: 50Hz } }, output: [other],",
+            )
+            .replace(
+                "sub: { scan: { link: local } }",
+                "sub: { scan: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }",
+            )
+            .replace(
+                "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan] }\n",
+                "  /scan: { type: std_msgs/msg/Header, external: pub, sub: [detect/scan] }\n  \
+                 /other: { type: std_msgs/msg/Header, pub: [lidar/other] }\n",
+            );
+        let stated = |r: &Responses| {
+            let [rc] = r.routes[..] else {
+                panic!("{:?}", r.chains)
+            };
+            let bound = r.systems[rc.system].0.route_list()[rc.route].bound;
+            (bound, rc.total, rc.entry)
+        };
+        // The engine's total and the one reported are the same number.
+        let r = within(CONTRACT, "12.5ms");
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert_eq!(stated(&r), (11_500_000, 12_000_000, 1_000_000));
+        assert_eq!(up(stop.total_ms), 13_000_000);
+        let free = within(&outside, "12.5ms");
+        assert_eq!(stated(&free), (12_500_000, 12_000_000, 0));
+        // A link longer than the whole bound leaves nothing, not a wrap.
+        assert_eq!(
+            stated(&within(CONTRACT, "0.5ms")),
+            (0, 12_000_000, 1_000_000)
+        );
+
+        let Some(exe) = real_checker("a_chain_is_certified_from_its_inputs_publication") else {
+            return;
+        };
+        let verdict = |mut r: Responses| {
+            r.check_with_lean(&Checker::Found(exe.clone()));
+            let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+            (stop.lean.clone().unwrap(), r.render())
+        };
+        for bound in ["0.5ms", "12.5ms", "12.999ms"] {
+            assert_eq!(
+                verdict(within(CONTRACT, bound)).0,
+                RouteVerdict::Exceeds { total: 13_000_000 },
+                "{bound}"
+            );
+        }
+        let (at, table) = verdict(within(CONTRACT, "13ms"));
+        assert!(
+            matches!(
+                at,
+                RouteVerdict::Certified {
+                    total: 13_000_000,
+                    ..
+                }
+            ),
+            "{at:?}"
+        );
+        assert!(
+            table.contains("ASSUMED: /lidar to /detect within 1.000 ms, and not lost"),
+            "{table}"
+        );
+        let (at, table) = verdict(within(&outside, "12.5ms"));
+        assert!(
+            matches!(
+                at,
+                RouteVerdict::Certified {
+                    total: 12_000_000,
+                    entry: None,
+                    ..
+                }
+            ),
+            "{at:?}"
+        );
+        assert!(!table.contains("its input's way"), "{table}");
+    }
+
     /// #372, format 10: the chain `stop` passes through `relay`, which is not
     /// real-time: detect, then a leg through relay stated as the link in,
     /// relay's `max_latency` and the link out (1 + 5 + 1 ms), then brake.
@@ -12745,7 +14499,7 @@ overrides:
         assert_eq!(names[ix(a.start.case)][ix(a.start.task)], "/detect/scan");
         assert_eq!(names[ix(b.start.case)][ix(b.start.task)], "/brake/relayed");
         assert_eq!((from_out.as_str(), *bound), ("/relay", 7_000_000));
-        assert_eq!(chain.bound, 60_000_000);
+        assert_eq!(chain.bound, 59_000_000);
         let claimed = |e| system.claimed(e).unwrap();
         assert_eq!(rc.total, claimed(a.start) + 7_000_000 + claimed(b.start));
         // A chain that ends at relay has no route to end with.
@@ -12773,10 +14527,12 @@ overrides:
         assert_eq!(
             stop.lean,
             Some(RouteVerdict::Certified {
-                total: rc.total,
+                total: rc.total + rc.entry,
+                entry: Some("/lidar to /detect within 1.000 ms".into()),
                 proved: false,
                 lossless: Vec::new(),
                 legs: vec!["/relay within 7.000 ms".into()],
+                clocks: Vec::new(),
             })
         );
         let table = r.render();
@@ -12821,7 +14577,12 @@ overrides:
         r.systems[0].0.chains.as_mut().unwrap()[k].bound = rc.total - 1;
         r.check_with_lean(&Checker::Found(exe));
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
-        assert_eq!(stop.lean, Some(RouteVerdict::Exceeds { total: rc.total }));
+        assert_eq!(
+            stop.lean,
+            Some(RouteVerdict::Exceeds {
+                total: rc.total + rc.entry
+            })
+        );
     }
 
     /// #572, #34: a callback whose release rests on a starvable one through
@@ -12966,7 +14727,13 @@ overrides:
             serde_json::json!({"id": "system-routes", "route": 0,
             "answer": "exceeds", "total": total}),
         );
-        assert_eq!(v, Some(RouteVerdict::Exceeds { total }));
+        // With the link of the chain's input, which the checker does not see.
+        assert_eq!(
+            v,
+            Some(RouteVerdict::Exceeds {
+                total: total + 1_000_000
+            })
+        );
         assert!(note.contains("0 certified, 1 over"), "{note}");
         assert!(r.lean_rejected.is_empty(), "{:?}", r.lean_rejected);
         // Exceeds where the engine's total is over too: the engine's own
@@ -13049,7 +14816,7 @@ overrides:
         for (s, _) in &mut systems {
             s.routes = None;
         }
-        let (_, _, _, total) = route_of(&chain, &r.paths, &mut systems).unwrap();
+        let (_, _, _, total, _) = route_of(&chain, &r.paths, &mut systems).unwrap();
         assert_eq!(total, r.routes[0].total);
         let want = systems[0].0.route_list()[0].clone();
         // A path of the hop's node that is not the hop, listed first.
@@ -13122,7 +14889,7 @@ overrides:
         };
         let shape = |g: Graph| {
             let found = search::longest_or_first(&g).expect("a route");
-            route_shape(&g, &found, &[])
+            route_shape(&g, &found, &[], false)
         };
         assert_eq!(
             shape(graph(Route::Latest, v("/b", false, 0.0, false))),
@@ -13136,14 +14903,14 @@ overrides:
         assert!(why(shape(graph(Route::Latest, v("/b", false, 0.0, true)))).contains("sync"));
         let g = graph(Route::Latest, v("/b", false, 0.0, false));
         let found = search::longest_or_first(&g).unwrap();
-        assert!(why(route_shape(&g, &found, &["x".into()])).contains("not a bound"));
+        assert!(why(route_shape(&g, &found, &["x".into()], false)).contains("not a bound"));
         // Each wait alone, as the search reports it (#34).
         let mut f = found.clone();
         f.assumed = vec!["a wait".into()];
-        assert!(why(route_shape(&g, &f, &[])).contains("wait"));
+        assert!(why(route_shape(&g, &f, &[], false)).contains("wait"));
         let mut f = found.clone();
         f.unknown_reads = vec!["/b".into()];
-        assert!(why(route_shape(&g, &f, &[])).contains("wait"));
+        assert!(why(route_shape(&g, &f, &[], false)).contains("wait"));
         // A cache, or a wait, on the route's own edge; a cache elsewhere is
         // not the route's.
         let edge = |g: &Graph, from: usize, cache: bool, wait: bool| {
@@ -13157,9 +14924,12 @@ overrides:
             });
             g
         };
-        assert!(why(route_shape(&edge(&g, 1, true, false), &found, &[])).contains("cache"));
-        assert!(why(route_shape(&edge(&g, 1, false, true), &found, &[])).contains("cache"));
-        assert_eq!(route_shape(&edge(&g, 0, true, true), &found, &[]), Ok(()));
+        assert!(why(route_shape(&edge(&g, 1, true, false), &found, &[], false)).contains("cache"));
+        assert!(why(route_shape(&edge(&g, 1, false, true), &found, &[], false)).contains("cache"));
+        assert_eq!(
+            route_shape(&edge(&g, 0, true, true), &found, &[], false),
+            Ok(())
+        );
         // The first charged hop reads the input from a cache: a link before
         // it, or a wait, alone.
         let start = |before_ms: f64, wait: bool| {
@@ -13170,9 +14940,9 @@ overrides:
             });
             g
         };
-        assert!(why(route_shape(&start(2.0, false), &found, &[])).contains("cache"));
-        assert!(why(route_shape(&start(0.0, true), &found, &[])).contains("cache"));
-        assert_eq!(route_shape(&start(0.0, false), &found, &[]), Ok(()));
+        assert!(why(route_shape(&start(2.0, false), &found, &[], false)).contains("cache"));
+        assert!(why(route_shape(&start(0.0, true), &found, &[], false)).contains("cache"));
+        assert_eq!(route_shape(&start(0.0, false), &found, &[], false), Ok(()));
     }
 
     /// A certificate claiming less than the busy period is refused by ros-contract's
@@ -13642,13 +15412,26 @@ overrides:
             let text = premises.replace("LEVEL", level);
             std::fs::write(dir.path().join("premises.json"), text).unwrap();
             let mut b = ok.clone();
+            b.run_facts = super::super::host_terms::RunFacts {
+                nested: Some(false),
+                participants: Some(12),
+                graph_changes: Some((1, 10_000_000_000)),
+            };
             b.against_run(dir.path());
             b
         };
         let level_is =
             |s: &str| format!(r#"{{"premise":"single_level_locks","status":"{s}","detail":"d"}},"#);
-        assert!(against(&level_is("held")).backed_by.is_some());
+        // #628 P3: the run judged its own parts, and recorded the stated
+        // ones for this check to judge.
+        let recorded = r#"{"premise":"single_level_locks","status":"not_judged","detail":"d",
+            "processes":{"/lidar":[{"part":"nesting","status":"not_judged","detail":"d","count":0}]},
+            "run_parts":[{"part":"participants","status":"not_judged","detail":"d","count":11},
+            {"part":"graph_changes","status":"not_judged","detail":"d","count":1}],
+            "graph_changes_unix_ms":[1798000100000],"reading_interval_ms":5000},"#;
+        assert!(against(recorded).backed_by.is_some());
         for (text, says) in [
+            (level_is("held"), "it is older than #628 P3"),
             (String::new(), "single_level_locks not recorded"),
             (level_is("failed"), "single_level_locks failed (d)"),
             (level_is("unknown"), "single_level_locks unknown (d)"),
@@ -13880,6 +15663,150 @@ overrides:
             found[0].starts_with("best-effort-share-unread: "),
             "said, not claimed: {found:?}"
         );
+    }
+
+    /// #661: `ranked_ties` not held lowers only the bounds that rest on a
+    /// ranked executor yielding to its equals, and a failed premise of the
+    /// others still lowers every bound.
+    #[test]
+    fn a_bound_through_a_stream_tree_is_lowered_where_single_publish_is_not_held() {
+        let plan = PLAN.to_string()
+            + "  box: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms }\n";
+        let proved = || {
+            let mut r = ranked_plan(&plan);
+            let mut proved: Vec<String> = r
+                .paths
+                .iter()
+                .filter(|p| matches!(p.kind, Kind::Proved { .. }))
+                .map(|p| p.node.clone())
+                .collect();
+            proved.dedup();
+            assert!(!proved.is_empty());
+            for p in &mut r.paths {
+                p.by_tree = (p.node == proved[0]).then(|| "t-tree".to_string());
+            }
+            (r, proved)
+        };
+        let run = tempfile::tempdir().unwrap();
+        let write = |single: &str| {
+            std::fs::write(
+                run.path().join("premises.json"),
+                format!(
+                    r#"{{"format":1,"run":{{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000}},
+                    "premises":[{{"premise":"priorities","status":"held","detail":"d"}},
+                    {{"premise":"throttling","status":"held","detail":"d"}},
+                    {{"premise":"suspension","status":"held","detail":"d"}},
+                    {{"premise":"single_publish","status":"{single}","detail":"/a sent 2"}},
+                    {{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}},
+                    {{"premise":"callback_costs","status":"held","detail":"d"}},
+                    {{"premise":"ranked_ties","status":"held","detail":"d"}}]}}"#
+                ),
+            )
+            .unwrap();
+        };
+        // Held: the tree's bound stays proved.
+        write("held");
+        let (mut r, nodes) = proved();
+        r.against_run(run.path());
+        assert!(matches!(kind(&r, &nodes[0]), Kind::Proved { .. }));
+        // Not held: the tree's bound is lowered and says what of the tree it
+        // rested on; single_publish is a premise of every bound, so the
+        // others are lowered too, without that note.
+        write("failed");
+        let (mut r, nodes) = proved();
+        r.against_run(run.path());
+        match kind(&r, &nodes[0]) {
+            Kind::Bounded { why, .. } => {
+                assert!(
+                    why.contains("single_publish")
+                        && why.contains("stream tree (certificate line `t-tree`)"),
+                    "{why}"
+                )
+            }
+            k => panic!("{k:?}"),
+        }
+        for n in &nodes[1..] {
+            match kind(&r, n) {
+                Kind::Bounded { why, .. } => assert!(!why.contains("stream tree"), "{why}"),
+                k => panic!("{n}: {k:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_without_ranked_ties_lowers_only_the_bounds_that_rest_on_them() {
+        let plan = PLAN.to_string()
+            + "  box: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms }\n";
+        let proved = || {
+            let mut r = ranked_plan(&plan);
+            let mut proved: Vec<String> = r
+                .paths
+                .iter()
+                .filter(|p| matches!(p.kind, Kind::Proved { .. }))
+                .map(|p| p.node.clone())
+                .collect();
+            proved.dedup();
+            assert!(proved.len() >= 2, "two proved bounds needed: {proved:?}");
+            // The first rests on the tie, the others do not.
+            for p in &mut r.paths {
+                p.rests_on_ties = p.node == proved[0];
+            }
+            (r, proved)
+        };
+        let run = tempfile::tempdir().unwrap();
+        let write = |priorities: &str, ties: Option<&str>| {
+            let ties = ties
+                .map(|s| format!(r#",{{"premise":"ranked_ties","status":"{s}","detail":"/box thread 7 (3 of 50 looks without a yield)"}}"#))
+                .unwrap_or_default();
+            std::fs::write(
+                run.path().join("premises.json"),
+                format!(
+                    r#"{{"format":1,"run":{{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000}},
+                    "premises":[{{"premise":"priorities","status":"{priorities}","detail":"d"}},
+                    {{"premise":"throttling","status":"held","detail":"d"}},
+                    {{"premise":"suspension","status":"held","detail":"d"}},
+                    {{"premise":"single_publish","status":"held","detail":"d"}},
+                    {{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}},
+                    {{"premise":"callback_costs","status":"held","detail":"d"}}{ties}]}}"#
+                ),
+            )
+            .unwrap();
+        };
+
+        // Held: every bound stays proved.
+        write("held", Some("held"));
+        let (mut r, proved_nodes) = proved();
+        r.against_run(run.path());
+        for n in &proved_nodes {
+            assert!(matches!(kind(&r, n), Kind::Proved { .. }), "{n}");
+        }
+
+        // Failed, unknown or not recorded: the tied bound is lowered, naming
+        // it; the others keep their proved figure.
+        for ties in [Some("failed"), Some("unknown"), None] {
+            write("held", ties);
+            let (mut r, proved_nodes) = proved();
+            r.against_run(run.path());
+            match kind(&r, &proved_nodes[0]) {
+                Kind::Bounded { why, .. } => assert!(why.contains("ranked_ties"), "{why}"),
+                k => panic!("{ties:?}: {k:?}"),
+            }
+            for n in &proved_nodes[1..] {
+                assert!(matches!(kind(&r, n), Kind::Proved { .. }), "{ties:?}: {n}");
+            }
+            assert!(r.render().contains("ranked executor yielding"), "{ties:?}");
+        }
+
+        // One of the others failed: every bound is lowered, as before.
+        write("failed", Some("held"));
+        let (mut r, proved_nodes) = proved();
+        r.against_run(run.path());
+        for n in &proved_nodes {
+            match kind(&r, n) {
+                Kind::Bounded { why, .. } => assert!(why.contains("priorities failed"), "{why}"),
+                k => panic!("{n}: {k:?}"),
+            }
+        }
     }
 
     /// Realization map 5.3: a run's premises back a proved bound for that

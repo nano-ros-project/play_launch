@@ -195,9 +195,17 @@ def mutants_when() -> str:
     if not MUTANTS.is_file():
         return "not run yet (`just mutants-engine`, then `scripts/rule_trace.py --record-mutants tmp/mutants`)"
     d = cg.tomllib.loads(MUTANTS.read_text())
-    return (
-        f"recorded {d['date']} at {d['commit']}, caught of caught, missed and timed out, per file"
+    # A run may cover some files only (`just mutants-engine <jobs> <files>`):
+    # each file keeps the date and commit of the run that recorded it.
+    when = sorted({(f.get("date", d["date"]), f.get("commit", d["commit"])) for f in d.get("file", [])})
+    if len(when) <= 1:
+        return f"recorded {d['date']} at {d['commit']}, caught of caught, missed and timed out, per file"
+    each = "; ".join(
+        f"{', '.join(Path(f['path']).name for f in d['file'] if (f.get('date', d['date']), f.get('commit', d['commit'])) == w)} "
+        f"{w[0]} at {w[1]}"
+        for w in when
     )
+    return f"recorded per file ({each}), caught of caught, missed and timed out"
 
 
 def mutants() -> dict[str, dict]:
@@ -401,6 +409,17 @@ def record_mutants(dirs: list[str]) -> int:
     date = subprocess.run(
         ["date", "-u", "+%Y-%m-%d"], capture_output=True, text=True
     ).stdout.strip()
+    # Files this run did not cover keep what an earlier run recorded.
+    kept = {}
+    if MUTANTS.is_file():
+        old = cg.tomllib.loads(MUTANTS.read_text())
+        for f in old.get("file", []):
+            if f["path"] not in per:
+                kept[f["path"]] = {
+                    **f,
+                    "date": f.get("date", old["date"]),
+                    "commit": f.get("commit", old["commit"]),
+                }
     lines = [
         "# Recorded by `scripts/rule_trace.py --record-mutants <out dir>...` from",
         "# `just mutants-engine` / `just mutants-resolve`. Read by the rule-trace page.",
@@ -408,12 +427,16 @@ def record_mutants(dirs: list[str]) -> int:
         f'commit = "{head}"',
         "",
     ]
-    for path in sorted(per):
-        c = per[path]
+    rows = {p: {**per[p], "date": date, "commit": head} for p in per}
+    rows.update(kept)
+    for path in sorted(rows):
+        c = rows[path]
         lines += [
             "[[file]]",
             f'path = "{path}"',
-            *(f"{k} = {c[k]}" for k in ("caught", "missed", "timeout", "unviable")),
+            *(f"{k} = {c.get(k, 0)}" for k in ("caught", "missed", "timeout", "unviable")),
+            f'date = "{c["date"]}"',
+            f'commit = "{c["commit"]}"',
             "",
         ]
     MUTANTS.write_text("\n".join(lines))

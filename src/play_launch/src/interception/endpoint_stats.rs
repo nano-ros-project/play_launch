@@ -251,6 +251,7 @@ pub(crate) struct EndpointTracker {
     pub(super) order: super::order::OrderBook,
     /// How long locks were held (`locks.rs`, #124).
     pub(super) locks: super::locks::LockBook,
+    pub(super) ties: super::ties::TieBook,
     /// The first stamped publishes of each topic, with their publisher, for
     /// discovery's lower bound (`discovery.rs`, #264).
     pub(super) early_publishes: HashMap<u64, Vec<EarlyPublish>>,
@@ -376,6 +377,7 @@ impl EndpointTracker {
             | EventKind::LockNest
             | EventKind::ThreadStart
             | EventKind::LockBlocked => self.locks.observe(child, event),
+            EventKind::YieldTally => self.ties.observe(member, event),
             EventKind::JobEnd => {
                 let node = self
                     .owners

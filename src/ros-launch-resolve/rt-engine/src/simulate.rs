@@ -160,8 +160,9 @@ pub fn longest_responses(
 /// The same, where the callbacks named in `receivers` are the middleware's
 /// receiving threads: what follows one is timed from when the message reached
 /// that thread, not from when the thread handed it on (#263). Of equal
-/// priority a receiver goes before a [`Dispatch::Ranked`] thread that has ended
-/// a callback: play_launch's executor yields before it looks for the next.
+/// priority a receiver, like any ready thread, goes before a
+/// [`Dispatch::Ranked`] thread that has ended a callback: play_launch's
+/// executor yields before it looks for the next (#658).
 pub fn longest_from_arrival(
     core: &Core,
     receivers: &[String],
@@ -178,6 +179,44 @@ pub fn longest_from_arrival(
         dense,
         length,
         random,
+        Replaced::default(),
+    )
+}
+
+/// The rules this simulator replaced because the kernel and the executor do
+/// not behave so (#658). Each made it harsher than the system it models: a
+/// test shows a bound exceeded under it and kept under the faithful rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// At each callback boundary, the thread of equal priority holding the
+    /// oldest job goes first, a middleware receiver before a thread that
+    /// runs by rank. SCHED_FIFO runs equals in runqueue order instead, and
+    /// play_launch's executor yields to every ready equal before each look.
+    pub oldest_job_first: bool,
+    /// A host load's runs are taken in the pick order, as an executor's are.
+    /// A load has no callbacks: its runs go in the order they came.
+    pub picks_in_loads: bool,
+}
+
+/// [`longest_responses`] under rules the simulator replaced, for the tests
+/// that show why (#658).
+pub fn longest_responses_replaced(
+    core: &Core,
+    picks: Picks,
+    dense: bool,
+    length: Ns,
+    random: &mut Random,
+    replaced: Replaced,
+) -> Seen {
+    simulate(
+        core,
+        &[],
+        &BTreeMap::new(),
+        picks,
+        dense,
+        length,
+        random,
+        replaced,
     )
 }
 
@@ -191,9 +230,19 @@ pub fn longest_pooled(
     length: Ns,
     random: &mut Random,
 ) -> Seen {
-    simulate(core, &[], pools, picks, dense, length, random)
+    simulate(
+        core,
+        &[],
+        pools,
+        picks,
+        dense,
+        length,
+        random,
+        Replaced::default(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate(
     core: &Core,
     receivers: &[String],
@@ -202,12 +251,24 @@ fn simulate(
     dense: bool,
     length: Ns,
     random: &mut Random,
+    replaced: Replaced,
 ) -> Seen {
     let known = |f: &Fact<Ns>| match f {
         Fact::Known(v) => *v,
         Fact::Missing(what) => panic!("the simulator needs {what}"),
     };
     let n = core.threads.len();
+    // SCHED_FIFO's runqueue at each priority (#658): a thread joins its tail
+    // when it becomes runnable, keeps its place while it runs or is
+    // preempted, and leaves when it has nothing ready. A thread that runs by
+    // rank calls `sched_yield()` before each look (play_launch's executor),
+    // which puts it at the tail behind every ready thread of its priority, a
+    // receiver or not. Reserved threads are not in a `Core`: their executor
+    // does not yield. The kernel never picks the thread holding the oldest
+    // job, which is what this replaced.
+    let mut queued: Vec<Option<u64>> = Vec::new();
+    let mut joined: u64 = 0;
+    // For `Replaced::oldest_job_first`.
     let receives: Vec<bool> = core
         .threads
         .iter()
@@ -356,23 +417,55 @@ fn simulate(
                 continue;
             }
         }
-        // The most urgent thread with work. At equal priority the one that was
-        // running goes on, else the longest waiting.
-        let thread = ready
-            .iter()
-            .max_by_key(|j| {
-                let first = yields && j.thread < n && receives[j.thread];
-                (priorities[j.thread], j.started, first, Reverse(j.released))
-            })
-            .map(|j| j.thread)
-            .expect("not empty");
+        // The runqueue: who has work, and who just became runnable, joining in
+        // the order of their oldest work.
+        queued.resize(priorities.len(), None);
+        let mut oldest: Vec<Option<Ns>> = vec![None; priorities.len()];
+        for j in &ready {
+            let o = &mut oldest[j.thread];
+            *o = Some(o.map_or(j.released, |o| o.min(j.released)));
+        }
+        let mut joining: Vec<(Ns, usize)> = Vec::new();
+        for (t, o) in oldest.iter().enumerate() {
+            match (o, queued[t]) {
+                (None, _) => queued[t] = None,
+                (Some(o), None) => joining.push((*o, t)),
+                (Some(_), Some(_)) => {}
+            }
+        }
+        joining.sort_unstable();
+        for (_, t) in joining {
+            joined += 1;
+            queued[t] = Some(joined);
+        }
+        // The most urgent thread with work; at equal priority the head of the
+        // runqueue, which is the one running if it has not yielded.
+        let thread = if replaced.oldest_job_first {
+            ready
+                .iter()
+                .max_by_key(|j| {
+                    let first = yields && j.thread < n && receives[j.thread];
+                    (priorities[j.thread], j.started, first, Reverse(j.released))
+                })
+                .map(|j| j.thread)
+                .expect("not empty")
+        } else {
+            ready
+                .iter()
+                .max_by_key(|j| (priorities[j.thread], Reverse(queued[j.thread])))
+                .map(|j| j.thread)
+                .expect("not empty")
+        };
         let running = ready.iter().position(|j| j.thread == thread && j.started);
         let at = running.unwrap_or_else(|| {
             let mine: Vec<usize> = (0..ready.len())
                 .filter(|&i| ready[i].thread == thread)
                 .collect();
-            if pools.contains_key(&thread) {
-                // Workers of one priority: the one that waited longest.
+            // Workers of one priority: the one that waited longest. A host
+            // load is no executor (#658): its runs have no callbacks to pick
+            // among, and run in the order they came, so a pick order is not
+            // applied to them.
+            if pools.contains_key(&thread) || (thread >= n && !replaced.picks_in_loads) {
                 return *mine.iter().min_by_key(|&&i| ready[i].released).unwrap();
             }
             if core
@@ -492,6 +585,11 @@ fn simulate(
             };
             if done.thread >= n {
                 continue;
+            }
+            if core.threads[done.thread].dispatch == Dispatch::Ranked {
+                // `sched_yield()` before the next look: to the tail.
+                joined += 1;
+                queued[done.thread] = Some(joined);
             }
             let seen = &mut longest[done.thread][done.callback];
             *seen = (*seen).max(now - done.since);

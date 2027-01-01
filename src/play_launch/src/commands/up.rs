@@ -1596,7 +1596,7 @@ pub(crate) async fn play(
                     container_mode,
                     &log_dir,
                 )?;
-                if let Some(path) = order {
+                if let Some(callback_order::Written { path, nodes }) = order {
                     info!(
                         "Real-time composables run their most urgent ready callback first ({})",
                         path.display()
@@ -1605,6 +1605,33 @@ pub(crate) async fn play(
                         let env = &mut ctx.node_context.cmdline.env;
                         env.insert(callback_order::ENV.into(), path.display().to_string());
                     }
+                    // #661: the containers that run a ranked composable, each
+                    // expected to announce its ranked executor's thread.
+                    let hosts: std::collections::BTreeSet<&str> = load_node_contexts
+                        .iter()
+                        .filter(|l| l.model_fqn.as_ref().is_some_and(|f| nodes.contains(f)))
+                        .map(|l| l.record.target_container_name.as_str())
+                        .collect();
+                    let members = container_contexts
+                        .iter()
+                        .filter(|c| {
+                            c.node_context
+                                .model_fqn
+                                .as_deref()
+                                .is_some_and(|f| hosts.contains(f))
+                        })
+                        .map(|c| {
+                            interception_node_name(
+                                c.node_context.model_fqn.as_deref(),
+                                c.node_context.record.name.as_deref(),
+                                c.node_context.record.exec_name.as_deref(),
+                            )
+                        })
+                        .collect();
+                    crate::interception::ties::expect(
+                        members,
+                        runtime_config.interception.enabled == Some(true),
+                    );
                 }
                 // #522: a real-time multi-threaded container on several
                 // CPUs runs each worker alone on one of them.

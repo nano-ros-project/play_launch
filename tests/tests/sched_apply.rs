@@ -748,17 +748,34 @@ fn a_schedule_changed_during_the_run_is_reported() {
                 rest.split_whitespace().nth(38) == Some("5")
             })
     });
-    // Two sweeps with the plan in force: they must report nothing.
+    // #627: the talker runs as SCHED_IDLE from just after its spawn, so on a
+    // loaded host it can take far longer than usual to load its libraries
+    // and start the middleware's threads, and `threads.json` truthfully
+    // lists its main thread alone until it does. So wait for the threads,
+    // with a bound that only ends a hang, instead of for a fixed time.
+    let talker = || {
+        let record = std::fs::read_to_string(log.join("threads.json")).ok()?;
+        let record: serde_json::Value = serde_json::from_str(&record).ok()?;
+        let (_, talker) = record["processes"]
+            .as_object()?
+            .iter()
+            .find(|(member, _)| member.contains("talker"))?;
+        Some(talker.clone())
+    };
+    let start = std::time::Instant::now();
+    while talker().is_none_or(|t| t["threads"].as_array().is_none_or(|ts| ts.len() < 2)) {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "the talker's middleware threads never appeared in threads.json: {:#}",
+            talker().unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // Then two sweeps over every thread with the plan in force: they must
+    // report nothing.
     std::thread::sleep(Duration::from_secs(11));
     assert!(!journal().contains("sched_"), "{}", journal());
-    let record = std::fs::read_to_string(log.join("threads.json")).expect("threads.json");
-    let record: serde_json::Value = serde_json::from_str(&record).unwrap();
-    let (_, talker) = record["processes"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .find(|(member, _)| member.contains("talker"))
-        .expect("talker in threads.json");
+    let talker = talker().expect("talker in threads.json");
     assert_eq!(talker["pid"].to_string(), pid().trim());
     let threads = talker["threads"].as_array().unwrap();
     assert!(threads.len() > 1, "{talker:#}");
@@ -1981,9 +1998,31 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
         .to_os_string();
     let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
     let log = work.path().join("play_log/latest");
+    // #627: what the run heard, from its own log, not guessed from fixed
+    // times: on a loaded host startup can end late, and `ros2 run` can take
+    // longer than any fixed wait to bring the guest up, so the guest's
+    // change may fall in startup or never be seen at all.
+    let heard = |what: &str| {
+        std::fs::read_to_string(log.join("play_launch.log"))
+            .unwrap_or_default()
+            .matches(what)
+            .count()
+    };
+    let wait_for = |what: &str, n: usize| {
+        let start = std::time::Instant::now();
+        while heard(what) < n {
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "never heard {n} `{what}`"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
     // #174: startup ends 5 s after the graph's last change; then a few
     // steady seconds, and a node that joins and leaves.
-    std::thread::sleep(Duration::from_secs(14));
+    wait_for("lock holds: startup ended", 1);
+    std::thread::sleep(Duration::from_secs(3));
+    let before = heard("lock holds: a graph change after startup");
     let mut guest = std::process::Command::new("/usr/bin/env");
     guest
         .env_clear()
@@ -1994,7 +2033,8 @@ fn the_middlewares_lock_holds_are_measured_where_asked() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let guest = ManagedProcess::spawn(&mut guest).expect("spawn the guest");
-    std::thread::sleep(Duration::from_secs(4));
+    wait_for("lock holds: a graph change after startup", before + 1);
+    std::thread::sleep(Duration::from_secs(2));
     drop(guest);
     std::thread::sleep(Duration::from_secs(3));
     // SAFETY: signals the play_launch this test started.
@@ -3367,13 +3407,34 @@ fn parts_of(p: &serde_json::Value) -> std::collections::BTreeMap<(String, String
                 "single_level_locks: {member} {part} {status}: {}",
                 q["detail"]
             );
-            assert!(matches!(status, "held" | "failed" | "unknown"), "{q}");
+            assert!(
+                matches!(status, "held" | "failed" | "unknown" | "not_judged"),
+                "{q}"
+            );
+            // #628 P3: only nesting rests on a stated fact the run does not
+            // read, and it is never held.
+            assert_eq!(status == "not_judged", part == "nesting", "{q}");
             out.insert((member.clone(), part.to_string()), status.to_string());
         }
     }
-    // Held only where every part is.
-    let all_held = out.values().all(|s| s == "held");
-    assert_eq!(p["status"] == "held", all_held, "{p:#}");
+    for q in p["run_parts"].as_array().expect("the run's parts") {
+        assert_eq!(q["status"], "not_judged", "{q}");
+    }
+    // Never held, since the run's parts are not judged: failed where a part
+    // failed, else unknown where one is unknown, else not judged.
+    let live = || out.values().filter(|s| *s != "not_judged");
+    let expected = if live().any(|s| s == "failed") {
+        "failed"
+    } else if live().any(|s| s == "unknown") {
+        "unknown"
+    } else {
+        "not_judged"
+    };
+    assert_eq!(p["status"], expected, "{p:#}");
+    assert!(
+        p["windows"].as_array().is_some_and(|w| !w.is_empty()),
+        "recorded window by window: {p:#}"
+    );
     out
 }
 
@@ -3386,14 +3447,16 @@ fn the_single_level_lock_premise_is_read_part_by_part() {
         return;
     };
     let parts = parts_of(&cyclone);
-    assert_eq!(parts.len(), 14, "two processes of seven parts: {cyclone:#}");
+    assert_eq!(parts.len(), 20, "two processes of ten parts: {cyclone:#}");
     for ((member, part), status) in &parts {
         match part.as_str() {
-            "complete" | "one_level" | "one_cpu" | "not_shared" => {
+            // Cyclone maps no Fast DDS shared memory.
+            "complete" | "one_level" | "one_cpu" | "not_shared" | "transport" => {
                 assert_eq!(status, "held", "{member} {part}: {cyclone:#}")
             }
             "no_yield" => assert_ne!(status, "unknown", "{member}: {cyclone:#}"),
-            "no_suspension" => assert_ne!(status, "failed", "{member}: {cyclone:#}"),
+            // A holder may block on a loaded host (#639): then it fails,
+            // naming it, and is not mistaken for a preemption.
             _ => {}
         }
     }
@@ -3413,5 +3476,190 @@ fn a_lock_in_shared_memory_fails_the_single_level_lock_premise() {
             .any(|((_, part), s)| part == "not_shared" && s == "failed"),
         "{fast:#}"
     );
+    // #628 P3: and the read-back sees the shared memory mapped.
+    assert!(
+        parts
+            .iter()
+            .any(|((_, part), s)| part == "transport" && s == "failed"),
+        "{fast:#}"
+    );
     assert_eq!(fast["status"], "failed", "{fast:#}");
+}
+
+/// Builds `libnoyield.so` in `dir`: a `sched_yield` that does not yield and
+/// writes `$PL_NOYIELD_MARK` as it loads, so a run can tell it was there
+/// (#661's negative control).
+fn no_yield_library(dir: &std::path::Path) -> std::path::PathBuf {
+    let source = dir.join("noyield.c");
+    std::fs::write(
+        &source,
+        r#"#include <stdio.h>
+#include <stdlib.h>
+__attribute__((constructor)) static void loaded(void) {
+  const char *mark = getenv("PL_NOYIELD_MARK");
+  FILE *f = mark ? fopen(mark, "w") : NULL;
+  if (f) { fputs("loaded\n", f); fclose(f); }
+}
+int sched_yield(void) { return 0; }
+"#,
+    )
+    .unwrap();
+    let lib = dir.join("libnoyield.so");
+    let status = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&lib)
+        .arg(&source)
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "cc failed to build the no-yield library");
+    lib
+}
+
+/// #661: the run watches that a ranked executor yields to its equals before
+/// each look. One container runs a ranked composable under SCHED_FIFO, which
+/// also spins an executor of its own on a second thread (`own_executor`);
+/// that thread waits without a yield and is not judged, since only the
+/// threads the ranked executor announces are. Then the same with a `sched_yield` that does nothing,
+/// loaded ahead of the interceptor through the container's launch prefix:
+/// the premise fails, a Health warning names the container, and the run says
+/// the library was loaded, so a control that did not take effect cannot pass.
+#[test]
+fn a_ranked_executor_is_seen_to_yield_before_each_look() {
+    if !fixtures::host_can_apply_rt_sched() {
+        eprintln!("SKIP: a_ranked_executor_is_seen_to_yield_before_each_look: needs `just setcap`");
+        return;
+    }
+    let env = fixtures::install_env();
+    let Some(&cpu) = fixtures::usable_cpus().last() else {
+        eprintln!("SKIP: a_ranked_executor_is_seen_to_yield_before_each_look: no usable CPU");
+        return;
+    };
+    let run = |shim: bool| {
+        let work = tempfile::TempDir::new().unwrap();
+        let write = |name: &str, text: String| {
+            let path = work.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let mark = work.path().join("noyield.loaded");
+        let prefix = if shim {
+            let lib = no_yield_library(work.path());
+            format!(
+                r#" launch-prefix="sh -c &quot;LD_PRELOAD={}:$LD_PRELOAD exec \&quot;\$0\&quot; \&quot;\$@\&quot;&quot;""#,
+                lib.display()
+            )
+        } else {
+            String::new()
+        };
+        let launch = write(
+            "ties.launch.xml",
+            format!(
+                r#"<launch>
+  <node_container pkg="rclcpp_components" exec="component_container" name="box" namespace="/"{prefix}>
+    <composable_node pkg="play_launch_container" plugin="play_launch_container::RankProbe" name="worker">
+      <param name="source" value="false"/>
+      <param name="own_executor" value="true"/></composable_node>
+  </node_container>
+  <node_container pkg="rclcpp_components" exec="component_container" name="outside" namespace="/">
+    <composable_node pkg="play_launch_container" plugin="play_launch_container::RankProbe" name="source">
+      <param name="source" value="true"/></composable_node>
+  </node_container>
+</launch>"#
+            ),
+        );
+        let mut contract = String::from("nodes:\n  worker:\n    sub:\n");
+        for (t, rate) in [("bulk_a", 24), ("urgent", 47)] {
+            contract +=
+                &format!("      {t}: {{ arrival_curve: {{ rate: {rate}Hz, burst: 2 }} }}\n");
+        }
+        contract += "    pub: { done: {} }\n    paths:\n";
+        contract +=
+            "      bulk_a: { trigger: { input: [bulk_a] }, output: [], max_latency: 90ms }\n";
+        contract +=
+            "      urgent: { trigger: { input: [urgent] }, output: [done], max_latency: 40ms }\n";
+        contract += "topics:\n";
+        for t in ["bulk_a", "urgent"] {
+            contract += &format!(
+                "  /probe/{t}: {{ type: rcl_interfaces/msg/Log, sub: [worker/{t}], external: {{ side: pub }} }}\n"
+            );
+        }
+        contract += "  /probe/done: { type: rcl_interfaces/msg/Log, pub: [worker/done], external: { side: sub } }\n";
+        write("ties.contract.yaml", contract);
+        write(
+            "ties.system.posix.yaml",
+            format!(
+                "target: posix\npriority_assignment: manual\noverrides:\n  \
+                 box: {{ sched_class: SCHED_FIFO, priority: 20, core: {cpu}, budget: 9ms }}\n  \
+                 worker: {{ budget: 9ms }}\n"
+            ),
+        );
+        let config = write(
+            "config.yaml",
+            "realtime: { executor: auto }\ninterception: { enabled: true }\n".into(),
+        );
+        let mut cmd = fixtures::play_launch_cmd(&env);
+        cmd.current_dir(work.path())
+            .args(["launch", "--disable-web-ui", "--sched-apply", "strict"])
+            .arg("--config")
+            .arg(&config)
+            .arg(&launch)
+            .env("PL_NOYIELD_MARK", &mark)
+            .env(
+                "PLAY_LAUNCH_INTERCEPTION_SO",
+                fixtures::repo_root().join(
+                    "src/play_launch_interception/target/release/libplay_launch_interception.so",
+                ),
+            )
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+        std::thread::sleep(Duration::from_secs(20));
+        let log = work.path().join("play_log/latest");
+        let read = |name: &str| std::fs::read_to_string(log.join(name)).unwrap_or_default();
+        let (premises, health, started) = (
+            read("premises.json"),
+            read("health.jsonl"),
+            read("play_launch.log"),
+        );
+        drop(proc);
+        (premises, health, started, mark.exists(), work)
+    };
+    let ties_of = |premises: &str| -> (String, String) {
+        let v: serde_json::Value = serde_json::from_str(premises)
+            .unwrap_or_else(|e| panic!("premises.json unreadable ({e}):\n{premises}"));
+        let p = v["premises"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["premise"] == "ranked_ties")
+            .unwrap_or_else(|| panic!("no ranked_ties premise:\n{premises}"));
+        (
+            p["status"].as_str().unwrap().to_string(),
+            p["detail"].as_str().unwrap().to_string(),
+        )
+    };
+
+    let (premises, health, log, loaded, _work) = run(false);
+    assert!(
+        !loaded,
+        "the no-yield library loaded where it was not asked for"
+    );
+    assert!(log.contains("most urgent ready callback first"), "{log}");
+    let (status, detail) = ties_of(&premises);
+    eprintln!("ranked_ties: {status}: {detail}");
+    assert_eq!(status, "held", "{detail}\n{log}");
+    assert!(
+        !health.contains("rt_tie_unyielded"),
+        "a thread that is not the ranked executor's was judged:\n{health}"
+    );
+
+    let (premises, health, log, loaded, _work) = run(true);
+    assert!(
+        loaded,
+        "the no-yield library never loaded, so this control showed nothing:\n{log}"
+    );
+    let (status, detail) = ties_of(&premises);
+    assert_eq!(status, "failed", "{detail}\n{log}");
+    assert!(detail.contains("box"), "{detail}");
+    assert!(health.contains("rt_tie_unyielded"), "{health}");
 }
