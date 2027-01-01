@@ -7617,6 +7617,19 @@ fn read_answers(text: &str) -> eyre::Result<CheckerRead> {
                     l.id
                 )
             }
+            // Format 21 (ros-contract v0.3.100): no tree is written yet (#663).
+            Answer::Tree(l) => {
+                eyre::bail!(
+                    "a format 21 tree answer, which play_launch does not write yet: {}",
+                    l.id
+                )
+            }
+            Answer::TreeMember(l) => {
+                eyre::bail!(
+                    "a format 21 member answer, which play_launch does not write yet: {}",
+                    l.id
+                )
+            }
         }
     }
     Ok(read)

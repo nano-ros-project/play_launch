@@ -219,6 +219,8 @@ pub fn system_case(
         chains: None,
         // Format 19's cache streams (ros-contract v0.3.96): none yet (#616).
         cache_streams: None,
+        // Format 21's stream trees (ros-contract v0.3.100): none yet (#663).
+        trees: None,
     }
 }
 
