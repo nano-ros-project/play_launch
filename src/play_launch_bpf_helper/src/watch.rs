@@ -74,7 +74,8 @@ const _: () = assert!(size_of::<Slot>() == 40 && size_of::<Cpu>() == 72 + 40 * S
 const _: () = assert!(size_of::<Sleeps>() == 8 + 16 * SLEEPS);
 
 /// `CALL_SLOTS` in watch.bpf.c, and its candidates' names in the order of
-/// `candidate()` there (x86_64 numbers).
+/// `candidate()` there, whose numbers are the target's (x86_64 or aarch64,
+/// picked by build.rs; `syscall_table_tests` pins each).
 const CALL_SLOTS: usize = 4096;
 const CANDIDATES: [&str; 12] = [
     "recvmsg",
@@ -600,5 +601,150 @@ mod tests {
         c.prio = 120;
         let u = usage(3, &c, 5_000);
         assert_eq!((u.ordinary_ns, u.real_time[0].ns), (4_000, 100));
+    }
+}
+
+#[cfg(test)]
+mod syscall_table_tests {
+    //! The system-call numbers in watch.bpf.c's `candidate()` are the
+    //! architecture's: on another, 47 is not `recvmsg` (aarch64's is
+    //! `fallocate`), and a measurement run would cut jobs at the wrong calls
+    //! with nothing to say so.
+
+    use super::CANDIDATES;
+
+    const SOURCE: &str = include_str!("watch.bpf.c");
+
+    /// `(number, candidate index + 1, name)` of one architecture's block.
+    fn block(arch: &str) -> Vec<(u32, u32, String)> {
+        let begin = format!("/* BEGIN {arch}");
+        let start = SOURCE.find(&begin).unwrap_or_else(|| panic!("no {begin}"));
+        let end = SOURCE[start..]
+            .find(&format!("/* END {arch} */"))
+            .unwrap_or_else(|| panic!("no END {arch}"));
+        SOURCE[start..start + end]
+            .lines()
+            .filter_map(|l| {
+                let l = l.trim().strip_prefix("case ")?;
+                let (nr, rest) = l.split_once(':')?;
+                let rest = rest.trim().strip_prefix("return ")?;
+                let (ix, rest) = rest.split_once(';')?;
+                let name = rest.trim().strip_prefix("/*")?.strip_suffix("*/")?.trim();
+                Some((
+                    nr.trim().parse().ok()?,
+                    ix.trim().parse().ok()?,
+                    name.to_string(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Each row names the candidate its index is, and no number or index
+    /// appears twice.
+    fn consistent(rows: &[(u32, u32, String)]) {
+        for (nr, ix, name) in rows {
+            let expected = CANDIDATES[(*ix - 1) as usize];
+            let expected = expected
+                .strip_suffix("_wait")
+                .filter(|_| *ix == 12)
+                .unwrap_or(expected);
+            assert_eq!(
+                name, expected,
+                "case {nr} returns {ix}, which is {expected}"
+            );
+        }
+        let mut nrs: Vec<_> = rows.iter().map(|r| r.0).collect();
+        nrs.sort();
+        nrs.dedup();
+        assert_eq!(nrs.len(), rows.len(), "a number appears twice");
+    }
+
+    /// x86_64 (arch/x86/entry/syscalls/syscall_64.tbl).
+    const X86_64: [(&str, u32); 12] = [
+        ("recvmsg", 47),
+        ("recvfrom", 45),
+        ("recvmmsg", 299),
+        ("epoll_wait", 232),
+        ("epoll_pwait", 281),
+        ("poll", 7),
+        ("ppoll", 271),
+        ("select", 23),
+        ("pselect6", 270),
+        ("clock_nanosleep", 230),
+        ("nanosleep", 35),
+        ("futex", 202),
+    ];
+
+    /// aarch64 (include/uapi/asm-generic/unistd.h): no epoll_wait, poll or
+    /// select.
+    const AARCH64: [(&str, u32); 9] = [
+        ("recvmsg", 212),
+        ("recvfrom", 207),
+        ("recvmmsg", 243),
+        ("epoll_pwait", 22),
+        ("ppoll", 73),
+        ("pselect6", 72),
+        ("clock_nanosleep", 115),
+        ("nanosleep", 101),
+        ("futex", 98),
+    ];
+
+    fn matches(rows: &[(u32, u32, String)], table: &[(&str, u32)]) {
+        let got: Vec<(String, u32)> = rows.iter().map(|r| (r.2.clone(), r.0)).collect();
+        let want: Vec<(String, u32)> = table.iter().map(|(n, nr)| (n.to_string(), *nr)).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn each_block_is_its_architectures_table() {
+        let x86 = block("x86_64");
+        let arm = block("aarch64");
+        consistent(&x86);
+        consistent(&arm);
+        matches(&x86, &X86_64);
+        matches(&arm, &AARCH64);
+    }
+
+    /// The block for the architecture this is built for agrees with the C
+    /// library's own numbers, so the tables above are checked against
+    /// something other than themselves on each target we build.
+    #[test]
+    fn the_targets_block_agrees_with_libc() {
+        #[cfg(target_arch = "x86_64")]
+        let (rows, libc_nrs) = (
+            block("x86_64"),
+            vec![
+                libc::SYS_recvmsg,
+                libc::SYS_recvfrom,
+                libc::SYS_recvmmsg,
+                libc::SYS_epoll_wait,
+                libc::SYS_epoll_pwait,
+                libc::SYS_poll,
+                libc::SYS_ppoll,
+                libc::SYS_select,
+                libc::SYS_pselect6,
+                libc::SYS_clock_nanosleep,
+                libc::SYS_nanosleep,
+                libc::SYS_futex,
+            ],
+        );
+        #[cfg(target_arch = "aarch64")]
+        let (rows, libc_nrs) = (
+            block("aarch64"),
+            vec![
+                libc::SYS_recvmsg,
+                libc::SYS_recvfrom,
+                libc::SYS_recvmmsg,
+                libc::SYS_epoll_pwait,
+                libc::SYS_ppoll,
+                libc::SYS_pselect6,
+                libc::SYS_clock_nanosleep,
+                libc::SYS_nanosleep,
+                libc::SYS_futex,
+            ],
+        );
+        let got: Vec<i64> = rows.iter().map(|r| i64::from(r.0)).collect();
+        let want: Vec<i64> = libc_nrs;
+        assert_eq!(got, want);
     }
 }

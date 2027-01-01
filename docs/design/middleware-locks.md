@@ -600,7 +600,7 @@ For each thread of a planned real-time process (play_launch's own left
 out) they keep its system calls and, for each call that can end a job
 (`recvmsg`, `recvfrom`, `recvmmsg`, `epoll_wait`, `epoll_pwait`, `poll`,
 `ppoll`, `select`, `pselect6`, `clock_nanosleep`, `nanosleep`, a futex
-WAIT), the jobs that call would cut. A job runs from a return of the call
+WAIT; numbered per architecture, x86_64 and aarch64, picked when the helper is built and pinned by its tests, and any other architecture is refused at build), the jobs that call would cut. A job runs from a return of the call
 to the next entry into it, and its cost is the thread's CPU time in
 between, from the switch program. Each call's returns are counted by
 value, so a futex wait that timed out is told from one another thread
@@ -661,8 +661,8 @@ calls that end jobs is #683.
 The switch program changed too: the measuring flag sits in the per-CPU
 entry it already reads. Against main's helper, same method and rounds:
 +115 ns (main +103) on a watched CPU and +73 ns (main +70) on another,
-inside the rounds' spread (IQR 41 to 60 ns). The program is 3788 of the
-4096 instruction slots `just check-bpf-loops` allows.
+inside the rounds' spread (IQR 41 to 60 ns). The switch program is 3642 of the
+4096 instruction slots `just check-bpf-loops` allows, on both architectures.
 
 **Results, rt_av_demo composed** (`--container-mode observable`, the
 composed platform file, `--sched-apply warn`, `interception: { locks: cpu,

@@ -255,16 +255,33 @@ static __attribute__((always_inline)) void add_run(struct cpu *c, u64 ns, u64 no
  * The two system-call programs run on EVERY system call of the host, so they
  * are attached only for a measurement run (`Start { syscalls }`), and an
  * unplanned caller leaves after one lookup. Measured (+86 ns a call for an
- * unplanned caller, +141 ns for a planned one, on one host) in
+ * unplanned caller, +146 ns for a planned one, on one host) in
  * docs/design/middleware-locks.md; measure again after a change. */
 #define CALL_SLOTS 4096
 #define FDS 4
 #define ETIMEDOUT 110
-/* x86_64: a system call's arguments are in these (the tracepoint's regs). */
+/* A system call's first two arguments, from the tracepoint's user
+ * registers, and the call numbers below, differ by architecture; build.rs
+ * names the target's (__TARGET_ARCH_x86 or __TARGET_ARCH_arm64), and any
+ * other is refused here rather than cut jobs at the wrong calls. */
+#if defined(__TARGET_ARCH_x86)
 struct pt_regs {
 	unsigned long di;
 	unsigned long si;
 } __attribute__((preserve_access_index));
+#define ARG0(r) ((r)->di)
+#define ARG1(r) ((r)->si)
+#elif defined(__TARGET_ARCH_arm64)
+/* arch/arm64/include/asm/ptrace.h: x0 to x30 first; at sys_enter x0 still
+ * holds the first argument (orig_x0 keeps it past the return). */
+struct pt_regs {
+	unsigned long regs[31];
+} __attribute__((preserve_access_index));
+#define ARG0(r) ((r)->regs[0])
+#define ARG1(r) ((r)->regs[1])
+#else
+#error "watch.bpf.c knows the system calls of x86_64 and aarch64 only"
+#endif
 /* FUTEX_WAIT and FUTEX_WAIT_BITSET, less FUTEX_PRIVATE_FLAG and
  * FUTEX_CLOCK_REALTIME: only a wait can end a job. */
 #define FUTEX_CMD_MASK 0x7f
@@ -279,6 +296,8 @@ struct pt_regs {
 static __attribute__((always_inline)) u32 candidate(u32 nr)
 {
 	switch (nr) {
+	/* BEGIN x86_64: arch/x86/entry/syscalls/syscall_64.tbl */
+#if defined(__TARGET_ARCH_x86)
 	case 47: return 1;   /* recvmsg */
 	case 45: return 2;   /* recvfrom */
 	case 299: return 3;  /* recvmmsg */
@@ -291,6 +310,22 @@ static __attribute__((always_inline)) u32 candidate(u32 nr)
 	case 230: return 10; /* clock_nanosleep */
 	case 35: return 11;  /* nanosleep */
 	case 202: return 12; /* futex */
+	/* END x86_64 */
+#elif defined(__TARGET_ARCH_arm64)
+	/* BEGIN aarch64: include/uapi/asm-generic/unistd.h, which has no
+	 * epoll_wait, poll or select (libc calls epoll_pwait, ppoll and
+	 * pselect6), so candidates 4, 6 and 8 never occur. */
+	case 212: return 1;  /* recvmsg */
+	case 207: return 2;  /* recvfrom */
+	case 243: return 3;  /* recvmmsg */
+	case 22: return 5;   /* epoll_pwait */
+	case 73: return 7;   /* ppoll */
+	case 72: return 9;   /* pselect6 */
+	case 115: return 10; /* clock_nanosleep */
+	case 101: return 11; /* nanosleep */
+	case 98: return 12;  /* futex */
+	/* END aarch64 */
+#endif
 	default: return 0;
 	}
 }
@@ -514,7 +549,7 @@ int jobs_enter(u64 *ctx)
 
 	/* A futex call that is not a wait (a wake, a requeue) ends nothing. */
 	if (cand == 12) {
-		u32 op = (u32)regs->si & FUTEX_CMD_MASK;
+		u32 op = (u32)ARG1(regs) & FUTEX_CMD_MASK;
 
 		if (op != FUTEX_WAIT && op != FUTEX_WAIT_BITSET)
 			cand = 0;
@@ -534,7 +569,7 @@ int jobs_enter(u64 *ctx)
 	c->nr = nr;
 	c->cand = cand;
 	c->enter = now;
-	c->fd = cand >= 1 && cand <= 3 ? (s32)regs->di : -1;
+	c->fd = cand >= 1 && cand <= 3 ? (s32)ARG0(regs) : -1;
 	if (!cand) {
 		c->other++;
 		return 0;
