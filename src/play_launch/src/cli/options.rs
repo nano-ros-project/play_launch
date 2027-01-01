@@ -1399,6 +1399,17 @@ pub struct ContractOptions {
     #[arg(long)]
     pub record_events: bool,
 
+    /// Measure the real-time processes' middleware threads as tasks (#628):
+    /// their system calls, the jobs each blocking call cuts their time into,
+    /// and those jobs' CPU time, written to `middleware_jobs.json` for
+    /// `play_launch measure`. Needs a real-time plan and the CPU watch
+    /// (`play_launch setcap --watch-cpus`). It attaches programs to every
+    /// system call on the host and slows the measured threads, so the run's
+    /// timings are not a normal run's. Same as `realtime.measure_middleware`.
+    /// `launch` and `up` only.
+    #[arg(long)]
+    pub measure_middleware: bool,
+
     /// The severity at which a violation ends a `--enforce-rules strict`
     /// run. `error` (the default): warnings such as `graph-deviation-runtime`
     /// are recorded and the run goes on, because that class exists for
@@ -1539,6 +1550,7 @@ impl Default for ContractOptions {
             enforce_rules: EnforceMode::Warn,
             interception: None,
             record_events: false,
+            measure_middleware: false,
             strict_on: StrictOn::Error,
             block_unauthorized_endpoints: false,
         }

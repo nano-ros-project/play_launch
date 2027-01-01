@@ -585,6 +585,116 @@ form one window, from `start_unix_ms` to `end_unix_ms`.
 Where these facts should live in the end is #643: under ros-contract's
 `measured.<target>`, so that the run judges every part live.
 
+### 4.2 The middleware's threads as tasks, measured (#628, ros-contract #171)
+
+A single-level `plain` lock is analysable only where every taker is a
+stated task (ros-contract #138). ros-contract #171 gives a platform file the
+key for that, `measured.<target>.middleware_tasks.<rmw>.<role>: { match,
+count, unit, cost, releases }` (ros-contract v0.3.102; a role covers every
+process of the RMW, and `count` is the most threads it matches in one
+process, bf1d5a7). A measurement run fills it in.
+
+**How.** `--measure-middleware` (`realtime.measure_middleware`) has the CPU
+watch's helper attach two more programs, on `sys_enter` and `sys_exit`.
+For each thread of a planned real-time process (play_launch's own left
+out) they keep its system calls and, for each call that can end a job
+(`recvmsg`, `recvfrom`, `recvmmsg`, `epoll_wait`, `epoll_pwait`, `poll`,
+`ppoll`, `select`, `pselect6`, `clock_nanosleep`, `nanosleep`, a futex
+WAIT), the jobs that call would cut. A job runs from a return of the call
+to the next entry into it, and its cost is the thread's CPU time in
+between, from the switch program. Each call's returns are counted by
+value, so a futex wait that timed out is told from one another thread
+woke. The sockets a receive returned messages on are named by their port
+through the RTPS port mapping (d0/d1 metatraffic, d2/d3 user data). The
+helper writes nothing it decided: `middleware_jobs.json` holds every
+candidate call's figures.
+
+`play_launch measure` then classifies each thread from its calls alone,
+never from its name (`execution::middleware_jobs::classify`):
+
+- It takes the call the thread blocked in longest. If another call took a
+  tenth as long, the thread is not a task, since no one call ends its jobs.
+- A receive, or a wait for descriptors in a thread that also received, is
+  `unit: receive`.
+- A sleep, or a futex wait that always timed out, is `unit: timer`.
+- A futex wait another thread woke is not a task: a condition variable or
+  a shared-memory transport's signal, whose signaler is not stated (nros
+  241 on ros-contract #171).
+
+It prints the fragment commented out (the key is newer than the pinned
+ros-contract), with every figure a term `{ max|min, source: measured, n,
+run, conditions }`. Under it come, per process, the threads that are not
+tasks and why, and the premises a task's lock rests on:
+- `takers_complete`: every taker of a middleware lock is a task; the main
+  thread is taken to be the executor, whose callbacks are stated elsewhere.
+- `one_level`, `one_cpu`, `no_suspension`, `no_cond_wait` and `no_yield`,
+  echoed from `premises.json`.
+
+**What the probe costs.** Measured 2027-01-01 on host 118 (AMD Threadripper
+7960X, 6.8.0-138-generic, not PREEMPT_RT, shared: a load average of 19 to
+22 on 48 CPUs), CPU 47, 15 alternating rounds, medians
+(`scripts/bpf_switch_cost/syscall_cost.py`, `drive.py`):
+
+| per system call (`getppid`, about 199 ns with no program) | added | IQR |
+|---|---|---|
+| the helper with its switch program only (every `--watch-cpus` run) | -1 ns | 2.5 ns |
+| with the system-call programs, the caller not planned (every other thread on the host) | +86 ns | 1.2 ns |
+| with the system-call programs, the caller planned (a measured thread) | +146 ns | 3.3 ns |
+
+| per switch, warm (about 2.55 us with no program) | this CPU watched | another CPU watched |
+|---|---|---|
+| switch program only | +131 ns | +69 ns |
+| with the system-call programs, the bench not planned | +387 ns | +332 ns |
+| with the system-call programs, the bench planned | +556 ns | +520 ns |
+
+The bench's threads each write and read a pipe around every switch, so
+the last two rows include two system calls per switch: a measured thread's
+switch costs about 556 - 2 x 146 = 264 ns more than with no program. At
++86 ns on every system call of every process, the programs are attached
+only for a measurement run, which says so in the terminal, in
+`run_info.json` (`measure_middleware: true`) and on the Health page
+(`middleware_measuring`). A cost measured under them is inflated by the
+probe; `measure` prints each role's most system calls in one job, times
+146 ns, as the probe's share on this host. A way to attach only to the
+calls that end jobs is #683.
+
+The switch program changed too: the measuring flag sits in the per-CPU
+entry it already reads. Against main's helper, same method and rounds:
++115 ns (main +103) on a watched CPU and +73 ns (main +70) on another,
+inside the rounds' spread (IQR 41 to 60 ns). The program is 3788 of the
+4096 instruction slots `just check-bpf-loops` allows.
+
+**Results, rt_av_demo composed** (`--container-mode observable`, the
+composed platform file, `--sched-apply warn`, `interception: { locks: cpu,
+locks_processes: all }`, 60 s, host 118 as above, real contracts). Two runs:
+Cyclone DDS (run `2027-01-01_20-54-03`) and Fast DDS with
+`FASTDDS_BUILTIN_TRANSPORTS=UDPv4` (run `2027-01-01_20-55-14`).
+
+| | tasks (cost, observed max over the three containers) | not tasks (a futex wait other threads woke) |
+|---|---|---|
+| Cyclone | `recvUC` receive 106.6 us, `recv` receive (ends at `pselect6`) 77.2 us, `recvMC` receive 35.8 us | `tev`, `dq.builtins`, `dq.user`, `gc`, `rmw_create_n` |
+| Fast DDS | `UDPChannelRe` receive 62.0 us, `UDPChannelRe-2` 623.5 us, `UDPChannelRe-3` 411.1 us | `ResourceEven`, `rmw_fastrtps` |
+
+- **`takers_complete` fails in every container, under both middlewares.**
+  Each middleware's event thread (Cyclone's `tev`, Fast DDS's
+  `ResourceEven`) takes the middleware's locks and waits on a condition
+  variable other threads signal, as do Cyclone's delivery queues. So the
+  lock stays unanalysable until ros-contract states a signaler's link;
+  measuring these threads does not close #628 by itself.
+- The threads that are tasks are exactly the receive threads: each blocks
+  in its receive, or in the wait before it, and in nothing else.
+- Cyclone's unicast receive port is ephemeral, outside the RTPS mapping, and
+  carries metatraffic and user data alike, so its messages cannot be split
+  by port. Fast DDS's ports follow the mapping. No receive's messages were
+  split into contracted and uncontracted user data: the port cannot tell
+  them apart, and `extra` is left unsized because the run counts the
+  messages, not the gaps between them.
+- play_launch's own threads in each node process appear as tasks:
+  `pl-locks` (the census, about 2 ms a second) and `pl-ties`. That is the
+  measurement's own load. It is present only when `interception.locks` runs.
+- `no_suspension` failed once, in one Fast DDS container (8 holds the holder
+  blocked in), and held in every other container.
+
 ## 5. Prototype plan
 
 On host118 (no PREEMPT_RT), in this order, each its own PR:

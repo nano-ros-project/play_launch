@@ -37,6 +37,10 @@ pub fn handle_measure(args: &MeasureArgs) -> eyre::Result<()> {
     // #375: figures from a run that turned a composable's intra-process
     // comms off are not that composable's production figures.
     print!("{}", render_intra_process_off(&args.run_dir));
+    // #628: the middleware threads as tasks, from a measurement run's
+    // `middleware_jobs.json` (`--measure-middleware`).
+    let middleware = render_middleware(&args.run_dir);
+    print!("{middleware}");
     // Phase 95: the service calls the run made, from `calls.json`, which is
     // written whenever interception ran (no `--record-events` needed).
     let calls = find_calls(&args.run_dir);
@@ -44,6 +48,10 @@ pub fn handle_measure(args: &MeasureArgs) -> eyre::Result<()> {
         Ok(p) => p,
         Err(e) => {
             let Some((calls_path, snap)) = calls else {
+                // A middleware measurement run needs no events.
+                if !middleware.is_empty() {
+                    return Ok(());
+                }
                 return Err(e);
             };
             let model = read_model(&args.model)?;
@@ -1779,6 +1787,32 @@ fn header(run: &Run, events_path: &Path, model_path: &Path) -> String {
          # of them out on others: do not compare figures across the two.\n",
     );
     h
+}
+
+/// The `middleware_tasks` comment block from `middleware_jobs.json` (#628),
+/// with `single_level_locks`' parts from `premises.json`; empty for a run
+/// that did not measure the middleware.
+fn render_middleware(run_dir: &Path) -> String {
+    use crate::execution::middleware_jobs as mj;
+    let Some(dir) = run_dir
+        .ancestors()
+        .take(3)
+        .find(|d| d.join(mj::FILE_NAME).is_file())
+    else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(dir.join(mj::FILE_NAME)) else {
+        return String::new();
+    };
+    let snap: mj::Snapshot = match serde_json::from_str(&text) {
+        Ok(s) => s,
+        Err(e) => return format!("# middleware_tasks: {} is unreadable: {e}\n", mj::FILE_NAME),
+    };
+    let premises = std::fs::read_to_string(dir.join(crate::health::premises::FILE_NAME))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .map(|v| mj::premise_parts(&v));
+    mj::render(&snap, premises.as_ref())
 }
 
 #[cfg(test)]

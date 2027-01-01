@@ -120,6 +120,9 @@ pub fn handle_up(args: &cli::options::UpArgs) -> eyre::Result<()> {
     if args.common.contract_opts.record_events {
         runtime_config.interception.events = true;
     }
+    if args.common.contract_opts.measure_middleware {
+        runtime_config.realtime.measure_middleware = true;
+    }
 
     // Print configuration summary
     info!("Configuration:");
@@ -369,6 +372,9 @@ pub(crate) async fn play(
     }
     if common.contract_opts.record_events {
         runtime_config.interception.events = true;
+    }
+    if common.contract_opts.measure_middleware {
+        runtime_config.realtime.measure_middleware = true;
     }
     // Phase 102 M0: the fields the model's predicates read, for the
     // interceptor to read by introspection.
@@ -1897,24 +1903,45 @@ pub(crate) async fn play(
             }
             // Without a CPU list the nodes may run anywhere, so no thread is
             // foreign to a CPU of theirs.
-            if runtime_config.realtime.watch_cpus != cpu_watch::WatchCpus::Off
-                && let Some(cpus) = plan.real_time_cpus()
-            {
-                match cpu_watch::start(&cpus, log_dir.clone()).await {
-                    Ok(()) => debug!("watching CPUs {cpus:?} for unplanned threads"),
-                    // The helper holds its capabilities, so watching was
-                    // meant: a refusal is a warning and a Health issue, never
-                    // a run that looks watched (#229).
-                    Err(e) if e.asked => warn!(
-                        "The real-time CPUs are not watched for unplanned threads: {}",
-                        e.why
-                    ),
-                    Err(e) => info!(
-                        "The real-time CPUs are not watched for unplanned threads: {}. \
-                         `play_launch setcap --watch-cpus` allows it",
-                        e.why
-                    ),
+            let measure = runtime_config.realtime.measure_middleware;
+            let cpus = plan.real_time_cpus();
+            match cpus {
+                Some(cpus) if runtime_config.realtime.watch_cpus != cpu_watch::WatchCpus::Off => {
+                    match cpu_watch::start(&cpus, log_dir.clone(), measure).await {
+                        Ok(()) => {
+                            debug!("watching CPUs {cpus:?} for unplanned threads");
+                            if measure {
+                                warn_measuring(&log_dir);
+                            }
+                        }
+                        // The helper holds its capabilities, so watching was
+                        // meant: a refusal is a warning and a Health issue,
+                        // never a run that looks watched (#229).
+                        Err(e) if e.asked || measure => warn!(
+                            "The real-time CPUs are not watched for unplanned threads{}: {}",
+                            if measure {
+                                ", and nothing is measured"
+                            } else {
+                                ""
+                            },
+                            e.why
+                        ),
+                        Err(e) => info!(
+                            "The real-time CPUs are not watched for unplanned threads: {}. \
+                             `play_launch setcap --watch-cpus` allows it",
+                            e.why
+                        ),
+                    }
                 }
+                _ if measure => warn!(
+                    "--measure-middleware: nothing is measured, {}",
+                    if cpus.is_none() {
+                        "the plan pins no real-time node to a CPU"
+                    } else {
+                        "realtime.watch_cpus is off"
+                    }
+                ),
+                _ => {}
             }
         }
 
@@ -1924,6 +1951,9 @@ pub(crate) async fn play(
             sched_helper_join,
         )
     } else {
+        if runtime_config.realtime.measure_middleware {
+            warn!("--measure-middleware: nothing is measured, the run has no real-time plan");
+        }
         (None, None, None)
     };
 
@@ -3745,6 +3775,22 @@ fn isolation_cost_advice(forked: usize, ncpu: usize, all: bool) -> Option<String
              docs/guide/edge-machines.md)"
         )
     })
+}
+
+/// Say in the terminal, the log and `run_info.json` that this run's real-time
+/// timings were taken under the system-call probe (#628).
+fn warn_measuring(log_dir: &std::path::Path) {
+    use crate::execution::middleware_jobs as mj;
+    warn!(
+        "This is a middleware measurement run: system-call programs are attached to every \
+         system call on this host, and the real-time processes' threads are slowed by them \
+         (on host 118 about {} ns a call and {} ns a context switch). Do not read this run's \
+         timings as a normal run's. What was measured goes to {}",
+        mj::PROBE_NS_PER_CALL_HOST118,
+        mj::PROBE_NS_PER_SWITCH_HOST118,
+        log_dir.join(mj::FILE_NAME).display()
+    );
+    crate::util::run_log::record_measure_middleware();
 }
 
 #[cfg(test)]

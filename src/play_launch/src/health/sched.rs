@@ -326,6 +326,22 @@ pub fn cpu_conditions(findings: &[CpuFinding]) -> Vec<Condition> {
                          in this run, so their absence says nothing"
                     ),
                 ),
+                CpuFinding::Measuring => (
+                    "middleware_measuring".to_string(),
+                    "middleware_measuring",
+                    "CPU watch".to_string(),
+                    "this is a middleware measurement run".to_string(),
+                    format!(
+                        "The CPU watch's system-call programs are attached \
+                         (realtime.measure_middleware): every system call on the host costs \
+                         more, and the real-time processes' threads are slowed by the probe \
+                         (on host 118 about {} ns a call and {} ns a switch). Their timings in \
+                         this run are not a normal run's; middleware_jobs.json has what was \
+                         measured",
+                        crate::execution::middleware_jobs::PROBE_NS_PER_CALL_HOST118,
+                        crate::execution::middleware_jobs::PROBE_NS_PER_SWITCH_HOST118
+                    ),
+                ),
                 CpuFinding::Displaced { cpu, times, total } => (
                     format!("rt_displaced:{cpu}"),
                     "rt_displaced",

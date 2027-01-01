@@ -205,6 +205,13 @@ pub fn register(member: &str, pid: u32, task: &AppliedTask, held: bool) {
     }
 }
 
+/// The member `pid` was entered as, while that process runs.
+pub fn member_of(pid: u32) -> Option<String> {
+    let audit = AUDIT.lock().unwrap();
+    let p = audit.planned.get(&pid)?;
+    (proc_start_time(pid) == Some(p.start_time)).then(|| p.member.clone())
+}
+
 /// The real-time processes entered so far that still run.
 pub fn real_time_processes() -> Vec<u32> {
     let audit = AUDIT.lock().unwrap();
