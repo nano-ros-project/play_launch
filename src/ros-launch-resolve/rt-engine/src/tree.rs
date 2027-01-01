@@ -23,7 +23,7 @@
 //! charged with its own bound. The trees of a CPU are solved together, from
 //! below, so each figure is the least that satisfies all of them.
 //!
-//! **What proves it.** ros-contract v0.3.100's
+//! **What proves it.** ros-contract v0.3.101's
 //! `RlmProofs.Check.treeCheck_system_sound` (`proofs/RlmProofs/Check/
 //! StreamTreeCheck.lean`): in every run keeping format 13's run model
 //! (`JointKeeps` with `RulesBy`), with the system's streams well formed
@@ -44,9 +44,22 @@
 //! - the root released by a stated period alone (`"proved"`), each member
 //!   by exactly one parent's messages (`one_message_per_job`, which the run
 //!   shows as the `single_publish` premise);
-//! - no two tasks sharing a queue: no callback on the CPU released by
-//!   several streams (`treeCovered`; play_launch refuses the whole CPU, which
-//!   is stricter than the checker's member levels);
+//! - no callback on the CPU released by several streams of which one is a
+//!   message: nothing states such releases as a period. A callback that
+//!   several timers release is written one task per timer in one queue
+//!   slot ([`crate::certificate::split_timers`]), which `treeCovered` covers
+//!   since v0.3.101 (ros-contract #235). That writing is sound on two
+//!   conditions, both met: each timer release is a job of its own costing
+//!   at most the callback's cost (each task keeps that cost, and the engine
+//!   charges every run one callback's cost and tail, never two releases as
+//!   one dearer run), and each task states its own timer's period and
+//!   jitter. The callback's jobs are exactly the union of its timers'
+//!   releases, served in arrival order from one queue; the order within a
+//!   level is not what the checker's rules read, and two pending releases
+//!   served in one run only remove work. Each such task is a task in no
+//!   tree, charged with its own answer (made the root of a tree of its own,
+//!   as the golden `tree-shared-slot-timers` states it, it is answered over
+//!   its whole tree window and keeps its case's trees from being shown);
 //! - a CPU the format 5 writer states ([`crate::certificate::case`]): no
 //!   pool, no missing fact. Since v0.3.100 a level that waits a pass (an
 //!   rclcpp thread of several callbacks) or bursts carries a tree;
@@ -190,6 +203,34 @@ pub fn bounds(trees: &[Tree], others: &[Other], horizon: Option<Ns>) -> Option<V
 pub const TREE: &str = "the stream tree from ";
 /// The share that says why a member was given no tree bound.
 pub const NO_TREE: &str = "no stream-tree bound: ";
+/// The share on a member whose own figure is below its tree's: `total` is
+/// the tree's figure, which its tree's certificate claims (#663).
+pub const TREE_ALSO: &str = "also bounded, less tightly, by the stream tree from ";
+
+/// Whether a stream tree bounds `v` (its figure or a looser one).
+pub fn is_member(v: &crate::Verdict) -> bool {
+    v.shares
+        .iter()
+        .any(|s| s.name.starts_with(TREE) || s.name.starts_with(TREE_ALSO))
+}
+
+/// `verdicts` with each tree member's outcome its tree's figure: what a
+/// tree's certificate claims (#663). The checker answers a member at its
+/// tree's figure or above, so a member whose own figure is lower is claimed
+/// at the tree's, lest a claim below the tree keep the whole tree from
+/// being shown; only a claim at or below a callback's own figure proves it.
+pub fn tree_verdicts(verdicts: &[crate::Verdict]) -> Vec<crate::Verdict> {
+    verdicts
+        .iter()
+        .map(|v| {
+            let mut v = v.clone();
+            if let Some(s) = v.shares.iter().find(|s| s.name.starts_with(TREE_ALSO)) {
+                v.outcome = crate::Outcome::Bounded(s.total);
+            }
+            v
+        })
+        .collect()
+}
 
 /// A member where it runs: its thread, its callback index there, and its
 /// parent's index in the tree with the longest delivery from it.
@@ -283,24 +324,28 @@ fn refused(core: &crate::Core) -> Option<String> {
         budgeted: false,
         suspends: false,
     };
-    // Two tasks share a queue where one callback is released by several
-    // streams: format 21 shows no tree on a level holding one (ros-contract
-    // v0.3.100, `treeCovered`).
-    if let Some(cb) = core
-        .threads
-        .iter()
-        .flat_map(|t| &t.callbacks)
-        .find(|cb| cb.releases.len() > 1)
-    {
+    // Since ros-contract v0.3.101 (#235) a level where tasks share a queue
+    // is covered: a callback several timers release is written one task per
+    // timer in one slot ([`crate::certificate::split_timers`]). One that a
+    // message releases among others is still refused: nothing states its
+    // releases as a period.
+    if let Some(cb) = core.threads.iter().flat_map(|t| &t.callbacks).find(|cb| {
+        cb.releases.len() > 1
+            && !cb
+                .releases
+                .iter()
+                .all(|r| matches!(r, Release::Every(Fact::Known(_))))
+    }) {
         return Some(format!(
-            "{} is released by {} streams, which share its queue",
+            "{} is released by {} streams, one or more of them messages, which share its queue",
             cb.name,
             cb.releases.len()
         ));
     }
     // A load of several windows is stated one task per window in a tree's
-    // copy ([`crate::certificate::split_pairs`]).
-    let stated = crate::certificate::split_pairs(&stated);
+    // copy ([`crate::certificate::split_pairs`]), and a callback of several
+    // timers one task per timer.
+    let stated = crate::certificate::split_timers(&crate::certificate::split_pairs(&stated));
     crate::certificate::case(&stated, &[], "tree", producer, premises)
         .err()
         .map(|u| format!("its CPU is not one format 5 can state ({u:?})"))
@@ -413,8 +458,18 @@ pub(crate) fn apply(
                     if in_tree.contains(&(t, c)) {
                         continue;
                     }
-                    let arrivals: Vec<crate::Arrival> = match cb.releases.as_slice() {
-                        [Release::Every(Fact::Known(a))] => vec![*a],
+                    let timers: Option<Vec<crate::Arrival>> = cb
+                        .releases
+                        .iter()
+                        .map(|r| match r {
+                            Release::Every(Fact::Known(a)) => Some(*a),
+                            _ => None,
+                        })
+                        .collect();
+                    let arrivals: Vec<crate::Arrival> = match (timers, cb.releases.as_slice()) {
+                        // Each timer a stream of its own (ros-contract #235):
+                        // its jobs are charged by its own period and jitter.
+                        (Some(t), _) if !t.is_empty() => t,
                         _ if settled => {
                             let seen = outside.get(cb.name.as_str());
                             let known: Option<Vec<crate::Arrival>> = seen
@@ -546,6 +601,11 @@ pub(crate) fn apply(
                     Ok(r) => {
                         let mine = r[ti][mi];
                         if matches!(v.outcome, Outcome::Bounded(x) if x <= mine) {
+                            v.shares.push(Share {
+                                name: format!("{TREE_ALSO}{root}"),
+                                times: 0,
+                                total: mine,
+                            });
                             continue;
                         }
                         let tree = &trees[ti];
@@ -797,12 +857,6 @@ mod tests {
         assert_eq!(bounds(&[tree], &[], Some(1_000_000)), None);
     }
 
-    /// Format 21 shows no tree on a level where two tasks share a queue
-    /// (ros-contract v0.3.100); play_launch refuses a tree on any CPU with
-    /// such a callback, which is stricter. Seed 2741 with one more callback
-    /// above it: released by one stream, the tree stands and gives every
-    /// member its bound; released by two, the tree is refused, and the
-    /// members only the tree bounded have none and say why.
     /// Condition 1 (#663): a task outside the tree is charged by its
     /// arrivals, and one a message releases while the rounds did not settle
     /// carries a jitter that may still move. Seed 2741 (whose rounds never
@@ -866,10 +920,21 @@ mod tests {
         assert!(lost >= 5, "members left with no bound: {lost}");
     }
 
+    /// A callback above seed 2741's tree that several streams release.
+    /// Two timers share its queue, which ros-contract v0.3.101 covers (#235):
+    /// the tree stands, as with one timer. A timer and a message do not: no
+    /// period states the message's releases, the tree is removed, and the
+    /// members only it bounded name why.
     #[test]
-    fn a_callback_of_two_streams_beside_a_tree_removes_it() {
+    fn a_callback_of_two_streams_beside_a_tree_removes_it_only_where_one_is_a_message() {
         use crate::{Arrival, Callback, Fact, Outcome, Release, analyse};
-        let with = |streams: usize| {
+        let timer = |k: u64| {
+            Release::Every(Fact::Known(Arrival {
+                period: 50_000 + 10_000 * k,
+                jitter: 0,
+            }))
+        };
+        let with = |releases: Vec<Release>| {
             let mut core = tests_seed_2741();
             let mut above = core.threads[1].clone();
             above.name = "t3".into();
@@ -882,36 +947,39 @@ mod tests {
                 best: Some(10),
                 tail: 0,
                 rank: 0,
-                releases: (0..streams)
-                    .map(|k| {
-                        Release::Every(Fact::Known(Arrival {
-                            period: 50_000 + 10_000 * k as u64,
-                            jitter: 0,
-                        }))
-                    })
-                    .collect(),
+                releases,
             });
             analyse(std::slice::from_ref(&core)).verdicts.remove(0)
         };
         let member = |v: &crate::Verdict| v.callback != "t3/z";
-        let one = with(1);
-        assert!(
-            one.iter().filter(|v| member(v)).all(|v| {
+        let stands = |vs: &[crate::Verdict]| {
+            vs.iter().filter(|v| member(v)).all(|v| {
                 matches!(v.outcome, Outcome::Bounded(_))
                     && v.shares.iter().any(|s| s.name.starts_with(TREE))
-            }),
-            "control: the tree stands with one stream: {one:#?}"
+            })
+        };
+        let one = with(vec![timer(0)]);
+        assert!(stands(&one), "the tree stands with one timer: {one:#?}");
+        let two = with(vec![timer(0), timer(1)]);
+        assert!(
+            stands(&two),
+            "the tree stands with two timers on one queue: {two:#?}"
         );
-        let two = with(2);
+        let mixed = with(vec![
+            timer(0),
+            Release::After {
+                callback: "t0/c0".into(),
+                transit: Fact::Known(0),
+            },
+        ]);
         let mut lost = 0;
-        for v in two.iter().filter(|v| member(v)) {
+        for v in mixed.iter().filter(|v| member(v)) {
             assert!(!v.shares.iter().any(|s| s.name.starts_with(TREE)), "{v:?}");
             if !matches!(v.outcome, Outcome::Bounded(_)) {
                 lost += 1;
                 assert!(
-                    v.shares
-                        .iter()
-                        .any(|s| s.name.starts_with(NO_TREE) && s.name.contains("share its queue")),
+                    v.shares.iter().any(|s| s.name.starts_with(NO_TREE)
+                        && s.name.contains("one or more of them messages")),
                     "{v:?}"
                 );
             }

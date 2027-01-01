@@ -107,6 +107,57 @@ pub const FORMAT_CLUSTER_IRQ: u64 = 12;
 /// chains: a format 13 line with either is a decode error.
 pub const FORMAT_JOINT: u64 = 13;
 
+/// What [`split_timers`] appends to a callback's name for its second and
+/// later releases: `t/c#timer1` is `t/c`'s second timer.
+pub const TIMER_MARK: &str = "#timer";
+
+/// The callback a task written by [`split_timers`] stands for.
+pub fn timer_base(name: &str) -> &str {
+    name.split(TIMER_MARK).next().unwrap_or(name)
+}
+
+/// `core` with each callback that several timers release, and nothing else
+/// releases, written as one callback per timer (#663, ros-contract #235):
+/// the first keeps its name, the others take [`TIMER_MARK`] and an index.
+/// [`case`] states them as tasks sharing one queue slot, each claimed at
+/// the callback's figure. Sound because the callback's jobs are exactly the
+/// union of its timers' releases, served in arrival order from one queue:
+/// each release is a job of its own costing at most the callback's cost
+/// (each copy keeps that cost, and the engine never runs two releases as
+/// one run costing more: a run it charges is one callback's cost and
+/// tail), and each task states its own timer's period and jitter. The
+/// order within a level is not what the checker's rules read, and two
+/// pending releases served in one run only remove work. A callback any
+/// message releases is left as it is, and its case refused.
+pub fn split_timers(core: &Core) -> Core {
+    let mut out = core.clone();
+    for t in &mut out.threads {
+        let mut callbacks = Vec::new();
+        for cb in &t.callbacks {
+            let timers = cb.releases.len() > 1
+                && cb
+                    .releases
+                    .iter()
+                    .all(|r| matches!(r, Release::Every(Fact::Known(_))));
+            if !timers {
+                callbacks.push(cb.clone());
+                continue;
+            }
+            for (i, r) in cb.releases.iter().enumerate() {
+                let mut one = cb.clone();
+                if i > 0 {
+                    one.name = format!("{}{TIMER_MARK}{i}", cb.name);
+                }
+                one.releases = vec![r.clone()];
+                debug_assert_eq!(one.cost, cb.cost, "a release costs the callback's cost");
+                callbacks.push(one);
+            }
+        }
+        t.callbacks = callbacks;
+    }
+    out
+}
+
 /// `core` with each load of several pairs (#161) made one load per pair,
 /// each its own task: charged together they give at least the least of
 /// them in any window. A case of it charges more than the engine did, so its
@@ -134,7 +185,8 @@ pub fn split_pairs(core: &Core) -> Core {
     out
 }
 
-/// The format of a system with stream trees (ros-contract v0.3.100, #663):
+/// The format of a system with stream trees (ros-contract v0.3.100; a shared
+/// queue is covered since v0.3.101, #235; #663):
 /// format 13 with `trees`. Each tree is a root stated `"proved"` and the
 /// streams of its case that connect members to it, one message per parent
 /// job. `RlmProofs.Check.treeCheck_system_sound`: in every run keeping format
@@ -200,7 +252,65 @@ pub fn trees_of(system: &SystemCase) -> Vec<Tree> {
             }
         }
     }
+    // A timer task that shares a queue slot ([`split_timers`]) is a task in
+    // no tree here, charged with its own answer; [`with_slot_roots`] writes
+    // the other reading.
     out
+}
+
+/// `tree`, a format 21 copy, with each timer task that shares a queue slot
+/// ([`split_timers`]) and is in no tree made the root of a tree of its own,
+/// with no streams, as ros-contract's golden `tree-shared-slot-timers`
+/// states two timers on one queue; `None` where there is none. Its id takes
+/// `-roots`. Both readings are written, since neither shows what the other
+/// does: as a task in no tree such a timer is charged with its own answer,
+/// which the checker may not give beside the case's messages; as a root it
+/// is answered over its whole tree window, far above its own figure, and a
+/// claim below that keeps every tree of its case from being shown (both
+/// measured, #663).
+pub fn with_slot_roots(tree: &SystemCase) -> Option<SystemCase> {
+    let mut out = tree.clone();
+    let trees = out.trees.get_or_insert_with(Vec::new);
+    let mut added = false;
+    for (c, case) in tree.cases.iter().enumerate() {
+        let Some(slot) = &case.facts.slot else {
+            continue;
+        };
+        for t in 0..case.facts.tasks.len() {
+            let root = End {
+                case: at(c),
+                task: at(t),
+            };
+            let shared = slot
+                .iter()
+                .enumerate()
+                .any(|(o, &s)| o != t && s == slot[t]);
+            let fed = tree.streams.iter().any(|s| s.consumer == root);
+            let placed = trees.iter().any(|tr| {
+                tr.root == root
+                    || tr
+                        .streams
+                        .iter()
+                        .any(|&i| tree.streams[ix(i)].consumer == root)
+            });
+            if shared && !fed && !placed {
+                trees.push(Tree {
+                    root,
+                    streams: Vec::new(),
+                    one_message_per_job: true,
+                });
+                added = true;
+            }
+        }
+    }
+    if !added {
+        return None;
+    }
+    out.id = format!("{}-roots", tree.id);
+    for c in &mut out.cases {
+        c.id = format!("{}-roots", c.id);
+    }
+    Some(out)
 }
 
 /// `system`'s format 21 copy with `trees` (#663): its id and its cases'
@@ -580,7 +690,14 @@ pub fn case(
         // not keep the level's in-order premise. Its callbacks are stated
         // `waits: true` and answered by passes (ros-contract #232,
         // `Rta/Passes.lean`).
-        let snapshot = |o: &crate::Thread| o.dispatch != Dispatch::Ranked && o.callbacks.len() > 1;
+        // A callback [`split_timers`] wrote once per timer is one callback.
+        let callbacks = |o: &crate::Thread| {
+            o.callbacks
+                .iter()
+                .filter(|c| !c.name.contains(TIMER_MARK))
+                .count()
+        };
+        let snapshot = |o: &crate::Thread| o.dispatch != Dispatch::Ranked && callbacks(o) > 1;
         // A level holding such a thread, or two threads of several callbacks
         // that take turns, is stated at one rank: any order among equal ranks
         // covers each executor's order and their interleaving (ros-contract
@@ -591,7 +708,7 @@ pub fn case(
             .filter(|o| o.priority == t.priority)
             .collect();
         let one_rank = level.iter().any(|o| snapshot(o))
-            || level.iter().filter(|o| o.callbacks.len() > 1).count() >= 2;
+            || level.iter().filter(|o| callbacks(o) > 1).count() >= 2;
         let waits = snapshot(t);
         let mut ranks: Vec<i64> = t.callbacks.iter().map(|c| c.rank).collect();
         ranks.sort_unstable_by(|a, b| b.cmp(a));
@@ -689,8 +806,23 @@ pub fn case(
         )
     });
     let tailed = tail_cost.is_some();
+    // Each task its own slot, but the tasks [`split_timers`] wrote for one
+    // callback share the first one's.
+    let slot: Vec<u64> = work
+        .iter()
+        .enumerate()
+        .map(|(i, (.., name))| {
+            name.as_deref()
+                .filter(|n| n.contains(TIMER_MARK))
+                .and_then(|n| {
+                    let base = timer_base(n);
+                    work.iter().position(|w| w.4.as_deref() == Some(base))
+                })
+                .unwrap_or(i) as u64
+        })
+        .collect();
     let facts = Facts {
-        slot: Some((0..tasks.len() as u64).collect()),
+        slot: Some(slot),
         tasks,
         locks: Some(false),
         tail: Some(tailed),
@@ -703,7 +835,7 @@ pub fn case(
     let mut claims = Vec::new();
     for (i, (.., name)) in work.iter().enumerate() {
         let Some(name) = name else { continue };
-        let Some(v) = verdicts.iter().find(|v| &v.callback == name) else {
+        let Some(v) = verdicts.iter().find(|v| v.callback == timer_base(name)) else {
             continue;
         };
         let Outcome::Bounded(r) = v.outcome else {

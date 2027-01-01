@@ -8,6 +8,7 @@
 
 use ros_launch_rt_engine::{
     Arrival, Blocking, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release, Thread, analyse,
+    analyse_rounds,
 };
 
 fn after(producer: &str, transit: Ns) -> Release {
@@ -114,27 +115,13 @@ fn outcome<'a>(verdicts: &'a [Vec<ros_launch_rt_engine::Verdict>], name: &str) -
 /// `t2/c1`'s window reads no response, so its bound stands though the rest
 /// never settle; the rest are Unsettled. Simulation peaks at 1226 ns for it.
 /// Seed 2741's stream tree (#663) bounds them all, so the rounds are seen
-/// here beside a callback released by two streams, which refuses the tree;
-/// and with the tree, every one is bounded by it.
+/// here without the tree pass ([`analyse_rounds`]); with it, every one is
+/// bounded by the tree.
 #[test]
 fn a_window_that_reads_no_response_keeps_its_bound_when_others_do_not_settle() {
-    let mut untreed = seed_2741();
-    untreed.threads.push(thread(
-        "t3",
-        3,
-        Dispatch::AnyOrder,
-        vec![cb(
-            "t3/z",
-            10,
-            0,
-            0,
-            vec![every(50_000, 0), every(70_000, 0)],
-        )],
-    ));
-    let analysis = analyse(&[untreed]);
+    let analysis = analyse_rounds(&[seed_2741()]);
     let v = &analysis.verdicts;
-    // 72828 alone, and 40 more for z's four runs in its window.
-    assert_eq!(outcome(v, "t2/c1"), &Outcome::Bounded(72_868));
+    assert_eq!(outcome(v, "t2/c1"), &Outcome::Bounded(72_828));
     for name in ["t2/c0", "t2/c2", "t1/c0", "t0/c0", "t0/c1"] {
         assert_eq!(outcome(v, name), &Outcome::Unsettled, "{name}");
     }

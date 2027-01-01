@@ -1365,11 +1365,21 @@ impl<'a> Builder<'a> {
         let system = certificate::system_case(&id, producer, vec![case], streams);
         let trees = certificate::trees_of(&system);
         if !trees.is_empty() {
-            self.trees.borrow_mut().push((
+            self.push_tree(
                 certificate::tree_system(&system, trees, &[section]),
                 vec![names.to_vec()],
-            ));
+            );
         }
+    }
+
+    /// A tree's format 21 copy, and its reading with each timer that shares
+    /// a queue slot a root of its own ([`certificate::with_slot_roots`]).
+    fn push_tree(&self, tree: SystemCase, names: Vec<Vec<String>>) {
+        let mut trees = self.trees.borrow_mut();
+        if let Some(roots) = certificate::with_slot_roots(&tree) {
+            trees.push((roots, names.clone()));
+        }
+        trees.push((tree, names));
     }
 
     fn system_of(&self, parts: Vec<Part>) {
@@ -1465,13 +1475,15 @@ impl<'a> Builder<'a> {
             let sections: Vec<Ns> = shapes.iter().map(|s| s.section).collect();
             let mut with = system.clone();
             for (case, more) in with.cases.iter_mut().zip(tree_claims) {
+                case.claims
+                    .retain(|c| !more.iter().any(|m| m.task == c.task));
                 case.claims.extend(more);
                 case.claims.sort_by_key(|c| c.task);
             }
-            self.trees.borrow_mut().push((
+            self.push_tree(
                 certificate::tree_system(&with, trees, &sections),
                 names.clone(),
-            ));
+            );
         }
         self.systems.borrow_mut().push((system, names));
     }
@@ -4311,7 +4323,11 @@ impl<'a> Builder<'a> {
             // The callbacks a stream tree bounds (#663): their claims are the
             // tree's, answered only in its format 21 copy, never in this
             // CPU's own lines, whose inequalities do not give them.
-            let tree_members: BTreeSet<String> = found.verdicts[c]
+            // Those whose figure is the tree's leave this CPU's lines; every
+            // member is claimed in the tree's copy at the tree's figure
+            // (`tree_verdicts`), so a member whose own figure is lower does
+            // not keep the tree from being shown.
+            let lowered: BTreeSet<String> = found.verdicts[c]
                 .iter()
                 .filter(|v| {
                     v.shares
@@ -4320,6 +4336,12 @@ impl<'a> Builder<'a> {
                 })
                 .map(|v| v.callback.clone())
                 .collect();
+            let tree_members: BTreeSet<String> = found.verdicts[c]
+                .iter()
+                .filter(|v| ros_launch_rt_engine::tree::is_member(v))
+                .map(|v| v.callback.clone())
+                .collect();
+            let tree_verdicts = ros_launch_rt_engine::tree::tree_verdicts(&found.verdicts[c]);
             let made = certificate::case(
                 core,
                 &found.verdicts[c],
@@ -4427,14 +4449,28 @@ impl<'a> Builder<'a> {
                     .flat_map(|t| &t.callbacks)
                     .map(|c| c.name.clone())
                     .collect();
-                let (tree_claims, own): (Vec<_>, Vec<_>) = std::mem::take(&mut case.claims)
-                    .into_iter()
-                    .partition(|cl| {
-                        names
-                            .get(ix(cl.task))
-                            .is_some_and(|n| tree_members.contains(n))
-                    });
-                case.claims = own;
+                let member = |cl: &certificate::Claim, set: &BTreeSet<String>| {
+                    names.get(ix(cl.task)).is_some_and(|n| set.contains(n))
+                };
+                case.claims.retain(|cl| !member(cl, &lowered));
+                let tree_claims: Vec<certificate::Claim> = if tree_members.is_empty() {
+                    Vec::new()
+                } else {
+                    certificate::case(
+                        core,
+                        &tree_verdicts,
+                        &format!("cpu-{c}"),
+                        producer.clone(),
+                        premises,
+                    )
+                    .map(|t| {
+                        t.claims
+                            .into_iter()
+                            .filter(|cl| member(cl, &tree_members))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+                };
                 if changed.is_some() {
                     let mut messages = self.messages.borrow_mut();
                     for task in case.drop_unstated() {
@@ -4507,22 +4543,27 @@ impl<'a> Builder<'a> {
                         })
                         .sum(),
                 });
-            } else if let Err(certificate::Unfit::SeveralPairs(_)) = &made
+            } else if let Err(
+                certificate::Unfit::SeveralPairs(_) | certificate::Unfit::NotPeriodic(_),
+            ) = &made
                 && !tree_members.is_empty()
+                && let split_core = certificate::split_timers(&certificate::split_pairs(core))
                 && let Ok(split) = certificate::case(
-                    &certificate::split_pairs(core),
-                    &found.verdicts[c],
+                    &split_core,
+                    &tree_verdicts,
                     &format!("cpu-{c}"),
                     producer.clone(),
                     premises,
                 )
             {
-                // A load of several windows that no one pair gives (#161):
-                // the CPU's own lines are refused, but its stream tree is
-                // written with each window a task of its own, which charges
-                // more than the engine did; only the members' claims are
-                // kept, and the tree answers them (#663).
-                let names: Vec<String> = core
+                // A load of several windows that no one pair gives (#161),
+                // or a callback several timers release: the CPU's own lines
+                // are refused, but its stream tree is written with each
+                // window a task of its own, which charges more than the
+                // engine did, and each timer of such a callback a task of
+                // its own in one queue slot (ros-contract #235); only the
+                // members' claims are kept, and the tree answers them (#663).
+                let names: Vec<String> = split_core
                     .threads
                     .iter()
                     .flat_map(|t| &t.callbacks)
