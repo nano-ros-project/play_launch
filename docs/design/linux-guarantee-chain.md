@@ -237,6 +237,80 @@ worst case, still under the 1 us limit. The cold runs of the real-time threads a
 fell into groups 7 us apart, with and without the program, and give no figure.
 These are medians, not a bound.
 
+#### Dispatch lag and cluster interrupts (#653)
+
+A format 12 cluster case states a dispatch lag Δ: how late the dispatcher may
+see a release or a freed CPU. It also states the interrupt sources on the
+cluster's CPUs. A run cannot prove either. It can refute them, and
+`--measure-dispatch` (`realtime.measure_dispatch`) records what it needs for
+that in `dispatch_lag.json` and in two premises of `premises.json`,
+`dispatch_lag` and `cluster_interrupts`, both `not_judged`.
+
+What is counted:
+
+- **The wait.** A planned real-time thread whose affinity, read at the
+  wakeup, holds more than one CPU waits from that wakeup (`sched_wakeup`, or
+  `sched_wakeup_new` for its first job), or from a switch that took it off a
+  CPU while it could still run, until a switch puts it on one.
+- **When it is starved.** From the first moment in the wait that a CPU of its
+  set runs less urgent work or is idle. Equal priority is not less urgent, as
+  in format 12: a thread of the same `SCHED_FIFO` priority runs to its end.
+- **Its lag.** From then until it runs. The starved time is never ended early
+  when the set fills again, so the figure is never shorter than format 12's
+  lag, and can only make a check fail.
+- **Nothing dropped silently.** A wait that finds the 16-place table of
+  waiting threads full is counted against its thread, and that thread's
+  figure is incomplete. So is a thread that finds no place of its own, or a
+  switch on a CPU numbered 64 or above. An incomplete figure refutes nothing
+  and backs nothing.
+- **The affinity.** The thread's affinity at its last wakeup is recorded
+  beside the plan's CPUs, and a difference is named.
+- **Interrupt time, on the clusters' CPUs only.**
+  - Hard interrupts' handlers and softirqs are counted by their tracepoints.
+  - On PREEMPT_RT most handlers run as `irq/N` threads, and softirqs in
+    `ksoftirqd/N` or `ktimers/N`, which `irq_handler_entry` does not see, so
+    those threads' time on a cluster CPU is counted from their switches.
+  - Time is added in fixed 10 ms bins. Any 10 ms window lies in two adjacent
+    bins, so the busiest pair is never less than the busiest sliding window.
+    A judge compares the pair, or twice the busiest bin.
+  - Time in a hard interrupt inside a softirq or an interrupt thread is
+    counted in both, which only makes the figure larger.
+
+The programs are `lag_wakeup`, `lag_wakeup_new` and `lag_switch` (a second
+`sched_switch` program, in a section of its own so the loop check counts it
+apart: 1863 slots), plus four interrupt programs. Measured 2027-01-02 on host
+118 (Threadripper 7960X, 6.8.0-138-generic, not PREEMPT_RT, load 17 to 22),
+`scripts/bpf_switch_cost/drive.py ordinary` with a `+dispatch` arm, 15
+alternating rounds. Added per switch, with the wakeup that causes it, warm
+cache, median (IQR in brackets):
+
+| | switch program only | with the dispatch-lag programs |
+|---|---|---|
+| CPU watched (and in the cluster) | 110 ns (11) | 285 ns (11) |
+| another CPU watched | 58 ns (15) | 268 ns (22) |
+
+The dispatch-lag programs add about 175 to 210 ns to every switch and wakeup
+of the host, about as much as #628's system-call programs add to a call. So
+they are attached only on a measurement run, never because the plan has a
+cluster. Cold runs spread by 120 to 260 ns between rounds and give no figure.
+
+A synthetic run on the same host (`execution::dispatch_lag_probe`, ignored by
+default). It uses three threads on CPUs 4 and 5, each released every 5 ms:
+`hi` at FIFO 20 running 2 ms, a competitor, and `k` at FIFO 10 woken 0.5 ms
+into the period.
+
+| Competitor | `k`'s waits | starved at the wakeup | starved later | longest lag |
+|---|---|---|---|---|
+| an ordinary busy thread | 601 | 601 | 0 | 5.8 us |
+| a FIFO 10 thread in step with `hi` | 603 | 2 | 81 | 1.1 ms |
+| the same, with equal read as less urgent (negative control) | 602 | 602 | 0 | 1.5 ms |
+
+With a competitor of `k`'s own priority, `k` is not starved at the wakeup,
+and the test requires that. It was starved later in 81 waits: the CPU `hi`
+frees idled before the kernel pushed `k` there, which is dispatch lag. One of
+those stalls lasted 1.1 ms, on a stock kernel under load, the size #407
+measured on PREEMPT_RT.
+
 A trace-based timing model for ROS 2 built this way exists (arXiv
 2311.13333): eBPF probes on ROS 2 functions plus `sched_switch` give each
 callback's execution time. Its result is measured, not a bound.

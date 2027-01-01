@@ -1,6 +1,8 @@
 //! Loads `watch.bpf.c`, gives up the capabilities, and reads the totals.
 
-use crate::protocol::{CpuUsage, Cut, Jobs, Sleep, ThreadJobs, ThreadUsage};
+use crate::protocol::{
+    CpuUsage, Cut, IrqCpu, IrqSource, Jobs, Lag, LagThread, Sleep, ThreadJobs, ThreadUsage,
+};
 use aya::{Btf, Ebpf, include_bytes_aligned, maps::Map, programs::BtfTracePoint};
 use std::{
     collections::BTreeSet,
@@ -137,6 +139,111 @@ struct CallRecord {
 
 const _: () = assert!(size_of::<CutRecord>() == 128 && size_of::<CallRecord>() == 120 + 128 * 12);
 
+const LAG_WAITING: usize = 16;
+const LAG_THREADS: usize = 128;
+const LAG_CPUS: usize = 64;
+const IRQS: usize = 1024;
+const SOFTIRQS: usize = 16;
+const IRQ_BIN_NS: u64 = 10_000_000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Waiting {
+    tid: u32,
+    tgid: u32,
+    prio: i32,
+    pad: u32,
+    mask: u64,
+    ready_at: u64,
+    starved_since: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LagThreadRecord {
+    tid: u32,
+    tgid: u32,
+    mask: u64,
+    mask_changes: u64,
+    waits: u64,
+    starved: u64,
+    max_ns: u64,
+    sum_ns: u64,
+    overflows: u64,
+    starved_at_wake: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IrqSrc {
+    count: u64,
+    max_ns: u64,
+    sum_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IrqCpuRecord {
+    hard_since: u64,
+    soft_since: u64,
+    hard_irq: u32,
+    soft_vec: u32,
+    thread_since: u64,
+    thread_kind: u32,
+    thread_irq: u32,
+    bin: u64,
+    bin_ns: u64,
+    prev_ns: u64,
+    busiest_bin_ns: u64,
+    busiest_pair_ns: u64,
+    total_ns: u64,
+}
+
+#[repr(C)]
+struct LagRecord {
+    on: u32,
+    pad: u32,
+    cluster_mask: u64,
+    overflows: u64,
+    thread_overflows: u64,
+    high_cpu: u64,
+    cpu_prio: [i32; LAG_CPUS],
+    waiting: [Waiting; LAG_WAITING],
+    threads: [LagThreadRecord; LAG_THREADS],
+    irq_cpu: [IrqCpuRecord; LAG_CPUS],
+    hard: [IrqSrc; IRQS],
+    threaded: [IrqSrc; IRQS],
+    soft: [IrqSrc; SOFTIRQS],
+    deferred: [IrqSrc; 2],
+}
+
+// watch.bpf.c asserts the same numbers.
+const _: () = assert!(
+    size_of::<Waiting>() == 40
+        && size_of::<LagThreadRecord>() == 72
+        && size_of::<IrqSrc>() == 24
+        && size_of::<IrqCpuRecord>() == 88
+        && size_of::<LagRecord>()
+            == 40
+                + 4 * LAG_CPUS
+                + 40 * LAG_WAITING
+                + 72 * LAG_THREADS
+                + 88 * LAG_CPUS
+                + 24 * (2 * IRQS + SOFTIRQS + 2)
+);
+
+/// The programs of a dispatch-lag measurement (#653), each with its
+/// tracepoint.
+const LAG_PROGRAMS: [(&str, &str); 7] = [
+    ("lag_wakeup", "sched_wakeup"),
+    ("lag_wakeup_new", "sched_wakeup_new"),
+    ("lag_switch", "sched_switch"),
+    ("lag_irq_entry", "irq_handler_entry"),
+    ("lag_irq_exit", "irq_handler_exit"),
+    ("lag_softirq_entry", "softirq_entry"),
+    ("lag_softirq_exit", "softirq_exit"),
+];
+
 pub struct Watch {
     cpus: Vec<u32>,
     table: *const Cpu,
@@ -149,6 +256,9 @@ pub struct Watch {
     last_read: u64,
     /// The threads' system calls, where a measurement run asked (#628).
     calls: Option<(*const CallRecord, *const AtomicU64)>,
+    /// The dispatch lag and interrupt time, where a measurement run asked
+    /// (#653).
+    lag: Option<*const LagRecord>,
     /// Holds the program attached.
     _bpf: Ebpf,
 }
@@ -156,7 +266,13 @@ pub struct Watch {
 impl Watch {
     /// `syscalls`: attach the system-call programs, leaving out the process
     /// it names (0 for none).
-    pub fn start(cpus: &[u32], syscalls: Option<u32>) -> Result<Self, String> {
+    /// `dispatch`: attach the dispatch-lag programs, counting interrupt time
+    /// on these CPUs.
+    pub fn start(
+        cpus: &[u32],
+        syscalls: Option<u32>,
+        dispatch: Option<&[u32]>,
+    ) -> Result<Self, String> {
         if let Some(cpu) = cpus.iter().find(|&&c| c as usize >= CPUS) {
             return Err(format!("CPU {cpu} is out of range"));
         }
@@ -230,6 +346,33 @@ impl Watch {
         } else {
             None
         };
+        let lag = match dispatch {
+            Some(cluster) => {
+                let record = map(&mut bpf, "lags", size_of::<LagRecord>())? as *mut LagRecord;
+                let mask = cluster
+                    .iter()
+                    .filter(|&&c| (c as usize) < LAG_CPUS)
+                    .fold(0u64, |m, &c| m | 1 << c);
+                // SAFETY: within the mapping, before anything is attached.
+                unsafe { (&raw mut (*record).cluster_mask).write_volatile(mask) };
+                for (name, event) in LAG_PROGRAMS {
+                    let p: &mut BtfTracePoint = bpf
+                        .program_mut(name)
+                        .ok_or("a dispatch-lag program is missing from this build")?
+                        .try_into()
+                        .map_err(|e| text("wrong program type", &e))?;
+                    p.load(event, &btf)
+                        .map_err(|e| text("the kernel refused the program", &with_causes(&e)))?;
+                    p.attach()
+                        .map_err(|e| text("cannot attach", &with_causes(&e)))?;
+                }
+                // Every program is attached: from now on they count.
+                // SAFETY: within the mapping; the programs only read `on`.
+                unsafe { (&raw mut (*record).on).write_volatile(1) };
+                Some(record as *const LagRecord)
+            }
+            None => None,
+        };
         drop_capabilities()?;
         let started = now();
         Ok(Self {
@@ -242,6 +385,7 @@ impl Watch {
             planned: unsafe { std::slice::from_raw_parts(planned, PLANNED_WORDS) },
             now_planned: BTreeSet::new(),
             calls,
+            lag,
             _bpf: bpf,
         })
     }
@@ -314,6 +458,101 @@ impl Watch {
         // SAFETY: as above.
         let clashes = unsafe { (*measuring.add(1)).load(Relaxed) };
         Some(Jobs { threads, clashes })
+    }
+
+    /// The dispatch lag and interrupt time, where `start` asked for them.
+    pub fn read_lag(&self) -> Option<Lag> {
+        let record = self.lag?;
+        // SAFETY: within the map, for reads only; the programs write plain
+        // integers, and a torn copy is corrected by the next reading.
+        let field = |f: *const u64| unsafe { f.read_volatile() };
+        let mut threads = Vec::new();
+        for k in 0..LAG_THREADS {
+            // SAFETY: as above.
+            let t = unsafe { (&raw const (*record).threads[k]).read_volatile() };
+            if t.tid == 0 || !self.now_planned.contains(&t.tgid) {
+                continue;
+            }
+            threads.push(LagThread {
+                tid: t.tid,
+                process: t.tgid,
+                cpus: (0..LAG_CPUS as u32)
+                    .filter(|c| (t.mask >> c) & 1 == 1)
+                    .collect(),
+                affinity_changes: t.mask_changes,
+                waits: t.waits,
+                starved: t.starved,
+                starved_at_wake: t.starved_at_wake,
+                max_ns: t.max_ns,
+                sum_ns: t.sum_ns,
+                overflows: t.overflows,
+            });
+        }
+        threads.sort_by_key(|t| (t.process, t.tid));
+        let mut interrupts = Vec::new();
+        let mut push = |kind: &str, number: Option<u32>, s: IrqSrc| {
+            if s.count > 0 {
+                interrupts.push(IrqSource {
+                    kind: kind.into(),
+                    number,
+                    count: s.count,
+                    max_ns: s.max_ns,
+                    sum_ns: s.sum_ns,
+                });
+            }
+        };
+        // SAFETY: as above, for each array read whole.
+        let (hard, threaded, soft, deferred) = unsafe {
+            (
+                (&raw const (*record).hard).read_volatile(),
+                (&raw const (*record).threaded).read_volatile(),
+                (&raw const (*record).soft).read_volatile(),
+                (&raw const (*record).deferred).read_volatile(),
+            )
+        };
+        for (n, s) in hard.into_iter().enumerate() {
+            push("hard", Some(n as u32), s);
+        }
+        for (n, s) in threaded.into_iter().enumerate() {
+            push("thread", Some(n as u32), s);
+        }
+        for (n, s) in soft.into_iter().enumerate() {
+            push("soft", Some(n as u32), s);
+        }
+        push("ksoftirqd", None, deferred[0]);
+        push("ktimers", None, deferred[1]);
+        // SAFETY: as above.
+        let mask = field(unsafe { &raw const (*record).cluster_mask });
+        let cpus = (0..LAG_CPUS)
+            .filter(|c| (mask >> c) & 1 == 1)
+            .map(|c| {
+                // SAFETY: as above.
+                let r = unsafe { (&raw const (*record).irq_cpu[c]).read_volatile() };
+                IrqCpu {
+                    cpu: c as u32,
+                    total_ns: r.total_ns,
+                    busiest_bin_ns: r.busiest_bin_ns,
+                    busiest_pair_ns: r.busiest_pair_ns,
+                }
+            })
+            .collect();
+        // SAFETY: as above.
+        let (overflows, thread_overflows, high_cpu) = unsafe {
+            (
+                field(&raw const (*record).overflows),
+                field(&raw const (*record).thread_overflows),
+                field(&raw const (*record).high_cpu),
+            )
+        };
+        Some(Lag {
+            threads,
+            overflows,
+            thread_overflows,
+            high_cpu,
+            interrupts,
+            cpus,
+            bin_ns: IRQ_BIN_NS,
+        })
     }
 
     pub fn read(&mut self) -> Vec<CpuUsage> {

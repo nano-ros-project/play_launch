@@ -123,6 +123,75 @@ pub struct Premise {
     /// `single_level_locks` only: the run window by window (#628 P3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub windows: Option<Vec<PremiseWindow>>,
+    /// `dispatch_lag` and `cluster_interrupts` only (#653): whether every
+    /// wait or interrupt was counted. An incomplete figure refutes nothing
+    /// and backs nothing: `check --against` reads it as unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+    /// `cluster_interrupts` only: how time was added up over a window,
+    /// `binned` (fixed bins, with the busiest two adjacent ones beside the
+    /// busiest one, which is never less than the busiest sliding window).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<&'static str>,
+    /// `dispatch_lag` only: each timed thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threads: Option<Vec<LagThreadPremise>>,
+    /// `cluster_interrupts` only: what the run saw.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupts: Option<InterruptsPremise>,
+}
+
+/// One thread's dispatch lag (#653).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LagThreadPremise {
+    pub tid: u32,
+    /// The member whose process it is; `None` where the audit no longer has
+    /// it (the process ended).
+    pub member: Option<String>,
+    /// Its affinity at its last wakeup, and the plan's CPUs for it where
+    /// they are known. An affinity that is not the plan's is reported, and
+    /// its lag is about that set, not the plan's.
+    pub cpus: Vec<u32>,
+    pub planned_cpus: Option<Vec<u32>>,
+    pub affinity_changes: u64,
+    pub waits: u64,
+    pub starved: u64,
+    pub starved_at_wake: u64,
+    pub longest_ns: u64,
+    /// Its waits that found the table full and were not timed: above 0, its
+    /// figure is incomplete.
+    pub untimed: u64,
+    pub complete: bool,
+}
+
+/// The interrupt time on the planned clusters' CPUs (#653).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InterruptsPremise {
+    /// The bins' width, ns.
+    pub bin_ns: u64,
+    /// Each source: `hard`, `soft`, `thread` (irq/N), `ksoftirqd`,
+    /// `ktimers`, with its number where it has one.
+    pub sources: Vec<InterruptSource>,
+    /// Each cluster CPU's busiest bin and busiest two adjacent bins.
+    pub cpus: Vec<InterruptCpu>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InterruptSource {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<u32>,
+    pub count: u64,
+    pub longest_ns: u64,
+    pub total_ns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InterruptCpu {
+    pub cpu: u32,
+    pub total_ns: u64,
+    pub busiest_bin_ns: u64,
+    pub busiest_pair_ns: u64,
 }
 
 /// A span of the run over which `single_level_locks` read the same:
@@ -426,7 +495,168 @@ fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
         graph_changes_unix_ms: None,
         reading_interval_ms: None,
         windows: None,
+        complete: None,
+        window: None,
+        threads: None,
+        interrupts: None,
     }
+}
+
+/// The premise that a cluster's stated dispatch lag covers how late a
+/// planned thread is dispatched (#653): `check`'s `DISPATCH_LAG_PREMISE`.
+pub const DISPATCH_LAG: &str = "dispatch_lag";
+/// The premise that a cluster's stated interrupt sources cover the
+/// interrupt time on its CPUs (#653).
+pub const CLUSTER_INTERRUPTS: &str = "cluster_interrupts";
+
+/// What a dispatch-lag measurement run read (#653), and the plan's CPUs
+/// for each real-time process.
+pub struct DispatchInputs {
+    pub lag: Option<crate::execution::cpu_watch::protocol::Lag>,
+    pub planned: Vec<crate::execution::sched_audit::PlannedCpus>,
+    /// play_launch's own process: planned for its monitor thread, which the
+    /// CPU watch counts as the plan's, but no cluster's thread, so its waits
+    /// are left out.
+    pub own: u32,
+}
+
+impl DispatchInputs {
+    pub fn of_run() -> Self {
+        DispatchInputs {
+            lag: crate::execution::cpu_watch::lag_latest(),
+            planned: crate::execution::sched_audit::planned_cpus(),
+            own: std::process::id(),
+        }
+    }
+}
+
+/// The two premises a dispatch-lag measurement run records (#653), none on
+/// any other run. Both are `not_judged`: the run records what it saw, and
+/// `check --explain --against <run>` judges it against the lag and the
+/// interrupt sources the cluster's case states. A run can refute those; it
+/// never confirms them.
+pub fn dispatch(inputs: &DispatchInputs) -> Vec<Premise> {
+    let Some(lag) = &inputs.lag else {
+        return Vec::new();
+    };
+    let planned_of = |tid: u32| {
+        inputs
+            .planned
+            .iter()
+            .find(|p| p.tids.contains(&tid))
+            .map(|p| (p.member.clone(), p.cpus.clone()))
+    };
+    let threads: Vec<LagThreadPremise> = lag
+        .threads
+        .iter()
+        .filter(|t| t.process != inputs.own)
+        .map(|t| {
+            let (member, planned_cpus) = match planned_of(t.tid) {
+                Some((m, c)) => (Some(m), c),
+                None => (None, None),
+            };
+            LagThreadPremise {
+                tid: t.tid,
+                member,
+                cpus: t.cpus.clone(),
+                planned_cpus,
+                affinity_changes: t.affinity_changes,
+                waits: t.waits,
+                starved: t.starved,
+                starved_at_wake: t.starved_at_wake,
+                longest_ns: t.max_ns,
+                untimed: t.overflows,
+                complete: t.overflows == 0,
+            }
+        })
+        .collect();
+    let complete =
+        lag.thread_overflows == 0 && lag.high_cpu == 0 && threads.iter().all(|t| t.complete);
+    let longest = threads.iter().map(|t| t.longest_ns).max();
+    let off_plan: Vec<String> = threads
+        .iter()
+        .filter(|t| t.planned_cpus.as_ref().is_some_and(|p| *p != t.cpus))
+        .map(|t| {
+            format!(
+                "thread {} ran on CPUs {:?}, not the plan's {:?}",
+                t.tid,
+                t.cpus,
+                t.planned_cpus.as_deref().unwrap_or_default()
+            )
+        })
+        .collect();
+    let mut detail = match longest {
+        Some(l) => format!(
+            "{} thread(s) on CPU sets of more than one CPU, the longest dispatch lag {}",
+            threads.len(),
+            us(l)
+        ),
+        None => "no planned real-time thread on a CPU set of more than one CPU woke".into(),
+    };
+    if !complete {
+        detail += &format!(
+            "; incomplete: {} wait(s) found the table full, {} thread(s) found no place, {} \
+             switch(es) on a CPU numbered 64 or above",
+            lag.overflows, lag.thread_overflows, lag.high_cpu
+        );
+    }
+    if !off_plan.is_empty() {
+        detail += &format!("; {}", off_plan.join(", "));
+    }
+    let lag_premise = Premise {
+        largest_ns: complete.then_some(longest).flatten(),
+        complete: Some(complete),
+        threads: Some(threads),
+        ..premise(DISPATCH_LAG, Status::NotJudged, detail)
+    };
+    let sources: Vec<InterruptSource> = lag
+        .interrupts
+        .iter()
+        .map(|i| InterruptSource {
+            kind: i.kind.clone(),
+            number: i.number,
+            count: i.count,
+            longest_ns: i.max_ns,
+            total_ns: i.sum_ns,
+        })
+        .collect();
+    let cpus: Vec<InterruptCpu> = lag
+        .cpus
+        .iter()
+        .map(|c| InterruptCpu {
+            cpu: c.cpu,
+            total_ns: c.total_ns,
+            busiest_bin_ns: c.busiest_bin_ns,
+            busiest_pair_ns: c.busiest_pair_ns,
+        })
+        .collect();
+    let irq_complete = lag.high_cpu == 0;
+    let busiest = cpus.iter().map(|c| c.busiest_pair_ns).max().unwrap_or(0);
+    let longest_handler = sources.iter().map(|s| s.longest_ns).max().unwrap_or(0);
+    let irq_premise = Premise {
+        complete: Some(irq_complete),
+        window: Some("binned"),
+        largest_ns: irq_complete.then_some(longest_handler),
+        interrupts: Some(InterruptsPremise {
+            bin_ns: lag.bin_ns,
+            sources,
+            cpus,
+        }),
+        ..premise(
+            CLUSTER_INTERRUPTS,
+            Status::NotJudged,
+            format!(
+                "the longest interrupt {} and the busiest two adjacent {} ms bins {} on the \
+                 clusters' CPUs (threaded handlers, ksoftirqd and ktimers counted by their \
+                 time on the CPU); evidence that can refute the stated sources, never confirm \
+                 them",
+                us(longest_handler),
+                lag.bin_ns / 1_000_000,
+                us(busiest)
+            ),
+        )
+    };
+    vec![lag_premise, irq_premise]
 }
 
 /// The premise of a single-level plain lock, recorded as evidence (#124 B).
@@ -1627,7 +1857,12 @@ fn message_order(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
 pub fn conditions(premises: &[Premise]) -> Vec<Condition> {
     premises
         .iter()
-        .filter(|p| p.status != Status::Held && p.premise != SINGLE_LEVEL_LOCKS)
+        .filter(|p| {
+            p.status != Status::Held
+                && p.premise != SINGLE_LEVEL_LOCKS
+                && p.premise != DISPATCH_LAG
+                && p.premise != CLUSTER_INTERRUPTS
+        })
         .map(|p| {
             let (kind, severity, verb) = match p.status {
                 Status::Failed => ("premise_failed", Severity::Warning, "does not hold"),
@@ -1684,6 +1919,160 @@ pub fn write(log_dir: &Path, start_unix_ms: u64, end_unix_ms: u64, premises: &[P
 
 #[cfg(test)]
 mod tests {
+    /// #653: what a dispatch-lag measurement run records, and what it marks
+    /// incomplete.
+    mod dispatch_premises {
+        use super::super::*;
+        use crate::execution::{cpu_watch::protocol, sched_audit::PlannedCpus};
+
+        fn thread(tid: u32, cpus: Vec<u32>, max_ns: u64, overflows: u64) -> protocol::LagThread {
+            protocol::LagThread {
+                tid,
+                process: 1000,
+                cpus,
+                affinity_changes: 0,
+                waits: 600,
+                starved: 600,
+                starved_at_wake: 598,
+                max_ns,
+                sum_ns: max_ns * 100,
+                overflows,
+            }
+        }
+
+        fn lag(threads: Vec<protocol::LagThread>) -> protocol::Lag {
+            protocol::Lag {
+                threads,
+                interrupts: vec![
+                    protocol::IrqSource {
+                        kind: "hard".into(),
+                        number: Some(42),
+                        count: 10,
+                        max_ns: 7_000,
+                        sum_ns: 30_000,
+                    },
+                    protocol::IrqSource {
+                        kind: "ksoftirqd".into(),
+                        number: None,
+                        count: 3,
+                        max_ns: 20_000,
+                        sum_ns: 40_000,
+                    },
+                ],
+                cpus: vec![protocol::IrqCpu {
+                    cpu: 4,
+                    total_ns: 70_000,
+                    busiest_bin_ns: 25_000,
+                    busiest_pair_ns: 41_000,
+                }],
+                bin_ns: 10_000_000,
+                ..Default::default()
+            }
+        }
+
+        fn planned(tids: &[u32], cpus: Vec<u32>) -> Vec<PlannedCpus> {
+            vec![PlannedCpus {
+                member: "node:/k".into(),
+                tids: tids.iter().copied().collect(),
+                cpus: Some(cpus),
+            }]
+        }
+
+        #[test]
+        fn an_ordinary_run_records_neither() {
+            let none = DispatchInputs {
+                lag: None,
+                planned: planned(&[1], vec![4, 5]),
+                own: 1,
+            };
+            assert!(dispatch(&none).is_empty());
+        }
+
+        #[test]
+        fn a_complete_run_records_the_longest_lag_and_the_interrupts() {
+            let read = dispatch(&DispatchInputs {
+                lag: Some(lag(vec![
+                    thread(1, vec![4, 5], 9_000, 0),
+                    thread(2, vec![4, 5], 1_100_000, 0),
+                ])),
+                planned: planned(&[1, 2], vec![4, 5]),
+                own: 1,
+            });
+            let [l, i] = read.as_slice() else {
+                panic!("{read:?}")
+            };
+            assert_eq!((l.premise, l.status), (DISPATCH_LAG, Status::NotJudged));
+            assert_eq!((l.complete, l.largest_ns), (Some(true), Some(1_100_000)));
+            let threads = l.threads.as_ref().unwrap();
+            assert_eq!(threads[1].member.as_deref(), Some("node:/k"));
+            assert!(!l.detail.contains("not the plan's"), "{}", l.detail);
+            assert_eq!(
+                (i.premise, i.status),
+                (CLUSTER_INTERRUPTS, Status::NotJudged)
+            );
+            assert_eq!((i.complete, i.window), (Some(true), Some("binned")));
+            assert_eq!(i.largest_ns, Some(20_000));
+            let irq = i.interrupts.as_ref().unwrap();
+            assert_eq!(irq.cpus[0].busiest_pair_ns, 41_000);
+            assert!(i.detail.contains("never confirm"), "{}", i.detail);
+            // Neither raises a Health issue: the measurement is its own.
+            assert!(conditions(&read).is_empty());
+        }
+
+        #[test]
+        fn a_wait_not_timed_makes_the_figure_incomplete() {
+            let read = dispatch(&DispatchInputs {
+                lag: Some(lag(vec![
+                    thread(1, vec![4, 5], 9_000, 0),
+                    thread(2, vec![4, 5], 3_000, 2),
+                ])),
+                planned: planned(&[1, 2], vec![4, 5]),
+                own: 1,
+            });
+            let l = &read[0];
+            assert_eq!((l.complete, l.largest_ns), (Some(false), None));
+            assert!(!l.threads.as_ref().unwrap()[1].complete);
+            assert!(l.detail.contains("incomplete"), "{}", l.detail);
+            // So is a thread that found no place at all.
+            let mut no_place = lag(vec![thread(1, vec![4, 5], 9_000, 0)]);
+            no_place.thread_overflows = 1;
+            let l = &dispatch(&DispatchInputs {
+                lag: Some(no_place),
+                planned: planned(&[1], vec![4, 5]),
+                own: 1,
+            })[0];
+            assert_eq!(l.complete, Some(false));
+        }
+
+        #[test]
+        fn play_launchs_own_threads_are_left_out() {
+            let mut own = thread(7, vec![0, 1, 2], 5_000_000, 0);
+            own.process = 4242;
+            let read = dispatch(&DispatchInputs {
+                lag: Some(lag(vec![thread(1, vec![4, 5], 9_000, 0), own])),
+                planned: planned(&[1], vec![4, 5]),
+                own: 4242,
+            });
+            assert_eq!(read[0].largest_ns, Some(9_000));
+            assert_eq!(read[0].threads.as_ref().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn an_affinity_not_the_plans_is_named() {
+            let read = dispatch(&DispatchInputs {
+                lag: Some(lag(vec![thread(1, vec![4, 5, 6], 9_000, 0)])),
+                planned: planned(&[1], vec![4, 5]),
+                own: 1,
+            });
+            assert!(
+                read[0]
+                    .detail
+                    .contains("thread 1 ran on CPUs [4, 5, 6], not the plan's [4, 5]"),
+                "{}",
+                read[0].detail
+            );
+        }
+    }
 
     /// #236: `callback_costs` is judged node by node on each node's own
     /// process, so a loss in one ring leaves the other nodes held. A node no

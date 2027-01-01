@@ -348,6 +348,16 @@ impl SchedPlan {
         Some(out)
     }
 
+    /// The CPUs of the real-time nodes that may run on more than one CPU:
+    /// the planned clusters' (#653). Empty where every one is pinned to one.
+    pub fn cluster_cpus(&self) -> BTreeSet<u32> {
+        self.real_time_nodes()
+            .filter_map(|(_, t)| t.cpus.as_ref())
+            .filter(|c| c.cpus().len() > 1)
+            .flat_map(|c| c.cpus().iter().copied())
+            .collect()
+    }
+
     /// How many node FQNs got a non-default scheduling assignment. Reported
     /// by `run --check` so the "OK" line names what was actually resolved.
     pub fn assignment_count(&self) -> usize {

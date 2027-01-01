@@ -28,6 +28,13 @@ pub struct RealtimeSettings {
     /// host and slow the measured threads, so only a measurement run asks.
     #[serde(default)]
     pub measure_middleware: bool,
+    /// Measure the dispatch lag of real-time threads on CPU sets of more
+    /// than one CPU, and those CPUs' interrupt time (#653): attach the CPU
+    /// watch's wakeup, switch and interrupt programs and write
+    /// `dispatch_lag.json`. They run on every wakeup and switch of the host,
+    /// so only a measurement run asks.
+    #[serde(default)]
+    pub measure_dispatch: bool,
     /// Keep other programs off the real-time nodes' CPUs.
     #[serde(default)]
     pub partition_cpus: super::partition::PartitionCpus,

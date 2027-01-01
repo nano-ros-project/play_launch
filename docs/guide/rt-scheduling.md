@@ -2461,6 +2461,16 @@ held a callback for 692 ms.
     handler's cost, under the premise that hard interrupts do not nest,
     which the line names.
 
+  A run can refute a stated Δ and the stated interrupt sources, never
+  confirm them. `play_launch launch ... --measure-dispatch` (or
+  `realtime.measure_dispatch: true`) records, for each real-time thread that
+  may run on more than one CPU, how long it waited while a CPU of its set ran
+  less urgent work or nothing. It also records the interrupt time on those
+  CPUs. The results go to `dispatch_lag.json` and the run's `premises.json`.
+  It needs the CPU watch (`play_launch setcap --watch-cpus`). It slows every
+  wakeup and context switch on the host, so the run's timings are not a
+  normal run's.
+
   The cluster's bounds in the table do not change.
 
 With `--format json` each kind is an info finding, `response-kind`.

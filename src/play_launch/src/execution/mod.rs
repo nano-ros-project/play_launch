@@ -3,6 +3,8 @@ pub mod cgroup;
 pub mod context;
 pub mod cpu_watch;
 pub mod cpuset;
+#[cfg(test)]
+mod dispatch_lag_probe;
 pub mod e2e;
 pub mod host_model;
 pub mod intra_process_off;

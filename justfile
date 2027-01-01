@@ -401,7 +401,10 @@ check-bpf-loops:
         obj=tmp/watch.bpf.check.$arch.o
         clang -O2 -g -target bpf -mcpu=v3 -Wall -Werror -D__TARGET_ARCH_$arch \
             -c src/play_launch_bpf_helper/src/watch.bpf.c -o "$obj"
-        for prog in tp_btf/sched_switch tp_btf/sys_enter tp_btf/sys_exit; do
+        for prog in tp_btf/sched_switch tp_btf/sys_enter tp_btf/sys_exit \
+            tp_btf/sched_wakeup tp_btf/sched_wakeup_new tp_btf/sched_switch_lag \
+            tp_btf/irq_handler_entry tp_btf/irq_handler_exit tp_btf/softirq_entry \
+            tp_btf/softirq_exit; do
             echo -n "$arch $prog: "
             python3 scripts/bpf_cfg_acyclic.py "$obj" "$prog"
         done

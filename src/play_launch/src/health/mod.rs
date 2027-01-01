@@ -1236,6 +1236,7 @@ pub async fn run_health_task(inputs: HealthInputs) {
                 sched_conds.extend(premises::tie_conditions(&tie_inputs));
                 let mut read = read;
                 read.push(premises::callback_costs(&rows, jobs::expected_figures()));
+                read.extend(premises::dispatch(&premises::DispatchInputs::of_run()));
                 premises::after_loss(&mut read, &crate::interception::monitor::losses());
                 premise_windows.track(&mut read, unix_ms(now), &lock_inputs);
                 premises::write(&log_dir, started_ms, unix_ms(now), &read);

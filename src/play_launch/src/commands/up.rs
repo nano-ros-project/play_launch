@@ -123,6 +123,9 @@ pub fn handle_up(args: &cli::options::UpArgs) -> eyre::Result<()> {
     if args.common.contract_opts.measure_middleware {
         runtime_config.realtime.measure_middleware = true;
     }
+    if args.common.contract_opts.measure_dispatch {
+        runtime_config.realtime.measure_dispatch = true;
+    }
 
     // Print configuration summary
     info!("Configuration:");
@@ -375,6 +378,9 @@ pub(crate) async fn play(
     }
     if common.contract_opts.measure_middleware {
         runtime_config.realtime.measure_middleware = true;
+    }
+    if common.contract_opts.measure_dispatch {
+        runtime_config.realtime.measure_dispatch = true;
     }
     // Phase 102 M0: the fields the model's predicates read, for the
     // interceptor to read by introspection.
@@ -1904,22 +1910,41 @@ pub(crate) async fn play(
             // Without a CPU list the nodes may run anywhere, so no thread is
             // foreign to a CPU of theirs.
             let measure = runtime_config.realtime.measure_middleware;
+            // #653: the planned clusters' CPUs, where a dispatch-lag run was
+            // asked for and there is a cluster to measure.
+            let clusters = plan.cluster_cpus();
+            let dispatch = runtime_config
+                .realtime
+                .measure_dispatch
+                .then_some(clusters.clone());
+            if dispatch.as_ref().is_some_and(|c| c.is_empty()) {
+                warn!(
+                    "--measure-dispatch: nothing is measured, no planned real-time node may run \
+                     on more than one CPU"
+                );
+            }
+            let dispatch = dispatch.filter(|c| !c.is_empty());
+            let measuring = measure || dispatch.is_some();
             let cpus = plan.real_time_cpus();
             match cpus {
                 Some(cpus) if runtime_config.realtime.watch_cpus != cpu_watch::WatchCpus::Off => {
-                    match cpu_watch::start(&cpus, log_dir.clone(), measure).await {
+                    match cpu_watch::start(&cpus, log_dir.clone(), measure, dispatch.clone()).await
+                    {
                         Ok(()) => {
                             debug!("watching CPUs {cpus:?} for unplanned threads");
                             if measure {
                                 warn_measuring(&log_dir);
                             }
+                            if let Some(clusters) = &dispatch {
+                                warn_measuring_dispatch(&log_dir, clusters);
+                            }
                         }
                         // The helper holds its capabilities, so watching was
                         // meant: a refusal is a warning and a Health issue,
                         // never a run that looks watched (#229).
-                        Err(e) if e.asked || measure => warn!(
+                        Err(e) if e.asked || measuring => warn!(
                             "The real-time CPUs are not watched for unplanned threads{}: {}",
-                            if measure {
+                            if measuring {
                                 ", and nothing is measured"
                             } else {
                                 ""
@@ -1933,8 +1958,9 @@ pub(crate) async fn play(
                         ),
                     }
                 }
-                _ if measure => warn!(
-                    "--measure-middleware: nothing is measured, {}",
+                _ if measuring => warn!(
+                    "--measure-{}: nothing is measured, {}",
+                    if measure { "middleware" } else { "dispatch" },
                     if cpus.is_none() {
                         "the plan pins no real-time node to a CPU"
                     } else {
@@ -1953,6 +1979,9 @@ pub(crate) async fn play(
     } else {
         if runtime_config.realtime.measure_middleware {
             warn!("--measure-middleware: nothing is measured, the run has no real-time plan");
+        }
+        if runtime_config.realtime.measure_dispatch {
+            warn!("--measure-dispatch: nothing is measured, the run has no real-time plan");
         }
         (None, None, None)
     };
@@ -3791,6 +3820,22 @@ fn warn_measuring(log_dir: &std::path::Path) {
         log_dir.join(mj::FILE_NAME).display()
     );
     crate::util::run_log::record_measure_middleware();
+}
+
+/// Say, once, that this is a dispatch-lag measurement run (#653), and where
+/// its figures go.
+fn warn_measuring_dispatch(log_dir: &std::path::Path, clusters: &std::collections::BTreeSet<u32>) {
+    warn!(
+        "This is a dispatch-lag measurement run over CPUs {clusters:?}: wakeup, switch and \
+         interrupt programs are attached to every wakeup and context switch on this host (on \
+         host 118 about {} ns a switch with its wakeup). Do not read this run's timings as a \
+         normal run's. What was measured goes to {}",
+        crate::execution::cpu_watch::PROBE_NS_PER_SWITCH_DISPATCH_HOST118,
+        log_dir
+            .join(crate::execution::cpu_watch::DISPATCH_FILE)
+            .display()
+    );
+    crate::util::run_log::record_measure_dispatch();
 }
 
 #[cfg(test)]
