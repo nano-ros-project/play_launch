@@ -59,10 +59,10 @@ use crate::{Arrival, Core, Dispatch, Fact, Ns, Outcome, Release, Verdict};
 pub use ros_launch_manifest_cert::format::{
     AboveLoad as PoolAbove, BelowCase, CacheStream, Chain, Check, Cluster, ClusterCase,
     ClusterClaim, ClusterFacts, CoreCase as Case, CoreClaim as Claim, CoreFacts as Facts,
-    CoreTask as Task, ExternalLeg, Found, Hop, Leg, LockFacts, LockProtocol, Origin, PinnedBy,
-    Policy, Pool as PoolHead, PoolCase, PoolClaim, PoolFacts, PoolJob, Priority, Producer, REnds,
-    Releases, Route, RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts, Taker,
-    TaskRef as End, TaskTailCost as TailCost, Timer, Tree,
+    CoreTask as Task, CurveStream, ExternalLeg, Found, Hop, Leg, LockFacts, LockProtocol, Origin,
+    PinnedBy, Policy, Pool as PoolHead, PoolCase, PoolClaim, PoolFacts, PoolJob, Priority,
+    Producer, REnds, Releases, Route, RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts,
+    Taker, TaskRef as End, TaskTailCost as TailCost, Timer, Tree,
 };
 
 /// The case format this writes (`format` in rlm's document) where no
@@ -214,6 +214,14 @@ pub const FORMAT_TREES: u64 = 21;
 /// `sampled_route_sound`), and the producer must emit in order into it
 /// (`J + R + dmax <= T + best + dmin`).
 pub const FORMAT_SAMPLED: u64 = 19;
+
+/// Routes with curve hops (ros-contract v0.3.102, #237; play_launch #679):
+/// format 20 with `curve_streams`, each a hop into a callback whose
+/// releases are stated by its own period and jitter (an arrival curve), not
+/// carried by a stream. A curve hop is charged the producer's `R` and
+/// `dmax`, then the consumer's `R`, with no wait (`walkS`). The consumer
+/// must state its releases, and no cache hop may follow a curve hop.
+pub const FORMAT_CURVE: u64 = 22;
 
 /// The id of a system's format 21 copy ([`tree_system`]).
 pub fn tree_id(id: &str) -> String {
@@ -546,6 +554,9 @@ pub trait SystemCaseExt {
     /// `max_gap`; the stream's index. Only the routes copy states them
     /// (format 19, [`FORMAT_SAMPLED`]).
     fn push_cache(&mut self, stream: CacheStream, max_gap: Ns) -> u64;
+    /// Add a curve stream, once; its index. Only the routes copy states
+    /// them (format 22, [`FORMAT_CURVE`]).
+    fn push_curve(&mut self, stream: CurveStream) -> u64;
     /// [`SystemCase::joint`] without what only format 19 reads: its cache
     /// streams and its readers' tick gaps.
     fn plain_joint(&self) -> SystemCase;
@@ -571,8 +582,12 @@ impl SystemCaseExt for SystemCase {
             return None;
         }
         let mut copy = self.clone();
-        if copy.route_list().iter().any(|r| r.hops.is_some()) {
+        let hops = copy.route_list().iter().filter_map(|r| r.hops.as_deref());
+        if hops.clone().flatten().any(|h| matches!(h, Hop::Curve(_))) {
+            copy.format = FORMAT_CURVE;
+        } else if hops.count() > 0 {
             copy.format = FORMAT_SAMPLED;
+            copy.curve_streams = None;
         } else {
             strip_sampled(&mut copy);
         }
@@ -592,6 +607,17 @@ impl SystemCaseExt for SystemCase {
             &mut self.cases[ix(stream.consumer.case)].facts.tasks[ix(stream.consumer.task)];
         reader.timer = Some(Timer { max_gap });
         let list = self.cache_streams.get_or_insert_with(Vec::new);
+        match list.iter().position(|c| c == &stream) {
+            Some(k) => at(k),
+            None => {
+                list.push(stream);
+                at(list.len() - 1)
+            }
+        }
+    }
+
+    fn push_curve(&mut self, stream: CurveStream) -> u64 {
+        let list = self.curve_streams.get_or_insert_with(Vec::new);
         match list.iter().position(|c| c == &stream) {
             Some(k) => at(k),
             None => {
@@ -621,13 +647,15 @@ fn strip_sampled(s: &mut SystemCase) {
     }
 }
 
-/// The total ros-contract's checker finds for a format 19 route from
+/// The total ros-contract's checker finds for a format 19 or 22 route from
 /// `start` over `hops` (`walkS`): each task's claimed `R`, each releasing
-/// stream's `dmax`, and for each cache stream its `dmax` and its reader's
-/// tick gap and jitter. `Err` says why the walk does not go through, where
-/// the checker answers `unknown`: a task with no claim, a stream that is not
-/// from the task before it, a reader with no tick gap, or a producer that
-/// need not emit into the cache in order.
+/// stream's `dmax`, for each cache stream its `dmax` and its reader's tick
+/// gap and jitter, and for each curve stream its `dmax`. `Err` says why the
+/// walk does not go through, where the checker answers `unknown`: a task
+/// with no claim, a stream that is not from the task before it, a reader
+/// with no tick gap, a producer that need not emit into the cache in order,
+/// a curve consumer whose releases are not stated, or a cache hop after a
+/// curve hop.
 pub fn hops_total(s: &SystemCase, start: End, hops: &[Hop]) -> Result<Ns, String> {
     let task = |e: End| &s.cases[ix(e.case)].facts.tasks[ix(e.task)];
     let claimed = |e: End| {
@@ -636,7 +664,7 @@ pub fn hops_total(s: &SystemCase, start: End, hops: &[Hop]) -> Result<Ns, String
     };
     let mut at_ = start;
     let mut total = claimed(at_)?;
-    for hop in hops {
+    for (i, hop) in hops.iter().enumerate() {
         match *hop {
             Hop::Stream(k) => {
                 let st = s
@@ -683,12 +711,34 @@ pub fn hops_total(s: &SystemCase, start: End, hops: &[Hop]) -> Result<Ns, String
                     .saturating_add(reader.jitter)
                     .saturating_add(claimed(at_)?);
             }
-            // Format 22's curve hop (ros-contract v0.3.102): the engine
-            // writes none yet, and charges none, until #679.
+            // Format 22's curve hop (ros-contract v0.3.102, #679): the
+            // producer's `R` is already counted, then `dmax`, then the
+            // consumer's own `R`, with no wait: its stated releases are a
+            // premise about its arrivals, not a shaper.
             Hop::Curve(k) => {
-                return Err(format!(
-                    "curve hop {k}: the engine does not charge a curve hop yet (format 22, #679)"
-                ));
+                let st = s
+                    .curve_streams
+                    .as_deref()
+                    .and_then(|c| c.get(ix(k)))
+                    .ok_or_else(|| format!("no curve stream {k}"))?;
+                if st.producer != at_ {
+                    return Err(format!("curve stream {k} is not from the task before it"));
+                }
+                // Absent is proved, as rta-check reads a core's task.
+                if !matches!(task(st.consumer).releases, None | Some(Releases::Proved)) {
+                    return Err(format!(
+                        "the consumer of curve stream {k} states no releases of its own, so a \
+                         curve hop cannot enter it"
+                    ));
+                }
+                if hops[i + 1..].iter().any(|h| matches!(h, Hop::Cache(_))) {
+                    return Err(format!(
+                        "a cache hop after curve stream {k}: after a curve hop the walk follows \
+                         one job of the consumer, so no cache read after it is carried"
+                    ));
+                }
+                at_ = st.consumer;
+                total = total.saturating_add(st.dmax).saturating_add(claimed(at_)?);
             }
         }
     }
@@ -1453,21 +1503,76 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_curve_hop_is_refused_by_name_and_charged_nothing() {
-        let core = Core {
-            threads: vec![thread("hi", 20, 2, 10, 0)],
-            loads: Vec::new(),
-            blocking: Vec::new(),
+    /// Two cores, one thread each: `p` the producer, `c` a callback whose
+    /// releases are its own (an arrival curve), joined by curve stream 0.
+    fn curve_system(dmax: Ns) -> SystemCase {
+        let one = |name: &str, period: Ns| {
+            let core = Core {
+                threads: vec![thread(name, 20, 2, period, 0)],
+                loads: Vec::new(),
+                blocking: Vec::new(),
+            };
+            let v = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
+            case(&core, &v, name, producer(), NONE).expect("fits")
         };
-        let verdicts = analyse(std::slice::from_ref(&core)).verdicts.remove(0);
-        let c = case(&core, &verdicts, "one", producer(), NONE).expect("fits");
-        let s = system_case("one", producer(), vec![c], Vec::new());
-        let start = End { case: 0, task: 0 };
-        let total = hops_total(&s, start, &[]).expect("the task is claimed");
-        assert!(total > 0);
-        let err = hops_total(&s, start, &[Hop::Curve(0)]).expect_err("a curve hop is not charged");
-        assert!(err.contains("format 22") && err.contains("#679"), "{err}");
+        let mut s = system_case(
+            "curve",
+            producer(),
+            vec![one("p", 10), one("c", 7)],
+            Vec::new(),
+        );
+        let k = s.push_curve(CurveStream {
+            producer: End { case: 0, task: 0 },
+            consumer: End { case: 1, task: 0 },
+            dmax,
+        });
+        assert_eq!(k, 0);
+        s
+    }
+
+    #[test]
+    fn a_curve_hop_is_charged_its_delivery_then_the_consumers_response() {
+        let s = curve_system(3);
+        let p = End { case: 0, task: 0 };
+        let r = |e: End| s.claimed(e).expect("claimed");
+        let total = hops_total(&s, p, &[Hop::Curve(0)]).expect("a stated consumer");
+        assert_eq!(total, r(p) + 3 + r(End { case: 1, task: 0 }));
+        // The same stream, once.
+        let mut again = s.clone();
+        assert_eq!(
+            again.push_curve(s.curve_streams.as_ref().unwrap()[0].clone()),
+            0
+        );
+        // A route with a curve hop is written as format 22.
+        let mut w = s.clone();
+        w.push_route(Route {
+            start: p,
+            streams: Vec::new(),
+            bound: total,
+            entry: None,
+            hops: Some(vec![Hop::Curve(0)]),
+            silence: None,
+        });
+        assert_eq!(w.routes_copy().unwrap().format, FORMAT_CURVE);
+    }
+
+    #[test]
+    fn a_curve_hop_the_checker_refuses_is_refused_by_name() {
+        let s = curve_system(3);
+        let p = End { case: 0, task: 0 };
+        let c = End { case: 1, task: 0 };
+        let err = |s: &SystemCase, from: End, hops: &[Hop]| {
+            hops_total(s, from, hops).expect_err("refused")
+        };
+        assert!(err(&s, p, &[Hop::Curve(1)]).contains("no curve stream 1"));
+        assert!(err(&s, c, &[Hop::Curve(0)]).contains("not from the task before it"));
+        // A consumer a stream releases states no releases of its own.
+        let mut stream_released = s.clone();
+        stream_released.cases[1].facts.tasks[0].releases = Some(Releases::Stream);
+        assert!(err(&stream_released, p, &[Hop::Curve(0)]).contains("states no releases"));
+        // After a curve hop, no cache hop.
+        let e = err(&s, p, &[Hop::Curve(0), Hop::Cache(0)]);
+        assert!(e.contains("cache hop after curve stream 0"), "{e}");
     }
 
     #[test]
