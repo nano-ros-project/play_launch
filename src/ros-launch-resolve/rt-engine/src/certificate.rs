@@ -57,12 +57,12 @@ use crate::{Arrival, Core, Dispatch, Fact, Ns, Outcome, Release, Verdict};
 // the names this crate has always used. Their integers are unit-free; here
 // they are nanoseconds, and an index is a task's or a case's place.
 pub use ros_launch_manifest_cert::format::{
-    AboveLoad as PoolAbove, BelowCase, Chain, Check, Cluster, ClusterCase, ClusterClaim,
-    ClusterFacts, CoreCase as Case, CoreClaim as Claim, CoreFacts as Facts, CoreTask as Task,
-    ExternalLeg, Found, Leg, LockFacts, LockProtocol, Origin, PinnedBy, Policy, Pool as PoolHead,
-    PoolCase, PoolClaim, PoolFacts, PoolJob, Priority, Producer, REnds, Releases, Route,
-    RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts, Taker, TaskRef as End,
-    TaskTailCost as TailCost, Tree,
+    AboveLoad as PoolAbove, BelowCase, CacheStream, Chain, Check, Cluster, ClusterCase,
+    ClusterClaim, ClusterFacts, CoreCase as Case, CoreClaim as Claim, CoreFacts as Facts,
+    CoreTask as Task, ExternalLeg, Found, Hop, Leg, LockFacts, LockProtocol, Origin, PinnedBy,
+    Policy, Pool as PoolHead, PoolCase, PoolClaim, PoolFacts, PoolJob, Priority, Producer, REnds,
+    Releases, Route, RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts, Taker,
+    TaskRef as End, TaskTailCost as TailCost, Timer, Tree,
 };
 
 /// The case format this writes (`format` in rlm's document) where no
@@ -205,6 +205,15 @@ pub fn split_pairs(core: &Core) -> Core {
 /// `R_m` (on a case of origin `"actual"`); the others keep format 13's
 /// answers.
 pub const FORMAT_TREES: u64 = 21;
+
+/// The format of a system whose routes cross sampled hops (ros-contract
+/// v0.3.96, #225; play_launch #616): format 18 with `cache_streams`, each a
+/// stream into a cache that a timer task reads, a reader's `timer:
+/// {max_gap}`, and a route's `hops` in place of `streams`. A cache hop is
+/// charged `R + dmax + Tmax + J` of the reader (`walkS`,
+/// `sampled_route_sound`), and the producer must emit in order into it
+/// (`J + R + dmax <= T + best + dmin`).
+pub const FORMAT_SAMPLED: u64 = 19;
 
 /// The id of a system's format 21 copy ([`tree_system`]).
 pub fn tree_id(id: &str) -> String {
@@ -531,6 +540,13 @@ pub trait SystemCaseExt {
     fn routes_copy(&self) -> Option<SystemCase>;
     /// Its routes, none where it has none.
     fn route_list(&self) -> &[Route];
+    /// Add a cache stream, once, and state its reader a timer with tick gap
+    /// `max_gap`; the stream's index. Only the routes copy states them
+    /// (format 19, [`FORMAT_SAMPLED`]).
+    fn push_cache(&mut self, stream: CacheStream, max_gap: Ns) -> u64;
+    /// [`SystemCase::joint`] without what only format 19 reads: its cache
+    /// streams and its readers' tick gaps.
+    fn plain_joint(&self) -> SystemCase;
     /// Its chains, none where it has none.
     fn chain_list(&self) -> &[Chain];
 }
@@ -553,6 +569,11 @@ impl SystemCaseExt for SystemCase {
             return None;
         }
         let mut copy = self.clone();
+        if copy.route_list().iter().any(|r| r.hops.is_some()) {
+            copy.format = FORMAT_SAMPLED;
+        } else {
+            strip_sampled(&mut copy);
+        }
         copy.id = routes_id(&self.id);
         for c in &mut copy.cases {
             c.id = routes_id(&c.id);
@@ -564,9 +585,104 @@ impl SystemCaseExt for SystemCase {
         self.routes.as_deref().unwrap_or_default()
     }
 
+    fn push_cache(&mut self, stream: CacheStream, max_gap: Ns) -> u64 {
+        let reader =
+            &mut self.cases[ix(stream.consumer.case)].facts.tasks[ix(stream.consumer.task)];
+        reader.timer = Some(Timer { max_gap });
+        let list = self.cache_streams.get_or_insert_with(Vec::new);
+        match list.iter().position(|c| c == &stream) {
+            Some(k) => at(k),
+            None => {
+                list.push(stream);
+                at(list.len() - 1)
+            }
+        }
+    }
+
+    fn plain_joint(&self) -> SystemCase {
+        let mut j = self.joint();
+        strip_sampled(&mut j);
+        j
+    }
+
     fn chain_list(&self) -> &[Chain] {
         self.chains.as_deref().unwrap_or_default()
     }
+}
+
+/// `s` without format 19's cache streams and tick gaps.
+fn strip_sampled(s: &mut SystemCase) {
+    s.cache_streams = None;
+    for t in s.cases.iter_mut().flat_map(|c| &mut c.facts.tasks) {
+        t.timer = None;
+    }
+}
+
+/// The total ros-contract's checker finds for a format 19 route from
+/// `start` over `hops` (`walkS`): each task's claimed `R`, each releasing
+/// stream's `dmax`, and for each cache stream its `dmax` and its reader's
+/// tick gap and jitter. `Err` says why the walk does not go through, where
+/// the checker answers `unknown`: a task with no claim, a stream that is not
+/// from the task before it, a reader with no tick gap, or a producer that
+/// need not emit into the cache in order.
+pub fn hops_total(s: &SystemCase, start: End, hops: &[Hop]) -> Result<Ns, String> {
+    let task = |e: End| &s.cases[ix(e.case)].facts.tasks[ix(e.task)];
+    let claimed = |e: End| {
+        s.claimed(e)
+            .ok_or_else(|| format!("task {} of case {} has no claim", e.task, e.case))
+    };
+    let mut at_ = start;
+    let mut total = claimed(at_)?;
+    for hop in hops {
+        match *hop {
+            Hop::Stream(k) => {
+                let st = s
+                    .streams
+                    .get(ix(k))
+                    .ok_or_else(|| format!("no stream {k}"))?;
+                if st.producer != at_ {
+                    return Err(format!("stream {k} is not from the task before it"));
+                }
+                at_ = st.consumer;
+                total = total.saturating_add(st.dmax).saturating_add(claimed(at_)?);
+            }
+            Hop::Cache(k) => {
+                let st = s
+                    .cache_streams
+                    .as_deref()
+                    .and_then(|c| c.get(ix(k)))
+                    .ok_or_else(|| format!("no cache stream {k}"))?;
+                if st.producer != at_ {
+                    return Err(format!("cache stream {k} is not from the task before it"));
+                }
+                let r = claimed(at_)?;
+                let p = task(at_);
+                if p.period == 0
+                    || p.jitter.saturating_add(r).saturating_add(st.dmax)
+                        > p.period.saturating_add(st.best).saturating_add(st.dmin)
+                {
+                    return Err(format!(
+                        "the writer of {} can emit out of order: its jitter, response and \
+                         delivery ({} ns) pass its period ({} ns)",
+                        st.endpoint,
+                        p.jitter.saturating_add(r).saturating_add(st.dmax),
+                        p.period
+                    ));
+                }
+                let reader = task(st.consumer);
+                let Some(Timer { max_gap }) = reader.timer else {
+                    return Err(format!("the reader of {} states no tick gap", st.endpoint));
+                };
+                at_ = st.consumer;
+                total = total
+                    .saturating_add(st.dmax)
+                    .saturating_add(max_gap)
+                    .saturating_add(reader.jitter)
+                    .saturating_add(claimed(at_)?);
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// The tasks with each one's tail charged to its cost: what the checker
