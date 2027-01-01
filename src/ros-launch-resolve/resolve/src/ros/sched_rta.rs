@@ -1851,38 +1851,15 @@ impl<'a> Builder<'a> {
                 .map(|t| t.priority)
         };
         // What the certificate can state (`certificate::case`): callbacks
-        // released periodically, of a known cost, one per thread or ordered
-        // by rank on a priority of the thread's own.
-        let several = |t: &Thread| t.callbacks.len() > 1;
+        // released periodically, of a known cost. A thread of several
+        // callbacks in rclcpp's order waits a pass, and a priority with two
+        // threads of several is stated at one rank (ros-contract #232).
         let unfit = core.threads.iter().find_map(|t| {
             if t.dispatch == Dispatch::Pooled {
                 return Some(format!(
                     "{} is a multi-threaded executor, which is analysed by standard \
                      analysis and not proved",
                     t.name
-                ));
-            }
-            if several(t) && t.dispatch != Dispatch::Ranked {
-                return Some(format!(
-                    "{} runs several callbacks in rclcpp's order, and the certificate states \
-                     one per thread, or several that run by rank",
-                    t.name
-                ));
-            }
-            // Beside threads of one callback each, a thread that runs by rank
-            // is stated with them ranked ahead (#234): its executor yields to
-            // them before each look. Beside another that runs several, no
-            // rank order states which runs first.
-            let ordered = t.callbacks.iter().any(|c| c.rank != t.callbacks[0].rank);
-            let several_equal = core
-                .threads
-                .iter()
-                .find(|o| o.name != t.name && o.priority == t.priority && o.callbacks.len() > 1);
-            if let (true, Some(o)) = (ordered, several_equal) {
-                return Some(format!(
-                    "{} runs its callbacks by rank at the priority of {}, which runs several, \
-                     and no rank relates the two",
-                    t.name, o.name
                 ));
             }
             // What keeps a callback from the certificate, named as it is
@@ -1953,6 +1930,7 @@ impl<'a> Builder<'a> {
             let lock = b.name == lock_name;
             (lock && unstated) || matches!(b.longest, Fact::Known(x) if x > 0) && !(judged && lock)
         });
+        let several = |t: &Thread| t.callbacks.len() > 1;
         for t in &core.threads {
             let equals: Vec<&Thread> = core
                 .threads
@@ -4586,13 +4564,6 @@ fn unfit_why(u: &ros_launch_rt_engine::certificate::Unfit) -> String {
             "nothing on this CPU is certified while a fact of it is missing ({m}), since a \
              certificate states every task and load of the CPU"
         ),
-        Unfit::SeveralCallbacks(t) => format!(
-            "{t} runs several callbacks in rclcpp's order, and the certificate states one per \
-             thread, or several that run by rank"
-        ),
-        Unfit::RanksInTie(t) => {
-            format!("{t} runs its callbacks by rank at another thread's priority")
-        }
         Unfit::NotPeriodic(c) => {
             format!("{c} is released with no period and jitter the certificate can state")
         }
@@ -4768,8 +4739,9 @@ fn ranked_beside_equals(core: &Core) -> bool {
 /// thread's less urgent callbacks once, and a case states one-callback
 /// threads of that priority ranked ahead of it.
 pub(crate) const RANKED_TIE_PREMISE: &str = "a thread that runs its callbacks by rank beside \
-     threads of its priority counts its less urgent callbacks once, and a case states those \
-     threads, where each runs one callback, ranked ahead of it: play_launch_container's \
+     threads of its priority counts its less urgent callbacks once, and a case states a thread \
+     of that priority that runs one callback ranked ahead of it, or, where one runs several, \
+     every callback of that priority at one rank: play_launch_container's \
      RankedExecutor yields before each look under SCHED_FIFO, which a ready thread of that \
      priority on its CPU then runs before its next callback (pinned by play_launch_container \
      test_ranked_executor Ranked.it_yields_to_its_equals_before_each_look; a SCHED_RR tie is not \
@@ -8495,9 +8467,10 @@ topics:
     }
 
     /// #429: a bound that a message keeps from a proof is marked so only where
-    /// the message is all that keeps it: on a CPU where a thread runs several
-    /// callbacks in rclcpp's order, that is named instead, and the bound is
-    /// not one Lean is asked about.
+    /// the message is all that keeps it. A CPU where a thread runs several
+    /// callbacks in rclcpp's order used to be such a reason; since ros-contract
+    /// #232 that thread is stated (its callbacks wait a pass), so the message
+    /// is named there too, and nothing about the CPU is.
     #[test]
     fn a_message_is_named_only_where_it_alone_keeps_a_proof_away() {
         let two = CONTRACT.replace(
@@ -8510,13 +8483,17 @@ topics:
         // Alone, detect's message is what keeps its bound from a proof.
         let r = on_quiet(CONTRACT, PLAN);
         assert!(path(&r, "/detect").message.is_some());
-        // With brake's two callbacks on the CPU, that is the reason.
+        // With brake's two callbacks on the CPU, stated as waiting a pass,
+        // the message is still what keeps it.
         let r = on_quiet(&two, PLAN);
         let d = path(&r, "/detect");
-        assert_eq!(d.message, None, "{:?}", d.kind);
+        assert!(d.message.is_some(), "{:?}", d.kind);
         match d.kind {
             Kind::Bounded { why, .. } => {
-                assert!(why.contains("several callbacks in rclcpp's order"), "{why}")
+                assert!(
+                    !why.contains("several callbacks in rclcpp's order"),
+                    "{why}"
+                )
             }
             k => panic!("{k:?}"),
         }
@@ -12312,9 +12289,7 @@ topics:
                         .collect(),
                     Kind::Bounded { why, .. } => {
                         let why = why.as_str();
-                        if why.contains("no rank relates") {
-                            "bounded: ranked thread tied with another (RanksInTie)".into()
-                        } else if why.contains("set late") {
+                        if why.contains("set late") {
                             "bounded: a timer can be set late (sleep_setup)".into()
                         } else if why.contains("released by a message")
                             || why.contains("is released when")
@@ -12450,12 +12425,13 @@ topics:
         );
     }
 
-    /// #234's control: two threads that both run by rank at one priority
-    /// take turns, which no rank order states, so neither is proved and the
-    /// reason names the other. Each still counts its less urgent callback
-    /// once in its analysed bound, which rests on the yield (#658).
+    /// Two threads that both run by rank at one priority take turns, which
+    /// no rank order states. Since ros-contract #232 the case states every
+    /// callback of that priority at one rank, which covers the turns, so each
+    /// is proved; each still counts its less urgent callback once, which rests
+    /// on the yield (#658), and the premise is named.
     #[test]
-    fn two_ranked_threads_at_one_priority_are_not_proved() {
+    fn two_ranked_threads_at_one_priority_are_proved_at_one_rank() {
         const TWO: &str = r#"<launch>
   <node_container pkg="rclcpp_components" exec="component_container" name="one" namespace="/">
     <composable_node pkg="p" plugin="p::A" name="a"/>
@@ -12492,7 +12468,7 @@ overrides:
         let r = run_in(TWO, &contract, plan, &q, false, false);
         for n in ["/a", "/b", "/c", "/d"] {
             assert!(
-                matches!(kind(&r, n), Kind::Bounded { why, .. } if why.contains("no rank relates")),
+                matches!(kind(&r, n), Kind::Proved { .. }),
                 "{n}: {:?}",
                 kind(&r, n)
             );
@@ -12501,8 +12477,9 @@ overrides:
     }
 
     /// #658: a thread that runs by rank beside a thread of its priority that
-    /// runs several callbacks in rclcpp's order. No case states the two, so
-    /// nothing is proved, yet the ranked thread's analysed bound counts its
+    /// runs several callbacks in rclcpp's order. Since ros-contract #232 the
+    /// case states the two at one rank, the rclcpp thread's callbacks waiting
+    /// a pass, so the bound is proved; it still counts the ranked thread's
     /// less urgent callback once, which holds only because its executor
     /// yields: the premise is named. The same container under SCHED_DEADLINE
     /// gets no bound from the ranked window, and no premise.
@@ -12556,7 +12533,7 @@ overrides:
         );
         for n in ["/a", "/b"] {
             assert!(
-                matches!(kind(&fifo, n), Kind::Bounded { .. }),
+                matches!(kind(&fifo, n), Kind::Proved { .. }),
                 "{n}: {:?}",
                 kind(&fifo, n)
             );
