@@ -2533,10 +2533,28 @@ The word names Δ by its source: `measured: a figure of a run, not a
 guarantee`, or `ASSUMED: stated, not measured`. A Δ below 1 ms also says
 that #407 measured rare stalls of about 1 ms on a loaded PREEMPT_RT host,
 which a smaller lag does not cover. A Δ with no source is no premise: the
-case is not written. Until play_launch records the dispatch lag and the
-interrupt time of a run, and `check --against` lowers a cluster's bounds
-where a run shows more (#653), a Certified cluster bound is backed only by
-that named assumption.
+case is not written. A Certified cluster bound is backed by that named
+assumption.
+
+A run can refute it. `check --explain --against <run>` with a run made with
+`--measure-dispatch` judges each cluster against what the run recorded, and
+only those clusters. A bound from a cluster loses its Certified word, naming
+why, where the run shows any of these:
+
+- a thread on the cluster's CPUs that waited longer than the stated Δ while
+  a CPU of its set ran less urgent work or nothing;
+- an interrupt that ran longer than its stated source's cost. An interrupt
+  is matched to a source whose name holds `irq <N>`, a softirq's name such as
+  `net_rx`, `ksoftirqd` or `ktimers`, and otherwise held to the largest
+  stated cost;
+- a CPU whose busiest two adjacent 10 ms bins held more interrupt time than
+  the stated sources charge over 10 ms;
+- a figure the run could not count completely, which is unknown.
+
+Where only the lag was past, the note also gives the claim at the run's lag,
+as a figure of that run, not a bound. A run that measured nothing changes
+nothing. A run never confirms Δ or the sources: one that shows no more than
+they state leaves the bound Certified on the same assumption.
 
 A chain is Certified only where the checker certified its route and every hop
 is Certified; a hop with no bound reported reads Analysed, never Certified by
