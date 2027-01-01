@@ -1194,7 +1194,10 @@ mod classify_tests {
         );
         // The comments are comments; the key's lines sit under a target.
         assert!(text.lines().all(|l| l.starts_with('#')), "{text}");
-        assert!(lines.starts_with("    middleware_tasks:\n      rmw_fastrtps_cpp:\n"), "{lines}");
+        assert!(
+            lines.starts_with("    middleware_tasks:\n      rmw_fastrtps_cpp:\n"),
+            "{lines}"
+        );
 
         // The key parses as ros-contract's `measured.<target>` terms
         // (v0.3.102, #171), with what the run observed.
@@ -1203,12 +1206,14 @@ mod classify_tests {
         let measured: ros_launch_manifest_types::measured::Measured =
             serde_yaml_ng::from_str(yaml.trim_start_matches("measured:\n").trim_end())
                 .unwrap_or_else(|e| panic!("{e}:\n{yaml}"));
-        let task = &measured.targets["posix"].middleware_tasks["rmw_fastrtps_cpp"]["receive_recvUC"];
+        let task =
+            &measured.targets["posix"].middleware_tasks["rmw_fastrtps_cpp"]["receive_recvUC"];
         assert_eq!(task.count, 1);
         assert_eq!(task.matcher.comm, "recvUC");
-        let timer = &measured.targets["posix"].middleware_tasks["rmw_fastrtps_cpp"]["timer_periodic"];
+        let timer =
+            &measured.targets["posix"].middleware_tasks["rmw_fastrtps_cpp"]["timer_periodic"];
         assert_eq!(timer.count, 1);
-        assert!(lines.contains("period: { min: 9.000ms"), "{lines}");
+        assert!(lines.contains("period: { min: 9000.0us"), "{lines}");
         assert!(lines.contains("jitter: { max: 1000.0us"), "{lines}");
     }
 }

@@ -70,7 +70,12 @@ pub fn handle_measure(args: &MeasureArgs) -> eyre::Result<()> {
             );
             print!("{}", render_calls(&snap, &model));
             // Discovery needs no events either (#264).
-            print!("{}", render_discovery(&args.run_dir, &model));
+            let discovery = render_discovery(&args.run_dir, &model);
+            print!("{discovery}");
+            if let Some(m) = &middleware {
+                let target = model.meta.target.as_deref().unwrap_or("posix");
+                print!("{}", after_measured(&discovery, &m.lines, target));
+            }
             return Ok(());
         }
     };
@@ -1187,6 +1192,18 @@ fn interception_dir(run_arg: &Path) -> PathBuf {
 
 /// `alarm` (a `measured.<target>` block, or comments only) with the K59
 /// facts this run gives (#583) added under the same target.
+/// `lines` under `measured.<target>`, printed after `before`: under the
+/// `measured:` key `before` opened, or under one of their own.
+fn after_measured(before: &str, lines: &str, target: &str) -> String {
+    if lines.is_empty() {
+        String::new()
+    } else if before.contains("\nmeasured:\n") || before.starts_with("measured:\n") {
+        format!("  {target}:\n{lines}")
+    } else {
+        format!("\nmeasured:\n  {target}:\n{lines}")
+    }
+}
+
 /// `lines` under `measured.<target>`: appended to `alarm`'s block for the
 /// target where it has one, else under a block of their own.
 fn with_lines(alarm: String, lines: &str, target: &str) -> String {
