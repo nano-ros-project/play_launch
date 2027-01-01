@@ -145,6 +145,11 @@ const LAG_CPUS: usize = 64;
 const IRQS: usize = 1024;
 const SOFTIRQS: usize = 16;
 const IRQ_BIN_NS: u64 = 10_000_000;
+/// What a CPU running nothing is to the comparison (watch.bpf.c's
+/// `LAG_IDLE_PRIO`): less urgent than any priority.
+const LAG_IDLE_PRIO: i32 = 1000;
+// Less urgent than any priority a thread can have (139, the weakest nice).
+const _: () = assert!(LAG_IDLE_PRIO > 139);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -354,7 +359,7 @@ impl Watch {
                     .filter(|&&c| (c as usize) < LAG_CPUS)
                     .fold(0u64, |m, &c| m | 1 << c);
                 // SAFETY: within the mapping, before anything is attached.
-                unsafe { (&raw mut (*record).cluster_mask).write_volatile(mask) };
+                unsafe { init_lag(record, mask) };
                 for (name, event) in LAG_PROGRAMS {
                     let p: &mut BtfTracePoint = bpf
                         .program_mut(name)
@@ -690,6 +695,25 @@ fn usage(cpu: u32, c: &Cpu, now: u64) -> CpuUsage {
     out
 }
 
+/// Set the clusters' CPUs, and make every CPU read as idle until its first
+/// switch after the programs
+/// attach (#691 review): the map starts zeroed, and a zero is the most
+/// urgent priority, so a CPU idle at attach, which does not switch until
+/// something lands on it, would never starve a thread waiting on its set,
+/// and the lag would come out short. Read as idle it over-counts until that
+/// switch, which is the safe side.
+///
+/// # Safety
+/// `record` points to a `LagRecord` no program is attached to yet.
+unsafe fn init_lag(record: *mut LagRecord, cluster_mask: u64) {
+    // SAFETY: within the record, as the caller promises.
+    unsafe { (&raw mut (*record).cluster_mask).write_volatile(cluster_mask) };
+    for k in 0..LAG_CPUS {
+        // SAFETY: within the record, as the caller promises.
+        unsafe { (&raw mut (*record).cpu_prio[k]).write_volatile(LAG_IDLE_PRIO) };
+    }
+}
+
 /// Map the whole of an array map. Reading a mapping needs no capability, while
 /// before Linux 6.4 every `bpf(2)` call does on a host that disables
 /// unprivileged BPF.
@@ -985,5 +1009,44 @@ mod syscall_table_tests {
         let got: Vec<i64> = rows.iter().map(|r| i64::from(r.0)).collect();
         let want: Vec<i64> = libc_nrs;
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod lag_tests {
+    use super::*;
+
+    /// #691 review: on a zeroed map every CPU would read as running the most
+    /// urgent priority until it switched, so a CPU idle at attach would hide
+    /// a thread's lag. `start` sets the record up through `init_lag`, after
+    /// which each reads as idle.
+    #[test]
+    fn every_cpu_reads_as_idle_before_its_first_switch() {
+        let mut record: Box<std::mem::MaybeUninit<LagRecord>> = Box::new_zeroed();
+        let at = record.as_mut_ptr();
+        // SAFETY: a zeroed LagRecord is valid (integers only), and nothing
+        // else sees it.
+        unsafe {
+            assert!(
+                (*at).cpu_prio.iter().all(|&p| p == 0),
+                "the map starts zeroed"
+            );
+            init_lag(at, 0b1100);
+            assert_eq!((*at).cluster_mask, 0b1100);
+            assert!(
+                (*at).cpu_prio.iter().all(|&p| p == LAG_IDLE_PRIO),
+                "every CPU reads as idle"
+            );
+        }
+    }
+
+    /// The idle priority here is the program's.
+    #[test]
+    fn the_idle_priority_is_the_programs() {
+        let source = include_str!("watch.bpf.c");
+        assert!(
+            source.contains(&format!("#define LAG_IDLE_PRIO {LAG_IDLE_PRIO}\n")),
+            "watch.bpf.c's LAG_IDLE_PRIO differs"
+        );
     }
 }

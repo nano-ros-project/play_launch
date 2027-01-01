@@ -691,7 +691,10 @@ out:
 #define LAG_THREAD_PROBES 8
 #define LAG_CPUS 64
 /* What a CPU running nothing (its idle task) is, for the comparison: less
- * urgent than any priority. */
+ * urgent than any priority. src/watch.rs writes it into every slot of
+ * `cpu_prio` before the programs count, so a CPU that has not switched since
+ * they attached reads as idle (over-counting until its first switch), not
+ * as the zero a fresh map holds, the most urgent priority. */
 #define LAG_IDLE_PRIO 1000
 #define IRQS 1024
 #define SOFTIRQS 16
@@ -872,6 +875,9 @@ static __attribute__((always_inline)) void lag_ready(struct lag *l, struct task_
 			placed = 1; /* already waiting */
 			continue;
 		}
+		/* A switch on another CPU may read the slot between the swap and
+		 * the writes below. Then the thread was switched in at once, so the
+		 * wait that is lost had no lag. */
 		if (!w->tid && __sync_val_compare_and_swap(&w->tid, 0, tid) == 0) {
 			w->tgid = tgid;
 			w->prio = prio;

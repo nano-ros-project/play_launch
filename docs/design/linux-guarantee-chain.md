@@ -265,6 +265,16 @@ What is counted:
   and backs nothing.
 - **The affinity.** The thread's affinity at its last wakeup is recorded
   beside the plan's CPUs, and a difference is named.
+- **Before a CPU's first switch.** Every CPU reads as idle until it first
+  switches after the programs attach: the helper writes the idle priority
+  into each slot before they count. A fresh map's zero would read as the most
+  urgent priority, so a CPU idle at attach, which does not switch until
+  something lands on it, would hide exactly the lag #407 found. Read as
+  idle, it over-counts until that switch, the safe side.
+- **Not covered.** A waiting thread whose priority changes while it waits
+  (a priority-inheritance boost or unboost) keeps the priority it woke with.
+  A CPU whose running thread changes priority without switching keeps its
+  old priority here. Either can make the figure short or long.
 - **Interrupt time, on the clusters' CPUs only.**
   - Hard interrupts' handlers and softirqs are counted by their tracepoints.
   - On PREEMPT_RT most handlers run as `irq/N` threads, and softirqs in
