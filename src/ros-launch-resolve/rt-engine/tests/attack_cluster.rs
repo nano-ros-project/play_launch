@@ -1042,3 +1042,123 @@ fn the_lagged_attack_notices_a_longer_lag_a_stall_and_a_hidden_interrupt() {
     );
     assert!(over > 0, "an interrupt left out went unnoticed");
 }
+
+/// The first lagged simulator of #653, kept as a test of ros-contract's lag
+/// premise (`ObeysLag`, ros-contract #228): here any release or completion,
+/// less urgent ones included, may keep the CPUs as they were for up to Δ, as
+/// Linux's push and pull run on every one. `lagEvents` counts only events at
+/// least as urgent, so this is expected to pass a claim today: the gap stays
+/// visible until the theorem counts every event or states why a less urgent
+/// one cannot extend a lag.
+fn simulate_any_event_lag(c: &Lagged, lag: Ns, dense: bool, length: Ns, r: &mut Random) -> Vec<Ns> {
+    let n = c.tasks.len();
+    let m = c.cpus as usize;
+    let mut releases: Vec<VecDeque<Ns>> = c
+        .tasks
+        .iter()
+        .map(|t| {
+            let a = Arrival {
+                period: t.period,
+                jitter: t.jitter,
+            };
+            arrivals(a, 0, dense, length, r)
+        })
+        .collect();
+    let mut irq_next: Vec<Ns> = c.irq.iter().map(|s| r.below(s.period)).collect();
+    let prefer: Vec<u64> = (0..n).map(|_| r.below(1000)).collect();
+    let mut queue: Vec<VecDeque<(Ns, Ns)>> = vec![VecDeque::new(); n];
+    let mut longest = vec![0; n];
+    let mut on: Vec<Option<usize>> = vec![None; m];
+    let mut irq_left: Vec<Ns> = vec![0; m];
+    let mut lag_until: Ns = 0;
+    let mut event = false;
+    for now in 0..length * 3 {
+        for (i, rel) in releases.iter_mut().enumerate() {
+            while rel.front().is_some_and(|&at| at <= now) {
+                let at = rel.pop_front().unwrap();
+                queue[i].push_back((at, c.tasks[i].cost));
+                event = true;
+            }
+        }
+        for (s, next) in c.irq.iter().zip(irq_next.iter_mut()) {
+            if *next <= now {
+                irq_left[r.below(m as u64) as usize] += s.cost;
+                *next = now + s.period;
+            }
+        }
+        if event {
+            let d = if dense { lag } else { r.below(lag + 1) };
+            lag_until = lag_until.max(now + d);
+            event = false;
+        }
+        for slot in on.iter_mut() {
+            if slot.is_some_and(|i| queue[i].is_empty()) {
+                *slot = None;
+            }
+        }
+        if now >= lag_until {
+            let mut ready: Vec<usize> = (0..n).filter(|&i| !queue[i].is_empty()).collect();
+            ready.sort_by_key(|&i| (c.tasks[i].level, prefer[i]));
+            ready.truncate(m);
+            for slot in on.iter_mut() {
+                if slot.is_some_and(|i| !ready.contains(&i)) {
+                    *slot = None;
+                }
+            }
+            for i in ready {
+                if !on.contains(&Some(i))
+                    && let Some(slot) = on.iter_mut().find(|s| s.is_none())
+                {
+                    *slot = Some(i);
+                }
+            }
+        }
+        for cpu in 0..m {
+            if irq_left[cpu] > 0 {
+                irq_left[cpu] -= 1;
+                continue;
+            }
+            let Some(i) = on[cpu] else { continue };
+            let job = queue[i].front_mut().unwrap();
+            job.1 -= 1;
+            if job.1 == 0 {
+                let (at, _) = queue[i].pop_front().unwrap();
+                longest[i] = longest[i].max(now + 1 - at);
+                event = true;
+            }
+        }
+        if now >= length && queue.iter().all(VecDeque::is_empty) {
+            break;
+        }
+    }
+    longest
+}
+
+/// ros-contract #228: with a lag after any event, less urgent ones
+/// included, a response passes its claim today. nros 241 ruled these runs
+/// outside `ObeysLag`, the claim's premise, and v0.3.105 adds format 12's
+/// `lag_events: any` (`ObeysLagAny`), which counts every event. Once
+/// play_launch writes it, this simulator is to be pointed at that answer,
+/// where it should stop exceeding.
+#[test]
+fn a_lag_after_a_less_urgent_event_passes_a_claim_today() {
+    let mut over = 0;
+    for seed in 1..300 {
+        let mut r = Random::new(seed);
+        let c = random_lagged(&mut r);
+        let bounds = global_fp_lag_irq(c.cpus, &c.tasks, c.lag, &c.irq);
+        if bounds.iter().any(Option::is_none) {
+            continue;
+        }
+        for dense in [true, false, false] {
+            let seen = simulate_any_event_lag(&c, c.lag, dense, 3_000, &mut r);
+            for (b, s) in bounds.iter().zip(seen) {
+                over = over.max(s.saturating_sub(b.unwrap()));
+            }
+        }
+    }
+    assert!(
+        over > 0,
+        "no claim passed: ros-contract #228's gap no longer shows, so look again"
+    );
+}

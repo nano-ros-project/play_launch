@@ -2701,6 +2701,16 @@ which a smaller lag does not cover. A Δ with no source is no premise: the
 case is not written. A Certified cluster bound is backed by that named
 assumption.
 
+The word also names the lag premise of ros-contract's format 12 today
+(`ObeysLag`): each wait is counted from the waiting thread's own last release
+or completion at least as urgent. Linux's push and pull run on every event,
+so a less urgent thread's wake-up can extend a wait, and a lag measured after
+any event, as a run's records measure it, does not establish that premise
+(ros-contract #228). ros-contract v0.3.105 adds `lag_events: any`, which
+counts every event on the cluster; until play_launch writes it, the premise
+stays named, and the attack simulation keeps a test that shows a lag after a
+less urgent event passing a claim.
+
 A run can refute it. `check --explain --against <run>` with a run made with
 `--measure-dispatch` judges each cluster against what the run recorded, and
 only those clusters. A bound from a cluster loses its Certified word, naming

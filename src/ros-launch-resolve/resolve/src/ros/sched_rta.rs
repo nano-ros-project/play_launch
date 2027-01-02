@@ -5403,12 +5403,20 @@ const STALL_407: Ns = 1_000_000;
 /// that shows no longer lag, a smaller Δ is an assumption that real
 /// hardware has beaten.
 fn stall_note(lag: Ns) -> String {
-    if lag >= STALL_407 {
-        return String::new();
+    // ros-contract's `ObeysLag` counts each wait from the waiting thread's
+    // own last event at least as urgent; a lag measured per single lag after
+    // any event, as play_launch's run records measure it, does not establish
+    // that (ros-contract #228, nros 241's ruling). Until format 12 states
+    // `lag_events: any` (ros-contract v0.3.105), the premise is named.
+    let mut out = "; counted from a waiting thread's own last release or completion at least \
+                   as urgent (ros-contract's ObeysLag), which a lag measured after any event, \
+                   as a run's records measure it, does not establish (ros-contract #228)"
+        .to_string();
+    if lag < STALL_407 {
+        out += "; #407 measured rare stalls of about 1 ms on a loaded PREEMPT_RT host, which a \
+                smaller lag does not cover";
     }
-    "; #407 measured rare stalls of about 1 ms on a loaded PREEMPT_RT host, which a smaller \
-     lag does not cover"
-        .into()
+    out
 }
 
 /// Why a system has no restated one (#206), naming its callbacks.
@@ -11648,6 +11656,7 @@ interrupts:
             };
             assert!(said.contains(want), "{want}: {said}");
             assert_eq!(said.contains("#407 measured rare stalls"), note, "{said}");
+            assert!(said.contains("(ros-contract #228)"), "{said}");
         }
         for want in [
             "a dispatch lag of 0.03 ms (measured: a figure of a run, not a guarantee;",
