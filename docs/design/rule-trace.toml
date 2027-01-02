@@ -87,7 +87,7 @@ id = "pool-serialised"
 title = "A stock multi-threaded executor, serialised onto one CPU"
 code = ["pool::serialized"]
 tests = ["no_response_of_a_pool_exceeds_its_bound", "a_pool_on_several_cpus_is_serialised", "a_pool_s_serialised_core_has_its_arithmetic_checked"]
-lean_none = "the reduction of the pool to one serialised core is not proved (ros-contract #172); the serialised core's arithmetic is checked"
+lean_none = "the reduction to one serialised core is proved (`pool_serialised_sound`, `poolCheck_sound`) for a work-conserving pool, which is assumed of rclcpp's executor where it cannot starve a callback; the serialised core's arithmetic is checked"
 
 [[analysis]]
 id = "late-timers"

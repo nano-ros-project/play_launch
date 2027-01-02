@@ -891,8 +891,10 @@ pub struct Responses {
     /// Each multi-threaded executor's serialised core as a case (#35,
     /// ros-contract #172), with the callback of each task. Its claims are the
     /// executor's callbacks whose bound the core gives; the checker judges
-    /// their arithmetic only, since the reduction to that core is not proved
-    /// yet, so each stays bounded.
+    /// their arithmetic only. The reduction to that core is proved for an
+    /// executor that is work-conserving (`pool_serialised_sound`). That is
+    /// pinned by a test for play_launch's pinned container and assumed of
+    /// rclcpp's, and proved of neither, so each stays bounded.
     pub pool_twins: Vec<(Case, Vec<String>)>,
     /// Each cluster under global fixed priority (#407, ros-contract format 12):
     /// its CPUs, and its case with the thread of each task, or why none is
@@ -7957,9 +7959,10 @@ impl Responses {
         if pool.1 > 0 {
             note += &format!(
                 ", and the arithmetic of {} of {} claims of a multi-threaded executor serialised \
-                 onto one CPU, an arithmetic check only: the reduction to that core is not \
-                 proved (ros-contract #172), and no executor whose callbacks can be starved \
-                 has a bound (#572)",
+                 onto one CPU, an arithmetic check only: the reduction to that core is proved \
+                 for a work-conserving executor (ros-contract's pool_serialised_sound), which \
+                 is pinned, not proved, for play_launch's pinned container and assumed of \
+                 rclcpp's, and no executor whose callbacks can be starved has a bound (#572)",
                 pool.0, pool.1
             );
         }
@@ -19219,7 +19222,10 @@ overrides:
             r.lean
                 .as_deref()
                 .is_some_and(|l| l.contains("serialised onto one CPU")
-                    && l.contains("an arithmetic check only")),
+                    && l.contains("an arithmetic check only")
+                    && l.contains("pinned, not proved, for play_launch's pinned container")
+                    && l.contains("assumed of rclcpp's")
+                    && !l.contains("is not proved")),
             "{:?}",
             r.lean
         );
