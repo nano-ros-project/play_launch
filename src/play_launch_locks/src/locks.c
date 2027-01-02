@@ -447,8 +447,13 @@ static const void *held_mw_below(int below) {
 // `lock` was taken with another middleware lock held (#628).
 static void nested_under(const void *lock, int at) {
     const void *outer = held_mw_below(at);
-    struct pl_lock_slot *s = outer ? slot_of(lock) : 0;
-    if (!s) return;
+    if (!outer) return;
+    struct pl_lock_slot *s = slot_of(lock);
+    if (!s) {
+        // No slot for it: counted, never dropped in silence (#751).
+        atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
+        return;
+    }
     atomic_fetch_add_explicit(&s->nested, 1, memory_order_relaxed);
     atomic_store_explicit(&s->outer, (uintptr_t)outer, memory_order_relaxed);
 }
@@ -460,7 +465,10 @@ static void cond_wait_holding(void) {
     inside = 1;
     const void *outer = held_mw_below(depth);
     struct pl_lock_slot *s = outer ? slot_of(outer) : 0;
-    if (s) atomic_fetch_add_explicit(&s->cond_inside, 1, memory_order_relaxed);
+    if (s)
+        atomic_fetch_add_explicit(&s->cond_inside, 1, memory_order_relaxed);
+    else if (outer)
+        atomic_fetch_add_explicit(&lost, 1, memory_order_relaxed);
     inside = 0;
 }
 
