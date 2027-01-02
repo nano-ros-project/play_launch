@@ -7,5 +7,7 @@
   extension's check that reads `reaction_total` are a warning that names the
   missing fact, and the `--explain` table prints "not bounded". They stay
   errors where the stated terms alone pass the deadline. The model no longer
-  carries a `route_ms` for such a level, and it now lists a level whose
-  detection or route is unknown, which a run used to judge the hazard without.
+  carries a `route_ms` for such a level, so a run says that the level's
+  commands are not judged (`safe-state-unjudged`) where it used a bound that
+  was too short. The model now also lists a level whose detection or route is
+  unknown, which a run used to judge the hazard without.
