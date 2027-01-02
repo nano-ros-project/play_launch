@@ -629,8 +629,8 @@ pub enum RouteVerdict {
     /// takes to its first task where the checker did not count it
     /// ([`RouteCase::entry`]), in words; `total` counts it either way.
     /// `clocks` names each cache's reader whose tick gap is its nominal
-    /// period (format 19, #616): that its clock does not drift against the
-    /// reference is assumed, not measured (#583). `curves` names each curve
+    /// period (format 19, #616): that its clock neither drifts against the
+    /// reference nor is slewed by NTP is assumed, not measured (#583, #707). `curves` names each curve
     /// hop's producer and consumer (format 22, #679): that the consumer's
     /// stated releases count the producer's messages with every other
     /// publisher's, and that the producer's first job reading the change
@@ -721,7 +721,7 @@ impl ChainResponse {
                     assuming.push(format!("each stated leg holds ({})", legs.join(", ")));
                 }
                 for c in clocks {
-                    assuming.push(format!("{c}'s clock does not drift"));
+                    assuming.push(format!("{c}'s clock does not drift and is not slewed"));
                 }
                 assuming.extend(curve_assumptions(curves));
                 Word::Certified { assuming }
@@ -9413,7 +9413,7 @@ fn route_words(v: &RouteVerdict) -> String {
             },
             clocks
                 .iter()
-                .map(|c| format!(", ASSUMED: {c}'s clock does not drift"))
+                .map(|c| format!(", ASSUMED: {c}'s clock does not drift and is not slewed"))
                 .collect::<String>(),
             curve_assumptions(curves)
                 .iter()
@@ -15578,7 +15578,7 @@ overrides:
         );
         let table = r.render();
         assert!(
-            table.contains("ASSUMED: /detect/watch's clock does not drift"),
+            table.contains("ASSUMED: /detect/watch's clock does not drift and is not slewed"),
             "{table}"
         );
         // Twin: lidar's period below its jitter, response and delivery.

@@ -445,7 +445,7 @@ evidence = [
 id = "P8"
 [property.static]
 status = "partial"
-note = "Jitter ranges are checked, and a chain whose `max_jitter` is below its sampling jitter is a warning. A real-time path's and a chain's `max_jitter` is judged against its analysed response time less its best case (`response-jitter`, `chain-response-jitter`); the best case is a stated or measured `min_latency`, else 0, so a missing one makes the verdict looser, never wrong. Clock drift has no model."
+note = "Jitter ranges are checked, and a chain whose `max_jitter` is below its sampling jitter is a warning. A real-time path's and a chain's `max_jitter` is judged against its analysed response time less its best case (`response-jitter`, `chain-response-jitter`); the best case is a stated or measured `min_latency`, else 0, so a missing one makes the verdict looser, never wrong. Clock drift and slewing have no model: a response time takes the host's clocks to run at the rate of real time, and `check --explain` lists that as assumed."
 evidence = [{ kind = "rule", ref = "response-jitter" }, { kind = "rule", ref = "chain-response-jitter" }, { kind = "test", ref = "the_attack_notices_a_best_case_too_high" }]
 [property.runtime]
 status = "planned"

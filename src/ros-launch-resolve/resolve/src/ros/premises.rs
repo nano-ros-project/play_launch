@@ -144,6 +144,14 @@ pub fn premises(
                 .into(),
         ),
         p(
+            "the host's clocks run at the rate of real time",
+            Backing::Assumed,
+            "periods and time limits are in CLOCK_MONOTONIC, whose rate NTP changes, also while \
+             it corrects an offset. Costs are in CPU time, which NTP does not change. The \
+             response times take both clocks as real time, and no difference is charged (#707)"
+                .into(),
+        ),
+        p(
             "an executor wakes up only for a callback",
             Backing::Assumed,
             "waking up, finding nothing to run and waiting again takes CPU time that is in no \
@@ -481,6 +489,25 @@ mod tests {
             "{}",
             both.by
         );
+    }
+
+    /// Periods and costs come from two clocks, and no difference between
+    /// them is charged, so every plan says so (#680, #707).
+    #[test]
+    fn the_rate_of_the_hosts_clocks_is_assumed() {
+        let all = premises(
+            &derived("posix", &[("/a", "SCHED_FIFO")]),
+            &Costs::default(),
+            &BTreeSet::new(),
+            &|_| false,
+            &|_| false,
+        );
+        let p = all
+            .iter()
+            .find(|p| p.claim.contains("clocks run at the rate"))
+            .expect("the premise is listed");
+        assert_eq!(p.backing, Backing::Assumed);
+        assert!(p.by.contains("CLOCK_MONOTONIC") && p.by.contains("CPU time"));
     }
 
     #[test]
