@@ -905,6 +905,10 @@ pub struct Responses {
     /// What a run given to `--against` read of each route queue, by its
     /// callback (#700): `queue_holds` and the depth the middleware granted.
     pub queue_runs: BTreeMap<String, String>,
+    /// Each certified route's verdict against that run, by chain (#700): a
+    /// route is certified on a run that delivers its streams, so a queue on
+    /// it the run did not show holding leaves the route NOT shown.
+    pub route_runs: BTreeMap<String, String>,
     /// The chains' routes written into `systems` (format 7, #372).
     pub routes: Vec<RouteCase>,
     /// What each stream that holds takes on trust, as the checker names it.
@@ -7232,16 +7236,19 @@ impl Responses {
     /// the queue's line; a route queue is play_launch's count, not the
     /// checker's, so no proved bound moves on it.
     fn judge_queues(&mut self, premises: Option<&RunPremises>, run: &std::path::Path) {
-        let callbacks: BTreeSet<String> = self
+        let routes: Vec<(String, Vec<String>)> = self
             .chains
             .iter()
             .filter_map(|c| match &c.lean {
-                Some(RouteVerdict::Certified { queues, .. }) => Some(queues),
+                Some(RouteVerdict::Certified { queues, .. }) if !queues.is_empty() => Some((
+                    c.name.clone(),
+                    queues.iter().map(|(q, _)| q.clone()).collect(),
+                )),
                 _ => None,
             })
-            .flatten()
-            .map(|(c, _)| c.clone())
             .collect();
+        let callbacks: BTreeSet<String> =
+            routes.iter().flat_map(|(_, q)| q.iter().cloned()).collect();
         if callbacks.is_empty() {
             return;
         }
@@ -7261,12 +7268,20 @@ impl Responses {
             .and_then(|t| serde_json::from_str::<Queues>(&t).ok())
             .map(|q| q.queues)
             .unwrap_or_default();
+        // Why each queue is not shown to have held on the run; absent where
+        // it held.
+        let mut not_held: BTreeMap<String, String> = BTreeMap::new();
         for c in callbacks {
             let Some((node, topic)) = self.queue_topics.get(&c) else {
+                not_held.insert(
+                    c,
+                    format!("{QUEUE_PREMISE} not recorded (no topic is known)"),
+                );
                 continue;
             };
             let key = format!("{node} {topic}");
-            let mut said = match premise.and_then(|q| q.nodes.as_ref()?.get(&key)) {
+            let entry = premise.and_then(|q| q.nodes.as_ref()?.get(&key));
+            let mut said = match entry {
                 Some(n) if n.status == "held" => {
                     format!("on the run: {QUEUE_PREMISE} held ({})", n.detail)
                 }
@@ -7282,6 +7297,15 @@ impl Responses {
                      and a real-time plan records it)"
                 ),
             };
+            match entry {
+                Some(n) if n.status == "held" => {}
+                Some(n) => {
+                    not_held.insert(c.clone(), format!("{QUEUE_PREMISE} {} for {key}", n.status));
+                }
+                None => {
+                    not_held.insert(c.clone(), format!("{QUEUE_PREMISE} not recorded for {key}"));
+                }
+            }
             let granted = rows
                 .iter()
                 .find(|r| r.member == *node && r.topic == *topic)
@@ -7298,6 +7322,24 @@ impl Responses {
                 _ => {}
             }
             self.queue_runs.insert(c, said);
+        }
+        for (chain, queues) in routes {
+            let why: Vec<&str> = queues
+                .iter()
+                .filter_map(|q| not_held.get(q).map(String::as_str))
+                .collect();
+            let said = if why.is_empty() {
+                "against the run: every queue on the route held, so the run delivered its \
+                 streams to them"
+                    .to_string()
+            } else {
+                format!(
+                    "against the run: route NOT shown: it is certified on a run that delivers \
+                     its streams, and the run did not show that: {}",
+                    why.join("; ")
+                )
+            };
+            self.route_runs.insert(chain, said);
         }
     }
 
@@ -9489,6 +9531,9 @@ impl Responses {
                         if let Some(run) = self.queue_runs.get(c) {
                             out.push_str(&format!("               {run}\n"));
                         }
+                    }
+                    if let Some(run) = self.route_runs.get(&c.name) {
+                        out.push_str(&format!("             {run}\n"));
                     }
                 }
             }
@@ -15798,13 +15843,35 @@ overrides:
         };
         let (held, text, _) = judged("held", 5);
         assert_eq!(held, "on the run: queue_holds held (seen)");
+        assert!(
+            text.contains("against the run: every queue on the route held"),
+            "{text}"
+        );
+        assert!(!text.contains("route NOT shown"), "{text}");
         assert!(text.contains("queue of /detect/scan: holds"), "{text}");
         assert!(
             text.contains("               on the run: queue_holds held"),
             "{text}"
         );
-        let (failed, _, backed) = judged("failed", 5);
+        let (failed, text, backed) = judged("failed", 5);
         assert!(failed.contains("queue_holds failed (seen), so what it kept is NOT shown"));
+        // The route rests on its streams being delivered: NOT shown, naming
+        // the subscription; an unknown one likewise.
+        assert!(
+            text.contains(&format!(
+                "against the run: route NOT shown: it is certified on a run that delivers its \
+                 streams, and the run did not show that: queue_holds failed for {node} {topic}"
+            )),
+            "{text}"
+        );
+        let (_, text, _) = judged("unknown", 5);
+        assert!(
+            text.contains(&format!(
+                "route NOT shown: it is certified on a run that delivers its \
+                 streams, and the run did not show that: queue_holds unknown for {node} {topic}"
+            )),
+            "{text}"
+        );
         // A failed queue is not a failed proof premise.
         assert!(!backed.unwrap_or_default().contains("queue_holds"));
         let (clamped, _, _) = judged("held", 2);
@@ -15816,6 +15883,16 @@ overrides:
         let mut none = r.clone();
         none.against_run(tempfile::tempdir().unwrap().path());
         assert!(none.queue_runs["/detect/scan"].contains("not recorded"));
+        assert!(
+            none.render().contains("route NOT shown"),
+            "{}",
+            none.render()
+        );
+        // A bound the route does not rest on is left as it was.
+        let mut other = r.clone();
+        other.chains[0].lean = None;
+        other.against_run(run("failed", 5).path());
+        assert!(other.route_runs.is_empty());
     }
 
     /// #674: what is not known is never a depth. No depth stated names the
