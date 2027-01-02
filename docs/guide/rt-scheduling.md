@@ -1752,6 +1752,21 @@ terms:
           - { thread: "/safety/brake_box#dds", section: 384us }
 ```
 
+The threads can come from the target's platform file instead, as
+`measured.<target>.middleware_tasks`, which `play_launch measure` writes from a
+run with `--measure-middleware`. There they are stated once per RMW and role,
+not per process. Each real-time process gets `count` threads of each role, at
+its own CPU and priority, named `<process>#<role>`, so a lock's takers use
+that name. A `per_message` role runs a job for each message the process takes:
+every subscription of its nodes, sampled ones too, released by what
+`check` knows of that topic's arrivals (its publisher's stream, or an
+`arrival_curve`; a rate alone gives no bound). Add `extra` for the traffic no
+contract states (discovery, the builtin topics); without it that traffic has
+no bound and the response time says so. A process free on a set of CPUs, a
+process whose RMW is not known, and an RMW the file states no tasks for are
+named, never placed. A `--host` file's `threads:` list wins where both are
+given.
+
 `nested: true` says a thread can take one of these locks while it holds
 another, which Fast DDS does. On one priority nothing waits for either, so the
 bound is the same; each `section` has to include the sections taken inside it,
