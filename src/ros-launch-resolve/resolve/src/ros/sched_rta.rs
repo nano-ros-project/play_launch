@@ -878,8 +878,9 @@ pub struct Responses {
     /// That wake-up, where the host states it.
     pub wake: Ns,
     /// How many messages each subscription's queue keeps, by its callback, or
-    /// why that is not known (#674).
-    pub queue_depths: BTreeMap<String, Result<u32, String>>,
+    /// why that is not known (#674), and the contract key that states it: the
+    /// subscription's own, or its topic's.
+    pub queue_depths: BTreeMap<String, (Result<u32, String>, String)>,
     /// The chains' routes written into `systems` (format 7, #372).
     pub routes: Vec<RouteCase>,
     /// What each stream that holds takes on trust, as the checker names it.
@@ -5769,7 +5770,16 @@ pub(super) fn responses_of(
         .flat_map(|(node, n)| {
             n.subscribers.iter().map(move |(ep, props)| {
                 let qos = graph.sub_qos(node, ep, props.qos.as_ref());
-                (format!("{node}/{ep}"), kept(&qos))
+                let own = props.qos.as_ref().is_some_and(|q| q.depth.is_some());
+                let topic = graph
+                    .topic_sub_endpoints
+                    .iter()
+                    .find(|(_, subs)| !own && subs.iter().any(|(n, e, _)| n == node && e == ep));
+                let at = match topic {
+                    Some((t, _)) => format!("topics.{t}.qos.depth"),
+                    None => format!("nodes.{node}.sub.{ep}.qos.depth"),
+                };
+                (format!("{node}/{ep}"), (kept(&qos), at))
             })
         })
         .collect();
@@ -7891,25 +7901,6 @@ impl Responses {
         self.lean = Some(note);
     }
 
-    /// What the checker said of each chain's route (format 7, #372), and the
-    /// closing note's words for it.
-    ///
-    /// Format 7's total is the sum of the `R` each task's claim states and the
-    /// `dmax` each stream states: the checker adds what it is given and
-    /// analyses nothing itself. So a total other than the one written
-    /// ([`RouteCase::total`]) means the route is not the one written, and is an
-    /// error, as is a route stated against its streams (`no_stream`,
-    /// `not_from`). `exceeds` at the written total, where the engine's own
-    /// total fits, is a warning: the claims round each bound up to a whole
-    /// nanosecond and a stream's `dmax` is its sender's delivery, which can
-    /// differ from the link's transport the engine charges. A task the checker
-    /// did not bound, or a stream that does not hold, leaves the chain bounded
-    /// and names it. A chain is proved only where its route is certified and
-    /// every hop's bound is proved.
-    ///
-    /// A route in a certificate the checker did not check (`unchecked`: no
-    /// time for it, or an answer that does not read) is not answered, and no
-    /// error of its own.
     /// The most messages that can wait at once in the queue of `callback`'s
     /// subscription, from every publisher: its tasks' arrivals over their
     /// claimed bounds and the wake-up before each run, which a message waits
@@ -7958,14 +7949,32 @@ impl Responses {
 
     /// Whether `callback`'s queue holds every message that can wait in it.
     fn queue_of(&self, callback: &str, accepted: Accepted<'_>) -> QueueDepth {
-        let depth = self
-            .queue_depths
-            .get(callback)
-            .cloned()
-            .unwrap_or_else(|| Err("it is not a subscription's queue".into()));
+        let depth = self.queue_depths.get(callback).map_or_else(
+            || Err("it is not a subscription's queue".into()),
+            |(depth, _)| depth.clone(),
+        );
         QueueDepth::of(self.waiting(callback, Some(accepted)), depth)
     }
 
+    /// What the checker said of each chain's route (format 7, #372), and the
+    /// closing note's words for it.
+    ///
+    /// Format 7's total is the sum of the `R` each task's claim states and the
+    /// `dmax` each stream states: the checker adds what it is given and
+    /// analyses nothing itself. So a total other than the one written
+    /// ([`RouteCase::total`]) means the route is not the one written, and is an
+    /// error, as is a route stated against its streams (`no_stream`,
+    /// `not_from`). `exceeds` at the written total, where the engine's own
+    /// total fits, is a warning: the claims round each bound up to a whole
+    /// nanosecond and a stream's `dmax` is its sender's delivery, which can
+    /// differ from the link's transport the engine charges. A task the checker
+    /// did not bound, or a stream that does not hold, leaves the chain bounded
+    /// and names it. A chain is proved only where its route is certified and
+    /// every hop's bound is proved.
+    ///
+    /// A route in a certificate the checker did not check (`unchecked`: no
+    /// time for it, or an answer that does not read) is not answered, and no
+    /// error of its own.
     fn judge_routes(
         &mut self,
         answers: &RouteAnswers,
@@ -8595,10 +8604,7 @@ impl Responses {
         // #674: more messages can wait in a subscription's queue than it
         // keeps. Only where a depth is stated, and for a subscription that
         // releases a path: one that only stores the newest loses nothing.
-        for (callback, depth) in &self.queue_depths {
-            let Some((node, ep)) = callback.rsplit_once('/') else {
-                continue;
-            };
+        for (callback, (depth, at)) in &self.queue_depths {
             if !self.paths.iter().any(|p| p.callbacks.contains(callback)) {
                 continue;
             }
@@ -8607,7 +8613,7 @@ impl Responses {
             {
                 out.push(warning(
                     "queue-depth",
-                    format!("nodes.{node}.sub.{ep}.qos.depth"),
+                    at.clone(),
                     format!(
                         "up to {most} messages can wait at once in the queue of {callback}, which \
                          keeps {depth}: one can be pushed out before its callback takes it. A \
@@ -15014,6 +15020,10 @@ overrides:
             r.queue_of("/brake/obstacles", &all),
             QueueDepth::Short { most: 3, depth: 2 }
         );
+        // The warning names the key the depth was read from.
+        let warned = queue_warnings(&r);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert_eq!(warned[0].0, "topics./obstacles.qos.depth");
     }
 
     /// #674: what is not known is never a depth. No depth stated names the
