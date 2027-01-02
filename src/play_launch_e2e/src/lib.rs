@@ -26,6 +26,9 @@
 //! finds nothing; the library then takes rcl from its already-loaded copy
 //! (`dlopen(RTLD_NOLOAD)`), as the interceptor does.
 //!
+//! What each companion sent, and the longest time between two frames, goes
+//! into the table [`sending`] describes, when play_launch names one.
+//!
 //! Not covered: a message rclcpp delivers intra-process only never reaches
 //! `rcl_publish`, so it gets no frame.
 //!
@@ -41,6 +44,7 @@ pub mod frame;
 pub mod introspect;
 pub mod matcher;
 pub mod receiver;
+pub mod sending;
 
 use std::{
     collections::HashMap,
@@ -303,6 +307,8 @@ struct Companion {
     ty: Option<cdr::Type>,
     data_id: u16,
     topic: String,
+    /// Its record in play_launch's table, when there is one.
+    record: Option<&'static sending::Slot>,
     state: Mutex<State>,
 }
 // SAFETY: the rcl publisher is used under `state`'s lock or at fini, after
@@ -327,12 +333,36 @@ fn companion_of(publisher: *const RclPublisher) -> Option<Arc<Companion>> {
     companions().read().get(&key).cloned()
 }
 
+/// play_launch's sending table, when this run has one.
+fn sending_table() -> Option<&'static sending::Table> {
+    static TABLE: OnceLock<Option<sending::Table>> = OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let path = std::env::var_os(sending::ENV)?;
+            match sending::Table::open(path.as_ref()) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    warn(&format!(
+                        "cannot open {}: {e}; the sending of this process's frames is not recorded",
+                        path.to_string_lossy()
+                    ));
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 fn realtime_ns() -> u64 {
+    clock_ns(libc::CLOCK_REALTIME)
+}
+
+fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) };
+    unsafe { libc::clock_gettime(clock, &mut ts) };
     (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 
@@ -366,7 +396,8 @@ impl Companion {
         }
     }
 
-    fn send(&self, st: &mut State, r: &Rcl, src: &Source, timestamp_ns: u64) {
+    /// Whether the frame left.
+    fn send(&self, st: &mut State, r: &Rcl, src: &Source, timestamp_ns: u64) -> bool {
         let fault = fault_plan().filter(|p| p.hits(st.frames)).map(|p| p.fault);
         st.frames += 1;
         let (data_id, counter, timestamp_ns) = match fault {
@@ -390,7 +421,7 @@ impl Companion {
         if let Err(e) = frame::encode_into(&mut frame, data_id, counter, timestamp_ns, payload) {
             warn(&format!("{}: {e}; that message gets no frame", self.topic));
             st.frame = frame;
-            return;
+            return false;
         }
         if let Some(f) = fault {
             fault::after(f, &mut frame);
@@ -410,12 +441,17 @@ impl Companion {
                 capacity: frame.len(),
             },
         };
-        let rc = unsafe {
-            (r.publish)(
-                &*self.publisher,
-                (&msg as *const UInt8MultiArray).cast(),
-                std::ptr::null_mut(),
-            )
+        let before = clock_ns(libc::CLOCK_MONOTONIC);
+        let rc = if fault == Some(fault::Fault::Drop) {
+            1 // RCL_RET_ERROR
+        } else {
+            unsafe {
+                (r.publish)(
+                    &*self.publisher,
+                    (&msg as *const UInt8MultiArray).cast(),
+                    std::ptr::null_mut(),
+                )
+            }
         };
         if rc != RCL_RET_OK && !st.failures_reported {
             st.failures_reported = true;
@@ -425,6 +461,10 @@ impl Companion {
             ));
         }
         st.frame = frame;
+        if let Some(slot) = self.record.filter(|_| rc == RCL_RET_OK) {
+            slot.sent(before, clock_ns(libc::CLOCK_MONOTONIC));
+        }
+        rc == RCL_RET_OK
     }
 }
 
@@ -437,8 +477,11 @@ fn protect(c: &Companion, src: Source, original: impl FnOnce() -> RclRet) -> Rcl
     let mut st = c.state.lock();
     let staged = c.stage(&mut st, h, &src);
     let ret = original();
-    if ret == RCL_RET_OK && staged {
-        c.send(&mut st, r, &src, timestamp_ns);
+    if ret == RCL_RET_OK
+        && !(staged && c.send(&mut st, r, &src, timestamp_ns))
+        && let Some(slot) = c.record
+    {
+        slot.failed();
     }
     ret
 }
@@ -525,6 +568,7 @@ pub unsafe extern "C" fn rcl_publisher_init(
             ty: unsafe { introspect::type_of(type_support) },
             data_id,
             topic: topic.clone(),
+            record: sending_table().and_then(|t| t.claim(&topic)),
             state: Mutex::new(State {
                 counter: 0,
                 frames: 0,

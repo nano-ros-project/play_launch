@@ -6,6 +6,7 @@ pub mod cpuset;
 #[cfg(test)]
 mod dispatch_lag_probe;
 pub mod e2e;
+pub mod e2e_sending;
 #[cfg(test)]
 mod futex_waker_probe;
 pub mod host_model;

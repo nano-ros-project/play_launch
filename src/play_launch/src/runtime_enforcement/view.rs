@@ -154,6 +154,18 @@ fn model_timer_producers(m: &model::SystemModel, sub_ref: &str) -> Vec<TimerProd
     else {
         return Vec::new();
     };
+    producers_of(m, topic)
+}
+
+/// The longest a healthy `topic` goes without a publish, ms: the fastest
+/// timer's period, release jitter and response spread (#711). `None` when no
+/// timer publishes it or one's jitter or spread is not stated.
+pub fn model_send_gap_ms(m: &model::SystemModel, topic: &str) -> Option<f64> {
+    let topic = m.structure.topics.get(topic)?;
+    outage_nominal_gap_ms(&producers_of(m, topic), Some(0.0))
+}
+
+fn producers_of(m: &model::SystemModel, topic: &model::TopicWiring) -> Vec<TimerProducer> {
     m.contracts
         .node_paths
         .values()
