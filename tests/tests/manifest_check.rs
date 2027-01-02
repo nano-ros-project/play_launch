@@ -4374,6 +4374,29 @@ fn e4_machinery_checks_its_safety_distance() {
     assert!(!out.contains("deadline-unchecked"), "{out}");
 }
 
+/// #717: `--explain` prints each hazard's times under the standards' names, as
+/// text and as an array of its own; without `--explain` neither appears.
+#[test]
+fn explain_prints_the_times_an_assessor_asks_for() {
+    let dir = "contract_ext_machinery";
+    let (_, out) = ext_fixture(dir, &["--explain"]);
+    for needle in [
+        "-- Times by the standards' names (--explain) --",
+        "FDTI + FRTI     287.00 ms  assumed\n",
+        "611.20 mm <= 650.00 mm holds, with a reaction time of 287.00 ms",
+    ] {
+        assert!(out.contains(needle), "expected `{needle}`:\n{out}");
+    }
+    let (_, json) = ext_fixture(dir, &["--explain", "--format", "json"]);
+    assert!(json.contains("\"file\": \"<times>\""), "{json}");
+    assert!(!json.contains("-- Times by"), "{json}");
+    for args in [&[][..], &["--format", "json"]] {
+        let (_, out) = ext_fixture(dir, args);
+        assert!(!out.contains("Times by the standards"), "{out}");
+        assert!(!out.contains("<times>"), "{out}");
+    }
+}
+
 /// Phase 91 E4, section 3: a derived detection, charged before the
 /// detectors', that cannot fit the ftti; the report has no verdict.
 #[test]

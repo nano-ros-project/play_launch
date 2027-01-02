@@ -2303,12 +2303,30 @@ pub(crate) fn resolves_deadline(index: &ManifestIndex, h: &ResolvedHazard) -> Re
     }
 }
 
+/// An extension's check that compares two lengths: a separation distance
+/// against what is there (play_launch #717). Recorded as the check computed
+/// it, in meters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DistanceCheck {
+    pub scope_id: usize,
+    pub hazard: String,
+    pub extension: String,
+    pub check: String,
+    pub lhs_m: f64,
+    pub op: &'static str,
+    pub rhs_m: f64,
+    pub pass: bool,
+    /// The fault reaction time it was computed with, where it reads one.
+    pub reaction_ms: Option<f64>,
+}
+
 /// Step 3: every check and report a used extension declares, for each
 /// hazard that writes its keys (and the check a `deadline_by` names,
 /// always). A failing check is an error when it is the hazard's
 /// requirement (`deadline_by`), a warning otherwise.
 pub fn run_checks(index: &mut ManifestIndex) {
     let mut diags = Vec::new();
+    let mut distances: Vec<DistanceCheck> = Vec::new();
     let floor: BTreeMap<&str, f64> = index
         .budgets
         .iter()
@@ -2388,6 +2406,23 @@ pub fn run_checks(index: &mut ManifestIndex) {
                             .map_err(render)
                     }) {
                         Ok((out, inputs)) => {
+                            if let Some(c) = &out.comparison
+                                && c.dim == rlx::dim::Dim::base(0)
+                            {
+                                distances.push(DistanceCheck {
+                                    scope_id: h.scope_id,
+                                    hazard: h.name.clone(),
+                                    extension: ext.name.clone(),
+                                    check: name.clone(),
+                                    lhs_m: c.lhs,
+                                    op: c.op.ascii(),
+                                    rhs_m: c.rhs,
+                                    pass: out.pass,
+                                    reaction_ms: rt.filter(|_| {
+                                        needs.iter().any(|n| n.path == "reaction_total")
+                                    }),
+                                });
+                            }
                             let wc = worst_case(ext, &checked, &item, &inputs);
                             wc.report(&at, &mut diags);
                             let verdict = if out.pass { "PASS" } else { "FAIL" };
@@ -2459,6 +2494,7 @@ pub fn run_checks(index: &mut ManifestIndex) {
             }
         }
     }
+    index.distance_checks = distances;
     index.merge_diagnostics.extend(diags);
     // The settle lookup runs per (hazard, rung), so one claim can be
     // reported from several sites with one message; keep the first.

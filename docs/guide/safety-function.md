@@ -198,6 +198,57 @@ The answer is a second hazard, not a new key: one whose `monitors:` is the
 safety node's own output, with `on: omission`, so the safety node's silence
 is itself a fault with a reaction.
 
+## Reading the result by the standards' names
+
+`check --explain` ends its hazard tables with a block for a safety assessor,
+in the terms of ISO 26262 and of separation-distance standards such as
+ISO 13855:
+
+```
+  hazard 'collision' (ASIL_B)
+    FTTI 1000.00 ms, required; and the check mobile.protective_stop/stopping_distance
+    level 'safety.stop'
+      FDTI            105.00 ms  assumed: /safety_node/too_close reports every 100.00ms + 5.00ms; ...
+      FRTI            302.00 ms  assumed, the sum of:
+             2.00 ms  nodes.cmd_vel_interceptor.paths.stop.max_latency: assumed (...)
+           300.00 ms  the settle: from the command to the safe state: assumed (...)
+      FDTI + FRTI     407.00 ms  assumed; inside the FTTI by 593.00 ms
+    separation distance (mobile.protective_stop/stopping_distance): 840.33 mm <= 900.00 mm holds, with a reaction time of 407.00 ms
+```
+
+| name | what it is here |
+|---|---|
+| FTTI | the hazard's `ftti`: a requirement |
+| FDTI | from the fault to the moment a node notices it |
+| FRTI | from there to the safe state: the dwells passed, the reaction's route, and the settle |
+| Reaction | an event chain's `max_latency`, from a change of the input to the output that reflects it |
+| separation distance | what an extension's check computed from the reaction time, such as `mobile.protective_stop` |
+
+The block judges nothing. It says of each time how it is known:
+
+- **certified**: ros-contract's checker accepted a certificate for it
+  (`--lean`).
+- **computed, no certificate**: play_launch's own analysis.
+- **assumed**: stated in a contract or a platform file and taken as stated.
+  Where a monitor watches it, the line names the monitor, which reports the
+  day the number is wrong.
+- **not bounded**: a fact is missing. The line names it, and there is no
+  number.
+
+A sum is known as its weakest term is, so a hazard whose settle is stated is
+never certified in total. With `--lean` a certified route from the last
+message to the command is a line of its own: it covers detection and reaction
+together, and is not split into the two.
+
+The fault-reaction table above the block reads some missing facts as no time,
+for instance a path on the route with no `max_latency`. The block prints "not
+bounded" there. A delivery with no `max_transport`, or a timer with no
+`jitter`, is no time by the contract language's own rule; the block keeps the
+number and lists each under "taken as no time".
+
+`--format json` prints the same as an array of its own, each entry with
+`"file": "<times>"`.
+
 ## Simplex, as a pattern
 
 Simplex runs an unverified advanced controller beside a verified safety
