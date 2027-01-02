@@ -107,7 +107,10 @@ pub fn demoted() -> AppliedTask {
 /// Why a freeze is refused, where it is: a process that maps Fast DDS's
 /// shared memory may hold a lock there that its peers take, and a frozen
 /// holder blocks them for as long as it is frozen. `accepted` says the
-/// platform states it knows.
+/// platform states it knows. Fast DDS on Humble turns its shared-memory
+/// transport on by default, so a freeze is refused on most Fast DDS
+/// launches unless the nodes run over UDP (`realization.middleware.transport:
+/// udpv4`) or it is accepted.
 pub fn refuse_freeze(order: &Order, accepted: bool) -> Result<(), String> {
     if order.mechanism != Mechanism::Freeze || accepted {
         return Ok(());
@@ -127,8 +130,8 @@ pub fn refuse_freeze(order: &Order, accepted: bool) -> Result<(), String> {
     } else {
         Err(format!(
             "level '{}': freezing {} is refused, since it maps Fast DDS's shared memory and a \
-             frozen lock holder there blocks its peers; run it over UDP, or state that this is \
-             accepted",
+             frozen lock holder there blocks its peers (Fast DDS uses shared memory by default); \
+             run it over UDP, or state that this is accepted",
             order.level,
             shared.join(", ")
         ))
