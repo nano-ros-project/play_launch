@@ -16155,10 +16155,19 @@ overrides:
         let (contract, plan) = silent();
         let mut r = on_quiet(&contract, &plan);
         let level = r.silences[0].level.clone();
+        // Not checked here: no bound to call steady, so the clause naming it
+        // is left out.
+        assert!(r.silences[0].lean.is_none());
+        let plain =
+            format!("nothing is shed or changed at the switch into '{level}' in this run's plan\n");
+        assert!(r.render().contains(&plain), "{}", r.render());
         let steady = format!(
             "nothing is shed or changed at the switch into '{level}' in this run's plan, so its \
              bound is the steady one"
         );
+        assert!(!r.render().contains(&steady), "{}", r.render());
+        // With a verdict, the bound is named steady.
+        r.silences[0].lean = Some(RouteVerdict::Exceeds { total: 1 });
         assert!(r.render().contains(&steady), "{}", r.render());
         r.shed_levels.insert(level.clone());
         let text = r.render();
