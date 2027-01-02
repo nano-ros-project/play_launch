@@ -1,0 +1,1 @@
+- **Changed:** a cluster's Certified wording names format 12's lag premise (ros-contract's `ObeysLag`, #228): each wait is counted from the waiting thread's own last event at least as urgent, which a lag measured after any event does not establish. No number changes.
