@@ -353,6 +353,7 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
     );
     // Whether `--require` judged the plan (#372).
     let mut required = false;
+    let mut analysis: Option<crate::ros::assessor::Analysis> = None;
     if let Some(resolved) = &resolved_platform {
         crate::say!(
             "Scheduling platform file [{}]: {}",
@@ -578,6 +579,7 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             }
         }
         index.merge_diagnostics.extend(responses.diagnostics());
+        analysis = Some(crate::ros::assessor::Analysis::of(&responses));
         if matches!(derived.target.as_str(), "posix" | "native") {
             use crate::ros::{server_below_client, shm_inversion};
             let model = crate::ros::sched_derive::pre_sched_model(&dump, Some(&index));
@@ -753,6 +755,17 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
     // computed from, one row per (hazard, rung).
     if inputs.explain && inputs.format != "json" && !index.budgets.is_empty() {
         crate::say_raw!("{}", render_budgets(&index));
+    }
+    // #717: the same times under the names an assessor asks for.
+    if inputs.explain {
+        let times = crate::ros::assessor::Times::of(&index, analysis.as_ref());
+        if inputs.format == "json" {
+            if !times.is_empty() {
+                println!("{}", serde_json::to_string_pretty(&times.json())?);
+            }
+        } else {
+            crate::say_raw!("{}", times.render());
+        }
     }
     // Phase 93 S5: each timer's feasible period.
     if inputs.explain && inputs.format != "json" && !index.period_ranges.is_empty() {

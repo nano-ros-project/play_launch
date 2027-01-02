@@ -5,6 +5,7 @@
 //! conversion helpers stayed in `play_launch` — they talk to a running system,
 //! which is layer 3's job (RFC-0060).
 pub mod acknowledge;
+pub mod assessor;
 pub mod budget_against;
 pub mod budget_book;
 pub mod callback_figures;
