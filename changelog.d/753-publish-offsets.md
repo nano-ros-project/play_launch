@@ -1,0 +1,1 @@
+- **Added:** a run records, per real-time node, how soon after a run's start its callbacks publish on a topic that releases a real-time node (`premises.json`: `publish_not_before_best`, #718). `check --explain --against` lowers a bound proved through messages where a sender published sooner than its stream's best case, outside any run, or was not recorded.

@@ -127,6 +127,8 @@ evidence = [
   { kind = "test", ref = "a_callback_of_two_streams_beside_a_tree_removes_it_only_where_one_is_a_message" },
   { kind = "test", ref = "a_task_released_by_a_message_while_unsettled_beside_a_tree_removes_it" },
   { kind = "test", ref = "a_bound_through_a_stream_tree_is_lowered_where_single_publish_is_not_held" },
+  { kind = "test", ref = "a_run_that_published_sooner_than_a_streams_best_case_lowers_its_bounds" },
+  { kind = "test", ref = "publish_offsets_are_counted_from_the_runs_start" },
   { kind = "test", ref = "the_ranked_ties_premise_is_judged_from_the_announced_threads" },
   { kind = "test", ref = "a_ranked_executor_is_seen_to_yield_before_each_look" },
   { kind = "test", ref = "a_run_without_ranked_ties_lowers_only_the_bounds_that_rest_on_them" },

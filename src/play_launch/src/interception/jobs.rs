@@ -125,6 +125,11 @@ pub struct CallbackUse {
     /// that another thread published, and rclcpp's intra-process ones.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sent_several: Vec<SentSeveral>,
+    /// Topics that release a real-time callback: the least time from a run's
+    /// start to a message it sent there, and the messages sent outside any
+    /// run (#718). A run's start is its end less its elapsed wall time.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub publish_offsets: Vec<PublishOffset>,
     /// Runs for a message whose place in its sender's order is known, and
     /// those of them that came after a later message's (`order.rs`).
     #[serde(skip_serializing_if = "is_zero")]
@@ -148,6 +153,19 @@ pub struct CallbackUse {
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+/// A topic that releases a real-time callback, as a callback published on
+/// it (#718).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PublishOffset {
+    pub topic: String,
+    /// The least, over the runs that sent there; `None` where every message
+    /// was outside a run.
+    pub least_ns: Option<u64>,
+    /// Messages the thread sent after its last callback ended and before the
+    /// next run started: in no run of a callback.
+    pub outside: u64,
 }
 
 /// A topic a callback published more than one message on in a run.
@@ -176,6 +194,12 @@ struct Totals {
     blocked_longest: (u64, u64),
     /// By topic hash: runs that sent several messages, and the most in one.
     several: BTreeMap<u64, (u64, u32)>,
+    /// By topic hash: the least time from a run's start to a message it
+    /// sent (#718).
+    least_offset: BTreeMap<u64, u64>,
+    /// By topic hash: messages the thread sent since its last callback ended
+    /// and before this run started, so in no run of a callback (#718).
+    outside: BTreeMap<u64, u64>,
 }
 
 #[derive(Debug, Default)]
@@ -264,15 +288,27 @@ impl JobBook {
         let elapsed = e.topic_hash;
         let start = e.monotonic_ns.saturating_sub(elapsed);
         let mut each: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut offsets: Vec<(u64, u64)> = Vec::new();
+        let mut outside: Vec<u64> = Vec::new();
         for (topic, at) in self.sent.entry((ring, e.tid)).or_default().drain(..) {
             if at >= start {
                 *each.entry(topic).or_default() += 1;
+                offsets.push((topic, at - start));
+            } else {
+                outside.push(topic);
             }
         }
         let t = self
             .by_callback
             .entry((ring, e.handle, e._pad[0]))
             .or_default();
+        for (topic, offset) in offsets {
+            let least = t.least_offset.entry(topic).or_insert(offset);
+            *least = (*least).min(offset);
+        }
+        for topic in outside {
+            *t.outside.entry(topic).or_default() += 1;
+        }
         t.runs += 1;
         t.cpu_ns += e.cpu_ns;
         t.cpu_max = t.cpu_max.max(e.cpu_ns);
@@ -369,6 +405,21 @@ impl JobBook {
                             let topic =
                                 releasing(topic).or_else(|| observed.get(&topic).cloned())?;
                             Some(SentSeveral { topic, runs, most })
+                        })
+                        .collect(),
+                    publish_offsets: t
+                        .least_offset
+                        .keys()
+                        .chain(t.outside.keys())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .filter_map(|&hash| {
+                            let topic = releasing(hash).or_else(|| observed.get(&hash).cloned())?;
+                            Some(PublishOffset {
+                                topic,
+                                least_ns: t.least_offset.get(&hash).copied(),
+                                outside: t.outside.get(&hash).copied().unwrap_or(0),
+                            })
                         })
                         .collect(),
                     order_judged: e.order.judged,
@@ -638,6 +689,61 @@ mod tests {
                 runs: 2,
                 most: 3
             }]
+        );
+    }
+
+    /// #718: the least time from a run's start to a message it sent, by
+    /// topic, and the messages sent outside any run (before the thread's
+    /// first callback, or between two). A run's start is its end less its
+    /// elapsed time; another thread's message and a topic nothing real-time
+    /// reads are not counted.
+    #[test]
+    fn publish_offsets_are_counted_from_the_runs_start() {
+        let expected = HashMap::from([("/n".to_string(), Figures::default())]);
+        let entity = |_: usize, _: u64| Entity {
+            member: "/n".into(),
+            ..Default::default()
+        };
+        let topics = |h: u64| (h != 99).then(|| format!("/t{h}"));
+        let sent = |tid, topic_hash, at| InterceptionEvent {
+            kind: EventKind::Publish,
+            topic_hash,
+            tid,
+            monotonic_ns: at,
+            ..job(0, 0, 0, 0, 0, 0)
+        };
+        let ends = |at, elapsed| InterceptionEvent {
+            monotonic_ns: at,
+            ..job(7, 2, 1, elapsed, 0, 0)
+        };
+        let mut b = JobBook::default();
+        // Before the first run: outside. The run [50, 100]: at 80, so 30.
+        b.published(0, &sent(1, 5, 10));
+        b.published(0, &sent(1, 5, 80));
+        b.add(0, &ends(100, 50), &[], None);
+        // The run [150, 200]: at its start (0) on /t6, at 190 (40) on /t5;
+        // another thread's and a topic nothing real-time reads are not
+        // counted.
+        b.published(0, &sent(1, 6, 150));
+        b.published(0, &sent(1, 5, 190));
+        b.published(0, &sent(2, 5, 160));
+        b.published(0, &sent(1, 99, 151));
+        b.add(0, &ends(200, 50), &[], None);
+        let rows = b.rows(&expected, &entity, &topics);
+        assert_eq!(
+            rows[0].publish_offsets,
+            [
+                PublishOffset {
+                    topic: "/t5".into(),
+                    least_ns: Some(30),
+                    outside: 1
+                },
+                PublishOffset {
+                    topic: "/t6".into(),
+                    least_ns: Some(0),
+                    outside: 0
+                }
+            ]
         );
     }
 
