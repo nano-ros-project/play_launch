@@ -1174,6 +1174,15 @@ pub async fn run_health_task(inputs: HealthInputs) {
     let mut transports_at: Option<std::time::Instant> = None;
     // `single_level_locks` window by window (#628 P3).
     let mut premise_windows = premises::Windows::default();
+    // Whether each protected topic's frames kept coming (#711).
+    let record_e2e = |now: SystemTime| {
+        use crate::execution::e2e_sending;
+        let read = e2e_sending::read();
+        if !read.is_empty() {
+            e2e_sending::write(&log_dir, started_ms, unix_ms(now), &read);
+        }
+        e2e_sending::conditions(&read)
+    };
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -1182,6 +1191,8 @@ pub async fn run_health_task(inputs: HealthInputs) {
                     if let Some(job) = params_job.take() {
                         job.abort();
                     }
+                    // Before the nodes are stopped, so their end is no gap.
+                    record_e2e(SystemTime::now());
                     break;
                 }
             }
@@ -1246,6 +1257,7 @@ pub async fn run_health_task(inputs: HealthInputs) {
         if ticks.is_multiple_of(sched_audit::AUDIT_PERIOD.as_secs()) {
             let findings = sched_audit::sweep();
             sched_conds = sched::conditions(&findings);
+            sched_conds.extend(record_e2e(now));
             thread_record.update(sched_audit::threads());
             // The proof's premises, on a run with a real-time plan (the host
             // is read only then).
