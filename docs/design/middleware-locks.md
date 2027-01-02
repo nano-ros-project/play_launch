@@ -594,6 +594,14 @@ count, unit, cost, releases }` (ros-contract v0.3.102; a role covers every
 process of the RMW, and `count` is the most threads it matches in one
 process, bf1d5a7). A measurement run fills it in.
 
+The locks followed in ros-contract v0.3.103 (#250):
+`measured.<target>.middleware_lock_sites.<rmw>` states each
+`<library>+<site>` lock with its takers by role (`executor` or a
+`middleware_tasks` role), with the protocol, `nested` and the build the keys
+were read on. play_launch reads it as a row per process and lock
+(`host_terms::lock_from_sites`), since each process has its own copy; the
+`--host` rows win where both are given.
+
 **How.** `--measure-middleware` (`realtime.measure_middleware`) has the CPU
 watch's helper attach two more programs, on `sys_enter` and `sys_exit`.
 For each thread of a planned real-time process (play_launch's own left
