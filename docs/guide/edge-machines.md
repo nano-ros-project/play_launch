@@ -586,8 +586,12 @@ when measured. Both need nothing but read access to `/sys` and `/proc`.
 - **Other users.** A process outside the launch that holds the GPU's device
   file open (a display server, rviz, another workload) shares the device and
   can run between the launch's work. Each opens a `gpu_foreign_client`
-  issue. Other users' processes can't be read without privilege, so such a
-  run records "not known" rather than "none".
+  issue. Linux lets a process read only its own user's open files, so on
+  almost every host some processes (root's display server, system services)
+  can't be read, and the run records "not known" rather than "none". The
+  read needs `CAP_SYS_PTRACE` or running as root; play_launch asks for
+  neither. To settle the question on a deployed board, check once by hand:
+  `sudo fuser -v /dev/nvgpu/igpu0/* /dev/nvhost-gpu` lists every holder.
 
 Both are written to `premises.json` as `accelerator_clocks` and
 `accelerator_exclusive`. For now they are evidence: no response-time bound

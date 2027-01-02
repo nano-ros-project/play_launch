@@ -220,8 +220,8 @@ pub fn foreign<'a>(
 #[derive(Debug, Clone, Default)]
 pub struct Watch {
     pub readings: u64,
-    /// Per device: the reading of it last seen, and the lowest current
-    /// frequency seen.
+    /// Per device: the reading of it last seen (the first unlocked one, once
+    /// one was), and the lowest current frequency seen.
     pub devices: BTreeMap<String, (Device, Option<u64>)>,
     /// Every foreign holder seen, by (pid, command), with its files.
     pub foreign: BTreeMap<(u32, String), BTreeSet<String>>,
@@ -244,7 +244,11 @@ impl Watch {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            e.0 = d.clone();
+            // An unlocked reading is kept for the run: the premise is judged
+            // over the whole window, not on the last look.
+            if e.0.locked() != Some(false) {
+                e.0 = d.clone();
+            }
         }
         for h in foreign {
             self.foreign
@@ -522,6 +526,12 @@ mod tests {
             "{}",
             p[0].detail
         );
+        // Locked later: still failed for the run, naming the unlocked range.
+        gpu(r.path(), 1_300_000_000, 1_300_000_000, 1_300_000_000);
+        w.observe(&read(r.path()), &[]);
+        let p = w.premises();
+        assert_eq!(p[0].status, Status::Failed);
+        assert!(p[0].detail.contains("from 306 MHz"), "{}", p[0].detail);
 
         let r = root();
         write(r.path(), "sys/class/devfreq/17000000.gv11b/cur_freq", "1\n");
