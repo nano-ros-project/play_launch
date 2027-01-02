@@ -6,6 +6,8 @@ pub mod cpuset;
 #[cfg(test)]
 mod dispatch_lag_probe;
 pub mod e2e;
+#[cfg(test)]
+mod futex_waker_probe;
 pub mod host_model;
 pub mod intra_process_off;
 pub mod isolation;

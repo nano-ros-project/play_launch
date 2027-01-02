@@ -1,9 +1,13 @@
 //! Loads `watch.bpf.c`, gives up the capabilities, and reads the totals.
 
 use crate::protocol::{
-    CpuUsage, Cut, IrqCpu, IrqSource, Jobs, Lag, LagThread, Sleep, ThreadJobs, ThreadUsage,
+    CpuUsage, Cut, IrqCpu, IrqSource, Jobs, Lag, LagThread, Sleep, ThreadJobs, ThreadUsage, Waker,
 };
-use aya::{Btf, Ebpf, include_bytes_aligned, maps::Map, programs::BtfTracePoint};
+use aya::{
+    Btf, Ebpf, include_bytes_aligned,
+    maps::Map,
+    programs::{BtfTracePoint, KProbe},
+};
 use std::{
     collections::BTreeSet,
     mem::size_of,
@@ -135,9 +139,22 @@ struct CallRecord {
     fd_received: [u64; 4],
     fd_overflow: u64,
     cut: [CutRecord; 12],
+    woken_by: u32,
+    woken_by_tgid: u32,
+    waker_tid: [u32; WAKERS],
+    waker_tgid: [u32; WAKERS],
+    waker_count: [u64; WAKERS],
+    waker_overflow: u64,
+    waker_unknown: u64,
 }
 
-const _: () = assert!(size_of::<CutRecord>() == 128 && size_of::<CallRecord>() == 120 + 128 * 12);
+/// `WAKERS` in watch.bpf.c: the futex wakers named per thread (#684).
+const WAKERS: usize = 8;
+
+const _: () = assert!(
+    size_of::<CutRecord>() == 128
+        && size_of::<CallRecord>() == 120 + 128 * 12 + 8 + 16 * WAKERS + 16
+);
 
 const LAG_WAITING: usize = 16;
 const LAG_THREADS: usize = 128;
@@ -261,6 +278,9 @@ pub struct Watch {
     last_read: u64,
     /// The threads' system calls, where a measurement run asked (#628).
     calls: Option<(*const CallRecord, *const AtomicU64)>,
+    /// Where the futex wakers come from (#684): the kernel function the
+    /// probe attached to, or `sched_waking` where none could be.
+    waker_source: String,
     /// The dispatch lag and interrupt time, where a measurement run asked
     /// (#653).
     lag: Option<*const LagRecord>,
@@ -322,6 +342,7 @@ impl Watch {
         program
             .attach()
             .map_err(|e| text("cannot attach", &with_causes(&e)))?;
+        let mut waker_source = String::new();
         let calls = if let Some(skip) = syscalls {
             let records =
                 map(&mut bpf, "calls", CALL_SLOTS * size_of::<CallRecord>())? as *const CallRecord;
@@ -339,6 +360,7 @@ impl Watch {
                 p.attach()
                     .map_err(|e| text("cannot attach", &with_causes(&e)))?;
             }
+            waker_source = attach_waker_program(&mut bpf, &btf)?;
             // The switch program keeps the threads' CPU time from now on.
             for cpu in 0..CPUS {
                 // SAFETY: within the map; the program reads the field only.
@@ -390,6 +412,7 @@ impl Watch {
             planned: unsafe { std::slice::from_raw_parts(planned, PLANNED_WORDS) },
             now_planned: BTreeSet::new(),
             calls,
+            waker_source,
             lag,
             _bpf: bpf,
         })
@@ -435,6 +458,16 @@ impl Watch {
                     .map(|(fd, n)| (fd - 1, n))
                     .collect(),
                 received_elsewhere: c.fd_overflow,
+                wakers: (0..WAKERS)
+                    .filter(|&i| c.waker_tid[i] != 0)
+                    .map(|i| Waker {
+                        tid: c.waker_tid[i],
+                        process: c.waker_tgid[i],
+                        wakes: c.waker_count[i],
+                    })
+                    .collect(),
+                wakers_elsewhere: c.waker_overflow,
+                woken_unseen: c.waker_unknown,
                 cuts: c
                     .cut
                     .iter()
@@ -462,7 +495,11 @@ impl Watch {
         threads.sort_by_key(|t| (t.process, t.tid));
         // SAFETY: as above.
         let clashes = unsafe { (*measuring.add(1)).load(Relaxed) };
-        Some(Jobs { threads, clashes })
+        Some(Jobs {
+            threads,
+            clashes,
+            waker_source: self.waker_source.clone(),
+        })
     }
 
     /// The dispatch lag and interrupt time, where `start` asked for them.
@@ -712,6 +749,48 @@ unsafe fn init_lag(record: *mut LagRecord, cluster_mask: u64) {
         // SAFETY: within the record, as the caller promises.
         unsafe { (&raw mut (*record).cpu_prio[k]).write_volatile(LAG_IDLE_PRIO) };
     }
+}
+
+/// The kernel functions that take a futex waiter off its queue in the
+/// waker's context (#684): `futex_wake_mark` from 5.16, `mark_wake_futex`
+/// before, where it was not inlined.
+const WAKE_MARK_FUNCTIONS: [&str; 2] = ["futex_wake_mark", "mark_wake_futex"];
+
+/// Attach the program that names a futex wait's waker: a probe on the
+/// function that unqueues the waiter where one attaches, else the
+/// `sched_waking` program, which misses a waiter that noticed its wake
+/// before it slept. Returns which.
+fn attach_waker_program(bpf: &mut Ebpf, btf: &Btf) -> Result<String, String> {
+    let text = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
+    let probe: &mut KProbe = bpf
+        .program_mut("jobs_wake_mark")
+        .ok_or("the futex-waker program is missing from this build")?
+        .try_into()
+        .map_err(|e| text("wrong program type", &e))?;
+    probe
+        .load()
+        .map_err(|e| text("the kernel refused the program", &with_causes(&e)))?;
+    let mut refused = Vec::new();
+    for f in WAKE_MARK_FUNCTIONS {
+        match probe.attach(f, 0) {
+            Ok(_) => return Ok(f.to_string()),
+            Err(e) => refused.push(format!("{f}: {}", with_causes(&e))),
+        }
+    }
+    let p: &mut BtfTracePoint = bpf
+        .program_mut("jobs_wakeup")
+        .ok_or("the futex-waker program is missing from this build")?
+        .try_into()
+        .map_err(|e| text("wrong program type", &e))?;
+    p.load("sched_waking", btf)
+        .map_err(|e| text("the kernel refused the program", &with_causes(&e)))?;
+    p.attach()
+        .map_err(|e| text("cannot attach", &with_causes(&e)))?;
+    eprintln!(
+        "play_launch_bpf_helper: futex wakers from sched_waking ({})",
+        refused.join("; ")
+    );
+    Ok("sched_waking".into())
 }
 
 /// Map the whole of an array map. Reading a mapping needs no capability, while

@@ -408,6 +408,7 @@ pub async fn start(
                             read_ns: now_ns(),
                             since_ns: since,
                             clashes: jobs.clashes,
+                            waker_source: jobs.waker_source.clone(),
                             processes: mj::assemble(
                                 &jobs,
                                 &mj::planned(),

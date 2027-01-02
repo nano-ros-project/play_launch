@@ -404,7 +404,7 @@ check-bpf-loops:
         for prog in tp_btf/sched_switch tp_btf/sys_enter tp_btf/sys_exit \
             tp_btf/sched_wakeup tp_btf/sched_wakeup_new tp_btf/sched_switch_lag \
             tp_btf/irq_handler_entry tp_btf/irq_handler_exit tp_btf/softirq_entry \
-            tp_btf/softirq_exit; do
+            tp_btf/softirq_exit tp_btf/sched_waking kprobe/futex_wake_mark; do
             echo -n "$arch $prog: "
             python3 scripts/bpf_cfg_acyclic.py "$obj" "$prog"
         done
