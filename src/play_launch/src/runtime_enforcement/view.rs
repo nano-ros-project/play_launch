@@ -2012,14 +2012,26 @@ mod tests {
     }
 
     #[test]
-    fn a_deadline_alone_is_a_silence_detector() {
+    fn a_deadline_alone_is_a_silence_detector_only_under_qos() {
         use ros_launch_manifest_types::DetectMechanism as M;
-        for m in [M::Qos, M::Diagnostics, M::Application] {
-            assert_eq!(detector_silence_ms(None, None, Some(30.0), m), Some(30.0));
+        // The deadline and lease count only under `qos` (ros-contract
+        // v0.3.103, K60): elsewhere the node reacts on its own check.
+        assert_eq!(
+            detector_silence_ms(None, None, Some(30.0), M::Qos),
+            Some(30.0)
+        );
+        assert_eq!(
+            detector_silence_ms(Some(40.0), Some(50.0), Some(30.0), M::Qos),
+            Some(30.0)
+        );
+        for m in [M::Diagnostics, M::Application] {
+            assert_eq!(detector_silence_ms(None, None, Some(30.0), m), None);
             assert_eq!(
                 detector_silence_ms(Some(40.0), Some(50.0), Some(30.0), m),
-                Some(30.0)
+                Some(40.0)
             );
+        }
+        for m in [M::Qos, M::Diagnostics, M::Application] {
             assert_eq!(detector_silence_ms(None, None, None, m), None);
         }
         // `max_outage` is a silence detector only where the node evaluates
