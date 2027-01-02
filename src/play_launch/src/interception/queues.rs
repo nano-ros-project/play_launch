@@ -30,7 +30,11 @@
 //! among the topic's recent publishes (two writers, or a relay re-sending the
 //! stamp it took), or that matches no publish, counts as **unidentified**,
 //! which leaves the premise unknown rather than settled. Identity by writer
-//! GID and sequence number is a follow-up.
+//! GID and sequence number is a follow-up. What can't be judged is
+//! **unclassified** and leaves it unknown too: a miss with a sample that has
+//! no stamp published in its gap (that sample fills the queue and may be what
+//! an unmatched take took), a gap that reaches past the window of publishes
+//! kept, and a take whose sample fell out of that window.
 //!
 //! The granted depth is what the RMW reports it serves
 //! (`rcl_subscription_get_actual_qos`), beside the depth the node requested
@@ -55,7 +59,8 @@ const UNMATCHED_AFTER_NS: u64 = 1_000_000_000;
 #[derive(Debug, Clone, Copy)]
 struct Pub {
     ns: u64,
-    stamp: u64,
+    /// `None` for a sample with no `header.stamp`: it still fills the queue.
+    stamp: Option<u64>,
     writer: Key,
 }
 
@@ -63,10 +68,14 @@ struct Pub {
 struct Topic {
     /// In publish-time order.
     recent: VecDeque<Pub>,
+    /// The first publish recorded: a sample published before it can't be
+    /// found, and is not judged.
+    first_ns: Option<u64>,
 }
 
 impl Topic {
     fn insert(&mut self, p: Pub) {
+        self.first_ns = Some(self.first_ns.map_or(p.ns, |f| f.min(p.ns)));
         let at = self.recent.partition_point(|q| q.ns <= p.ns);
         self.recent.insert(at, p);
         if self.recent.len() > RECENT {
@@ -78,9 +87,18 @@ impl Topic {
     fn with_stamp(&self, stamp: u64) -> Vec<Pub> {
         self.recent
             .iter()
-            .filter(|p| p.stamp == stamp)
+            .filter(|p| p.stamp == Some(stamp))
             .copied()
             .collect()
+    }
+
+    /// Whether a sample with no stamp was published with `after < ns <= upto`.
+    fn stampless_between(&self, after: u64, upto: u64) -> bool {
+        let from = self.recent.partition_point(|q| q.ns <= after);
+        self.recent
+            .range(from..)
+            .take_while(|q| q.ns <= upto)
+            .any(|q| q.stamp.is_none())
     }
 
     /// Publishes with `after < ns <= upto`, from every writer.
@@ -167,7 +185,8 @@ impl QueueRow {
             return (
                 None,
                 format!(
-                    "{} take(s) could not be matched to one publish by stamp",
+                    "{} take(s) or miss(es) could not be judged (no unique stamp, a sample \
+                     with no stamp nearby, or a gap past the window)",
                     self.unidentified + self.unclassified
                 ),
             );
@@ -208,7 +227,7 @@ impl QueueBook {
 
     /// A publish on a topic some tracked subscription takes.
     pub(crate) fn publish(&mut self, writer: Key, topic: u64, stamp: Option<u64>, ns: u64) {
-        let (Some(t), Some(stamp)) = (self.topics.get_mut(&topic), stamp) else {
+        let Some(t) = self.topics.get_mut(&topic) else {
             return;
         };
         t.insert(Pub { ns, stamp, writer });
@@ -238,16 +257,20 @@ impl QueueBook {
                     break;
                 }
                 let found = t.with_stamp(take.stamp);
-                // A sample published before the topic's publishes were first
-                // recorded (tracking starts at a subscription's first take),
-                // or that fell out of the window, can't be found: not judged.
-                let before_window = t
+                // Tracking starts at a subscription's first take, so a sample
+                // published before the topic's first recorded publish can't
+                // be found: that take is neither judged nor counted.
+                let before_tracking = t.first_ns.is_none_or(|f| take.ns < f + UNMATCHED_AFTER_NS);
+                // One published after it, but out of the window since: the
+                // take is counted and could not be judged.
+                let evicted = t
                     .recent
                     .front()
-                    .is_none_or(|f| f.ns + UNMATCHED_AFTER_NS > take.ns);
+                    .is_some_and(|f| take.ns < f.ns + UNMATCHED_AFTER_NS);
                 match found.as_slice() {
                     [] if take.ns + UNMATCHED_AFTER_NS > read_ns => break,
-                    [] if before_window => {}
+                    [] if before_tracking => s.takes -= 1,
+                    [] if evicted => s.unclassified += 1,
                     [p] if p.ns <= take.ns => judge(s, t, *p, take.ns, read_ns),
                     _ => s.unidentified += 1,
                 }
@@ -384,12 +407,24 @@ fn judge(s: &mut Sub, t: &Topic, p: Pub, take_ns: u64, read_ns: u64) {
     if p.ns <= last {
         return;
     }
+    // Part of the gap fell out of the window: how many were missed, and how
+    // full the queue was, can't be told.
+    if t.recent.front().is_none_or(|f| f.ns > last) {
+        s.unclassified += 1;
+        return;
+    }
     let missed: Vec<u64> = t
         .recent
         .iter()
         .filter(|q| q.writer == p.writer && q.ns > last && q.ns < p.ns)
         .map(|q| q.ns)
         .collect();
+    // A sample with no stamp in the gap may have been taken by a take that
+    // could not be matched: each miss there is unclassified.
+    if !missed.is_empty() && t.stampless_between(last, take_ns) {
+        s.unclassified += missed.len() as u64;
+        return;
+    }
     for m in missed {
         let n = t.published_between(m, take_ns);
         s.deepest = s.deepest.max(n);
@@ -542,6 +577,81 @@ mod tests {
         b.publish(B, 7, Some(9), 2 * MS + MS / 2);
         let r = row(&mut b);
         assert_eq!((r.at_depth, r.transit), (1, 0), "{r:?}");
+    }
+
+    /// A sample with no stamp fills the queue as any other does, and may be
+    /// what an unmatched take took, so a miss beside one is not judged.
+    #[test]
+    fn a_sample_with_no_stamp_leaves_a_miss_unclassified() {
+        // In the writer's own gap.
+        let mut b = book(4);
+        b.publish(A, 7, Some(0), 0);
+        b.publish(A, 7, None, MS);
+        b.publish(A, 7, Some(2), 2 * MS);
+        b.publish(A, 7, Some(3), 3 * MS);
+        b.take(SUB, Some(0), MS / 2);
+        b.take(SUB, Some(3), 4 * MS);
+        let r = row(&mut b);
+        assert_eq!((r.unclassified, r.transit, r.at_depth), (2, 0, 0), "{r:?}");
+        assert_eq!(r.holds().0, None);
+        // From another writer, inside the window the count runs over.
+        let mut b = book(4);
+        b.publish(A, 7, Some(0), 0);
+        b.publish(A, 7, Some(1), MS);
+        b.publish(B, 7, None, 2 * MS);
+        b.publish(A, 7, Some(3), 3 * MS);
+        b.take(SUB, Some(0), MS / 2);
+        b.take(SUB, Some(3), 4 * MS);
+        let r = row(&mut b);
+        assert_eq!((r.unclassified, r.transit), (1, 0), "{r:?}");
+        assert_eq!(r.holds().0, None);
+    }
+
+    /// A gap that reaches past the publishes kept can't be counted.
+    #[test]
+    fn a_gap_past_the_window_is_unclassified() {
+        let mut b = book(2);
+        b.publish(A, 7, Some(0), 0);
+        b.take(SUB, Some(0), 1);
+        b.settle(SETTLED_AFTER_NS + 2);
+        let last = RECENT as u64 + 100;
+        for i in 1..=last {
+            b.publish(A, 7, Some(i), i * MS);
+        }
+        b.take(SUB, Some(last), last * MS + 1);
+        let r = row(&mut b);
+        assert_eq!((r.unclassified, r.at_depth, r.transit), (1, 0, 0), "{r:?}");
+        assert_eq!(r.holds().0, None);
+    }
+
+    /// A take whose sample fell out of the window is counted, and not
+    /// judged: the premise is unknown, never held on it.
+    #[test]
+    fn a_take_of_a_sample_out_of_the_window_is_unclassified() {
+        let mut b = book(2);
+        let n = RECENT as u64 + 2000;
+        for i in 0..n {
+            b.publish(A, 7, Some(i), i * MS);
+        }
+        b.take(SUB, Some(1500), 1500 * MS + 1);
+        let r = row(&mut b);
+        assert_eq!((r.takes, r.unclassified), (1, 1), "{r:?}");
+        assert_eq!(r.holds().0, None);
+    }
+
+    /// A take of a sample published before tracking began is neither
+    /// judged nor counted.
+    #[test]
+    fn a_take_before_tracking_is_not_counted() {
+        let mut b = book(2);
+        b.publish(A, 7, Some(5), 10 * MS);
+        b.take(SUB, Some(1), 5 * MS);
+        let r = row(&mut b);
+        assert_eq!(
+            (r.takes, r.unclassified, r.unidentified),
+            (0, 0, 0),
+            "{r:?}"
+        );
     }
 
     /// A requested depth above the granted one is reported.
