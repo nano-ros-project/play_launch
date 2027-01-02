@@ -949,6 +949,7 @@ pub const CONDITION_KINDS: &[&str] = &[
     "param_ignored",
     "param_unchecked",
     "participants_over_limit",
+    "pool_irq",
     "qos_incompatible",
     "rt_host",
     "rt_host_changed",
