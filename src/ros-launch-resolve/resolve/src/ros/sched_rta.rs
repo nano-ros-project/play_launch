@@ -17473,6 +17473,112 @@ overrides:
         )
     }
 
+    /// `measured.posix.middleware_lock_sites` for `rmw_test`: one lock, `dds`,
+    /// taken by the executor for 40us and by the role `rx` for 30us, under
+    /// `protocol`, nested as `nested` says.
+    fn lock_sites_yaml(protocol: &str, nested: &str, rx_role: &str) -> String {
+        format!(
+            "middleware_lock_sites:\n  rmw_test:\n    protocol: {{ value: {protocol}, by: stock }}\n\
+             {nested}    build: {{ version: \"1.0\", hash: \"abc\" }}\n    locks:\n      \
+             dds:\n        takers:\n          executor: {{ section: {{ max: 40us, source: measured, run: r1, n: 100 }} }}\n          \
+             {rx_role}: {{ section: {{ max: 30us, source: measured, run: r1, n: 100 }} }}\n"
+        )
+    }
+
+    /// #643 (ros-contract #250): the middleware's locks stated by role in the
+    /// platform file give the same bounds as the same locks listed thread by
+    /// thread in a `--host` file, the roles expanded per process (a row per
+    /// process and lock, taken by `<process>` and `<process>#rx`). Controls:
+    /// a `--host` file that states the locks wins, with a `differs` line; a
+    /// taker that is no role of the RMW's tasks leaves the table unread, so
+    /// the bounds rest on no protocol and are missing; an RMW with no table
+    /// states no locks one by one.
+    #[test]
+    fn middleware_lock_sites_from_the_platform_file_are_stated_locks() {
+        let level = PLAN
+            .replace("priority: 20", "priority: 30")
+            .replace("priority: 25", "priority: 30");
+        let nodes = ["/lidar", "/detect", "/brake"];
+        let model = hosts::model("6.8.0-rt", true, -1);
+        let listed = listed_terms("plain", ", nested: false", [30; 3]);
+        let hosted = {
+            let host = [model.clone(), listed.clone()];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(LAUNCH, CONTRACT, &level, &host, false)
+        };
+        // The `--host` file with neither the threads nor the locks.
+        let bare = QUIET.replace(
+            "  middleware_locks: { longest: 0us, source: test, protocol: ceiling }\n",
+            "",
+        );
+        let rmw = |name: &str| -> BTreeMap<String, String> {
+            nodes
+                .iter()
+                .map(|n| (n.to_string(), name.to_string()))
+                .collect()
+        };
+        let tasks = tasks_yaml(
+            "{ period: { min: 20ms, source: measured }, jitter: { max: 0us, source: measured } }",
+        );
+        let host_of = |host_file: &str, sites: &str, r: &str| {
+            let mut host = hosts::with_platform(&[&model, host_file], &format!("{tasks}{sites}"));
+            host.set_process_rmw(rmw(r));
+            host
+        };
+        let on = |host: &crate::ros::host_terms::Host| {
+            run_on(
+                LAUNCH,
+                CONTRACT,
+                &level,
+                host,
+                crate::ros::composable_processes::ComposableProcesses::from_mode(false),
+                false,
+            )
+        };
+        let sites = lock_sites_yaml("plain", "    nested: false\n", "rx");
+        let host = host_of(&bare, &sites, "rmw_test");
+        assert!(host.locks_stated(), "{}", host.render_sources());
+        let r = on(&host);
+        for n in nodes {
+            assert!(ms(&hosted, n).is_some(), "{n}: {}", hosted.render());
+            assert_eq!(ms(&r, n), ms(&hosted, n), "{n}: {}", r.render());
+        }
+        assert!(r.plain_lock, "{}", r.render());
+
+        // `--host` wins, and says so.
+        let both = host_of(&listed, &sites, "rmw_test");
+        assert!(
+            both.differences()
+                .iter()
+                .any(|d| d.contains("middleware_lock_sites is not read")),
+            "{:?}",
+            both.differences()
+        );
+
+        // A taker that is no role of `rmw_test`'s tasks: the table is refused.
+        let wrong = host_of(
+            &bare,
+            &lock_sites_yaml("plain", "    nested: false\n", "tx"),
+            "rmw_test",
+        );
+        assert!(!wrong.locks_stated(), "{}", wrong.render_sources());
+        assert!(
+            wrong
+                .render_sources()
+                .contains("neither `executor` nor a role"),
+            "{}",
+            wrong.render_sources()
+        );
+        let r = on(&wrong);
+        for n in nodes {
+            assert!(ms(&r, n).is_none(), "{n}: {}", r.render());
+        }
+
+        // No table for the RMW the processes run.
+        let other = host_of(&bare, &sites, "rmw_other");
+        assert!(!other.locks_stated(), "{}", other.render_sources());
+    }
+
     /// #643: the middleware's threads stated as tasks in the platform file
     /// give the same bounds as the same threads listed in a `--host` file,
     /// with the same plain locks, taken by `<process>#<role>`. Controls: a

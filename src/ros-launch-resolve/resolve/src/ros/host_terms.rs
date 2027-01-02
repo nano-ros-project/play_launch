@@ -64,6 +64,14 @@ pub struct Host {
     /// The RMW each real-time process runs, by process (the executor's
     /// name), as the launch and the environment set it (#643).
     process_rmw: BTreeMap<String, String>,
+    /// `measured.<target>.middleware_lock_sites` (ros-contract v0.3.103,
+    /// #250): each RMW's locks by role, with the target they are of. Its
+    /// roles become threads once each process's RMW is known
+    /// ([`Self::set_process_rmw`]).
+    platform_lock_sites: Option<(String, BTreeMap<String, hf::MiddlewareLockSites>)>,
+    /// Whether a `--host` file states `terms.middleware_locks`, which wins
+    /// over the platform file's table.
+    host_states_locks: bool,
 }
 
 /// The dispatch lag Δ of a target's clusters, and where it was read.
@@ -203,6 +211,135 @@ struct Lock {
     /// one. Absent: the assumed form, one lock on each CPU that every thread
     /// there takes for `longest`.
     locks: Option<Vec<LockRow>>,
+}
+
+/// The longest section any taker holds any lock of the tables for, or why
+/// there is none.
+fn lock_sites_longest(
+    sites: &BTreeMap<String, hf::MiddlewareLockSites>,
+) -> Result<Duration, String> {
+    let mut longest: Option<Duration> = None;
+    for s in sites.values() {
+        for lock in s.locks.values() {
+            for t in lock.takers.values() {
+                let d = t
+                    .section
+                    .bound(Role::Cost)
+                    .ok_or_else(|| "states a section with no `max`".to_string())?;
+                if longest.is_none_or(|l| d > l) {
+                    longest = Some(d);
+                }
+            }
+        }
+    }
+    longest.ok_or_else(|| "states no lock".to_string())
+}
+
+/// The locks the platform file's tables state (ros-contract #250), for the
+/// processes whose RMW has a table: a row per process and `<library>+<site>`
+/// (`<key> in <process>`), since each process has its own copy of a lock,
+/// whose takers are the roles in that process (`executor` the process's
+/// executor, another role `<process>#<role>`, as [`Host::middleware_tasks`]
+/// names its threads). A lock in shared memory, taken by several processes,
+/// is not stated this way. `None` where no process runs an RMW with a table. An error
+/// where a table breaks ros-contract's rules (`has_role` says which roles the
+/// RMW's `middleware_tasks` has), or the tables that apply disagree on the
+/// protocol.
+fn lock_from_sites(
+    at: &str,
+    sites: &BTreeMap<String, hf::MiddlewareLockSites>,
+    process_rmw: &BTreeMap<String, String>,
+    has_role: impl Fn(&str, &str) -> bool,
+) -> Result<Option<Lock>, String> {
+    let mut used: Vec<&str> = Vec::new();
+    let mut protocol: Option<hf::MiddlewareLockProtocol> = None;
+    let mut nested: Option<Option<bool>> = None;
+    let mut rows: Vec<LockRow> = Vec::new();
+    let mut longest: Option<Duration> = None;
+    for (rmw, table) in sites {
+        let processes: Vec<&str> = process_rmw
+            .iter()
+            .filter(|(_, r)| r.as_str() == rmw)
+            .map(|(p, _)| p.as_str())
+            .collect();
+        if processes.is_empty() {
+            continue;
+        }
+        let here = format!("{at}.{rmw}");
+        table.check(&here, |role| has_role(rmw, role))?;
+        match protocol {
+            Some(p) if p != table.protocol.value => {
+                return Err(format!(
+                    "{at}: the RMWs of the real-time processes state different protocols, so \
+                     no one protocol is charged"
+                ));
+            }
+            _ => protocol = Some(table.protocol.value),
+        }
+        nested = Some(match nested {
+            None => table.nested,
+            Some(n) if n == table.nested => n,
+            Some(_) => None,
+        });
+        used.push(rmw);
+        // A lock lives in one process's memory, so each process of the RMW
+        // has its own copy of each: one row per process and lock, whose
+        // takers are that process's threads.
+        for (key, lock) in &table.locks {
+            let mut sections = Vec::new();
+            for (role, t) in &lock.takers {
+                let section = t.section.bound(Role::Cost).ok_or_else(|| {
+                    format!("{here}.locks.{key}.takers.{role}.section states no `max`")
+                })?;
+                if longest.is_none_or(|l| section > l) {
+                    longest = Some(section);
+                }
+                sections.push((role.as_str(), section));
+            }
+            for p in &processes {
+                rows.push(LockRow {
+                    key: format!("{key} in {p}"),
+                    ceiling: lock.ceiling.map(|c| i32::try_from(c).unwrap_or(i32::MAX)),
+                    takers: sections
+                        .iter()
+                        .map(|(role, section)| TakerRow {
+                            thread: if *role == "executor" {
+                                p.to_string()
+                            } else {
+                                format!("{p}#{role}")
+                            },
+                            section: *section,
+                        })
+                        .collect(),
+                });
+            }
+        }
+    }
+    let (Some(protocol), Some(longest)) = (protocol, longest) else {
+        return Ok(None);
+    };
+    let protocol = match protocol {
+        hf::MiddlewareLockProtocol::Plain => Protocol::Plain,
+        hf::MiddlewareLockProtocol::Ceiling => Protocol::Ceiling,
+        hf::MiddlewareLockProtocol::Stack => Protocol::Stack,
+        hf::MiddlewareLockProtocol::Inherit => Protocol::Inherit,
+        hf::MiddlewareLockProtocol::None => Protocol::None,
+    };
+    let by: Vec<String> = used
+        .iter()
+        .map(|r| format!("{r}: {}", sites[*r].protocol.by))
+        .collect();
+    Ok(Some(Lock {
+        longest,
+        source: format!(
+            "{at}.{{{}}} (protocol by {})",
+            used.join(","),
+            by.join("; ")
+        ),
+        protocol: Some(protocol),
+        nested: nested.flatten(),
+        locks: Some(rows),
+    }))
 }
 
 /// One lock of the middleware's.
@@ -507,11 +644,16 @@ impl Host {
         platform: Option<(&str, &HostTerms)>,
     ) -> eyre::Result<Self> {
         let mut out = Self::read_files(files)?;
+        out.host_states_locks = out.terms.middleware_locks.is_some();
         if let Some((target, terms)) = platform {
             out.fold_platform(target, terms);
             out.platform_transport = terms.middleware_transport.clone();
             if !terms.middleware_tasks.is_empty() {
                 out.platform_tasks = Some((target.to_string(), terms.middleware_tasks.clone()));
+            }
+            if !terms.middleware_lock_sites.is_empty() {
+                out.platform_lock_sites =
+                    Some((target.to_string(), terms.middleware_lock_sites.clone()));
             }
         }
         Ok(out)
@@ -667,6 +809,31 @@ impl Host {
                     })
                 }
                 None => notes.push(format!("{} states no `max`", here("middleware_locks"))),
+            }
+        }
+        // ros-contract v0.3.103 (#250): where the table is stated it is read
+        // in place of the bare term. Here only its longest section, which a
+        // run's holds are judged against; its rows, once each process's RMW
+        // is known ([`Self::set_process_rmw`]).
+        if !p.middleware_lock_sites.is_empty() {
+            match lock_sites_longest(&p.middleware_lock_sites) {
+                Ok(longest) => {
+                    if p.middleware_locks.is_some() {
+                        notes.push(format!(
+                            "{} is not read: {} states the same locks one by one",
+                            here("middleware_locks"),
+                            here("middleware_lock_sites")
+                        ));
+                    }
+                    theirs.middleware_locks = Some(Lock {
+                        longest,
+                        source: format!("{}, longest section", here("middleware_lock_sites")),
+                        protocol: None,
+                        nested: None,
+                        locks: None,
+                    });
+                }
+                Err(why) => notes.push(format!("{} {why}", here("middleware_lock_sites"))),
             }
         }
         let mut together: Option<Work> = None;
@@ -1300,9 +1467,47 @@ impl Host {
             .map(|(t, _)| t.as_str())
     }
 
-    /// The RMW each process runs, by the executor's name (#643).
+    /// The RMW each process runs, by the executor's name (#643). The
+    /// platform file's lock table, where stated and no `--host` file states
+    /// the locks, becomes the locks the analysis charges, its roles expanded
+    /// per process of the RMW.
     pub fn set_process_rmw(&mut self, rmw: BTreeMap<String, String>) {
         self.process_rmw = rmw;
+        let Some((target, sites)) = self.platform_lock_sites.clone() else {
+            return;
+        };
+        let at = format!("measured.{target}.middleware_lock_sites");
+        if self.host_states_locks {
+            self.sources.differs.push(format!(
+                "`middleware_locks`: a --host file states `terms.middleware_locks`; {at} is not \
+                 read. --host is charged"
+            ));
+            return;
+        }
+        let roles = |rmw: &str, role: &str| {
+            self.platform_tasks
+                .as_ref()
+                .and_then(|(_, t)| t.get(rmw))
+                .is_some_and(|r| r.contains_key(role))
+        };
+        match lock_from_sites(&at, &sites, &self.process_rmw, roles) {
+            Ok(Some(lock)) => {
+                self.sources
+                    .from
+                    .insert("middleware_locks", lock.source.clone());
+                self.terms.middleware_locks = Some(lock);
+            }
+            Ok(None) => {}
+            Err(why) => {
+                self.sources.unread.push(why);
+                // What the table states cannot be read as rows, so no
+                // protocol rests on it; its longest still bounds the holds.
+                if let Some(l) = &mut self.terms.middleware_locks {
+                    l.protocol = None;
+                    l.locks = None;
+                }
+            }
+        }
     }
 
     /// The RMW `process` runs, where known.

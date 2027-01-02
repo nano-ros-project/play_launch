@@ -1767,6 +1767,33 @@ process whose RMW is not known, and an RMW the file states no tasks for are
 named, never placed. A `--host` file's `threads:` list wins where both are
 given.
 
+The locks can come from the platform file too, as
+`measured.<target>.middleware_lock_sites.<rmw>`, stated once per RMW by role:
+
+```yaml
+measured:
+  posix:
+    middleware_lock_sites:
+      rmw_fastrtps_cpp:
+        protocol: { value: plain, by: stock }   # `by`: stock, or the interposer
+        nested: true
+        build: { version: "2.6.9", hash: "…" }  # the libraries the keys were read on
+        locks:
+          "libfastrtps.so.2.6+0x3a2f10":
+            takers:
+              executor: { section: { max: 384us, source: measured, run: r1, n: 5000 } }
+              dds: { section: { max: 384us, source: measured, run: r1, n: 5000 } }
+```
+
+A taker is `executor` (the process's executor) or a role of the same RMW's
+`middleware_tasks`. Each process running that RMW has its own copy of every
+lock, so `check` reads a row per process and lock, taken by `<process>` and
+`<process>#<role>`. A lock in shared memory, taken by several processes, can't
+be stated this way. A table that breaks these rules is named and not read.
+A `--host` file's `middleware_locks` wins where both are given, with a
+`host-term-differs` warning. Where the table is stated, the bare
+`measured.<target>.middleware_locks` term is not read.
+
 `nested: true` says a thread can take one of these locks while it holds
 another, which Fast DDS does. On one priority nothing waits for either, so the
 bound is the same; each `section` has to include the sections taken inside it,
