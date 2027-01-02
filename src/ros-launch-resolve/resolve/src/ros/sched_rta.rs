@@ -18,6 +18,10 @@
 //! **A message arrives when its publisher ran**: the engine follows it back to
 //! what released the publisher.
 
+mod silence;
+
+pub use silence::{SilenceRoute, SilenceStart};
+
 use super::{
     callback_ranks::{self, CallbackRanks, UNRANKED},
     host_terms::{FAIR_SERVER_NAME, Host, MIDDLEWARE_NAME, OnCpu, StatedLocks, ThreadRow},
@@ -25,7 +29,7 @@ use super::{
         GlobalDataflowGraph, build_global_graph, route_graph, subgraph_for_scope_path,
         subtree_scope_ids,
     },
-    manifest_loader::ManifestIndex,
+    manifest_loader::{LevelBudget, LevelRole, ManifestIndex, ResolvedHazard},
     sched_loader::{Containers, Costs, DerivedSchedPlan},
 };
 use ros_launch_manifest_check::{Diagnostic, Severity};
@@ -621,6 +625,10 @@ pub struct CacheStart {
 pub enum RouteVerdict {
     /// Not written, and why.
     NotWritten(String),
+    /// Nothing is sent on the chain until its input falls silent, so it is
+    /// judged from that silence, under the hazard named
+    /// ([`silence::SilenceRoute`]).
+    AtSilence(String),
     /// Certified at `total` ns. `lossless` names each stream the checker
     /// lists as assumed to lose no message (`assumed.lossless`), `legs` each
     /// external leg it took as stated (`assumed.legs`, format 10). The chain
@@ -816,6 +824,9 @@ fn kept(qos: &ros_launch_manifest_types::QosDecl) -> Result<u32, String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteCase {
     pub chain: usize,
+    /// The hazard's level whose silence starts it, in
+    /// [`Responses::silences`]: the verdict is that level's, not the chain's.
+    pub silence: Option<usize>,
     pub system: usize,
     /// Its index among the system's routes, or its chains where `legs`.
     pub route: usize,
@@ -849,6 +860,8 @@ pub struct RestatedSystem {
 pub struct Responses {
     pub paths: Vec<PathResponse>,
     pub chains: Vec<ChainResponse>,
+    /// The hazards' levels that a silence starts (format 20, #616).
+    pub silences: Vec<SilenceRoute>,
     /// What the bounds rest on besides the facts given, beyond what every
     /// one does (the closing note of `render`).
     pub premises: BTreeSet<String>,
@@ -6105,6 +6118,10 @@ pub(super) fn responses_of(
             })
         })
         .collect();
+    out.silences = silence::silences(index, graph, &out.chains);
+    for (c, hazard) in silence::only_at_silence(index, graph, &out.chains, &out.silences) {
+        out.chains[c].lean = Some(RouteVerdict::AtSilence(hazard));
+    }
     out.cases = builder.cases.take();
     out.systems = builder.systems.take();
     out.restated = builder.restated.take();
@@ -6358,14 +6375,24 @@ fn attach_routes(out: &mut Responses, joinable: Option<(SystemCase, Vec<Vec<Stri
         out.systems.extend(joinable);
     }
     for (c, chain) in out.chains.iter_mut().enumerate() {
+        if matches!(chain.lean, Some(RouteVerdict::AtSilence(_))) {
+            continue;
+        }
         if let Err(why) = &chain.shape {
             chain.lean = Some(RouteVerdict::NotWritten(why.clone()));
             continue;
         }
-        let written = route_of(chain, &out.paths, &out.cluster_callbacks, &mut out.systems);
+        let written = route_of(
+            chain,
+            None,
+            &out.paths,
+            &out.cluster_callbacks,
+            &mut out.systems,
+        );
         match written {
             Ok((system, route, legs, total, entry)) => out.routes.push(RouteCase {
                 chain: c,
+                silence: None,
                 system,
                 route,
                 legs,
@@ -6373,6 +6400,31 @@ fn attach_routes(out: &mut Responses, joinable: Option<(SystemCase, Vec<Vec<Stri
                 entry,
             }),
             Err(why) => chain.lean = Some(RouteVerdict::NotWritten(why)),
+        }
+    }
+    for (i, s) in out.silences.iter_mut().enumerate() {
+        let (Some(c), Ok(start)) = (s.chain, &s.start) else {
+            continue;
+        };
+        let from = Some((start, &mut s.terms));
+        let chain = &out.chains[c];
+        match route_of(
+            chain,
+            from,
+            &out.paths,
+            &out.cluster_callbacks,
+            &mut out.systems,
+        ) {
+            Ok((system, route, legs, total, entry)) => out.routes.push(RouteCase {
+                chain: c,
+                silence: Some(i),
+                system,
+                route,
+                legs,
+                total,
+                entry,
+            }),
+            Err(why) => s.lean = Some(RouteVerdict::NotWritten(why)),
         }
     }
     if joined && out.routes.is_empty() {
@@ -6416,8 +6468,13 @@ fn no_task(name: &str, paths: &[PathResponse], clusters: &ClusterCallbacks) -> S
 /// whose stated bound is the transport into it, each of its paths' declared
 /// `max_latency`, the transports between them, and the transport out. A route
 /// must start and end at a task.
+///
+/// With `silence`, the route starts at the watchdog instead, the chain's first
+/// charged hop, and is bounded from the silence it notices (format 20); the
+/// terms of its total are left beside it.
 fn route_of(
     chain: &ChainResponse,
+    silence: Option<(&SilenceStart, &mut Vec<(String, Ns)>)>,
     paths: &[PathResponse],
     clusters: &ClusterCallbacks,
     systems: &mut [(SystemCase, Vec<Vec<String>>)],
@@ -6457,7 +6514,8 @@ fn route_of(
     let mut parts: Vec<Part> = Vec::new();
     // A first hop that reads the chain's input from a cache: the route
     // starts at its one writer (format 19, #616).
-    if let Some(cs) = &chain.cache_start {
+    let cache_start = chain.cache_start.as_ref().filter(|_| silence.is_none());
+    if let Some(cs) = cache_start {
         parts.push(Part::Task(
             one_callback(&cs.node, &cs.path)
                 .map_err(|w| format!("the writer of the cache {}: {w}", cs.endpoint))?,
@@ -6482,14 +6540,16 @@ fn route_of(
                         format!("the link into {} states no `max_transport`", step.node)
                     })?;
                 }
-                let cache = match (&chain.cache_start, first, &step.cache) {
+                let cache = match (cache_start, first, &step.cache) {
                     (Some(cs), true, _) => Some((cs.endpoint.clone(), cs.transport_ms)),
                     (_, _, Some(c)) => Some((format!("{}/{c}", step.node), step.transport_in_ms)),
                     _ => None,
                 };
                 parts.push(Part::Task(one.clone(), cache, step.transport_in_ms));
             }
-            None if step.cache.is_some() || (first && chain.cache_start.is_some()) => {
+            None if step.cache.is_some()
+                || (first && (cache_start.is_some() || silence.is_some())) =>
+            {
                 return Err(format!(
                     "{} reads a cache and is not real-time, and a cache's reader is a task",
                     step.node
@@ -6670,7 +6730,7 @@ fn route_of(
     // streams release is one task per release (#675): the route starts at the
     // one this stream releases.
     let entered = entry_task(chain, paths)
-        .filter(|_| chain.cache_start.is_none())
+        .filter(|_| chain.cache_start.is_none() && silence.is_none())
         .and_then(|from| place(names, from))
         .and_then(|from| {
             system.streams.iter().position(|st| {
@@ -6709,7 +6769,9 @@ fn route_of(
     // taken off the bound here. A route from the cache's writer crosses the
     // link into the cache as a hop.
     let entry = match entry_link(chain) {
-        Some((_, to, ms)) if entered.is_none() && chain.cache_start.is_none() => {
+        Some((_, to, ms))
+            if entered.is_none() && chain.cache_start.is_none() && silence.is_none() =>
+        {
             Some(up(ms.ok_or_else(|| {
                 format!("the link into {to} states no `max_transport`")
             })?))
@@ -6720,6 +6782,27 @@ fn route_of(
     // bound leaves 0, which no route fits.
     let bound =
         ((chain.max_latency_ms * MS).floor() as Ns).saturating_sub(entry.unwrap_or_default());
+    if let Some((from, terms)) = silence {
+        if !legs.is_empty() {
+            return Err("it crosses an external leg, which a format 20 route does not".into());
+        }
+        let hops =
+            hops.unwrap_or_else(|| streams.into_iter().map(certificate::Hop::Stream).collect());
+        let (silence, said) = silence::write(from, system, names, start)?;
+        let walked = certificate::hops_total(system, start, &hops)?;
+        let total = certificate::silence_charge(system, start, &silence)?.saturating_add(walked);
+        *terms = said;
+        terms.push(("the route from the watchdog".to_string(), walked));
+        let route = certificate::Route {
+            start,
+            streams: Vec::new(),
+            bound: (from.bound_ms * MS).floor().max(0.0) as Ns,
+            entry: None,
+            hops: Some(hops),
+            silence: Some(silence),
+        };
+        return Ok((s, system.push_route(route), false, total, None));
+    }
     if legs.is_empty() {
         let walked = match &hops {
             Some(h) => certificate::hops_total(system, start, h)?,
@@ -6733,9 +6816,7 @@ fn route_of(
             streams: if hops.is_some() { Vec::new() } else { streams },
             bound,
             entry: entered,
-            // Format 19's sampled hops (#616); format 20's silence start is
-            // not written yet: it needs the watchdog clock's drift and
-            // granularity (#583).
+            // Format 19's sampled hops (#616).
             hops,
             silence: None,
         };
@@ -8395,12 +8476,19 @@ impl Responses {
         unchecked: &BTreeMap<String, String>,
     ) -> String {
         let mut count = [0usize; 4]; // certified, exceeds, unknown, not written
+        let mut silent = [0usize; 4]; // the same, of the hazards' silence starts
         let routes = std::mem::take(&mut self.routes);
         for rc in &routes {
             let (system, names) = &self.systems[rc.system];
             let chain = &self.chains[rc.chain];
             let name = |e: &certificate::End| names[ix(e.case)][ix(e.task)].clone();
-            let at = format!("event_chains.{}", chain.name);
+            let (at, subject) = match rc.silence.map(|i| &self.silences[i].hazard) {
+                Some(h) => (format!("hazards.{h}"), format!("hazard '{h}'")),
+                None => (
+                    format!("event_chains.{}", chain.name),
+                    format!("event chain '{}'", chain.name),
+                ),
+            };
             let kind = if rc.legs { "chain" } else { "route" };
             let line = answers.get(&(certificate::routes_id(&system.id), kind, rc.route));
             let total = line.and_then(|v| v["total"].as_u64());
@@ -8411,10 +8499,7 @@ impl Responses {
                 None => {
                     self.lean_rejected.push((
                         at,
-                        format!(
-                            "event chain '{}': ros-contract's Lean checker gave its route no answer",
-                            chain.name
-                        ),
+                        format!("{subject}: ros-contract's Lean checker gave its route no answer"),
                     ));
                     RouteVerdict::Unknown("no answer".into())
                 }
@@ -8422,10 +8507,9 @@ impl Responses {
                     self.lean_rejected.push((
                         at,
                         format!(
-                            "event chain '{}': ros-contract's Lean checker summed its route to \
+                            "{subject}: ros-contract's Lean checker summed its route to \
                              {:.3} ms ({a}), where the claims and deliveries written sum to \
                              {:.3} ms",
-                            chain.name,
                             total.unwrap_or_default() as f64 / MS,
                             rc.total as f64 / MS
                         ),
@@ -8498,6 +8582,14 @@ impl Responses {
                             certificate::Hop::Stream(_) | certificate::Hop::Curve(_) => None,
                         })
                         .map(|c| name(&c.consumer))
+                        .collect::<Vec<_>>();
+                    // A silence's watchdog ticks on that clock too.
+                    let clocks = rc
+                        .silence
+                        .and_then(|_| system.route_list().get(rc.route))
+                        .map(|r| name(&r.start))
+                        .into_iter()
+                        .chain(clocks)
                         .collect();
                     // Each curve hop's ends (format 22, #679).
                     let curves = (!rc.legs)
@@ -8595,7 +8687,10 @@ impl Responses {
                             .map(|s| format!("{} to {}", name(&s.producer), name(&s.consumer)))
                             .unwrap_or_else(|| k.to_string())
                     };
-                    if let Some(e) = why.get("not_bounded") {
+                    let unbounded = why
+                        .get("not_bounded")
+                        .or_else(|| why.get("silence").and_then(|s| s.get("not_bounded")));
+                    if let Some(e) = unbounded {
                         let end = certificate::End {
                             case: e["case"].as_u64().unwrap_or_default(),
                             task: e["task"].as_u64().unwrap_or_default(),
@@ -8622,9 +8717,8 @@ impl Responses {
                         self.lean_rejected.push((
                             at,
                             format!(
-                                "event chain '{}': its route was written against its streams, \
-                                 and ros-contract's Lean checker refused it ({why})",
-                                chain.name
+                                "{subject}: its route was written against its streams, and \
+                                 ros-contract's Lean checker refused it ({why})"
                             ),
                         ));
                         RouteVerdict::Unknown(format!("refused ({why})"))
@@ -8634,9 +8728,7 @@ impl Responses {
                     self.lean_rejected.push((
                         at,
                         format!(
-                            "event chain '{}': ros-contract's Lean checker answered its route \
-                             {other}",
-                            chain.name
+                            "{subject}: ros-contract's Lean checker answered its route {other}"
                         ),
                     ));
                     RouteVerdict::Unknown(other.to_string())
@@ -8664,6 +8756,20 @@ impl Responses {
                                     && x.lean
                                     && matches!(x.kind, Kind::Proved { .. })
                             })
+                        })
+                        // The credit lag is a claim too: its callback's.
+                        && rc.silence.is_none_or(|i| {
+                            self.silences[i].start.as_ref().is_ok_and(|s| {
+                                let mut of = self
+                                    .paths
+                                    .iter()
+                                    .filter(|x| x.callbacks.contains(&s.recorder))
+                                    .peekable();
+                                of.peek().is_some()
+                                    && of.all(|x| {
+                                        x.lean && matches!(x.kind, Kind::Proved { .. })
+                                    })
+                            })
                         });
                     RouteVerdict::Certified {
                         total,
@@ -8678,12 +8784,20 @@ impl Responses {
                 }
                 v => v,
             };
+            let count = if rc.silence.is_some() {
+                &mut silent
+            } else {
+                &mut count
+            };
             count[match &verdict {
                 RouteVerdict::Certified { .. } => 0,
                 RouteVerdict::Exceeds { .. } => 1,
                 _ => 2,
             }] += 1;
-            self.chains[rc.chain].lean = Some(verdict);
+            match rc.silence {
+                Some(i) => self.silences[i].lean = Some(verdict),
+                None => self.chains[rc.chain].lean = Some(verdict),
+            }
         }
         self.routes = routes;
         count[3] = self
@@ -8691,8 +8805,22 @@ impl Responses {
             .iter()
             .filter(|c| matches!(c.lean, Some(RouteVerdict::NotWritten(_))))
             .count();
+        silent[3] = self
+            .silences
+            .iter()
+            .filter(|s| s.start.is_err() || matches!(s.lean, Some(RouteVerdict::NotWritten(_))))
+            .count();
+        let silences = if silent.iter().all(|&n| n == 0) {
+            String::new()
+        } else {
+            format!(
+                "; of the hazards' reactions to a silence (format 20), {} certified, {} over \
+                 their bound, {} not answered, and {} not written",
+                silent[0], silent[1], silent[2], silent[3]
+            )
+        };
         if count.iter().all(|&n| n == 0) {
-            return String::new();
+            return silences;
         }
         let mut note = format!(
             "; of the event chains' routes (formats 7, 10, 18, 19 and 22), {} certified, {} over their \
@@ -8739,7 +8867,7 @@ impl Responses {
                 entries.into_iter().collect::<Vec<_>>().join(", ")
             );
         }
-        note
+        note + &silences
     }
 
     fn lower_proved(&mut self, why: &str) {
@@ -9059,6 +9187,26 @@ impl Responses {
                 ));
             }
         }
+        for s in &self.silences {
+            if let (Some(RouteVerdict::Exceeds { total }), Ok(start)) = (&s.lean, &s.start) {
+                out.push(warning(
+                    "chain-response-time",
+                    format!("hazards.{}", s.hazard),
+                    format!(
+                        "hazard '{}' (scope {}): from the last {} to its level '{}', ros-contract's \
+                         Lean checker sums the claimed bounds and stated deliveries to {:.3} ms, \
+                         past the {} ms the hazard leaves before the settle; the reaction is not \
+                         certified",
+                        s.hazard,
+                        s.scope_id,
+                        start.topic,
+                        s.level,
+                        *total as f64 / MS,
+                        start.bound_ms
+                    ),
+                ));
+            }
+        }
         for c in self.chains.iter().filter(|c| c.total_ms > c.max_latency_ms) {
             out.push(warning(
                 "chain-response-time",
@@ -9233,11 +9381,16 @@ impl Responses {
             }
             let word = c.word(&self.paths);
             match &word {
+                // Its route line has said so already.
+                Word::Analysed(_) if matches!(c.lean, Some(RouteVerdict::AtSilence(_))) => {}
                 Word::Analysed(why) => {
                     out.push_str(&format!("             {}: {why}\n", word.headline()))
                 }
                 _ => out.push_str(&format!("             {}\n", word.headline())),
             }
+        }
+        for s in &self.silences {
+            out.push_str(&s.render());
         }
         if !notes.is_empty() {
             out.push_str("  Missing:\n");
@@ -9685,6 +9838,9 @@ fn route_words(v: &RouteVerdict) -> String {
     };
     match v {
         RouteVerdict::NotWritten(why) => format!("not checked by format 7: {why}"),
+        RouteVerdict::AtSilence(hazard) => {
+            format!("starts at a silence: judged under hazard {hazard}")
+        }
         RouteVerdict::Certified {
             total,
             proved: _,
@@ -9895,14 +10051,20 @@ overrides:
                 observed: None,
                 target: crate::ros::manifest_loader::TargetFacts {
                     discovery_allowance_ms: ALLOWANCE_MS.get(),
-                    ..Default::default()
+                    ..sched_loader::platform_target(&dump, Some(&platform), &[], false, "posix")
                 },
                 overlays: Vec::new(),
                 provider: true,
                 lock: Default::default(),
                 composable_processes: processes,
                 supervision: None,
-                realization: None,
+                realization: sched_loader::platform_realization(
+                    &dump,
+                    Some(&platform),
+                    &[],
+                    false,
+                    "posix",
+                ),
             },
         )
         .unwrap();
@@ -15311,7 +15473,8 @@ overrides:
                             s.routes = None;
                         }
                         let (s, ..) =
-                            route_of(&chain, &r.paths, &r.cluster_callbacks, &mut systems).unwrap();
+                            route_of(&chain, None, &r.paths, &r.cluster_callbacks, &mut systems)
+                                .unwrap();
                         let (system, names) = &systems[s];
                         let route = &system.route_list()[0];
                         let entry = &system.streams[ix(route.entry.unwrap())];
@@ -15783,6 +15946,251 @@ overrides:
             })
             .into();
         assert_eq!(routes[0], routes[1]);
+    }
+
+    /// #616, format 20: lidar dies. detect records each scan and its 200 Hz
+    /// timer, watch, notices 100 ms with none and tells brake, so the
+    /// hazard's reaction starts at a silence. Written from watch, over the
+    /// stream into brake, and bounded by the ftti less the settle.
+    fn silent() -> (String, String) {
+        let contract = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }\n    pub: { obstacles: {} }\n    paths:\n      \
+                 detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+                "    sub: { scan: { link: local, sampled: true, max_outage: 100ms, fault_reaction: \
+                 { on: [omission], reaction: watch, within: 20ms } } }\n    \
+                 pub: { obstacles: {} }\n    paths:\n      detect: { trigger: { input: [scan] }, \
+                 output: [obstacles], max_latency: 12ms }\n      watch: { trigger: { timer: { \
+                 rate: 200Hz } }, reads: [scan], output: [obstacles], max_latency: 12ms, \
+                 in_mode: { scan: lost } }",
+            )
+            .replace(
+                "output: [cmd], max_latency: 15ms }",
+                "output: [cmd], max_latency: 15ms, safe_state: { emits: cmd, settle: 200ms } }",
+            )
+            .replace(
+                "event_chains:\n",
+                "deviations:\n  - { rule: sampled-triggering, at: nodes.detect.sub.scan.sampled, \
+                 reason: test }\nhazards:\n  blind: { monitors: [/scan], on: omission, ftti: \
+                 500ms, reaction: stop }\nevent_chains:\n",
+            );
+        assert_eq!(contract.matches("in_mode").count(), 1);
+        assert_eq!(contract.matches("settle").count(), 1);
+        let plan =
+            PLAN.replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2, budget: 8ms }",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3, budgets: { detect: \
+                 3ms, watch: 1ms } }",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            ) + "realization:\n  nodes:\n    detect:\n      fault_reaction: { scan: { mechanism: \
+               application } }\nmeasured:\n  posix:\n    clock:\n      granularity: { max: 7us, \
+               source: measured, n: 1, run: test }\n";
+        (contract, plan)
+    }
+
+    #[test]
+    fn a_reaction_to_a_silence_is_written_as_format_20() {
+        let (contract, plan) = silent();
+        let fresh = || on_quiet(&contract, &plan);
+        let r = fresh();
+        let [s] = r.silences.as_slice() else {
+            panic!("{:?}", r.silences)
+        };
+        let start = s.start.as_ref().unwrap();
+        assert_eq!((start.topic.as_str(), start.bound_ms), ("/scan", 300.0));
+        // The chain's own route, from a scan, is not written: watch sends
+        // nothing while scans arrive.
+        let chain = &r.chains[s.chain.unwrap()];
+        assert_eq!(chain.lean, Some(RouteVerdict::AtSilence("blind".into())));
+        assert!(
+            route_words(chain.lean.as_ref().unwrap())
+                .contains("starts at a silence: judged under hazard blind")
+        );
+        let [rc] = r.routes.as_slice() else {
+            panic!("{:?} {:?}", r.routes, s.lean)
+        };
+        assert_eq!((rc.silence, rc.entry), (Some(0), None));
+        let (system, names) = &r.systems[rc.system];
+        let name = |e: certificate::End| names[ix(e.case)][ix(e.task)].as_str();
+        let route = &system.route_list()[rc.route];
+        assert_eq!(name(route.start), "/detect/watch");
+        assert_eq!((route.bound, route.entry), (300_000_000, None));
+        let silence = route.silence.as_ref().unwrap();
+        let into = &system.streams[ix(silence.stream)];
+        assert_eq!(name(into.producer), "/lidar/sample");
+        assert_eq!(certificate::split_base(name(into.consumer)), "/detect/scan");
+        // Each term of the charge, by hand: the link, the recording
+        // callback's response, the timeout, the clock's granularity, and the
+        // watchdog's tick and jitter; then its own walk.
+        let lag = system.claimed(into.consumer).unwrap();
+        assert!(lag >= 3_000_000, "{lag}");
+        let watch = &system.cases[ix(route.start.case)].facts.tasks[ix(route.start.task)];
+        let hops = route.hops.as_deref().unwrap();
+        let walked = certificate::hops_total(system, route.start, hops).unwrap();
+        assert_eq!(
+            rc.total,
+            1_000_000 + lag + 100_000_000 + 7_000 + 5_000_000 + watch.jitter + walked
+        );
+        assert_eq!(s.terms.iter().map(|t| t.1).sum::<Ns>(), rc.total);
+        // Only the routes copy is format 20.
+        let lines = r.certificates().unwrap();
+        assert_eq!(
+            lines
+                .lines()
+                .filter(|l| l.contains("\"format\":20") && l.contains("\"silence\""))
+                .count(),
+            1,
+            "{lines}"
+        );
+        assert_eq!(lines.matches("\"silence\"").count(), 1);
+        let Some(exe) = real_checker("a_reaction_to_a_silence_is_written_as_format_20") else {
+            return;
+        };
+        let total = rc.total;
+        let checked = |edit: &dyn Fn(&mut Responses)| {
+            let mut r = fresh();
+            edit(&mut r);
+            r.check_with_lean(&Checker::Found(exe.clone()));
+            r
+        };
+        let route_in = |r: &mut Responses, f: &dyn Fn(&mut certificate::Route)| {
+            f(&mut r.systems[0].0.routes.as_mut().unwrap()[0])
+        };
+        // Certified at the exact total, which the checker sums itself.
+        let r = checked(&|r| route_in(r, &|x| x.bound = total));
+        assert!(
+            matches!(&r.silences[0].lean, Some(RouteVerdict::Certified { total: t, proved: true, clocks, .. })
+                if *t == total && clocks == &["/detect/watch"]),
+            "{:?} {:?}",
+            r.silences[0].lean,
+            r.lean_rejected
+        );
+        let table = r.render();
+        for said in [
+            "hazard blind, level stop, from the last /scan",
+            "is published again in the run",
+            "ASSUMED: /detect/watch's first report of the run is sent",
+            "within 300 ms, the time the hazard leaves before the settle; every time is in the \
+             host's clock",
+            "route: starts at a silence: judged under hazard blind",
+        ] {
+            assert!(table.contains(said), "{said}\n{table}");
+        }
+        assert!(
+            r.diagnostics()
+                .iter()
+                .all(|d| !d.path.starts_with("hazards."))
+        );
+        // And over its bound one nanosecond lower.
+        let r = checked(&|r| route_in(r, &|x| x.bound = total - 1));
+        assert_eq!(r.silences[0].lean, Some(RouteVerdict::Exceeds { total }));
+        assert!(
+            r.diagnostics()
+                .iter()
+                .any(|d| d.path == "hazards.blind" && d.message.contains("is not certified"))
+        );
+        // Each term reaches the checker: with any one of them left out of the
+        // case, its sum is not the one written, which is an error.
+        let silence_in = |r: &mut Responses, f: &dyn Fn(&mut certificate::Silence)| {
+            route_in(r, &|x| f(x.silence.as_mut().unwrap()))
+        };
+        type Edit<'a> = (&'a str, Box<dyn Fn(&mut Responses) + 'a>);
+        let dropped: [Edit; 5] = [
+            ("link", Box::new(|r| r.systems[0].0.streams[0].dmax = 0)),
+            ("timeout", Box::new(|r| silence_in(r, &|s| s.timeout = 0))),
+            (
+                "granularity",
+                Box::new(|r| silence_in(r, &|s| s.clock.granularity = 0)),
+            ),
+            ("drift", Box::new(|r| silence_in(r, &|s| s.clock.drift = 1))),
+            (
+                "tick",
+                Box::new(|r| {
+                    let (c, t) = (ix(route.start.case), ix(route.start.task));
+                    r.systems[0].0.cases[c].facts.tasks[t].timer =
+                        Some(certificate::Timer { max_gap: 0 });
+                }),
+            ),
+        ];
+        for (what, edit) in &dropped {
+            let r = checked(edit.as_ref());
+            assert!(
+                matches!(&r.silences[0].lean, Some(RouteVerdict::Unknown(w)) if w.contains("total differs")),
+                "{what}: {:?}",
+                r.silences[0].lean
+            );
+        }
+        // The credit lag: refused where the recording callback is not
+        // bounded at what is claimed for it.
+        let r = checked(&|r| {
+            let system = &mut r.systems[0].0;
+            let to = system.streams[0].consumer;
+            let case = &mut system.cases[ix(to.case)];
+            case.claims
+                .iter_mut()
+                .find(|c| c.task == to.task)
+                .unwrap()
+                .r = 1;
+        });
+        assert!(
+            matches!(&r.silences[0].lean, Some(RouteVerdict::Unknown(w)) if w.contains("did not bound /detect/scan")),
+            "{:?}",
+            r.silences[0].lean
+        );
+    }
+
+    /// Each fact a silence start needs, missing or other than format 20
+    /// carries: no route is written and the reason names it, never a number.
+    #[test]
+    fn a_silence_with_a_fact_missing_is_not_written() {
+        let (contract, plan) = silent();
+        let why = |c: &str, p: &str| {
+            assert!(c != contract || p != plan, "the edit changed nothing");
+            let r = on_quiet(c, p);
+            let s = r.silences.first().expect("the hazard has a row").clone();
+            // Nor is the chain's own route, which still never happens.
+            assert!(r.routes.is_empty(), "{:?}", r.routes);
+            match (s.start, s.lean) {
+                (Err(w), _) | (_, Some(RouteVerdict::NotWritten(w))) => w,
+                other => panic!("{other:?}"),
+            }
+        };
+        let clock = plan.split("measured:").next().unwrap();
+        assert!(why(&contract, clock).contains("clock.granularity"));
+        let qos = plan.replace("mechanism: application", "mechanism: diagnostics");
+        assert!(why(&contract, &qos).contains("not `application`"));
+        let two = contract.replace("monitors: [/scan]", "monitors: [/scan, /obstacles]");
+        assert!(why(&two, &plan).contains("monitors 2 topics"));
+        let again = contract
+            .replace("pub: [lidar/scan]", "pub: [lidar/scan, brake/scan]")
+            .replace("pub: { cmd: {} }", "pub: { cmd: {}, scan: {} }");
+        assert!(why(&again, &plan).contains("2 publishers"));
+        // The lidar is not real-time, so nothing bounds when its last scan
+        // was sent or recorded.
+        let apart = plan.replace(
+            "  lidar: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 2ms }\n",
+            "",
+        );
+        assert!(why(&contract, &apart).contains("its total is not a bound"));
+        // A safe state that says nothing of how long the plant takes.
+        let unsettled = contract.replace("emits: cmd, settle: 200ms", "emits: cmd");
+        assert!(why(&unsettled, &plan).contains("states no settle time"));
+        // A level entered only once the level above it has lasted its dwell:
+        // its time starts there, not at the last scan.
+        let dwelt = contract.replace(
+            "hazards:\n  blind: { monitors: [/scan], on: omission, ftti: 500ms, reaction: stop }",
+            "capabilities: { seen: [/scan] }\nmodes:\n  driving: { requires: [seen], \
+                 fallback: [held, stopped] }\n  held: { requires: [], reaction: stop, dwell: { \
+                 min: 50ms } }\n  stopped: { requires: [], reaction: stop }\nhazards:\n  blind: \
+                 { monitors: [/scan], on: omission, ftti: 500ms, leaves: driving }",
+        );
+        assert!(why(&dwelt, &plan).contains("waits for the dwell of the level above it"));
+        // A reaction to a fault that is no silence has no such row.
+        let reported = contract.replace("on: omission", "on: loss");
+        assert!(on_quiet(&reported, &plan).silences.is_empty());
     }
 
     /// #616, format 19: detect stores each scan and a 200 Hz timer of the
@@ -16987,7 +17395,7 @@ overrides:
             s.routes = None;
         }
         let (_, _, _, total, _) =
-            route_of(&chain, &r.paths, &r.cluster_callbacks, &mut systems).unwrap();
+            route_of(&chain, None, &r.paths, &r.cluster_callbacks, &mut systems).unwrap();
         assert_eq!(total, r.routes[0].total);
         let want = systems[0].0.route_list()[0].clone();
         // A path of the hop's node that is not the hop, listed first.
@@ -17016,7 +17424,7 @@ overrides:
         for (s, _) in &mut systems {
             s.routes = None;
         }
-        route_of(&chain, &paths, &ClusterCallbacks::new(), &mut systems).unwrap();
+        route_of(&chain, None, &paths, &ClusterCallbacks::new(), &mut systems).unwrap();
         let got = &systems[0].0.route_list()[0];
         assert_eq!(got.start, want.start);
         assert_eq!(got.streams, vec![want.streams[0] + 1]);

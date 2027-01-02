@@ -26,7 +26,7 @@ public:
     // steady clock (mechanism: application), which no step of the system
     // clock moves (#583), and the tick that evaluates it
     // (`emergency_stop`, a timer path). 0 turns the silence
-    // check off; a "lost" message is still acted on at the next tick.
+    // check off; a "lost" message is still acted on as it arrives.
     max_outage_ms_ = this->declare_parameter<double>("max_outage_ms", 0.0);
     const double watch_hz = this->declare_parameter<double>("watch_hz", 100.0);
 
@@ -36,8 +36,10 @@ public:
     // stopped runs no callback of its own: if the detector itself died, a
     // reaction inside the subscription callback would never run (rlm
     // v0.3.65, K46). A "lost" message from the detector, which means
-    // obstacles are unknown, is taken at the same tick. The safe state is
-    // a full brake, commanded once and reported for the oracle.
+    // obstacles are unknown, is a message like any other: its own callback
+    // commands the emergency, as the contract's `brake` path says (obstacles
+    // in, brake_cmd out), and this tick repeats it. The safe state is a
+    // full brake, reported once for the oracle.
     watch_ = this->create_wall_timer(
       std::chrono::duration<double>(1.0 / watch_hz),
       [this]() {
@@ -53,14 +55,9 @@ public:
         if (!seen_) {return;}
         const double since_ms = rt_av_demo::ms_since(last_obstacles_);
         const bool silent = max_outage_ms_ > 0.0 && since_ms >= max_outage_ms_;
-        if (!lost_ && !silent) {return;}
-        emergency_ = true;
-        if (silent && !lost_) {
-          std::printf("OBSTACLES_SILENT after_ms=%.1f\n", since_ms);
-        }
-        std::printf("EMERGENCY_STOP\n");
-        std::fflush(stdout);
-        pub_->publish(rt_av_demo::make_msg(this->now(), 0, "emergency"));
+        if (!silent) {return;}
+        std::printf("OBSTACLES_SILENT after_ms=%.1f\n", since_ms);
+        command_emergency();
       });
     sub_ = this->create_subscription<rt_av_demo::msg::Stamped>(
       "obstacles", 10,
@@ -68,7 +65,7 @@ public:
         last_obstacles_ = std::chrono::steady_clock::now();
         seen_ = true;
         if (in->payload == "lost") {
-          lost_ = true;
+          if (!emergency_) {command_emergency();}
           return;
         }
         rt_av_demo::burn_ms(burn_ms_);
@@ -94,10 +91,20 @@ public:
   }
 
 private:
+  /// The safe state: commanded first, then reported, so the report delays
+  /// nothing.
+  void command_emergency()
+  {
+    emergency_ = true;
+    pub_->publish(rt_av_demo::make_msg(this->now(), 0, "emergency"));
+    std::printf("EMERGENCY_STOP\n");
+    std::fflush(stdout);
+  }
+
   double burn_ms_, deadline_ms_, max_outage_ms_;
   size_t total_ {0}, missed_ {0};
   std::chrono::steady_clock::time_point last_obstacles_ {};
-  bool seen_ {false}, lost_ {false}, emergency_ {false};
+  bool seen_ {false}, emergency_ {false};
   rclcpp::TimerBase::SharedPtr watch_;
   rclcpp::Publisher<rt_av_demo::msg::Stamped>::SharedPtr pub_;
   rclcpp::Subscription<rt_av_demo::msg::Stamped>::SharedPtr sub_;

@@ -165,6 +165,9 @@ nodes:
       brake:
         trigger: { input: [obstacles] }
         output: [brake_cmd]
+        # The detector's "lost" message is one of these too: the callback that
+        # takes it commands the emergency itself, so the chain safety.stop
+        # ends here (#616).
         # 3 ms of work (burn_ms), and it waits for a running
         # emergency_stop tick on the node's one thread (proved 9.52 ms; #617).
         max_latency: 10ms
