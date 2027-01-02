@@ -10106,13 +10106,6 @@ topics:
         says(CONTRACT, &ordinary, "/lidar is not a real-time node");
     }
 
-    /// #407, ros-contract format 12: lidar alone on the cluster [2, 3]. Its
-    /// case is written only with a dispatch lag stated, the kernel's
-    /// isolated CPUs known and none in the cluster, and real-time throttling
-    /// off; each missing premise is named. Written, it states every
-    /// interrupt source, and ros-contract's checker certifies it, the lag
-    /// printed as a measured assumption. No reported bound changes: the
-    /// lag's key is not read yet.
     /// #653: which stated interrupt source a run's source is held to.
     #[test]
     fn a_stated_source_names_the_interrupt_it_is() {
@@ -10135,6 +10128,14 @@ topics:
         }
     }
 
+    /// #407, ros-contract format 12: lidar alone on the cluster [2, 3]. Its
+    /// case is written only with a dispatch lag stated, the kernel's
+    /// isolated CPUs known and none in the cluster, and real-time throttling
+    /// off; each missing premise is named. Written, it states every
+    /// interrupt source, and ros-contract's checker certifies it, the lag
+    /// printed as a measured assumption. The path reports its task's claim
+    /// plus its own wake-up (#653), and `check --against` a dispatch-lag
+    /// measurement run judges the stated lag and interrupt sources.
     #[test]
     fn a_cluster_is_written_as_format_12_only_on_its_premises() {
         let plan = PLAN
