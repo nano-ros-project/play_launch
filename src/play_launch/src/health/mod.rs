@@ -1237,6 +1237,13 @@ pub async fn run_health_task(inputs: HealthInputs) {
                 let mut read = read;
                 read.push(premises::callback_costs(&rows, jobs::expected_figures()));
                 read.extend(premises::dispatch(&premises::DispatchInputs::of_run()));
+                {
+                    use crate::execution::irq_confinement as irq;
+                    if irq::has_pools() {
+                        irq::observe(&irq::read_host(), unix_ms(now));
+                        read.extend(premises::pool_confined(&irq::states()));
+                    }
+                }
                 premises::after_loss(&mut read, &crate::interception::monitor::losses());
                 premise_windows.track(&mut read, unix_ms(now), &lock_inputs);
                 premises::write(&log_dir, started_ms, unix_ms(now), &read);

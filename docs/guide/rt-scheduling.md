@@ -2111,6 +2111,32 @@ certified figure can be the higher one, and then it is the one printed, with
 `check`'s own named beside it. A thread released by a message the case cannot
 state keeps `check`'s figure alone, and says why.
 
+**Interrupts on a pool's CPUs.** The pool case assumes its set is
+*confined*: no device interrupt can run on two or more of its CPUs
+(ros-contract #172's ruling). play_launch reads each device interrupt line's
+allowed CPUs (`/proc/irq/<n>/smp_affinity_list`, the set the kernel may pick
+from) and where it is delivered (`effective_affinity_list`), before the first
+node starts and every 5 s after. A line allowed on two or more CPUs of the set
+in any reading, or delivered to two or more over the run (irqbalance moving
+it), breaks the premise. The default on most hosts, a line allowed on every
+CPU, breaks it, so expect a warning until the lines are moved: it gives the
+commands, to run as root, that set each line's `smp_affinity_list` off the
+set and keep irqbalance off it (`IRQBALANCE_BANNED_CPULIST`). A line allowed
+on exactly one CPU of the set does not break it, but is listed: it
+interrupts that CPU, and so do the local timer and the inter-processor
+interrupts every CPU has, which the premise does not cover. An allowed mask
+that cannot be read leaves the premise unknown. The reading is recorded in
+`premises.json` as `pool_confined` and raised on the Health page.
+
+**This is a warning under every `--sched-apply` mode, strict included.** Strict
+refuses a launch whose plan play_launch cannot apply, a reservation without
+its CPU partition for one. IRQ routing is not part of the plan: play_launch
+neither sets it nor can set it without root, and it is a premise of the
+proof. So a run with a failed `pool_confined` runs, and its pool's bound is
+not backed by that run. Nothing here needs root; whether a line is one the
+kernel will not move at all (a per-queue interrupt) is only readable as root,
+and is reported as unknown otherwise.
+
 rclcpp's own `component_container_mt`, and any container play_launch does not
 pin, keeps the stock rule, and what follows applies to it.
 
