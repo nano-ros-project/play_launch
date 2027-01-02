@@ -2583,6 +2583,11 @@ held a callback for 692 ms.
   the route's assumption stays.
   A stated depth too small for a subscription that releases a path is
   `warning[queue-depth]`, on a chain or not, with or without the checker.
+  With `--against <run>`, each queue line is followed by what that run
+  read of the subscription: its `queue_holds` premise, and the depth the
+  middleware granted where it differs from the one counted. A granted depth
+  below the counted one means the count is not what ran. A queue is
+  play_launch's count, not the checker's, so no proved bound changes on it.
 - A chain that passes through a node with no real-time schedule (a node
   `check` gives no response time) is written as a chain of routes
   (ros-contract's format 10): the run of hops before it, an *external leg*
