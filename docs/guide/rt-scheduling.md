@@ -1473,6 +1473,9 @@ where the platform file states them (#680):
   runtime, deadline and period are counted by the kernel in CPU time's clock,
   so all three stretch with it. Runs released exactly a period apart can then
   come faster than the reservation serves them, and such a node has no bound.
+  Make the reservation's period shorter than the release period by the skew:
+  for releases 20 ms apart and a skew of 0.5 ms in each second, at most
+  19.99 ms.
 - `drift` is taken off every limit a contract states, which is in real time,
   and added to every `max_transport`; messages can arrive that much closer
   together. `check --explain` prints both figures: `12 ms (10.80 ms on the
