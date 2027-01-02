@@ -6839,6 +6839,7 @@ impl Responses {
                             // #714: evidence only, until a resource is stated.
                             && q.premise != "accelerator_clocks"
                             && q.premise != "accelerator_exclusive"
+                            && q.premise != "accelerator_contexts"
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();

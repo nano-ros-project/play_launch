@@ -378,6 +378,7 @@ impl EndpointTracker {
             | EventKind::ThreadStart
             | EventKind::LockBlocked => self.locks.observe(child, event),
             EventKind::YieldTally => self.ties.observe(member, event),
+            EventKind::GpuSegments | EventKind::GpuContext => super::gpu::observe(member, event),
             EventKind::JobEnd => {
                 let node = self
                     .owners

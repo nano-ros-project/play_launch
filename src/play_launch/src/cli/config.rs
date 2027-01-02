@@ -536,6 +536,19 @@ pub enum LockHolds {
     Cpu,
 }
 
+/// Whether `interception.gpu` preloads the GPU segment library (#714).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuSegments {
+    /// Where the host has an accelerator (a GPU or DLA devfreq node, or an
+    /// NVIDIA device node).
+    #[default]
+    Auto,
+    /// Always, where interception is on.
+    On,
+    Off,
+}
+
 /// Which processes `interception.locks` measures (#124 B).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -608,6 +621,17 @@ pub struct InterceptionSettings {
     /// thread holds in shared memory (Fast DDS's shared-memory transport).
     #[serde(default)]
     pub locks_processes: LockProcesses,
+
+    /// GPU segments and contexts (#714): `auto` (default), `on` or `off`.
+    /// Where interception is on, preloads `libplay_launch_gpu.so` into every
+    /// node and container after the interceptor, under `auto` only where the
+    /// host has an accelerator. Each process's segments (a stream's work from
+    /// its first enqueue to its completion seen) and the GPU contexts it
+    /// creates go to `interception/gpu.json`; a context created after startup
+    /// completes opens a Health issue. It interposes the CUDA driver's entry
+    /// points and `dlsym` in those processes, and changes nothing they do.
+    #[serde(default)]
+    pub gpu: GpuSegments,
 
     /// SPSC ring buffer capacity per child process (default: 65536)
     #[serde(default = "default_ring_capacity")]
@@ -685,6 +709,7 @@ impl Default for InterceptionSettings {
             events: false,
             locks: LockHolds::Off,
             locks_processes: LockProcesses::RealTime,
+            gpu: GpuSegments::Auto,
             ring_capacity: default_ring_capacity(),
             declared_fields: Vec::new(),
         }

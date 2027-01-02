@@ -164,18 +164,27 @@ fn holders(root: &Path) -> (Vec<Holder>, u32) {
     (out, unreadable)
 }
 
-/// Read the host under `root`. Empty where it has no accelerator.
-pub fn read(root: &Path) -> Reading {
-    let devices = devices(root);
-    let has_device_node = [
+/// Whether the host under `root` has an accelerator: an accelerator's
+/// devfreq node, or a device node of one.
+pub fn present(root: &Path) -> bool {
+    !devices(root).is_empty() || has_device_node(root)
+}
+
+fn has_device_node(root: &Path) -> bool {
+    [
         "dev/nvgpu",
         "dev/nvhost-gpu",
         "dev/nvidia0",
         "dev/nvidiactl",
     ]
     .iter()
-    .any(|p| root.join(p).exists());
-    if devices.is_empty() && !has_device_node {
+    .any(|p| root.join(p).exists())
+}
+
+/// Read the host under `root`. Empty where it has no accelerator.
+pub fn read(root: &Path) -> Reading {
+    let devices = devices(root);
+    if devices.is_empty() && !has_device_node(root) {
         return Reading::default();
     }
     let (holders, unreadable) = holders(root);
@@ -428,9 +437,95 @@ impl Watch {
     }
 }
 
+/// A GPU context created after startup completed: it disturbed running GPU
+/// work (about 100 ms on Orin, Bakita and Anderson, RTAS 2024). One issue per
+/// process and device, a warning.
+pub fn context_conditions(
+    gpu: &BTreeMap<String, crate::interception::gpu::GpuProcess>,
+) -> Vec<Condition> {
+    let mut out = Vec::new();
+    for (process, p) in gpu {
+        for c in &p.contexts {
+            let Some(ms) = c.after_startup_ms else {
+                continue;
+            };
+            out.push(Condition {
+                key: format!("gpu_context_late:{process}:{}", c.device),
+                kind: "gpu_context_late",
+                severity: Severity::Warning,
+                subject: Subject {
+                    kind: "member",
+                    name: process.clone(),
+                },
+                title: format!("{process} created a GPU context after startup"),
+                detail: format!(
+                    "{process} created a {} GPU context on device {} {ms} ms after startup \
+                     completed (thread {}). Creating a context disturbs work already running \
+                     on the device, by about 100 ms on Orin. Create every context during \
+                     startup, for example by initialising CUDA in the node's constructor",
+                    c.kind, c.device, c.tid
+                ),
+                link: None,
+            });
+        }
+    }
+    out
+}
+
+/// `accelerator_contexts`: every GPU context created before startup
+/// completed. Nothing where no process reported (the library was not
+/// preloaded, or nothing used the GPU); not known before startup completes.
+pub fn context_premise(
+    gpu: &BTreeMap<String, crate::interception::gpu::GpuProcess>,
+    startup_complete: bool,
+) -> Option<Premise> {
+    let contexts: Vec<(&String, &crate::interception::gpu::GpuContext)> = gpu
+        .iter()
+        .flat_map(|(n, p)| p.contexts.iter().map(move |c| (n, c)))
+        .collect();
+    if contexts.is_empty() {
+        return None;
+    }
+    let late: Vec<String> = contexts
+        .iter()
+        .filter_map(|(n, c)| {
+            c.after_startup_ms
+                .map(|ms| format!("{n} (device {}, {ms} ms after)", c.device))
+        })
+        .collect();
+    let (status, detail) = if !late.is_empty() {
+        (
+            Status::Failed,
+            format!(
+                "GPU contexts created after startup completed: {}",
+                late.join(", ")
+            ),
+        )
+    } else if !startup_complete {
+        (
+            Status::Unknown,
+            "startup has not completed, so a context may still be created after it".into(),
+        )
+    } else {
+        (
+            Status::Held,
+            format!(
+                "all {} GPU contexts were created before startup completed",
+                contexts.len()
+            ),
+        )
+    };
+    Some(super::premises::evidence(
+        ACCELERATOR_CONTEXTS,
+        status,
+        detail,
+    ))
+}
+
 /// `premises.json`'s names.
 pub const ACCELERATOR_CLOCKS: &str = "accelerator_clocks";
 pub const ACCELERATOR_EXCLUSIVE: &str = "accelerator_exclusive";
+pub const ACCELERATOR_CONTEXTS: &str = "accelerator_contexts";
 
 fn worst(s: impl Iterator<Item = Status>) -> Status {
     let mut out = Status::Held;
@@ -622,6 +717,57 @@ mod tests {
             .find(|p| p.premise == ACCELERATOR_EXCLUSIVE)
             .unwrap();
         assert_eq!(ex.status, Status::Unknown);
+    }
+
+    /// #714: a context created after startup completed opens an issue and
+    /// fails `accelerator_contexts`; one before holds it; before startup
+    /// completes it is not known; with no context at all nothing is said.
+    #[test]
+    fn a_gpu_context_after_startup_is_reported() {
+        use crate::interception::gpu::{GpuContext, GpuProcess};
+        let ctx = |after: Option<u64>| GpuContext {
+            mono_ns: 0,
+            device: 0,
+            kind: "primary",
+            tid: 9,
+            after_startup_ms: after,
+        };
+        let one = |c: GpuContext| {
+            BTreeMap::from([(
+                "/det".to_string(),
+                GpuProcess {
+                    contexts: vec![c],
+                    ..Default::default()
+                },
+            )])
+        };
+        let early = one(ctx(None));
+        assert!(context_conditions(&early).is_empty());
+        let p = context_premise(&early, true).unwrap();
+        assert_eq!((p.premise, p.status), (ACCELERATOR_CONTEXTS, Status::Held));
+        assert_eq!(
+            context_premise(&early, false).unwrap().status,
+            Status::Unknown
+        );
+
+        let late = one(ctx(Some(4200)));
+        let c = context_conditions(&late);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].kind, "gpu_context_late");
+        assert!(
+            c[0].detail.contains("4200 ms after startup"),
+            "{}",
+            c[0].detail
+        );
+        let p = context_premise(&late, true).unwrap();
+        assert_eq!(p.status, Status::Failed);
+        assert!(
+            p.detail.contains("/det (device 0, 4200 ms after)"),
+            "{}",
+            p.detail
+        );
+
+        assert!(context_premise(&BTreeMap::new(), true).is_none());
     }
 
     /// The parent of a process whose command holds a parenthesis and a space.

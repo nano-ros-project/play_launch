@@ -936,6 +936,7 @@ pub const CONDITION_KINDS: &[&str] = &[
     "fd_growth",
     "foreign_node",
     "gpu_clocks",
+    "gpu_context_late",
     "gpu_foreign_client",
     "intra_process_off",
     "intra_process_still_on",
@@ -1239,6 +1240,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
             accel_watch.observe(&reading, &foreign);
         }
         conditions.extend(accel_watch.conditions(real_time_nodes));
+        conditions.extend(accelerator::context_conditions(
+            &crate::interception::gpu::snapshot(crate::interception::gpu::startup_ns()),
+        ));
         if ticks.is_multiple_of(sched_audit::AUDIT_PERIOD.as_secs()) {
             let findings = sched_audit::sweep();
             sched_conds = sched::conditions(&findings);
@@ -1276,6 +1280,10 @@ pub async fn run_health_task(inputs: HealthInputs) {
                 }
                 // #714: the accelerators, as evidence.
                 read.extend(accel_watch.premises());
+                read.extend(accelerator::context_premise(
+                    &crate::interception::gpu::snapshot(crate::interception::gpu::startup_ns()),
+                    crate::interception::gpu::startup_ns().is_some(),
+                ));
                 premises::after_loss(&mut read, &crate::interception::monitor::losses());
                 premise_windows.track(&mut read, unix_ms(now), &lock_inputs);
                 premises::write(&log_dir, started_ms, unix_ms(now), &read);
@@ -1434,6 +1442,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
                     let mut book = startup_book.lock().unwrap();
                     if summary_done {
                         book.mark_complete();
+                        if let Some(ns) = book.complete_ns() {
+                            crate::interception::gpu::startup_complete(ns);
+                        }
                     }
                     book.timeline(
                         &list,

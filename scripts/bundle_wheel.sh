@@ -159,6 +159,19 @@ chmod +x "$DEST_ROOT/lib/libplay_launch_locks.so"
 echo "  libplay_launch_locks.so -> lib/libplay_launch_locks.so"
 copied=$((copied + 1))
 
+# The library that times GPU segments and notes GPU contexts (src/play_launch_gpu, #714).
+GPU_SO="$REPO_ROOT/src/play_launch_gpu/target/release/libplay_launch_gpu.so"
+if [[ ! -f "$GPU_SO" ]]; then
+  echo "Error: libplay_launch_gpu.so not found:" >&2
+  echo "         $GPU_SO" >&2
+  echo "       Run 'just build-gpu' first, or 'just build', which does it for you." >&2
+  exit 1
+fi
+cp "$GPU_SO" "$DEST_ROOT/lib/"
+chmod +x "$DEST_ROOT/lib/libplay_launch_gpu.so"
+echo "  libplay_launch_gpu.so -> lib/libplay_launch_gpu.so"
+copied=$((copied + 1))
+
 # The E2E preload library (`e2e:` in --config; src/play_launch_e2e). Release
 # only, as above.
 E2E_SO="$REPO_ROOT/src/play_launch_e2e/target/release/libplay_launch_e2e.so"

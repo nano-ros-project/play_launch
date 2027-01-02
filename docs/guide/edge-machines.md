@@ -593,11 +593,31 @@ when measured. Both need nothing but read access to `/sys` and `/proc`.
   neither. To settle the question on a deployed board, check once by hand:
   `sudo fuser -v /dev/nvgpu/igpu0/* /dev/nvhost-gpu` lists every holder.
 
-Both are written to `premises.json` as `accelerator_clocks` and
-`accelerator_exclusive`. For now they are evidence: no response-time bound
-rests on them until a contract can state an accelerator as a resource. The
-issues are warnings where the plan has real-time nodes, and information
-otherwise.
+Where interception is on, play_launch also preloads `libplay_launch_gpu.so`
+into every node and container, after the interceptor (`interception.gpu`:
+`auto`, the default, does so only on a host with an accelerator; `on` and
+`off` force it). It wraps the CUDA driver's entry points, however a process
+reaches them (linked directly, through `dlsym`, or through
+`cuGetProcAddress`, which the CUDA runtime uses), and changes nothing they
+do. Two things come of it:
+
+- **Segments.** A segment is a stream's work from its first enqueue (a
+  kernel or graph launch, an asynchronous copy) to the moment the process
+  sees it complete (a synchronisation returns, or a query says it is done).
+  `interception/gpu.json` has each process's count and longest, a largest
+  seen, never a bound.
+- **Late contexts.** Creating a GPU context disturbs work already running on
+  the device, by about 100 ms on Orin. A context created after startup
+  completes opens a `gpu_context_late` issue naming the process, and fails
+  `accelerator_contexts`. Create every context during startup, for
+  example by initialising CUDA in a node's constructor.
+
+All three are written to `premises.json` as `accelerator_clocks`,
+`accelerator_exclusive` and `accelerator_contexts`. For now they are
+evidence: no response-time bound rests on them until a contract can state an
+accelerator as a resource. The clock and other-user issues are warnings where
+the plan has real-time nodes, and information otherwise; a late context is
+always a warning.
 
 ## Full config reference
 

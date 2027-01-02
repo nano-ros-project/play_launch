@@ -1962,6 +1962,7 @@ pub fn conditions(premises: &[Premise]) -> Vec<Condition> {
                 // One issue per device or client instead (`accelerator`).
                 && p.premise != super::accelerator::ACCELERATOR_CLOCKS
                 && p.premise != super::accelerator::ACCELERATOR_EXCLUSIVE
+                && p.premise != super::accelerator::ACCELERATOR_CONTEXTS
         })
         .map(|p| {
             let (kind, severity, verb) = match p.status {
