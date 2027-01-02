@@ -854,6 +854,30 @@ fn render_text(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePa
             snap.clashes
         );
     }
+    let any_wakers = snap
+        .processes
+        .iter()
+        .flat_map(|p| &p.threads)
+        .any(|t| !t.wakers.is_empty() || t.woken_unseen > 0);
+    if any_wakers {
+        let _ = writeln!(
+            o,
+            "#   A thread woken by another names its wakers (#684), from {}{}. They are \
+             the signalers ros-contract #239's `unit: wait` would state; that key is not in \
+             the pinned ros-contract, so they are comments only.",
+            if snap.waker_source.is_empty() {
+                "an unnamed source"
+            } else {
+                &snap.waker_source
+            },
+            if snap.waker_source == "sched_waking" {
+                ", which misses a waiter that noticed its wake before it slept: those are \
+                 counted as not seen"
+            } else {
+                ""
+            }
+        );
+    }
     // Per process: what is not a task, and the premises.
     let mut roles: BTreeMap<(String, String), Role> = BTreeMap::new();
     for p in &snap.processes {
@@ -899,8 +923,19 @@ fn render_text(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePa
                 }
                 Class::Unclassified { why } => {
                     let _ = writeln!(o, "#     not a task: {:?} (tid {}): {why}", t.comm, t.tid);
+                    if let Some(line) = wakers_line(p, t) {
+                        let _ = writeln!(o, "#       {line}");
+                    }
                 }
             }
+        }
+        for cycle in signal_cycles(p) {
+            let _ = writeln!(
+                o,
+                "#     signal cycle: {}: ros-contract #239 refuses a cycle of signalers, so \
+                 these stay unstated unless a timeout arm breaks it",
+                cycle.join(" -> ")
+            );
         }
         let _ = write!(o, "{}", render_premises(p, &tasks, premises));
     }
@@ -1083,6 +1118,99 @@ fn role_word(comm: &str) -> String {
     if w.is_empty() { "thread".into() } else { w }
 }
 
+/// What a thread of `p` is, as a waker: its role where it is a task.
+fn waker_role(p: &Process, tid: u32) -> String {
+    match p.threads.iter().find(|t| t.tid == tid).map(classify) {
+        Some(Class::Task { unit, .. }) => {
+            let comm = &p.threads.iter().find(|t| t.tid == tid).unwrap().comm;
+            format!("{}_{}", unit.name(), role_word(comm))
+        }
+        Some(Class::Unclassified { .. }) => "not a task".into(),
+        None => "not measured".into(),
+    }
+}
+
+/// Who woke `t`'s futex waits (#684), as one line; `None` where it names
+/// nobody.
+fn wakers_line(p: &Process, t: &Thread) -> Option<String> {
+    if t.wakers.is_empty() && t.woken_unseen == 0 {
+        return None;
+    }
+    let woken: u64 =
+        t.wakers.iter().map(|w| w.wakes).sum::<u64>() + t.wakers_elsewhere + t.woken_unseen;
+    let mut by: Vec<String> = t
+        .wakers
+        .iter()
+        .map(|w| {
+            let comm = if w.comm.is_empty() {
+                "(exited)".to_string()
+            } else {
+                format!("{:?}", w.comm)
+            };
+            let what = if w.process == p.pid {
+                waker_role(p, w.tid)
+            } else {
+                format!("process {}", w.process)
+            };
+            format!("{comm} (tid {}, {what}) {}", w.tid, w.wakes)
+        })
+        .collect();
+    if t.wakers_elsewhere > 0 {
+        by.push(format!(
+            "{} by wakers past the eight kept",
+            t.wakers_elsewhere
+        ));
+    }
+    if t.woken_unseen > 0 {
+        by.push(format!("{} not seen", t.woken_unseen));
+    }
+    Some(format!("woken {woken} time(s) by: {}", by.join(", ")))
+}
+
+/// The cycles among `p`'s threads' signalers, by thread name (#684): a
+/// name woken by a name that is, in turn, woken by it. Each cycle once,
+/// from its least name; a name that wakes its own kind is a cycle of one.
+fn signal_cycles(p: &Process) -> Vec<Vec<String>> {
+    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for t in &p.threads {
+        for w in t
+            .wakers
+            .iter()
+            .filter(|w| w.process == p.pid && !w.comm.is_empty())
+        {
+            edges
+                .entry(t.comm.as_str())
+                .or_default()
+                .insert(w.comm.as_str());
+        }
+    }
+    let mut cycles: BTreeSet<Vec<String>> = BTreeSet::new();
+    // A short walk from each name: the graphs are a handful of names.
+    fn walk<'a>(
+        start: &'a str,
+        at: &'a str,
+        path: &mut Vec<&'a str>,
+        edges: &BTreeMap<&'a str, BTreeSet<&'a str>>,
+        out: &mut BTreeSet<Vec<String>>,
+    ) {
+        for &next in edges.get(at).into_iter().flatten() {
+            if next == start {
+                let mut c: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+                c.push(start.to_string());
+                out.insert(c);
+            } else if next > start && !path.contains(&next) && path.len() < 8 {
+                path.push(next);
+                walk(start, next, path, edges, out);
+                path.pop();
+            }
+        }
+    }
+    for &start in edges.keys() {
+        walk(start, start, &mut vec![start], &edges, &mut cycles);
+    }
+    cycles.into_iter().collect()
+}
+
 /// What a receive role's threads received, by the kind of socket.
 fn received_text(ts: &[&Thread]) -> String {
     let mut by: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -1250,6 +1378,73 @@ mod classify_tests {
             panic!("a woken wait is a task");
         };
         assert!(why.contains("woke its futex wait 1 time"), "{why}");
+    }
+
+    /// #684: a thread woken by others names them, each by its role where it
+    /// is a task; a cycle among them is named as one ros-contract #239
+    /// refuses.
+    #[test]
+    fn a_woken_thread_names_its_signalers_and_their_cycles() {
+        let woken = |tid: u32, comm: &str, by: Vec<WakerOf>, unseen: u64| {
+            let mut f = cut("futex_wait", 900);
+            f.returned_zero = by.iter().map(|w| w.wakes).sum::<u64>() + unseen;
+            Thread {
+                tid,
+                comm: comm.into(),
+                cuts: vec![f],
+                wakers: by,
+                woken_unseen: unseen,
+                ..Default::default()
+            }
+        };
+        let w = |tid: u32, process: u32, comm: &str, wakes: u64| WakerOf {
+            tid,
+            process,
+            comm: comm.into(),
+            wakes,
+        };
+        let snap = Snapshot {
+            run: "r".into(),
+            waker_source: "futex_wake_mark".into(),
+            processes: vec![Process {
+                pid: 1,
+                member: "/a".into(),
+                threads: vec![
+                    thread(vec![cut("recvmsg", 900)]),
+                    woken(3, "dq", vec![w(2, 1, "recvUC", 7), w(99, 5, "other", 1)], 2),
+                    woken(4, "gc", vec![w(5, 1, "du", 3)], 0),
+                    woken(5, "du", vec![w(4, 1, "gc", 2), w(77, 1, "", 1)], 0),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = render(&snap, None).comments;
+        assert!(
+            text.contains("names its wakers (#684), from futex_wake_mark."),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "woken 10 time(s) by: \"recvUC\" (tid 2, receive_recvUC) 7, \"other\" (tid 99, \
+                 process 5) 1, 2 not seen"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("woken 3 time(s) by: \"gc\" (tid 4, not a task) 2, (exited) (tid 77, not measured) 1"),
+            "{text}"
+        );
+        assert!(text.contains("signal cycle: du -> gc -> du:"), "{text}");
+        assert_eq!(text.matches("signal cycle").count(), 1, "{text}");
+        // The source that misses some says so.
+        let mut fallback = snap.clone();
+        fallback.waker_source = "sched_waking".into();
+        let text = render(&fallback, None).comments;
+        assert!(
+            text.contains("which misses a waiter that noticed its wake"),
+            "{text}"
+        );
     }
 
     /// #690: a futex wait that failed is no timer, though none woke it.
