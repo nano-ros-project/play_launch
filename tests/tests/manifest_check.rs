@@ -2368,7 +2368,8 @@ fn ladder_keys_select_charge_and_bind() {
         "the client may wait forever); the stated terms alone take 4786.67",
         "odd_exit  comfortable  level    120.00  15110.00  >=410.00   9996.67 derived  not bounded  30000.00       -      -",
         "odd_exit/comfortable: TOTAL not bounded (/comfort_op/operate states no max_latency; \
-         /estop_op/on_timer states no max_latency); the stated terms alone take 25636.67",
+         /estop_op/on_timer states no max_latency; the call /handler/estop_operate -> /estop/operate has no `timeout:` and no \
+         `on_timeout:`, so the client may wait forever); the stated terms alone take 25636.67",
         "odd_exit/hold: available only after the loss of one of hpc_alive, which this fault does not remove",
         "odd_exit/takeover: lasts at least 8000.00ms and at most 15000.00ms once on, and ends within 15110.00ms",
         "-- Binding rows (--explain, ms; the judged row with the largest share of its deadline) --",
@@ -2438,7 +2439,8 @@ fn takeover_ladder_explains_itself_and_what_it_lacks() {
         // The window, charged to the rung below it; F3's route is 110 + 300.
         "+ 'takeover' reaction 110.00ms + dwell 10000.00ms",
         "odd_exit  comfortable  level    120.00  10110.00  >=410.00   9996.67 derived  not bounded  30000.00      -",
-        "/estop_op/on_timer states no max_latency); the stated terms alone take 20636.67",
+        "/estop_op/on_timer states no max_latency; the call /handler/estop_operate -> /estop/operate has no `timeout:` and no \
+         `on_timeout:`, so the client may wait forever); the stated terms alone take 20636.67",
         // Phase 84: the window is a least time, charged to its deadline; the
         // handler's late notice of it is the first hop of the route below.
         "dwell >=10000.00",
@@ -4848,7 +4850,7 @@ fn check_resolve(dir: &str, extra: &[&str]) -> Option<(i32, String)> {
 }
 
 /// Phase 93: two supervised budgets. Each overrun case is a row with its
-/// arithmetic and fits; detection is tick + switch for a timer and tick +
+/// arithmetic; detection is tick + switch for a timer and tick +
 /// the executor's longest `work` for an executor; a reaction on the same
 /// executor covers slowness, not a hang; CHECKED BY names the lowered
 /// monitor; LEVEL replaces "measured, not a bound".
@@ -4863,13 +4865,13 @@ fn supervised_budgets_print_their_overrun_case() {
         "warning[supervised-fit]",
         "hazard 'hpc_loss', degradation level 'estop': if `nodes.handler.paths.call_mrm.max_latency` overruns, \
          before it 500.00ms + budget 110.00ms + detection 1.05ms (tick 1.00ms + switch 0.05ms \
-         (timer)) + reaction /handler/brake_now 38.33ms + settle 2033.33ms = 2682.72ms fits the \
-         fault-tolerant time interval 3000.00ms with 317.28ms of slack",
+         (timer)) + reaction /handler/brake_now 38.33ms + settle 2033.33ms = 2682.72ms is not verified against the \
+         fault-tolerant time interval 3000.00ms",
         "detection 301.00ms (tick 1.00ms + the longest callback on /planner's executor 300.00ms \
          (follow's `work`)",
         "covers slowness, not a hang",
         "hpc_loss  estop (nodes.handler.paths.call_mrm.max_latency)        overrun  500.00      \
-         0.00  149.38   2033.33 derived  not bounded   3000.00      -",
+         0.00    149.38   2033.33 derived  not bounded   3000.00      -",
         // #731: the stated terms alone, and what they leave out.
         "the stated terms alone take 2682.72",
         "SOURCES                        LEVEL",
