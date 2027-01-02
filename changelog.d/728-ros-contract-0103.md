@@ -1,0 +1,1 @@
+- **Changed:** ros-contract is pinned at v0.3.103. A QoS `deadline` or `lease_duration` now detects a silence only under a `qos` fault-reaction mechanism (K60). Under `diagnostics` or `application` the node reacts on its own check, so state that check as `max_outage`. `check` names a deadline or lease declared under those mechanisms as declared in vain.
