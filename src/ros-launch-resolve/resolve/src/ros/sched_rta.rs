@@ -309,6 +309,16 @@ impl Word {
 pub(crate) const STATED_COSTS: &str = "the stated costs of its callbacks (`budget`, `budgets`: \
      declared observed costs, not a proven worst case)";
 
+/// What a bound proved through the messages that release it takes of how
+/// their senders publish (#718). ros-contract's stream in a run (`Link`)
+/// lets a callback publish before it ends, no sooner than the stream's
+/// `best` after its run's release, and once per run: a publish earlier, or a
+/// second one, gives the consumer releases the stream does not state. No run
+/// records either yet; the names are the premises a run will report.
+pub(crate) const PUBLISH_PREMISE: &str = "each sender of a message that releases it publishes \
+     once per run of its callback, no sooner than the stream's best case after that run's release \
+     (premises publish_not_before_best and one_publish_per_job, not yet recorded by a run, #718)";
+
 /// One path of a real-time node.
 #[derive(Debug, Clone)]
 pub struct PathResponse {
@@ -344,6 +354,10 @@ pub struct PathResponse {
     /// reproduced from that line alone. Its bound rests on one message per
     /// parent job.
     pub by_tree: Option<String>,
+    /// Proved through the messages that release it (a format 6 system, a
+    /// restated one, or a stream tree): its bound rests on how their
+    /// senders publish (#718, [`PUBLISH_PREMISE`]).
+    pub by_message: bool,
     /// The clients, as `<node>/cli.<endpoint>`, that the bound takes not to
     /// wait for their answer, though no contract says so (#265).
     pub assumes: Vec<String>,
@@ -508,6 +522,9 @@ impl PathResponse {
             if !out.contains(t) {
                 out.push(t.clone());
             }
+        }
+        if self.by_message {
+            out.push(PUBLISH_PREMISE.to_string());
         }
         out
     }
@@ -6067,6 +6084,7 @@ pub(super) fn responses_of(
                 message: of_message,
                 restated: None,
                 by_tree: None,
+                by_message: false,
                 assumes: Vec::new(),
                 node: node.to_string(),
                 path: path.clone(),
@@ -7977,6 +7995,7 @@ impl Responses {
             if proved {
                 p.kind = Kind::Proved { row };
                 p.message = None;
+                p.by_message = true;
             }
         }
         // What is left is asked of the system restated from its own claims
@@ -8055,6 +8074,7 @@ impl Responses {
                 }
                 p.kind = Kind::Proved { row };
                 p.message = None;
+                p.by_message = true;
             }
             if !proved_one {
                 continue;
@@ -8123,6 +8143,7 @@ impl Responses {
                 }
                 p.kind = Kind::Proved { row };
                 p.message = None;
+                p.by_message = true;
                 p.by_tree = Some(tree.id.clone());
             }
         }
@@ -9672,11 +9693,16 @@ fn verdict_words(v: &serde_json::Value) -> String {
 fn stream_words(dmin: u64, dmax: u64, best: Option<u64>) -> String {
     let ms = |ns: u64| format!("{} ms", ns as f64 / MS);
     let mut words = format!("within {} to {} of being sent", ms(dmin), ms(dmax));
-    if let Some(b) = best {
-        words += &format!(
-            ", and its sender ends no sooner than {} after its release",
-            ms(b)
-        );
+    // ros-contract's `Link.best` is about the emission, which may come
+    // before the sender's callback ends (#718).
+    match best {
+        Some(b) => {
+            words += &format!(
+                ", its sender publishing once per run, no sooner than {} after the run's release",
+                ms(b)
+            )
+        }
+        None => words += ", its sender publishing once per run",
     }
     words
 }
@@ -14146,8 +14172,8 @@ overrides:
             assumed: vec![(
                 "s".into(),
                 0,
-                "within 0 ms to 2 ms of being sent, and its sender ends no sooner than 1 ms \
-                 after its release"
+                "within 0 ms to 2 ms of being sent, its sender publishing once per run, no sooner \
+                 than 1 ms after the run's release"
                     .into(),
             )],
             routes: [
@@ -16670,6 +16696,7 @@ overrides:
     /// With no proof, nothing is named as assumed.
     #[test]
     fn a_stream_that_holds_proves_what_a_message_releases() {
+        let table_of = |r: &Responses| r.render();
         let apart = PLAN
             .replace(
                 "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
@@ -16736,6 +16763,26 @@ overrides:
             let p = r.paths.iter().find(|p| p.node == node).unwrap();
             assert!(matches!(p.kind, Kind::Proved { .. }) && p.lean, "{p:?}");
         }
+        // #718: detect and brake are proved through the messages that
+        // release them, so each is Certified assuming how their senders
+        // publish; lidar, released by its timer, is not.
+        for (node, through) in [("/lidar", false), ("/detect", true), ("/brake", true)] {
+            let p = r.paths.iter().find(|p| p.node == node).unwrap();
+            assert_eq!(p.by_message, through, "{node}");
+            let Word::Certified { assuming } = p.word() else {
+                panic!("{node}: {:?}", p.word())
+            };
+            assert_eq!(
+                assuming.iter().any(|a| a == PUBLISH_PREMISE),
+                through,
+                "{node}: {assuming:?}"
+            );
+        }
+        assert!(
+            table_of(&r).contains("its sender publishing once per run"),
+            "{}",
+            table_of(&r)
+        );
         // Every stream that holds is named, in what `check --explain` prints.
         assert_eq!(r.streams_assumed.len(), 2, "{:?}", r.streams_assumed);
         let table = r.render();
