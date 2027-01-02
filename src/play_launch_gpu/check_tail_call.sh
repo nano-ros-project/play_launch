@@ -7,11 +7,17 @@
 # the library is built for.
 set -euo pipefail
 so="$1"
-body=$(objdump -d --no-show-raw-insn "$so" | awk '/<dlsym>:/{p=1; next} p && /^$/{exit} p')
+# objdump's output is captured first: awk stops reading at the end of
+# dlsym's body, and with pipefail the SIGPIPE objdump then took failed the
+# build when it came, which is a matter of timing.
+dump=$(objdump -d --no-show-raw-insn "$so")
+body=$(awk '/<dlsym>:/{p=1; next} p && /^$/{exit} p' <<<"$dump")
 [ -n "$body" ] || { echo "check_tail_call: no dlsym in $so" >&2; exit 1; }
 case "$(uname -m)" in
-  x86_64) jump='jmp +\*%r'; call='call +\*%r' ;;
-  aarch64) jump='br +x[0-9]+'; call='blr +x[0-9]+' ;;
+  # objdump separates a mnemonic from its operands with spaces on x86_64
+  # and with a tab on aarch64.
+  x86_64) jump='jmp[[:space:]]+\*%r'; call='call[[:space:]]+\*%r' ;;
+  aarch64) jump='br[[:space:]]+x[0-9]+'; call='blr[[:space:]]+x[0-9]+' ;;
   *) echo "check_tail_call: $(uname -m) is not checked" >&2; exit 0 ;;
 esac
 if ! grep -Eq "$jump" <<<"$body"; then
