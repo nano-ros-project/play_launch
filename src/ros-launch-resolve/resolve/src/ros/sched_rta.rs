@@ -17577,6 +17577,44 @@ overrides:
         // No table for the RMW the processes run.
         let other = host_of(&bare, &sites, "rmw_other");
         assert!(!other.locks_stated(), "{}", other.render_sources());
+
+        // A mixed system: /brake runs an RMW with no table. No table is read,
+        // named, and no bound rests on a protocol; with /brake on the table's
+        // RMW too (the control), the bounds are back.
+        let mixed = {
+            let mut host = hosts::with_platform(&[&model, &bare], &format!("{tasks}{sites}"));
+            let mut r = rmw("rmw_test");
+            r.insert("/brake".into(), "rmw_other".into());
+            host.set_process_rmw(r);
+            host
+        };
+        assert!(!mixed.locks_stated(), "{}", mixed.render_sources());
+        assert!(
+            mixed
+                .render_sources()
+                .contains("states no table for rmw_other (/brake)"),
+            "{}",
+            mixed.render_sources()
+        );
+        let r = on(&mixed);
+        for n in nodes {
+            assert!(ms(&r, n).is_none(), "{n}: {}", r.render());
+        }
+        assert!(on(&host_of(&bare, &sites, "rmw_test")).plain_lock);
+
+        // A ceiling no priority is: malformed, not clamped.
+        let huge = lock_sites_yaml("ceiling", "    nested: false\n", "rx").replace(
+            "      dds:\n        takers:",
+            "      dds:\n        ceiling: 4294967295\n        takers:",
+        );
+        let h = host_of(&bare, &huge, "rmw_test");
+        assert!(
+            h.render_sources()
+                .contains("ceiling is 4294967295, which no priority is"),
+            "{}",
+            h.render_sources()
+        );
+        assert!(!h.locks_stated());
     }
 
     /// #643: the middleware's threads stated as tasks in the platform file

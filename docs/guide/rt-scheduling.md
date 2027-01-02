@@ -1789,7 +1789,10 @@ A taker is `executor` (the process's executor) or a role of the same RMW's
 `middleware_tasks`. Each process running that RMW has its own copy of every
 lock, so `check` reads a row per process and lock, taken by `<process>` and
 `<process>#<role>`. A lock in shared memory, taken by several processes, can't
-be stated this way. A table that breaks these rules is named and not read.
+be stated this way. A table that breaks these rules is named and not read, and
+so is every table where some process runs an RMW the file states no table
+for: those processes' locks are not known, and the others' rows alone would
+leave them out.
 A `--host` file's `middleware_locks` wins where both are given, with a
 `host-term-differs` warning. Where the table is stated, the bare
 `measured.<target>.middleware_locks` term is not read.

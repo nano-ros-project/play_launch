@@ -251,6 +251,26 @@ fn lock_from_sites(
     process_rmw: &BTreeMap<String, String>,
     has_role: impl Fn(&str, &str) -> bool,
 ) -> Result<Option<Lock>, String> {
+    // A process whose RMW has no table takes locks nothing states: rather
+    // than charge the others' rows and leave its locks absent, no table is
+    // read.
+    let mut untabled: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (p, r) in process_rmw {
+        if !sites.contains_key(r) {
+            untabled.entry(r.as_str()).or_default().push(p.as_str());
+        }
+    }
+    if !untabled.is_empty() && process_rmw.values().any(|r| sites.contains_key(r)) {
+        let which: Vec<String> = untabled
+            .iter()
+            .map(|(r, ps)| format!("{r} ({})", ps.join(", ")))
+            .collect();
+        return Err(format!(
+            "{at} states no table for {}: the locks of those processes are not known, so no \
+             table is read",
+            which.join("; ")
+        ));
+    }
     let mut used: Vec<&str> = Vec::new();
     let mut protocol: Option<hf::MiddlewareLockProtocol> = None;
     let mut nested: Option<Option<bool>> = None;
@@ -296,10 +316,16 @@ fn lock_from_sites(
                 }
                 sections.push((role.as_str(), section));
             }
+            let ceiling = match lock.ceiling {
+                None => None,
+                Some(c) => Some(i32::try_from(c).map_err(|_| {
+                    format!("{here}.locks.{key}.ceiling is {c}, which no priority is: malformed")
+                })?),
+            };
             for p in &processes {
                 rows.push(LockRow {
                     key: format!("{key} in {p}"),
-                    ceiling: lock.ceiling.map(|c| i32::try_from(c).unwrap_or(i32::MAX)),
+                    ceiling,
                     takers: sections
                         .iter()
                         .map(|(role, section)| TakerRow {
