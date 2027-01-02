@@ -723,9 +723,12 @@ snapshot's `waker_source`).
   rt_av_demo under Cyclone, that left 11044 of 19259 returns of the
   containers' executor threads unseen, and named threads of other users'
   processes, which happened to run where the wakeup was traced. The probe has neither
-  gap. Where it cannot attach, the helper falls back to `sched_waking` and
-  says so in `waker_source`; those returns count as `woken_unseen`, never
-  guessed.
+  gap. The helper falls back to `sched_waking`, and says so in
+  `waker_source`, where the kernel refuses to load the probe (its type
+  information lacks `struct futex_q`, or lays it out otherwise) and where
+  neither function attaches (absent, or inlined). Only a failure of the
+  system-call programs themselves stops a measurement. Under the fallback,
+  the returns it cannot see count as `woken_unseen`, never guessed.
 
 Kernel probe (`execution::futex_waker_probe`, ignored by default), host 118:
 one waker and one waiter, 100 wakes: all 100 charged to the waker. One

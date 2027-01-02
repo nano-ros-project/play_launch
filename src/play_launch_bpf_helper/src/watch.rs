@@ -759,7 +759,8 @@ const WAKE_MARK_FUNCTIONS: [&str; 2] = ["futex_wake_mark", "mark_wake_futex"];
 /// Attach the program that names a futex wait's waker: a probe on the
 /// function that unqueues the waiter where one attaches, else the
 /// `sched_waking` program, which misses a waiter that noticed its wake
-/// before it slept. Returns which.
+/// before it slept. The probe falls back both where the kernel refuses to
+/// load it and where neither function attaches. Returns which.
 fn attach_waker_program(bpf: &mut Ebpf, btf: &Btf) -> Result<String, String> {
     let text = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
     let probe: &mut KProbe = bpf
@@ -767,15 +768,21 @@ fn attach_waker_program(bpf: &mut Ebpf, btf: &Btf) -> Result<String, String> {
         .ok_or("the futex-waker program is missing from this build")?
         .try_into()
         .map_err(|e| text("wrong program type", &e))?;
-    probe
-        .load()
-        .map_err(|e| text("the kernel refused the program", &with_causes(&e)))?;
     let mut refused = Vec::new();
-    for f in WAKE_MARK_FUNCTIONS {
-        match probe.attach(f, 0) {
-            Ok(_) => return Ok(f.to_string()),
-            Err(e) => refused.push(format!("{f}: {}", with_causes(&e))),
+    // Loading relocates the kernel's private `struct futex_q`: a kernel
+    // whose type information lacks it, or lays it out otherwise, refuses the
+    // probe here, and that falls back like a failed attach rather than
+    // taking the whole measurement down (#695 review).
+    match probe.load() {
+        Ok(()) => {
+            for f in WAKE_MARK_FUNCTIONS {
+                match probe.attach(f, 0) {
+                    Ok(_) => return Ok(f.to_string()),
+                    Err(e) => refused.push(format!("{f}: {}", with_causes(&e))),
+                }
+            }
         }
+        Err(e) => refused.push(format!("the probe: {}", with_causes(&e))),
     }
     let p: &mut BtfTracePoint = bpf
         .program_mut("jobs_wakeup")
