@@ -275,8 +275,9 @@ pub(super) fn write(
 const ROUTE: &str = "             route: ";
 
 impl SilenceRoute {
-    /// Its lines in `check --explain`.
-    pub(super) fn render(&self) -> String {
+    /// Its lines in `check --explain`, `shed` saying whether a shed set is
+    /// stated for the level (#715).
+    pub(super) fn render(&self, shed: bool) -> String {
         let mut out = format!("  hazard {}, level {}, ", self.hazard, self.level);
         let start = match &self.start {
             Ok(s) => s,
@@ -286,10 +287,10 @@ impl SilenceRoute {
         };
         out += &format!("from the last {}\n", start.topic);
         let Some(v) = &self.lean else {
-            return format!("{out}{ROUTE}not checked\n");
+            return format!("{out}{ROUTE}not checked\n{}", self.switch(shed));
         };
         if let RouteVerdict::NotWritten(why) = v {
-            return format!("{out}{ROUTE}not written: {why}\n");
+            return format!("{out}{ROUTE}not written: {why}\n{}", self.switch(shed));
         }
         out += &format!("{ROUTE}{}", route_words(v));
         if matches!(v, RouteVerdict::Certified { .. }) {
@@ -310,6 +311,25 @@ impl SilenceRoute {
             .iter()
             .map(|(what, ns)| format!("{what} {:.3} ms", *ns as f64 / MS))
             .collect();
-        out + &format!("             = {}\n", terms.join(" + "))
+        out + &format!("             = {}\n", terms.join(" + ")) + &self.switch(shed)
+    }
+
+    /// #715: what the switch into the level changes. With nothing shed and no
+    /// response-time input changed (a mode's overrides set requirements
+    /// only), the modes' union (ros-contract #245) is the steady case.
+    fn switch(&self, shed: bool) -> String {
+        if shed {
+            format!(
+                "             a shed set is stated for '{}': its bound through the switch is \
+                 not analysed\n",
+                self.level
+            )
+        } else {
+            format!(
+                "             nothing is shed or changed at the switch into '{}' in this run's \
+                 plan, so its bound is the steady one\n",
+                self.level
+            )
+        }
     }
 }

@@ -2546,6 +2546,12 @@ held a callback for 692 ms.
   with one publisher, a subscription that reacts by `mechanism:
   application`, and a target that states `measured.<target>.clock.granularity`;
   otherwise the line says what is missing.
+  Under it, the line says `nothing is shed or changed at the switch into
+  '<level>' in this run's plan, so its bound is the steady one`. That is a
+  fact about the plan, not a separate proof. play_launch stops or demotes no
+  node when a level is entered, and a mode's `overrides:` set requirements,
+  never a rate, a budget or a priority. So the work that runs through the
+  switch is the work that ran before it.
 - A chain whose first path runs only once its input is silent (that
   watchdog, with `in_mode`) reads `route: starts at a silence: judged under
   hazard <h>`. No message of its input travels it, so no time counted from
