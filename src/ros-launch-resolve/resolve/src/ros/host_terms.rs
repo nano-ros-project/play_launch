@@ -1281,8 +1281,6 @@ impl Host {
         self.platform_blocking.clone()
     }
 
-    /// Name, for each CPU, why its real-time processes' middleware locks
-    /// are not analysable there (#124 C).
     /// The platform file's middleware tasks (#643), with their target. `None`
     /// where it states none, or a `--host` file lists the threads one by one
     /// (`terms.middleware_threads.threads`), which wins as every `--host` term
@@ -1312,6 +1310,8 @@ impl Host {
         self.process_rmw.get(process).map(String::as_str)
     }
 
+    /// Name, for each CPU, why its real-time processes' middleware locks
+    /// are not analysable there (#124 C).
     pub fn set_lock_reasons(&mut self, reasons: BTreeMap<u32, Vec<String>>) {
         self.lock_reasons = reasons;
     }
