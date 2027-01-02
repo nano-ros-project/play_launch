@@ -2483,7 +2483,9 @@ held a callback for 692 ms.
   jitter, then the route from the watchdog to the safe state's command. The
   terms are printed. It has to fit the `ftti` (or the level's `within`) less
   the settle, and a sum past that is a `chain-response-time` warning. Every
-  time is in the host's own clock. It is written for one monitored topic
+  time is in the host's own clock. The proof covers the run's first silence,
+  and one that lasts: a run in which the topic comes back later is outside
+  what ros-contract has proved so far (ros-contract #252). It is written for one monitored topic
   with one publisher, a subscription that reacts by `mechanism:
   application`, and a target that states `measured.<target>.clock.granularity`;
   otherwise the line says what is missing.

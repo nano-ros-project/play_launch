@@ -15764,7 +15764,8 @@ overrides:
         let table = r.render();
         for said in [
             "hazard blind, level stop, from the last /scan",
-            "ASSUMED: /detect/watch's first report is sent",
+            "is published again in the run",
+            "ASSUMED: /detect/watch's first report of the run is sent",
             "within 300 ms, the time the hazard leaves before the settle; every time is in the \
              host's clock",
             "route: starts at a silence: judged under hazard blind",

@@ -294,8 +294,9 @@ impl SilenceRoute {
         out += &format!("{ROUTE}{}", route_words(v));
         if matches!(v, RouteVerdict::Certified { .. }) {
             out += &format!(
-                ", ASSUMED: no {} arrives later than its link states after the last one is \
-                 published, and the watchdog runs by then, ASSUMED: {}/{}'s first report is sent",
+                ", ASSUMED: no {} is published again in the run or arrives later than its link \
+                 states, and the watchdog runs by then, ASSUMED: {}/{}'s first report of the run \
+                 is sent",
                 start.topic, start.watchdog.0, start.watchdog.1
             );
         }
