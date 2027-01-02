@@ -190,9 +190,19 @@ degradation level), in milliseconds:
 | DWELLS | the route and dwell of every degradation level with a `dwell` passed on the way to this one, up to its deadline |
 | ROUTE | this degradation level's reaction route: ONE number, the sum of its hops (path latencies and sampling waits) |
 | SETTLE | time for the system to settle in the degradation level, and how it was obtained (`derived` from parameters, or `literal` as stated); `unknown` when neither; `dwell >=N` for a dwell |
-| TOTAL | DETECT + DWELLS + ROUTE + SETTLE |
+| TOTAL | DETECT + DWELLS + ROUTE + SETTLE; `not bounded` when one of them rests on a fact nothing states, which the notes under the table name |
 | FTTI | the hazard's fault-tolerant time interval |
 | SLACK | FTTI - TOTAL |
+
+A missing fact is never counted as 0. A path on the route with no
+`max_latency`, no settle time, or a service call the client may wait on
+forever leaves the level with no total, and ROUTE shows `>=` its stated part.
+Such a level is not verified: `fault-reaction-time`,
+`degradation-level-time`, `level-within` and `supervised-fit` are then a
+warning that names the fact, not a pass, and so is an extension's check that
+reads `reaction_total`. They stay errors when the stated terms alone already
+pass the deadline. A delivery with no `max_transport`, or a timer with no
+`jitter`, is no time by the contract language's own rule.
 
 The per-hop breakdown of a ROUTE is in the matching `fault-reaction-time`
 info above the table.
@@ -269,8 +279,8 @@ The rules that read it:
 - `supervised-fit`: per supervised budget a degradation level or minimal risk condition row charges, an
   OVERRUN row (time before it + the budget + the detection delay + the
   reaction's route and settle) against the hazard's FTTI. `error` when it
-  does not fit or cannot be computed, `info` with the arithmetic when it
-  fits. The detection delay is `supervision.tick` + `supervision.switch`
+  does not fit or cannot be computed, `warning` when the sum lacks a fact
+  nothing states, `info` with the arithmetic when it fits. The detection delay is `supervision.tick` + `supervision.switch`
   for the `timer` mechanism, and `supervision.tick` + the longest callback
   on the node's executor for `executor`.
 - `supervised-unlowered` (error): a supervised budget no runtime monitor

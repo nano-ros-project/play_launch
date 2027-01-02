@@ -7,8 +7,7 @@
 //! Presentation only. Every number is one the budget table, the response-time
 //! analysis or an extension's check already holds; nothing is judged here.
 //! What it adds is how each number is known ([`Basis`]), and that a number
-//! that rests on a missing fact is not printed at all: the budget rows read
-//! some of those as no time ([`LevelGap`]).
+//! that rests on a missing fact is not printed at all ([`LevelGap`]).
 
 use std::fmt::Write as _;
 
@@ -789,6 +788,8 @@ fn render_chain(out: &mut String, c: &ChainTimes) {
 
 #[cfg(test)]
 mod tests {
+    use ros_launch_manifest_check::Severity;
+
     use super::*;
     use crate::ros::{
         launch_dump::LaunchDump, manifest_loader, sched_loader, sched_rta::SilenceStart,
@@ -872,9 +873,9 @@ mod tests {
         }
     }
 
-    /// A fact the contract does not state gives no number, and is named. The
-    /// budget row reads some of them as no time and keeps its total, which is
-    /// what this block must not repeat: the row still has one here.
+    /// A fact the contract does not state gives no number, and is named: here,
+    /// in the budget row, and by the rule, which never passes such a level
+    /// (#731). With every fact stated, the rule passes as before.
     #[test]
     fn a_missing_fact_gives_no_number_and_is_named() {
         let latency = (
@@ -887,22 +888,46 @@ mod tests {
              within: 10ms\n",
             "",
         );
-        for (edit, named, row_has_a_total) in [
+        let verdicts = |index: &ManifestIndex| -> Vec<(Severity, String)> {
+            index
+                .merge_diagnostics
+                .iter()
+                .filter(|d| d.rule_id == "fault-reaction-time")
+                .map(|d| (d.severity, d.message.clone()))
+                .collect()
+        };
+        let full = index("contract_fault", &[]);
+        assert!(full.budgets.iter().all(|b| b.total_ms == b.least_ms));
+        let said = verdicts(&full);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].0 == Severity::Info && said[0].1.contains("fits"),
+            "{said:?}"
+        );
+        for (edit, named, stated_ms) in [
             (
                 latency,
                 "/safety/brake_controller/emergency_stop states no max_latency",
-                true,
+                Some(302.0),
             ),
             (
                 settle,
                 "no path that reaches /safety/brake_cmd states a settle time",
-                true,
+                Some(107.0),
             ),
-            (detector, "/safety/scan", false),
+            (detector, "/safety/scan", None),
         ] {
             let index = index("contract_fault", &[edit]);
-            let has = index.budgets.iter().any(|b| b.total_ms.is_some());
-            assert_eq!(has, row_has_a_total, "{named}: {:?}", index.budgets);
+            let [row] = &index.budgets[..] else {
+                panic!("{:?}", index.budgets)
+            };
+            assert_eq!((row.total_ms, row.least_ms), (None, stated_ms), "{named}");
+            assert!(row.unstated.iter().any(|w| w.contains(named)), "{row:?}");
+            let said = verdicts(&index);
+            assert!(said.iter().all(|(s, _)| *s != Severity::Info), "{said:?}");
+            // A missing detection is `hazard-unguarded`'s to report.
+            assert_eq!(said.len(), usize::from(stated_ms.is_some()), "{said:?}");
+            assert!(said.iter().all(|(_, m)| m.contains(named)), "{said:?}");
             let times = Times::of(&index, None);
             let l = level(&times, "safety.stop");
             assert_eq!(
@@ -915,6 +940,31 @@ mod tests {
             assert!(said.contains(named), "{said}");
             assert!(!said.contains("inside the FTTI"), "{said}");
         }
+    }
+
+    /// The stated terms alone past the interval are a miss whatever the
+    /// missing one is, so that stays an error (#731).
+    #[test]
+    fn a_missing_fact_does_not_hide_a_miss() {
+        let index = index(
+            "contract_fault",
+            &[
+                (
+                    "        max_latency: 5ms\n        safe_state",
+                    "        safe_state",
+                ),
+                ("ftti: 500ms", "ftti: 300ms"),
+            ],
+        );
+        assert!(
+            index.merge_diagnostics.iter().any(|d| {
+                d.rule_id == "fault-reaction-time"
+                    && d.severity == Severity::Error
+                    && d.message.contains("302.00ms exceeds")
+            }),
+            "{:?}",
+            index.merge_diagnostics
+        );
     }
 
     /// A certified route covers detection and reaction together and ends at

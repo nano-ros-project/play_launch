@@ -1052,6 +1052,17 @@ pub fn render_budgets(index: &manifest_loader::ManifestIndex) -> String {
             (LevelRole::Skipped, None) => "-".to_string(),
             (_, None) => "unknown".to_string(),
         };
+        let total = if r.unstated.is_empty() {
+            ms(r.total_ms)
+        } else {
+            "not bounded".to_string()
+        };
+        let route = if r.route_unstated {
+            r.route_ms
+                .map_or("unknown".to_string(), |v| format!(">={v:.2}"))
+        } else {
+            ms(r.route_ms)
+        };
         // A dwelling level is judged against its `within` only (rlm
         // v0.3.18), every other level against the FTTI and its `within`:
         // SLACK is the least over the deadlines the row is judged by.
@@ -1080,9 +1091,9 @@ pub fn render_budgets(index: &manifest_loader::ManifestIndex) -> String {
             role.to_string(),
             ms(r.fdti_ms),
             windows,
-            ms(r.route_ms),
+            route,
             settle,
-            ms(r.total_ms),
+            total,
             ms(ftti_judged),
             slack,
         ];
@@ -1127,6 +1138,17 @@ pub fn render_budgets(index: &manifest_loader::ManifestIndex) -> String {
             });
         }
         table.push(cells);
+        if !r.unstated.is_empty() {
+            notes.push(format!(
+                "  {}/{}: TOTAL not bounded ({}){}",
+                r.hazard,
+                r.rung,
+                r.unstated.join("; "),
+                r.least_ms.map_or(String::new(), |t| format!(
+                    "; the stated terms alone take {t:.2}"
+                ))
+            ));
+        }
         if !unsupervised.is_empty() && r.total_ms.is_some() {
             // In the order charged, each once (a window's route and the
             // rung's own can charge the same path).
@@ -1603,6 +1625,19 @@ pub fn render_binding(index: &manifest_loader::ManifestIndex) -> String {
             })
             .collect();
         out.push_str(&format!("    levels: {}\n", each.join(", ")));
+        let unbounded: Vec<&str> = index
+            .budgets
+            .iter()
+            .filter(|r| r.scope_id == b.scope_id && r.hazard == b.hazard)
+            .filter(|r| r.role != manifest_loader::LevelRole::Overrun && !r.unstated.is_empty())
+            .map(|r| r.rung.as_str())
+            .collect();
+        if !unbounded.is_empty() {
+            out.push_str(&format!(
+                "    not bounded, so not compared: {}\n",
+                unbounded.join(", ")
+            ));
+        }
     }
     out
 }
@@ -1614,13 +1649,17 @@ pub fn render_reaction_totals(index: &manifest_loader::ManifestIndex) -> String 
     use manifest_loader::LevelRole;
     let mut out = String::new();
     for r in index.budgets.iter().filter(|r| r.role == LevelRole::Mrc) {
-        let Some(total) = r.total_ms else { continue };
+        let total = match r.total_ms {
+            Some(t) => format!("{t:.2}"),
+            None if r.unstated.is_empty() => continue,
+            None => format!("not bounded ({})", r.unstated.join("; ")),
+        };
         if out.is_empty() {
             out.push_str(
                 "\n-- Reaction totals (--explain, ms; `reaction_total` for extension checks) --\n",
             );
         }
-        out.push_str(&format!("{}  {total:.2}  (mrc '{}')\n", r.hazard, r.rung));
+        out.push_str(&format!("{}  {total}  (mrc '{}')\n", r.hazard, r.rung));
     }
     out
 }

@@ -529,6 +529,9 @@ pub(crate) struct RowCtx<'a> {
     pub ftti_ms: Option<f64>,
     pub fdti_ms: Option<f64>,
     pub waited_ms: f64,
+    /// What the row's own total lacks. An overrun starts inside the same
+    /// detection and route, so its case lacks it too.
+    pub unstated: &'a [String],
     pub walk: Option<&'a ReactionWalk>,
     pub after_deadline: bool,
     /// The stated budgets before the route: detection, windows waited.
@@ -864,10 +867,20 @@ pub(crate) fn overrun_rows(
             String::new()
         };
         let settle_note = if settle.ms.is_none() {
-            " (the reaction's settle is unknown, charged 0)".to_string()
+            " (the reaction's settle is unknown)".to_string()
         } else {
             String::new()
         };
+        let mut unstated = ctx.unstated.to_vec();
+        unstated.extend(rwalk.iter().flat_map(|w| w.missing.iter().cloned()));
+        if settle.ms.is_none() {
+            unstated.push(format!("the settle after {target} is not stated"));
+        }
+        if let Some(Err(why)) = s.observe.as_ref().filter(|_| s.settle) {
+            unstated.push(format!("the observation delay is unknown ({why})"));
+        }
+        unstated.sort();
+        unstated.dedup();
         let arith = format!(
             "before it {:.2}ms + {} + detection {det:.2}ms ({det_why}) + reaction {target} \
              {route_ms:.2}ms{gap_how} + settle {settle_ms:.2}ms{settle_note} = {total:.2}ms",
@@ -883,7 +896,9 @@ pub(crate) fn overrun_rows(
             settle_ms: settle.ms,
             settle_how: settle.how,
             settle_response_ms: settle.response_ms,
-            total_ms: Some(total),
+            total_ms: unstated.is_empty().then_some(total),
+            least_ms: Some(total),
+            unstated: unstated.clone(),
             ftti_ms: ctx.ftti_ms,
             note: if c.early {
                 format!("response check of {key}: {arith}{hang_note}")
@@ -914,6 +929,15 @@ pub(crate) fn overrun_rows(
             (
                 Severity::Error,
                 format!("exceeds the fault-tolerant time interval {ftti:.2}ms"),
+            )
+        } else if !unstated.is_empty() {
+            (
+                Severity::Warning,
+                format!(
+                    "is not verified against the fault-tolerant time interval {ftti:.2}ms: that \
+                     sum leaves out what nothing states ({})",
+                    unstated.join("; ")
+                ),
             )
         } else {
             (

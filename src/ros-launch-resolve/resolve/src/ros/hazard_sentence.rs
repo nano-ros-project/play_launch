@@ -178,6 +178,11 @@ pub fn sentence(index: &ManifestIndex, h: &ResolvedHazard) -> String {
             };
             match r.total_ms {
                 Some(t) => format!("'{}'{role} in {t:.2}ms", r.rung),
+                None if !r.unstated.is_empty() => format!(
+                    "'{}'{role} in a time that is not bounded ({})",
+                    r.rung,
+                    r.unstated.join("; ")
+                ),
                 None => format!("'{}'{role} in an unknown time", r.rung),
             }
         })
