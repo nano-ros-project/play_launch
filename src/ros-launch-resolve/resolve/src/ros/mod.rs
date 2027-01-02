@@ -20,6 +20,7 @@ pub mod discovery_against;
 pub mod extensions;
 pub mod graph_identity;
 pub mod hazard_sentence;
+pub mod host_clock;
 pub mod host_cores;
 pub mod host_partition;
 pub mod host_premises;

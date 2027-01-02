@@ -9,6 +9,7 @@
 //! both are shown. What none states is named as missing; no kernel is
 //! assumed.
 
+use super::host_clock::HostClock;
 use ros_launch_manifest_types::{
     duration::Duration,
     host_facts::{self as hf, HostTerms, Role},
@@ -72,6 +73,8 @@ pub struct Host {
     /// Whether a `--host` file states `terms.middleware_locks`, which wins
     /// over the platform file's table.
     host_states_locks: bool,
+    /// The clock its terms are given on: see [`Host::on_clock`].
+    clock: HostClock,
 }
 
 /// The dispatch lag Δ of a target's clusters, and where it was read.
@@ -1286,9 +1289,9 @@ impl Host {
         let (cost, period) = *t.pairs().ok()?.first()?;
         let (cost, period) = (nanos(&cost), nanos(&period));
         Some((
-            cost,
+            self.clock.cpu(cost),
             Arrival {
-                period,
+                period: self.clock.spacing(period),
                 jitter: t.jitter.as_ref().map_or(period.saturating_sub(cost), nanos),
             },
             t.source.clone(),
@@ -1363,7 +1366,61 @@ impl Host {
         let us = |name| self.value(name)?.parse::<i64>().ok();
         let runtime = us("rt_runtime_us").filter(|&r| r >= 0)? as Ns;
         let period = us("rt_period_us").filter(|&p| p > 0)? as Ns;
-        (runtime < period).then_some((runtime * 1_000, period * 1_000))
+        // The kernel counts the runtime in CPU time, which can pass faster.
+        (runtime < period).then_some((self.clock.cpu_stated(runtime * 1_000), period * 1_000))
+    }
+
+    /// This host with every term as long as it can take on `clock` (#680).
+    /// What it is told is otherwise given as stated, which is what a run is
+    /// judged against.
+    pub fn on_clock(&self, clock: HostClock) -> Host {
+        let mut out = self.clone();
+        out.clock = clock;
+        if clock.cost_skew.is_none() && clock.drift.is_none() {
+            return out;
+        }
+        let cpu = |ns| clock.cpu(ns);
+        let t = &mut out.terms;
+        for l in [
+            &mut t.kernel_release_latency,
+            &mut t.kernel_blocking,
+            &mut t.release_overhead,
+            &mut t.executor_handoff,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            HostClock::duration(&mut l.longest, cpu);
+        }
+        if let Some(l) = &mut t.middleware_locks {
+            HostClock::duration(&mut l.longest, cpu);
+            for taker in l.locks.iter_mut().flatten().flat_map(|l| &mut l.takers) {
+                HostClock::duration(&mut taker.section, cpu);
+            }
+        }
+        for row in t
+            .middleware_threads
+            .iter_mut()
+            .flat_map(|m| m.threads.iter_mut().flatten())
+        {
+            HostClock::duration(&mut row.cost, cpu);
+            HostClock::duration(&mut row.period, |ns| clock.spacing(ns));
+        }
+        for b in &mut out.platform_blocking {
+            if let Fact::Known(ns) = &mut b.longest {
+                *ns = clock.cpu(*ns);
+            }
+        }
+        for l in &mut out.platform_interrupts {
+            on_clock(l, clock);
+        }
+        for row in out.irq_rows.values_mut() {
+            row.response = row.response.map(cpu);
+        }
+        if let Some(d) = &mut out.dispatch_lag {
+            d.lag = clock.cpu(d.lag);
+        }
+        out
     }
 
     /// The kernel's release latency term: the new name, else the old one.
@@ -1768,6 +1825,7 @@ impl Host {
             return self.platform_interrupts.clone();
         }
         vec![load(
+            self.clock,
             "interrupts",
             &self.terms.interrupts,
             "interrupt time on the CPU: measure it with `rtla osnoise` and state \
@@ -1795,6 +1853,7 @@ impl Host {
             };
         }
         load(
+            self.clock,
             MIDDLEWARE_NAME,
             &self
                 .terms
@@ -1818,7 +1877,7 @@ impl Host {
         out.push(self.middleware_load());
         if self.has_fair_server() {
             let (cost, period) = FAIR_SERVER;
-            out.push(Load {
+            let mut server = Load {
                 name: FAIR_SERVER_NAME.into(),
                 above: None,
                 also: Vec::new(),
@@ -1831,9 +1890,24 @@ impl Host {
                     },
                 )),
                 after: None,
-            });
+            };
+            on_clock(&mut server, self.clock);
+            out.push(server);
         }
         out
+    }
+}
+
+/// `load` as `clock` has it. Its jitter stays as stated: the count of its
+/// events in a window grows by no more than its shorter spacing gives.
+fn on_clock(load: &mut Load, clock: HostClock) {
+    let known = match &mut load.work {
+        Fact::Known(w) => Some(w),
+        Fact::Missing(_) => None,
+    };
+    for (cost, arrival) in known.into_iter().chain(&mut load.also) {
+        *cost = clock.cpu(*cost);
+        arrival.period = clock.spacing(arrival.period);
     }
 }
 
@@ -1932,7 +2006,7 @@ fn longest(term: &Option<Longest>, missing: &str) -> Fact<Ns> {
     }
 }
 
-fn load(what: &str, term: &Option<Work>, missing: &str) -> Load {
+fn load(clock: HostClock, what: &str, term: &Option<Work>, missing: &str) -> Load {
     // Each pair's cost can fall at the end of one period and the start of the
     // next. `read` refused a term with no pair.
     let pairs: Vec<(Ns, Arrival)> = term
@@ -1955,7 +2029,7 @@ fn load(what: &str, term: &Option<Work>, missing: &str) -> Load {
             )
         })
         .collect();
-    Load {
+    let mut out = Load {
         name: match term {
             Some(t) => format!("{what} ({})", t.source),
             None => what.into(),
@@ -1967,7 +2041,9 @@ fn load(what: &str, term: &Option<Work>, missing: &str) -> Load {
             None => Fact::Missing(missing.into()),
         },
         after: None,
-    }
+    };
+    on_clock(&mut out, clock);
+    out
 }
 
 /// The longest hold of a middleware lock that the platform file a model
@@ -2572,6 +2648,92 @@ pub(crate) mod tests {
             .collect();
         let terms = platform(yaml);
         Host::read_with(&paths, Some(("posix", &terms))).unwrap()
+    }
+
+    /// #680: what the host adds is in CPU time, so each term takes the skew
+    /// longer on the host's clock and comes that much closer, and the kernel's
+    /// share for real-time work can pass sooner. The host as stated is not
+    /// changed: a run is judged by it.
+    #[test]
+    fn every_term_takes_the_stated_skew_longer() {
+        let terms = "terms:\n  \
+             kernel_release_latency: { longest: 100us, source: t }\n  \
+             kernel_blocking: { longest: 50us, source: t }\n  \
+             interrupts: { windows: [{ cost: 50us, period: 10ms }, { cost: 200us, period: \
+             100ms }], source: t }\n  \
+             middleware_threads: { source: t, threads: [{ name: \"/a#rx\", cpu: 2, priority: 5, \
+             cost: 100us, period: 10ms, jitter: 0us }] }\n  \
+             middleware_locks: { longest: 20us, source: t, protocol: ceiling, nested: false }\n  \
+             release_overhead: { longest: 10us, source: t }\n  \
+             executor_handoff: { longest: 30us, source: t }\n  \
+             parameter_services: { cost: 1ms, period: 100ms, source: t }\n";
+        let host = host(&[&model("6.8.0-rt", true, 950_000), terms]).unwrap();
+        let clock = HostClock {
+            drift: None,
+            cost_skew: Some(100_000_000),
+        };
+        let on = host.on_clock(clock);
+        fn known<T>(f: Fact<T>) -> T {
+            match f {
+                Fact::Known(x) => x,
+                Fact::Missing(m) => panic!("{m}"),
+            }
+        }
+        let costs = |h: &Host| {
+            let mut out = vec![
+                known(h.release_latency()),
+                known(h.release_overhead().0),
+                known(h.executor_handoff().0),
+                h.parameter_services().unwrap().0,
+                h.ceiling_lock().unwrap().unwrap(),
+                h.middleware_rows().unwrap()[0].cost(),
+            ];
+            out.extend(h.sections().into_iter().map(|b| known(b.longest)));
+            out.extend(h.blocking().into_iter().map(|b| known(b.longest)));
+            for l in h.interrupt_loads() {
+                out.extend(
+                    [known(l.work).0]
+                        .into_iter()
+                        .chain(l.also.iter().map(|w| w.0)),
+                );
+            }
+            out
+        };
+        let (plain, longer) = (costs(&host), costs(&on));
+        assert!(
+            plain.len() >= 9 && plain.iter().all(|c| *c > 0),
+            "{plain:?}"
+        );
+        let tenth: Vec<Ns> = plain.iter().map(|c| c + c / 10).collect();
+        assert_eq!(longer, tenth);
+        let gaps = |h: &Host| {
+            let mut out = vec![
+                h.parameter_services().unwrap().1.period,
+                h.middleware_rows().unwrap()[0].arrival().period,
+            ];
+            for l in h.interrupt_loads() {
+                let of = |w: &(Ns, Arrival)| w.1.period;
+                out.extend(
+                    [of(&known(l.work))]
+                        .into_iter()
+                        .chain(l.also.iter().map(of)),
+                );
+            }
+            out
+        };
+        let closer: Vec<Ns> = gaps(&host).iter().map(|p| p - p / 10).collect();
+        assert_eq!(gaps(&on), closer);
+        assert_eq!(host.throttle(), Some((950_000_000, 1_000_000_000)));
+        assert_eq!(on.throttle(), Some((863_636_363, 1_000_000_000)));
+
+        // The platform file's own sections, and each taker of a stated lock.
+        let sections =
+            |h: &Host| -> Vec<Ns> { h.sections().into_iter().map(|b| known(b.longest)).collect() };
+        let platform = with_platform(
+            &[&model("6.8.0-rt", true, -1)],
+            "kernel_blocking: { max: 30us, source: stated, run: vendor }\n",
+        );
+        assert_eq!(sections(&platform.on_clock(clock)), [33_000]);
     }
 
     const PLATFORM: &str = "\

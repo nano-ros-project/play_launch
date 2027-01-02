@@ -24,6 +24,7 @@ pub use silence::{SilenceRoute, SilenceStart};
 
 use super::{
     callback_ranks::{self, CallbackRanks, UNRANKED},
+    host_clock::HostClock,
     host_terms::{FAIR_SERVER_NAME, Host, MIDDLEWARE_NAME, OnCpu, StatedLocks, ThreadRow},
     manifest_graph::{
         GlobalDataflowGraph, build_global_graph, route_graph, subgraph_for_scope_path,
@@ -317,6 +318,8 @@ pub struct PathResponse {
     pub cpu: Option<u32>,
     pub priority: i64,
     pub max_latency_ms: Option<f64>,
+    /// The clock `outcome` is in, which its limits are converted to (#680).
+    pub clock: HostClock,
     pub outcome: Outcome,
     pub shares: Vec<Share>,
     /// No run ends sooner than this after its release (#0128); 0 unless
@@ -453,6 +456,11 @@ impl ClusterBacking {
 }
 
 impl PathResponse {
+    /// `max_latency` on the clock the response is in.
+    pub fn limit_ms(&self) -> Option<f64> {
+        self.max_latency_ms.map(|ms| self.clock.limit_ms(ms))
+    }
+
     /// The word this bound reads (RFC-0154 D8a). Certified only where the
     /// checker accepted its certificate as a proof; the arithmetic of a claim
     /// beside a message is not one.
@@ -562,6 +570,8 @@ pub struct ChainResponse {
     pub scope_id: usize,
     pub name: String,
     pub max_latency_ms: f64,
+    /// As [`PathResponse::clock`], for `total_ms`.
+    pub clock: HostClock,
     pub route: Vec<String>,
     /// The paths on the route that are charged: not the stimulus.
     pub hops: Vec<(String, String)>,
@@ -662,6 +672,11 @@ pub enum RouteVerdict {
 }
 
 impl ChainResponse {
+    /// `max_latency` on the clock the total is in.
+    pub fn limit_ms(&self) -> f64 {
+        self.clock.limit_ms(self.max_latency_ms)
+    }
+
     /// The word this chain reads (RFC-0154 D8a): certified only where the
     /// checker certified its route and every hop's bound is certified; then
     /// assuming what each hop assumes, what the route takes on trust, and
@@ -963,6 +978,8 @@ pub struct Responses {
     /// rest on one (`terms.middleware_locks`): a run backs them only where
     /// its `middleware_locks` premise held, judged against this value.
     pub lock_longest: Option<Ns>,
+    /// The clock every bound is in.
+    pub clock: HostClock,
     /// A certificate states the middleware's locks under a priority ceiling,
     /// as the terms do: a run backs the bounds only where it recorded
     /// [`LOCK_PROTOCOL_PREMISE`].
@@ -1447,6 +1464,7 @@ struct Builder<'a> {
     placed: BTreeMap<&'a str, Placed<'a>>,
     costs: &'a Costs,
     host: &'a Host,
+    clock: HostClock,
     containers: &'a Containers,
     ranks: &'a CallbackRanks,
     /// Topic a subscription endpoint takes from.
@@ -2067,6 +2085,7 @@ impl<'a> Builder<'a> {
             placed,
             costs,
             host,
+            clock: HostClock::of(index),
             containers,
             ranks,
             topic_of,
@@ -3027,9 +3046,9 @@ impl<'a> Builder<'a> {
             // The executor's work after each callback (`overrides.<node>.tail`,
             // ros-contract #158): every run of the node's callbacks is charged it,
             // and the certificate states it apart (format 4, #234).
-            let tail = self.costs.tail(node).unwrap_or(0);
+            let tail = self.clock.cpu(self.costs.tail(node).unwrap_or(0));
             let cost = |paths: &[String]| match self.costs.callback(node, paths) {
-                Some(us) => Fact::Known(us * 1_000),
+                Some(us) => Fact::Known(self.clock.cpu(us * 1_000)),
                 None => Fact::Missing(format!(
                     "the execution time of {node}'s callbacks: `overrides.{node}.budget` in the \
                      platform file (`play_launch measure` prints one)"
@@ -3469,7 +3488,13 @@ impl<'a> Builder<'a> {
             ));
         }
         let term = |t: &hf::Term, role: Role, what: &str| match t.bound(role) {
-            Some(d) => Fact::Known(d.as_nanos().max(0) as Ns),
+            Some(d) => {
+                let ns = d.as_nanos().max(0) as Ns;
+                Fact::Known(match role {
+                    Role::Spacing => self.clock.spacing(ns),
+                    _ => self.clock.cpu(ns),
+                })
+            }
             None => Fact::Missing(format!("{what}: `{key}` states no bound")),
         };
         let processes: Vec<Thread> = core
@@ -3642,7 +3667,7 @@ impl<'a> Builder<'a> {
             .collect();
         let mut each = stated.iter();
         Some(match (each.next()?, each.next_back()) {
-            ((s, _), None) => Fact::Known(*s),
+            ((s, _), None) => Fact::Known(self.clock.cpu(*s)),
             ((least, a), Some((most, b))) => Fact::Missing(format!(
                 "one `sleep_setup` for the executor of {}: it is one executor, and {a} states \
                  {least} ns, {b} {most} ns",
@@ -3779,7 +3804,8 @@ impl<'a> Builder<'a> {
     }
 
     /// Reserved nodes that own their process, with their reservation
-    /// `(runtime, deadline, period)` in nanoseconds where the plan has one.
+    /// `(runtime, deadline, period)` in nanoseconds where the plan has one: as
+    /// stated, and the kernel counts all three in CPU time's clock.
     fn reserved(&self) -> Vec<(&'a str, Option<Server>)> {
         self.callbacks
             .keys()
@@ -3815,9 +3841,9 @@ impl<'a> Builder<'a> {
                 also: Vec::new(),
                 work: match r {
                     Some((q, _, p)) => Fact::Known((
-                        q,
+                        self.clock.cpu(q),
                         Arrival {
-                            period: p,
+                            period: self.clock.spacing(p),
                             jitter: p - q.min(p) + late,
                         },
                     )),
@@ -3938,7 +3964,8 @@ impl<'a> Builder<'a> {
                 },
                 _ => late,
             };
-            let (runtime, deadline, period) = r.unwrap_or((0, 0, 0));
+            let (q, d, p) = r.unwrap_or((0, 0, 0));
+            let [runtime, deadline, period] = [q, d, p].map(|ns| self.clock.cpu(ns));
             if r.is_none() {
                 missing.push(format!("the runtime and period of {node}'s reservation"));
             }
@@ -3954,7 +3981,9 @@ impl<'a> Builder<'a> {
                     // Its alarm wakes the executor for one more round, which
                     // the reservation pays (#344).
                     Some(us) => match self.reserved_round(node, callbacks) {
-                        Fact::Known(round) => Fact::Known(us * 1_000 + round),
+                        Fact::Known(round) => {
+                            Fact::Known(self.clock.cpu(us * 1_000).saturating_add(round))
+                        }
                         missing => missing,
                     },
                     None => Fact::Missing(format!(
@@ -4135,7 +4164,7 @@ impl<'a> Builder<'a> {
             above: None,
             also: Vec::new(),
             work: Fact::Known((
-                cost,
+                self.clock.cpu(cost),
                 Arrival {
                     period,
                     jitter: period - cost,
@@ -5333,7 +5362,12 @@ fn names_source(name: &str, kind: &str, number: Option<u32>) -> bool {
 /// stated sources charge over one bin: any one-bin window lies in two
 /// adjacent bins, so this can read a run as past its sources when every
 /// window kept them, never the reverse.
-fn judge_interrupts(q: &RunPremise, facts: &certificate::ClusterFacts, set: &[u32]) -> Vec<String> {
+fn judge_interrupts(
+    q: &RunPremise,
+    facts: &certificate::ClusterFacts,
+    set: &[u32],
+    clock: HostClock,
+) -> Vec<String> {
     let Some(i) = q.interrupts.as_ref().filter(|_| q.complete == Some(true)) else {
         return vec![format!(
             "{CLUSTER_INTERRUPTS_PREMISE} is incomplete, so unknown: {}",
@@ -5342,7 +5376,9 @@ fn judge_interrupts(q: &RunPremise, facts: &certificate::ClusterFacts, set: &[u3
     };
     let stated: &[ros_launch_manifest_cert::format::IrqSource] =
         facts.cluster.irq.as_deref().unwrap_or_default();
-    let largest = stated.iter().map(|s| s.cost).max().unwrap_or(0);
+    // A run is judged by what is stated, not by what it can take on the clock.
+    let cost = |s: &ros_launch_manifest_cert::format::IrqSource| clock.cpu_stated(s.cost);
+    let largest = stated.iter().map(cost).max().unwrap_or(0);
     let mut why = Vec::new();
     for s in &i.sources {
         let seen = match s.number {
@@ -5354,7 +5390,7 @@ fn judge_interrupts(q: &RunPremise, facts: &certificate::ClusterFacts, set: &[u3
             .find(|t| names_source(&t.name, &s.kind, s.number))
         {
             Some(t) => (
-                t.cost,
+                cost(t),
                 format!("the cost of its stated source '{}'", t.name),
             ),
             None => (largest, "the largest stated source's cost".to_string()),
@@ -5373,7 +5409,7 @@ fn judge_interrupts(q: &RunPremise, facts: &certificate::ClusterFacts, set: &[u3
         .filter(|s| s.period > 0)
         .map(|s| {
             let n = (w + s.jitter).div_ceil(s.period);
-            n.saturating_mul(s.cost)
+            n.saturating_mul(cost(s))
         })
         .sum();
     for c in i.cpus.iter().filter(|c| set.contains(&c.cpu)) {
@@ -5818,6 +5854,42 @@ fn wait_of(node: &str, ep: &str) -> String {
     )
 }
 
+/// `graph` with what a contract states in real time as `clock` can have it: a
+/// link its longest, an arrival its closest spacing, a best case its least.
+/// Limits stay as stated ([`PathResponse::limit_ms`]), and so does what a node
+/// times itself: a timer's period and jitter, a subscription's `max_outage`.
+fn on_clock(graph: &GlobalDataflowGraph, clock: HostClock) -> GlobalDataflowGraph {
+    let mut g = graph.clone();
+    if clock.drift.is_none() {
+        return g;
+    }
+    let longest = |ns| clock.longest(ns);
+    for e in &mut g.edges {
+        e.max_transport_ms = e.max_transport_ms.map(|ms| clock.longest_ms(ms));
+    }
+    for n in g.nodes.values_mut() {
+        for p in n.paths.values_mut() {
+            HostClock::bound(&mut p.min_latency, |ns| clock.least(ns));
+        }
+        for e in n.clients.values_mut().chain(n.subscribers.values_mut()) {
+            HostClock::bound(&mut e.max_transport, longest);
+            if let Some(c) = &mut e.arrival_curve {
+                c.rate_hz = clock.most_hz(c.rate_hz);
+            }
+        }
+        for s in n.servers.values_mut() {
+            if let Some(d) = &mut s.min_interarrival {
+                HostClock::duration(d, |ns| clock.least(ns));
+            }
+        }
+    }
+    // Read only for how long a read waits for its reader's next release.
+    for hz in g.topic_rate_hz.values_mut() {
+        *hz = clock.least_hz(*hz);
+    }
+    g
+}
+
 /// The longest a message from `from` takes to `to`, and what is missing for
 /// that to be a bound.
 fn transport(
@@ -5971,10 +6043,16 @@ pub(super) fn responses_of(
     if !matches!(target, "posix" | "native") || real_time(plan).is_empty() {
         return Responses::default();
     }
-    let builder = Builder::new(graph, index, plan, costs, host, containers, ranks);
+    // All below is in the host's clock (#680): what is stated in another time
+    // is converted here. `host` stays as stated, for what a run is judged by.
+    let clock = HostClock::of(index);
+    let on_host = host.on_clock(clock);
+    let graph = &on_clock(graph, clock);
+    let builder = Builder::new(graph, index, plan, costs, &on_host, containers, ranks);
     let verdicts = builder.solve();
     let mut out = Responses {
         lock_longest: host.lock_longest().map(|(ns, _)| ns),
+        clock,
         run_facts: host.run_facts(),
         ..Responses::default()
     };
@@ -6073,6 +6151,7 @@ pub(super) fn responses_of(
                 cpu: *cpu,
                 priority: place.task.priority.level().unwrap_or(0),
                 max_latency_ms: decl.max_latency.as_ref().and_then(|b| b.ms()),
+                clock,
                 outcome: v.outcome.clone(),
                 shares: v.shares.clone(),
                 best,
@@ -6102,7 +6181,7 @@ pub(super) fn responses_of(
     {
         out.premises.insert(arrival_allowance_premise(a));
     }
-    out.chains = chains(index, graph, &out.paths);
+    out.chains = chains(index, graph, &out.paths, clock);
     out.queue_depths = builder
         .callbacks
         .keys()
@@ -6220,6 +6299,7 @@ fn chains(
     index: &ManifestIndex,
     graph: &GlobalDataflowGraph,
     paths: &[PathResponse],
+    clock: HostClock,
 ) -> Vec<ChainResponse> {
     let of: BTreeMap<(&str, &str), &PathResponse> = paths
         .iter()
@@ -6237,9 +6317,14 @@ fn chains(
             &sp.input_topics,
             &sp.output_topics,
         );
-        let Some(g) = route_graph(&subgraph, sp.path.chain_route()) else {
+        let Some(mut g) = route_graph(&subgraph, sp.path.chain_route()) else {
             continue;
         };
+        // A hop's declared latency is in real time. A response time replaces
+        // it below where there is one.
+        for v in &mut g.vertices {
+            v.exec_ms = v.exec_ms.map(|ms| clock.longest_ms(ms));
+        }
         // What the analysis says of each vertex: rt_engine::chains judges
         // the route and every branch it was decided over.
         let hops: Vec<chains::Hop> = g
@@ -6271,6 +6356,7 @@ fn chains(
                                     .and_then(|p| chains::window_ms(&p.outcome))
                                     .or_else(|| {
                                         ros_launch_manifest_types::OptBound::ms(&decl.max_latency)
+                                            .map(|ms| clock.longest_ms(ms))
                                     })
                             })
                             .reduce(f64::max)
@@ -6344,6 +6430,7 @@ fn chains(
             scope_id: sp.scope_id,
             name: sp.path_name.clone(),
             max_latency_ms,
+            clock,
             hops: found
                 .vertices
                 .iter()
@@ -6785,8 +6872,7 @@ fn route_of(
     };
     // Rounded down, never past the bound stated. A link longer than the whole
     // bound leaves 0, which no route fits.
-    let bound =
-        ((chain.max_latency_ms * MS).floor() as Ns).saturating_sub(entry.unwrap_or_default());
+    let bound = ((chain.limit_ms() * MS).floor() as Ns).saturating_sub(entry.unwrap_or_default());
     if let Some((from, terms)) = silence {
         if !legs.is_empty() {
             return Err("it crosses an external leg, which a format 20 route does not".into());
@@ -6801,7 +6887,7 @@ fn route_of(
         let route = certificate::Route {
             start,
             streams: Vec::new(),
-            bound: (from.bound_ms * MS).floor().max(0.0) as Ns,
+            bound: (chain.clock.limit_ms(from.bound_ms) * MS).floor().max(0.0) as Ns,
             entry: None,
             hops: Some(hops),
             silence: Some(silence),
@@ -7572,7 +7658,7 @@ impl Responses {
         for (set, c) in &self.clusters {
             let Ok((case, _, _)) = c else { continue };
             let facts = &case.facts;
-            let stated = facts.cluster.lag.unwrap_or(0);
+            let stated = self.clock.cpu_stated(facts.cluster.lag.unwrap_or(0));
             let mut why = Vec::new();
             let mut observed = None;
             if let Some(q) = lag {
@@ -7600,7 +7686,7 @@ impl Responses {
                 }
             }
             if let Some(q) = irq {
-                why.extend(judge_interrupts(q, facts, set));
+                why.extend(judge_interrupts(q, facts, set, self.clock));
             }
             if why.is_empty() {
                 continue;
@@ -7633,7 +7719,9 @@ impl Responses {
                 cluster::global_fp_lag_irq(
                     facts.cluster.cpus as u32,
                     &tasks,
-                    observed.unwrap_or(stated).max(stated),
+                    observed
+                        .map_or(0, |m| self.clock.cpu(m))
+                        .max(facts.cluster.lag.unwrap_or(0)),
                     &irq,
                 )
             });
@@ -8599,6 +8687,9 @@ impl Responses {
                         .map(|r| name(&r.start))
                         .into_iter()
                         .chain(clocks)
+                        // The system is in that clock, and a stated drift is
+                        // off its bound (#680).
+                        .filter(|_| chain.clock.drift.is_none())
                         .collect();
                     // Each curve hop's ends (format 22, #679).
                     let curves = (!rc.legs)
@@ -9055,18 +9146,19 @@ impl Responses {
                     ));
                 }
                 Outcome::Bounded(x) | Outcome::Unbounded { known: Some(x), .. } => {
-                    if let Some(max) = p.max_latency_ms
-                        && *x as f64 / MS > max
+                    if let (Some(max), Some(limit)) = (p.max_latency_ms, p.limit_ms())
+                        && *x as f64 / MS > limit
                     {
                         out.push(warning(
                             "response-time",
                             at,
                             format!(
                                 "{}/{} can take {:.2} ms from its release, past its max_latency \
-                                 {max} ms{}{}",
+                                 {max} ms{}{}{}",
                                 p.node,
                                 p.path,
                                 *x as f64 / MS,
+                                p.clock.said(max),
                                 Some(reasons())
                                     .filter(|r| !r.is_empty())
                                     .map_or(String::new(), |r| format!(": {r}")),
@@ -9103,17 +9195,18 @@ impl Responses {
                 continue;
             };
             let spread = x.saturating_sub(p.best) as f64 / MS;
-            if spread > max {
+            if spread > p.clock.limit_ms(max) {
                 out.push(warning(
                     "response-jitter",
                     format!("nodes.{}.paths.{}.max_jitter", p.node, p.path),
                     format!(
                         "{}/{}'s response time can vary by up to {spread:.2} ms (from {:.2} ms \
-                         to {:.2} ms), past its max_jitter {max} ms{}",
+                         to {:.2} ms), past its max_jitter {max} ms{}{}",
                         p.node,
                         p.path,
                         p.best as f64 / MS,
                         *x as f64 / MS,
+                        p.clock.said(max),
                         if p.best == 0 {
                             "; with no min_latency its best case is taken as 0"
                         } else {
@@ -9129,17 +9222,18 @@ impl Responses {
             };
             let best = c.best_ms.unwrap_or(0.0);
             let spread = c.total_ms - best;
-            if spread > max + 1e-9 {
+            if spread > c.clock.limit_ms(max) + 1e-9 {
                 out.push(warning(
                     "chain-response-jitter",
                     format!("event_chains.{}.max_jitter", c.name),
                     format!(
                         "event chain '{}' (scope {}) can vary by up to {spread:.2} ms with each \
                          hop's response time (from {best:.2} ms to {:.2} ms), past its \
-                         max_jitter {max} ms{}",
+                         max_jitter {max} ms{}{}",
                         c.name,
                         c.scope_id,
                         c.total_ms,
+                        c.clock.said(max),
                         match c.best_ms {
                             None => "; on an earliest route its best case is taken as 0",
                             Some(0.0) => {
@@ -9177,7 +9271,7 @@ impl Responses {
         // contradiction (see `judge_routes`): the route is not certified.
         for c in &self.chains {
             if let (Some(RouteVerdict::Exceeds { total }), true) =
-                (&c.lean, c.total_ms <= c.max_latency_ms)
+                (&c.lean, c.total_ms <= c.limit_ms())
             {
                 out.push(warning(
                     "chain-response-time",
@@ -9185,12 +9279,13 @@ impl Responses {
                     format!(
                         "event chain '{}' (scope {}): ros-contract's Lean checker sums its \
                          route's claimed bounds and stated deliveries to {:.3} ms, past its \
-                         max_latency {} ms, though the analysis gives {:.2} ms; the route is not \
+                         max_latency {} ms{}, though the analysis gives {:.2} ms; the route is not \
                          certified",
                         c.name,
                         c.scope_id,
                         *total as f64 / MS,
                         c.max_latency_ms,
+                        c.clock.said(c.max_latency_ms),
                         c.total_ms
                     ),
                 ));
@@ -9204,29 +9299,31 @@ impl Responses {
                     format!(
                         "hazard '{}' (scope {}): from the last {} to its level '{}', ros-contract's \
                          Lean checker sums the claimed bounds and stated deliveries to {:.3} ms, \
-                         past the {} ms the hazard leaves before the settle; the reaction is not \
+                         past the {} ms{} the hazard leaves before the settle; the reaction is not \
                          certified",
                         s.hazard,
                         s.scope_id,
                         start.topic,
                         s.level,
                         *total as f64 / MS,
-                        start.bound_ms
+                        start.bound_ms,
+                        self.clock.said(start.bound_ms)
                     ),
                 ));
             }
         }
-        for c in self.chains.iter().filter(|c| c.total_ms > c.max_latency_ms) {
+        for c in self.chains.iter().filter(|c| c.total_ms > c.limit_ms()) {
             out.push(warning(
                 "chain-response-time",
                 format!("event_chains.{}", c.name),
                 format!(
                     "event chain '{}' (scope {}) can take {:.2} ms with each hop's response \
-                     time, past its max_latency {} ms: {}",
+                     time, past its max_latency {} ms{}: {}",
                     c.name,
                     c.scope_id,
                     c.total_ms,
                     c.max_latency_ms,
+                    c.clock.said(c.max_latency_ms),
                     c.route.join(" -> ")
                 ),
             ));
@@ -9295,15 +9392,18 @@ impl Responses {
             format!("NOT BOUNDED: missing {}", n.join(", "))
         };
         let limit = |x: f64, max: Option<f64>| match max {
-            Some(m) if x > m => format!("LATE, past {m} ms"),
-            Some(m) => format!("within {m} ms"),
+            Some(m) if x > self.clock.limit_ms(m) => {
+                format!("LATE, past {m} ms{}", self.clock.said(m))
+            }
+            Some(m) => format!("within {m} ms{}", self.clock.said(m)),
             None => "no max_latency to judge".into(),
         };
         let jitter = |spread: f64, max: f64| {
-            if spread > max + 1e-9 {
-                format!("; varies by up to {spread:.2} ms, past max_jitter {max} ms")
+            let said = self.clock.said(max);
+            if spread > self.clock.limit_ms(max) + 1e-9 {
+                format!("; varies by up to {spread:.2} ms, past max_jitter {max} ms{said}")
             } else {
-                format!("; varies by at most {spread:.2} ms, within max_jitter {max} ms")
+                format!("; varies by at most {spread:.2} ms, within max_jitter {max} ms{said}")
             }
         };
         let mut out =
@@ -10167,7 +10267,7 @@ overrides:
             &dump,
             &crate::ros::manifest_loader::ContractSources {
                 observed: None,
-                target: Default::default(),
+                target: sched_loader::platform_target(&dump, Some(&platform), &[], false, "posix"),
                 overlays: Vec::new(),
                 provider: true,
                 lock: Default::default(),
@@ -10253,6 +10353,26 @@ overrides:
                 ("/detect's reservation".to_string(), work(8)),
                 ("/lidar's reservation".to_string(), work(2)),
             ]
+        );
+
+        // #680: the kernel counts a reservation in CPU time's clock. Where
+        // that runs 10% off the host's, its runtime takes 10% longer there,
+        // and its periods can come 10% closer.
+        let plan = RESERVED.replace("lidar: { ", "lidar: { sleep_setup: 1ms, ");
+        let plan = clocked(&plan, SKEW);
+        let (loads, setup) = with_builder(LAUNCH, &stated, &plan, &host, false, |b| {
+            (b.reservation_loads(), b.sleep_setup("/lidar"))
+        });
+        assert_eq!(setup, Fact::Known(1_100_000));
+        assert_eq!(
+            loads[2].work,
+            Fact::Known((
+                2_200_000,
+                Arrival {
+                    period: 18 * ms,
+                    jitter: 18 * ms + 34_000,
+                },
+            ))
         );
     }
 
@@ -11649,6 +11769,51 @@ interrupts:
             assert!(said.contains(want), "{want}: {said}");
             assert_eq!(said.contains("#407 measured rare stalls"), note, "{said}");
         }
+        // #680: on a skewed clock the case charges 10% more, and a run is
+        // judged by what is stated: a lag of 31 us and a handler of 21 us are
+        // past 30 and 20, and not past 33 and 22.
+        {
+            let r = run_on(
+                LAUNCH,
+                CONTRACT,
+                &clocked(&plan, SKEW),
+                &host,
+                Default::default(),
+                false,
+            );
+            let Ok((case, _, _)) = &r.clusters[0].1 else {
+                panic!("{:?}", r.clusters)
+            };
+            assert_eq!(case.facts.cluster.lag, Some(33_000));
+            let irq = case.facts.cluster.irq.as_ref().unwrap();
+            assert_eq!((irq[0].cost, irq[0].r), (22_000, 44_000));
+            let refuted = |lag: Ns, handler: Ns| {
+                let run = format!(
+                    r#"{{"format":1,"run":{{"start_unix_ms":0,"end_unix_ms":1}},"premises":[
+                    {{"premise":"{DISPATCH_LAG_PREMISE}","status":"s","detail":"d",
+                      "complete":true,"threads":[{{"cpus":[2,3],"longest_ns":{lag},
+                      "complete":true}}]}},
+                    {{"premise":"{CLUSTER_INTERRUPTS_PREMISE}","status":"s","detail":"d",
+                      "complete":true,"interrupts":{{"bin_ns":1000000,"cpus":[],
+                      "sources":[{{"kind":"eth0","longest_ns":{handler}}}]}}}}]}}"#
+                );
+                let mut r = r.clone();
+                r.judge_clusters(
+                    &serde_json::from_str(&run).unwrap(),
+                    std::path::Path::new("run"),
+                );
+                let of = r.paths.iter().flat_map(|p| &p.cluster);
+                of.filter_map(|b| b.refuted.clone()).collect::<String>()
+            };
+            assert_eq!(refuted(30_000, 20_000), "");
+            let why = refuted(31_000, 20_000);
+            assert!(
+                why.contains("past the stated dispatch lag of 0.030"),
+                "{why}"
+            );
+            let why = refuted(30_000, 21_000);
+            assert!(why.contains("ran 0.021 ms at once"), "{why}");
+        }
         for want in [
             "a dispatch lag of 0.03 ms (measured: a figure of a run, not a guarantee;",
             "2 interrupt source(s) (1 with affinity unstated, counted on every CPU; 1 more not \
@@ -12151,6 +12316,29 @@ overrides:
                 "{node}"
             );
         }
+        // #680: where the kernel's clock can run 10% slower than the host's,
+        // a deadline comes 10% later, and so does all a message waits for. A
+        // period of 20 ms can last 22 there, so runs 20 ms apart pile up;
+        // with runs 25 ms apart they do not.
+        let slower = stated.replace("rate: 50Hz, burst", "rate: 40Hz, burst");
+        let skewed = |plan: &str| {
+            let partition =
+                format!("{QUIET}  reservation_partition: {{ cpus: 2, source: test }}\n");
+            let host = [hosts::model("6.8.0-rt", true, -1), partition];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(LAUNCH, &slower, plan, &host, false)
+        };
+        let plain = placed(&skewed(RESERVED), "/detect").unwrap();
+        let s = skewed(&clocked(RESERVED, SKEW));
+        let longer = placed(&s, "/detect").unwrap();
+        // 10% on each, and the wait is then past 18 ms, so the reservations of
+        // lidar and brake come once more: (2.2 + 3.3) / 2.
+        assert_eq!((plain, longer), (28.75, 28.75 * 1.1 + 2.75));
+        let m = missing(&s, "/lidar");
+        assert!(m.iter().any(|m| m.contains("its runs pile up")), "{m:?}");
+        // A run that just fits its budget still does.
+        assert!(!m.iter().any(|m| m.contains("a run is throttled")), "{m:?}");
+
         // On one CPU nothing migrates, and that is not named (here the
         // partition is too small for the three, which is).
         let one = on(&stated, 1);
@@ -12977,7 +13165,7 @@ topics:
 
         // A reserved node in a process of its own keeps the delay, and pays for its
         // alarm twice: a round in its reservation, a ring beside it.
-        let reserved = |alarm: &str, setup: &str| {
+        let reserved_with = |alarm: &str, setup: &str, clock: &str| {
             let plan = format!(
                 "target: posix\npriority_assignment: deadline_monotonic\nreservations: required\n\
                  resources: {{ rt_priority_band: {{ min: 10, max: 40 }} }}\noverrides:\n  \
@@ -12991,8 +13179,14 @@ topics:
                 ) + "  reservation_partition: { cpus: 2, source: test }\n",
             ];
             let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            let plan = if clock.is_empty() {
+                plan
+            } else {
+                clocked(&plan, clock)
+            };
             run(&launch(""), &contract(false), &plan, &host, true)
         };
+        let reserved = |alarm: &str, setup: &str| reserved_with(alarm, setup, "");
         let r = reserved("{ longest: 0us", ", sleep_setup: 0us");
         assert_eq!(placed(&r, "/a"), Some(10.0));
         let r = reserved("{ longest: 0us", ", sleep_setup: 100us");
@@ -13000,6 +13194,14 @@ topics:
         let m = reserved("{ longest: 500us", ", sleep_setup: 0us");
         let m = missing(&m, "/a");
         assert!(m[0].contains("at least one run's 2500000 ns"), "{m:?}");
+        // #680: a stated skew is on both parts of a run.
+        let slack = reserved_with("{ longest: 500us", ", sleep_setup: 0us", SKEW);
+        let m = missing(&slack, "/a");
+        assert!(
+            m.iter()
+                .any(|m| m.contains("at least one run's 2750000 ns")),
+            "{m:?}"
+        );
 
         // rclcpp's executor sleeps for the time left: in a stock container, and in
         // one with several threads. Such a timer can be late, and has no alarm.
@@ -13158,6 +13360,256 @@ topics:
             on_quiet(CONTRACT, PLAN)
                 .render()
                 .contains("state `terms.parameter_services`")
+        );
+    }
+
+    /// `plan` on a target whose clock is stated as `clock`.
+    fn clocked(plan: &str, clock: &str) -> String {
+        format!("{plan}measured:\n  posix:\n    clock:\n{clock}")
+    }
+
+    /// 10% each way: 100 ms in each second.
+    const SKEW: &str = "      cost_skew: { max: 100ms, source: measured, n: 1, run: t }\n";
+    const DRIFT: &str = "      drift: { max: 100ms, source: stated, run: t }\n";
+
+    /// #680: whatever takes CPU time takes a stated skew longer on the host's
+    /// clock, one row per kind of cost. Each row's cost is first shown to be
+    /// charged at all, so that a row proves something.
+    #[test]
+    fn every_cost_takes_the_stated_skew_longer() {
+        type Edit<'a> = (&'a str, &'a str);
+        let kernel = |release: &str| hosts::model(release, true, -1);
+        let quiet = kernel("6.8.0-rt");
+        let rows: &[(&str, &str, Edit, Edit)] = &[
+            ("budget", &quiet, ("", ""), ("", "")),
+            (
+                "tail",
+                &quiet,
+                ("budget: 2ms", "budget: 2ms, tail: 500us"),
+                ("", ""),
+            ),
+            (
+                "a section",
+                &quiet,
+                ("", ""),
+                (
+                    "kernel_blocking: { longest: 0us",
+                    "kernel_blocking: { longest: 500us",
+                ),
+            ),
+            (
+                "interrupts",
+                &quiet,
+                ("", ""),
+                ("interrupts: { cost: 0us", "interrupts: { cost: 500us"),
+            ),
+            (
+                "the middleware",
+                &quiet,
+                ("", ""),
+                (
+                    "middleware_threads: { cost: 0us",
+                    "middleware_threads: { cost: 500us",
+                ),
+            ),
+            (
+                "a lock",
+                &quiet,
+                ("", ""),
+                (
+                    "middleware_locks: { longest: 0us",
+                    "middleware_locks: { longest: 500us",
+                ),
+            ),
+            (
+                "parameter services",
+                &quiet,
+                ("", ""),
+                (
+                    "terms:\n",
+                    "terms:\n  parameter_services: { cost: 500us, period: 100ms, source: t }\n",
+                ),
+            ),
+            (
+                "the latency",
+                &quiet,
+                ("", ""),
+                (
+                    "terms:\n  kernel_blocking",
+                    "terms:\n  kernel_release_latency: { longest: 500us, source: t }\n  \
+                     kernel_blocking",
+                ),
+            ),
+            ("the fair server", &kernel("6.12.0-rt"), ("", ""), ("", "")),
+            (
+                "the monitor",
+                &quiet.replace("0-2,5", "2"),
+                ("", ""),
+                ("", ""),
+            ),
+        ];
+        for (what, model, plan, host) in rows {
+            let plan = PLAN.replace(plan.0, plan.1);
+            let terms = QUIET.replace(host.0, host.1);
+            let at = |plan: &str| {
+                let r = run(LAUNCH, CONTRACT, plan, &[model, &terms], false);
+                ms(&r, "/lidar").unwrap_or_else(|| panic!("{what}: {}", r.render()))
+            };
+            let plain = at(&plan);
+            assert_eq!(plain > 2.0, *what != "budget", "{what} is charged: {plain}");
+            let slewed = at(&clocked(&plan, SKEW));
+            assert!(
+                (slewed - plain * 1.1).abs() < 1e-5,
+                "{what}: {plain} ms of CPU time came to {slewed} ms"
+            );
+            // A drift against real time changes no cost.
+            assert_eq!(at(&clocked(&plan, DRIFT)), plain, "{what}");
+        }
+    }
+
+    /// #680: a link and a limit are in real time. lidar starts by the host's
+    /// clock and 1 ms of link takes 1.1 ms there; detect has 12 - 10% for its
+    /// 11.1 ms, and the chain 20 - 10% for its 18.3 ms. Neither is late where
+    /// the drift is not stated, and the message gives both limits.
+    #[test]
+    fn a_stated_drift_is_off_every_limit() {
+        let contract = CONTRACT.replace("max_latency: 60ms", "max_latency: 20ms");
+        let late = |r: &Responses| -> Vec<(String, String)> {
+            r.diagnostics()
+                .into_iter()
+                .filter(|d| d.rule_id.ends_with("response-time"))
+                .map(|d| (d.rule_id, d.message))
+                .collect()
+        };
+        let r = on_quiet(&contract, PLAN);
+        assert_eq!((r.chains[0].total_ms, late(&r)), (18.0, vec![]));
+        let r = on_quiet(&contract, &clocked(PLAN, DRIFT));
+        assert_eq!(ms(&r, "/lidar"), Some(2.0));
+        assert_eq!(ms(&r, "/detect"), Some(11.1));
+        assert!((r.chains[0].total_ms - 18.3).abs() < 1e-6);
+        let l = late(&r);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert!(
+            l[0].1.contains("12 ms (10.80 ms on the host's clock)")
+                && l[1].1.contains("20 ms (18.00 ms on the host's clock)"),
+            "{l:?}"
+        );
+        assert!(
+            r.render()
+                .contains("LATE, past 12 ms (10.80 ms on the host's clock)")
+        );
+        // What the certificate has to keep is the smaller limit.
+        assert_eq!(r.chains[0].limit_ms(), 18.0);
+        // And a limit on how much a response varies.
+        let varies = |plan: &str| {
+            let c = CONTRACT.replace(
+                "output: [cmd], max_latency: 15ms",
+                "output: [cmd], max_latency: 15ms, max_jitter: 5200us",
+            );
+            let d = on_quiet(&c, plan).diagnostics();
+            d.iter().filter(|d| d.rule_id == "response-jitter").count()
+        };
+        assert_eq!((varies(PLAN), varies(&clocked(PLAN, DRIFT))), (0, 1));
+        let varies = |plan: &str| {
+            let c = CONTRACT.replace("max_latency: 60ms", "max_latency: 60ms, max_jitter: 19ms");
+            let d = on_quiet(&c, plan).diagnostics();
+            d.iter()
+                .filter(|d| d.rule_id == "chain-response-jitter")
+                .count()
+        };
+        assert_eq!((varies(PLAN), varies(&clocked(PLAN, DRIFT))), (0, 1));
+    }
+
+    /// #680: a hop that is not analysed counts its declared latency, which is
+    /// in real time: brake's 15 ms take 16.5 ms.
+    #[test]
+    fn a_declared_latency_takes_the_stated_drift_longer() {
+        let plan = PLAN.replace(
+            "  brake: { sched_class: SCHED_FIFO, priority: 25, core: 2, budget: 3ms }\n",
+            "",
+        );
+        assert_ne!(plan, PLAN);
+        let total = |plan: &str| {
+            let r = on_quiet(CONTRACT, plan);
+            let c = &r.chains[0];
+            let detect = ms(&r, "/detect").unwrap();
+            c.total_ms - detect
+        };
+        // Two links and brake.
+        assert!((total(&plan) - 17.0).abs() < 1e-6, "{}", total(&plan));
+        let drifted = total(&clocked(&plan, DRIFT));
+        assert!((drifted - 18.7).abs() < 1e-6, "{drifted}");
+
+        // No path of brake reads /obstacles or publishes /cmd: it is charged
+        // the longest of its paths.
+        let other = CONTRACT
+            .replace("pub: { cmd: {} }", "pub: { cmd: {}, other: {} }")
+            .replace(
+                "{ trigger: { input: [obstacles] }, output: [cmd]",
+                "{ trigger: { timer: { rate: 10Hz } }, output: [other]",
+            )
+            + "  /other: { type: std_msgs/msg/Header, pub: [brake/other] }\n";
+        let total = |plan: &str| {
+            let r = on_quiet(&other, plan);
+            r.chains[0].total_ms - ms(&r, "/detect").unwrap()
+        };
+        assert!((total(&plan) - 17.0).abs() < 1e-6, "{}", total(&plan));
+        let drifted = total(&clocked(&plan, DRIFT));
+        assert!((drifted - 18.7).abs() < 1e-6, "{drifted}");
+    }
+
+    /// #680: what a contract states of arrivals is in real time. On a clock
+    /// that runs 10% slow they come 10% closer; on one that runs fast, a link
+    /// takes longer.
+    #[test]
+    fn the_graph_is_read_on_the_hosts_clock() {
+        let contract = CONTRACT
+            .replace(
+                "sub: { scan: { link: local } }",
+                "sub: { scan: { link: local, arrival_curve: { rate: 50Hz, burst: 1 } } }\n    \
+                 srv: { ask: { arrival_curve: { min_interarrival: 100ms } } }",
+            )
+            .replace(
+                "sub: { obstacles: { link: local } }",
+                "sub: { obstacles: { link: local } }\n    cli: { ask: { link: local } }",
+            )
+            .replace(
+                "output: [obstacles], max_latency: 12ms",
+                "output: [obstacles], max_latency: 12ms, min_latency: 6ms",
+            )
+            + "services:\n  /ask: { type: std_srvs/srv/Trigger, server: [detect/ask], client: \
+               [brake/ask] }\n";
+        let host = hosts::host(&[&hosts::model("6.8.0-rt", true, -1), QUIET]).unwrap();
+        let graph = with_builder(LAUNCH, &contract, PLAN, &host, false, |b| b.graph.clone());
+        let clock = HostClock {
+            drift: Some(100_000_000),
+            cost_skew: None,
+        };
+        let g = on_clock(&graph, clock);
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} {b}");
+        for (e, was) in g.edges.iter().zip(&graph.edges) {
+            near(e.max_transport_ms.unwrap(), 1.1);
+            near(was.max_transport_ms.unwrap(), 1.0);
+        }
+        let (detect, brake) = (&g.nodes["/detect"], &g.nodes["/brake"]);
+        let curve = detect.subscribers["scan"].arrival_curve.as_ref().unwrap();
+        near(1e3 / curve.rate_hz, 18.0);
+        let least = detect.paths["detect"].min_latency.as_ref().unwrap();
+        near(least.ms().unwrap(), 5.4);
+        let served = detect.servers["ask"].min_interarrival.unwrap();
+        assert_eq!(served.as_nanos(), 90_000_000);
+        let asked = brake.clients["ask"].max_transport.as_ref().unwrap();
+        near(asked.ms().unwrap(), 1.1);
+        near(g.topic_rate_hz["/scan"], graph.topic_rate_hz["/scan"] / 1.1);
+        // A node times its own period by the host's clock.
+        assert_eq!(
+            format!("{:?}", g.nodes["/lidar"].paths),
+            format!("{:?}", graph.nodes["/lidar"].paths)
+        );
+        // Nothing stated, nothing changed.
+        assert_eq!(
+            format!("{:?}", on_clock(&graph, HostClock::default()).edges),
+            format!("{:?}", graph.edges)
         );
     }
 
@@ -14445,6 +14897,7 @@ overrides:
             scope_id: 0,
             name: "c".into(),
             max_latency_ms: 100.0,
+            clock: HostClock::default(),
             route: vec![],
             hops: hops
                 .iter()
@@ -16027,6 +16480,10 @@ overrides:
         let route = &system.route_list()[rc.route];
         assert_eq!(name(route.start), "/detect/watch");
         assert_eq!((route.bound, route.entry), (300_000_000, None));
+        // #680: a stated drift is off the 300 ms, which are in real time.
+        let drifted = on_quiet(&contract, &format!("{plan}{DRIFT}"));
+        let to = &drifted.systems[drifted.routes[0].system].0.route_list()[drifted.routes[0].route];
+        assert_eq!(to.bound, 270_000_000);
         let silence = route.silence.as_ref().unwrap();
         let into = &system.streams[ix(silence.stream)];
         assert_eq!(name(into.producer), "/lidar/sample");
@@ -16326,6 +16783,25 @@ overrides:
         assert!(
             table.contains("ASSUMED: /detect/watch's clock does not drift and is not slewed"),
             "{table}"
+        );
+        // #680: not once the target states its drift, which is charged.
+        let mut stated = on_quiet(&contract, &clocked(&apart, DRIFT));
+        stated.check_with_lean(&Checker::Found(exe.clone()));
+        let table = stated.render();
+        assert!(
+            !table.contains("does not drift and is not slewed"),
+            "{table}"
+        );
+        let limit = |r: &Responses| {
+            let to = &r.routes[0];
+            r.systems[to.system].0.route_list()[to.route].bound
+        };
+        assert_eq!((limit(&r), limit(&stated)), (60_000_000, 54_000_000));
+        let chain = stated.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(
+            matches!(&chain.lean, Some(RouteVerdict::Certified { .. })),
+            "{:?}",
+            chain.lean
         );
         // Twin: lidar's period below its jitter, response and delivery.
         let mut twin = fresh();
@@ -18116,6 +18592,41 @@ overrides:
             assert_eq!(ms(&r, n), ms(&hosted, n), "{n}: {}", r.render());
         }
         assert!(r.plain_lock, "{}", r.render());
+        // #680: both take a stated skew longer, and come that much closer.
+        {
+            let skewed = clocked(&level, SKEW);
+            let with = |host: &Host, plan: &str| {
+                run_on(LAUNCH, CONTRACT, plan, host, Default::default(), false)
+            };
+            let rows = hosts::with_platform(&[&model, &listed], "");
+            let mut tasks = hosts::with_platform(&[&model, &locks_only], &timed);
+            tasks.set_process_rmw(rmw("rmw_test"));
+            let (rows, tasks, plain) = (
+                with(&rows, &skewed),
+                with(&tasks, &skewed),
+                with(&tasks, &level),
+            );
+            for n in nodes {
+                let at = ms(&tasks, n).unwrap();
+                assert_eq!(Some(at), ms(&rows, n), "{n}");
+            }
+            let threads = |r: &Responses| -> Vec<(Ns, Ns, Ns)> {
+                let of = |c: &Case| {
+                    let t = c.facts.tasks.iter();
+                    t.filter(|t| t.cost > 0)
+                        .map(|t| (t.cost, t.period, t.jitter))
+                        .collect::<Vec<_>>()
+                };
+                r.cases.iter().flat_map(|(c, _)| of(c)).collect()
+            };
+            assert!(!threads(&tasks).is_empty());
+            assert_eq!(threads(&tasks), threads(&rows));
+            let at = ms(&tasks, "/lidar").unwrap();
+            assert!(
+                (at - ms(&plain, "/lidar").unwrap() * 1.1).abs() < 1e-5,
+                "{at}"
+            );
+        }
         // The `--host` rows win where both are given.
         let both = {
             let mut host = hosts::with_platform(&[&model, &listed], &timed);
@@ -18504,6 +19015,18 @@ overrides:
             b.render()
         );
 
+        {
+            // #680: what a certificate states of each lock is as long as charged.
+            let sections = |r: &Responses| -> Vec<Ns> {
+                let locks = r.cases.iter().flat_map(|(c, _)| &c.facts.lock_facts);
+                let takers = locks.flatten().flat_map(|l| &l.takers);
+                takers.filter_map(|t| t.section).collect()
+            };
+            let was = sections(&r);
+            assert!(was.iter().any(|s| *s > 0), "{was:?}");
+            let longer: Vec<Ns> = was.iter().map(|s| s + s / 10).collect();
+            assert_eq!(sections(&with(&clocked(PLAN, SKEW), &good)), longer);
+        }
         let Some(exe) = real_checker("listed_ceiling_locks_are_proved") else {
             return;
         };
