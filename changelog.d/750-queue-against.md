@@ -1,0 +1,1 @@
+- **Added:** `check --explain --against <run>` now says, beside each queue on a certified route, what the run read of that subscription (#700). It shows the `queue_holds` premise, and says where the middleware granted a depth other than the one counted. A granted depth below the counted one is called out as not what ran.

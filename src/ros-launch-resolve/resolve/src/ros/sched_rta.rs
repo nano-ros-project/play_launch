@@ -899,6 +899,16 @@ pub struct Responses {
     /// why that is not known (#674), and the contract key that states it: the
     /// subscription's own, or its topic's.
     pub queue_depths: BTreeMap<String, (Result<u32, String>, String)>,
+    /// Each subscription's node and topic, by its callback, as a run keys
+    /// its queue (`<node> <topic>`, #700).
+    pub queue_topics: BTreeMap<String, (String, String)>,
+    /// What a run given to `--against` read of each route queue, by its
+    /// callback (#700): `queue_holds` and the depth the middleware granted.
+    pub queue_runs: BTreeMap<String, String>,
+    /// Each certified route's verdict against that run, by chain (#700): a
+    /// route is certified on a run that delivers its streams, so a queue on
+    /// it the run did not show holding leaves the route NOT shown.
+    pub route_runs: BTreeMap<String, String>,
     /// The chains' routes written into `systems` (format 7, #372).
     pub routes: Vec<RouteCase>,
     /// What each stream that holds takes on trust, as the checker names it.
@@ -1331,6 +1341,9 @@ struct RunNode {
 /// #437): judged node by node, and a bound needs it held for every node it
 /// rests on ([`PathResponse::depends_on`]).
 const COSTS_PREMISE: &str = "callback_costs";
+/// #700: no sample a real-time subscription took from was missed with its
+/// queue at depth. It bears on a route's queue lines, not on a proved bound.
+const QUEUE_PREMISE: &str = "queue_holds";
 
 /// The premise a run records for the middleware's locks (play_launch #124).
 const LOCK_PREMISE: &str = "middleware_locks";
@@ -6123,6 +6136,20 @@ pub(super) fn responses_of(
             })
         })
         .collect();
+    out.queue_topics = builder
+        .callbacks
+        .keys()
+        .filter_map(|&node| Some((node, graph.nodes.get(node)?)))
+        .flat_map(|(node, n)| {
+            n.subscribers.keys().filter_map(move |ep| {
+                let (topic, _) = graph
+                    .topic_sub_endpoints
+                    .iter()
+                    .find(|(_, subs)| subs.iter().any(|(n, e, _)| n == node && e == ep))?;
+                Some((format!("{node}/{ep}"), (node.to_string(), topic.clone())))
+            })
+        })
+        .collect();
     out.silences = silence::silences(index, graph, &out.chains);
     for (c, hazard) in silence::only_at_silence(index, graph, &out.chains, &out.silences) {
         out.chains[c].lean = Some(RouteVerdict::AtSilence(hazard));
@@ -7203,6 +7230,119 @@ fn route_shape(
 }
 
 impl Responses {
+    /// #700: what a recorded run read of each queue a certified route
+    /// counts: `queue_holds` for its subscription, and the depth the
+    /// middleware granted against the one the contract states. Said beside
+    /// the queue's line; a route queue is play_launch's count, not the
+    /// checker's, so no proved bound moves on it.
+    fn judge_queues(&mut self, premises: Option<&RunPremises>, run: &std::path::Path) {
+        let routes: Vec<(String, Vec<String>)> = self
+            .chains
+            .iter()
+            .filter_map(|c| match &c.lean {
+                Some(RouteVerdict::Certified { queues, .. }) if !queues.is_empty() => Some((
+                    c.name.clone(),
+                    queues.iter().map(|(q, _)| q.clone()).collect(),
+                )),
+                _ => None,
+            })
+            .collect();
+        let callbacks: BTreeSet<String> =
+            routes.iter().flat_map(|(_, q)| q.iter().cloned()).collect();
+        if callbacks.is_empty() {
+            return;
+        }
+        let premise = premises.and_then(|p| p.premises.iter().find(|q| q.premise == QUEUE_PREMISE));
+        #[derive(serde::Deserialize)]
+        struct Row {
+            member: String,
+            topic: String,
+            granted_depth: Option<u32>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Queues {
+            queues: Vec<Row>,
+        }
+        let rows: Vec<Row> = std::fs::read_to_string(run.join("interception/queues.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Queues>(&t).ok())
+            .map(|q| q.queues)
+            .unwrap_or_default();
+        // Why each queue is not shown to have held on the run; absent where
+        // it held.
+        let mut not_held: BTreeMap<String, String> = BTreeMap::new();
+        for c in callbacks {
+            let Some((node, topic)) = self.queue_topics.get(&c) else {
+                not_held.insert(
+                    c,
+                    format!("{QUEUE_PREMISE} not recorded (no topic is known)"),
+                );
+                continue;
+            };
+            let key = format!("{node} {topic}");
+            let entry = premise.and_then(|q| q.nodes.as_ref()?.get(&key));
+            let mut said = match entry {
+                Some(n) if n.status == "held" => {
+                    format!("on the run: {QUEUE_PREMISE} held ({})", n.detail)
+                }
+                Some(n) => format!(
+                    "on the run: {QUEUE_PREMISE} {} ({}), so what it kept is NOT shown",
+                    n.status, n.detail
+                ),
+                None if premise.is_some() => {
+                    format!("on the run: {QUEUE_PREMISE} not recorded for {key}")
+                }
+                None => format!(
+                    "on the run: {QUEUE_PREMISE} not recorded (a run with interception on \
+                     and a real-time plan records it)"
+                ),
+            };
+            match entry {
+                Some(n) if n.status == "held" => {}
+                Some(n) => {
+                    not_held.insert(c.clone(), format!("{QUEUE_PREMISE} {} for {key}", n.status));
+                }
+                None => {
+                    not_held.insert(c.clone(), format!("{QUEUE_PREMISE} not recorded for {key}"));
+                }
+            }
+            let granted = rows
+                .iter()
+                .find(|r| r.member == *node && r.topic == *topic)
+                .and_then(|r| r.granted_depth);
+            let stated = self.queue_depths.get(&c).and_then(|(d, _)| d.as_ref().ok());
+            match (granted, stated) {
+                (Some(g), Some(&d)) if g < d => said.push_str(&format!(
+                    "; the middleware granted a depth of {g}, below the {d} counted here, so the \
+                     count above is NOT what ran"
+                )),
+                (Some(g), Some(&d)) if g > d => said.push_str(&format!(
+                    "; the middleware granted a depth of {g}, above the {d} counted here"
+                )),
+                _ => {}
+            }
+            self.queue_runs.insert(c, said);
+        }
+        for (chain, queues) in routes {
+            let why: Vec<&str> = queues
+                .iter()
+                .filter_map(|q| not_held.get(q).map(String::as_str))
+                .collect();
+            let said = if why.is_empty() {
+                "against the run: every queue on the route held, so the run delivered its \
+                 streams to them"
+                    .to_string()
+            } else {
+                format!(
+                    "against the run: route NOT shown: it is certified on a run that delivers \
+                     its streams, and the run did not show that: {}",
+                    why.join("; ")
+                )
+            };
+            self.route_runs.insert(chain, said);
+        }
+    }
+
     /// Judge the proved bounds against the premises a recorded run read
     /// (`premises.json`; realization map 5.3). Every premise must read held:
     /// one that failed or was not shown lowers each proved bound to bounded,
@@ -7240,6 +7380,7 @@ impl Responses {
                             && q.premise != RUN_ORDER
                             && q.premise != LOCK_PREMISE
                             && q.premise != COSTS_PREMISE
+                            && q.premise != QUEUE_PREMISE
                             && q.premise != SINGLE_LEVEL_PREMISE
                             && q.premise != TIES_PREMISE
                             && q.premise != DISPATCH_LAG_PREMISE
@@ -7408,6 +7549,8 @@ impl Responses {
         // #694: each pool case's `confined`, from the run's reading of its
         // own set; never the stated `true` over a run.
         self.judge_pools(read.as_ref().ok(), run);
+        // #700: each route queue, against what the run read of it.
+        self.judge_queues(read.as_ref().ok(), run);
         let Some(why) = why else {
             // Each bound needs the costs of the nodes it rests on.
             let Some((window, nodes)) = read.as_ref().ok().and_then(|p| {
@@ -9385,6 +9528,12 @@ impl Responses {
                 if let RouteVerdict::Certified { queues, .. } = v {
                     for (c, q) in queues {
                         out.push_str(&format!("             queue of {c}: {}\n", q.words()));
+                        if let Some(run) = self.queue_runs.get(c) {
+                            out.push_str(&format!("               {run}\n"));
+                        }
+                    }
+                    if let Some(run) = self.route_runs.get(&c.name) {
+                        out.push_str(&format!("             {run}\n"));
                     }
                 }
             }
@@ -15632,6 +15781,118 @@ overrides:
         let warned = queue_warnings(&r);
         assert_eq!(warned.len(), 1, "{warned:?}");
         assert_eq!(warned[0].0, "topics./obstacles.qos.depth");
+    }
+
+    /// #700: `--against` says beside each route queue what the run read of
+    /// it: `queue_holds` for that subscription, and a granted depth other
+    /// than the one counted. No proved bound moves on it.
+    #[test]
+    fn a_route_queue_says_what_the_run_read_of_it() {
+        let plan = a_cpu_each();
+        let mut r = on_quiet(&scan_qos(CONTRACT, "{ depth: 5 }"), &plan);
+        let (node, topic) = r
+            .queue_topics
+            .get("/detect/scan")
+            .cloned()
+            .expect("queue topic");
+        assert_eq!(node, "/detect");
+        r.chains[0].lean = Some(RouteVerdict::Certified {
+            total: 1,
+            proved: false,
+            entry: None,
+            lossless: vec![],
+            legs: vec![],
+            clocks: vec![],
+            curves: vec![],
+            queues: vec![(
+                "/detect/scan".into(),
+                QueueDepth::Holds { most: 1, depth: 5 },
+            )],
+        });
+        let run = |status: &str, granted: u32| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("premises.json"),
+                format!(
+                    r#"{{"format":1,"run":{{"start_unix_ms":0,"end_unix_ms":1}},"premises":[
+                    {{"premise":"queue_holds","status":"{status}","detail":"d","nodes":{{
+                    "{node} {topic}":{{"status":"{status}","detail":"seen"}}}}}}]}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::create_dir(dir.path().join("interception")).unwrap();
+            std::fs::write(
+                dir.path().join("interception/queues.json"),
+                format!(
+                    r#"{{"version":1,"queues":[{{"member":"{node}","topic":"{topic}",
+                    "granted_depth":{granted}}}]}}"#
+                ),
+            )
+            .unwrap();
+            dir
+        };
+        let judged = |status: &str, granted: u32| {
+            let mut r = r.clone();
+            let dir = run(status, granted);
+            r.against_run(dir.path());
+            (
+                r.queue_runs["/detect/scan"].clone(),
+                r.render(),
+                r.backed_by.clone(),
+            )
+        };
+        let (held, text, _) = judged("held", 5);
+        assert_eq!(held, "on the run: queue_holds held (seen)");
+        assert!(
+            text.contains("against the run: every queue on the route held"),
+            "{text}"
+        );
+        assert!(!text.contains("route NOT shown"), "{text}");
+        assert!(text.contains("queue of /detect/scan: holds"), "{text}");
+        assert!(
+            text.contains("               on the run: queue_holds held"),
+            "{text}"
+        );
+        let (failed, text, backed) = judged("failed", 5);
+        assert!(failed.contains("queue_holds failed (seen), so what it kept is NOT shown"));
+        // The route rests on its streams being delivered: NOT shown, naming
+        // the subscription; an unknown one likewise.
+        assert!(
+            text.contains(&format!(
+                "against the run: route NOT shown: it is certified on a run that delivers its \
+                 streams, and the run did not show that: queue_holds failed for {node} {topic}"
+            )),
+            "{text}"
+        );
+        let (_, text, _) = judged("unknown", 5);
+        assert!(
+            text.contains(&format!(
+                "route NOT shown: it is certified on a run that delivers its \
+                 streams, and the run did not show that: queue_holds unknown for {node} {topic}"
+            )),
+            "{text}"
+        );
+        // A failed queue is not a failed proof premise.
+        assert!(!backed.unwrap_or_default().contains("queue_holds"));
+        let (clamped, _, _) = judged("held", 2);
+        assert!(
+            clamped.contains("granted a depth of 2, below the 5 counted here"),
+            "{clamped}"
+        );
+        // A run that recorded none says so.
+        let mut none = r.clone();
+        none.against_run(tempfile::tempdir().unwrap().path());
+        assert!(none.queue_runs["/detect/scan"].contains("not recorded"));
+        assert!(
+            none.render().contains("route NOT shown"),
+            "{}",
+            none.render()
+        );
+        // A bound the route does not rest on is left as it was.
+        let mut other = r.clone();
+        other.chains[0].lean = None;
+        other.against_run(run("failed", 5).path());
+        assert!(other.route_runs.is_empty());
     }
 
     /// #674: what is not known is never a depth. No depth stated names the
