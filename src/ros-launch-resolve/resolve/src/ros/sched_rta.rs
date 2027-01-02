@@ -15867,6 +15867,19 @@ overrides:
             "",
         );
         assert!(why(&contract, &apart).contains("its total is not a bound"));
+        // A safe state that says nothing of how long the plant takes.
+        let unsettled = contract.replace("emits: cmd, settle: 200ms", "emits: cmd");
+        assert!(why(&unsettled, &plan).contains("states no settle time"));
+        // A level entered only once the level above it has lasted its dwell:
+        // its time starts there, not at the last scan.
+        let dwelt = contract.replace(
+            "hazards:\n  blind: { monitors: [/scan], on: omission, ftti: 500ms, reaction: stop }",
+            "capabilities: { seen: [/scan] }\nmodes:\n  driving: { requires: [seen], \
+                 fallback: [held, stopped] }\n  held: { requires: [], reaction: stop, dwell: { \
+                 min: 50ms } }\n  stopped: { requires: [], reaction: stop }\nhazards:\n  blind: \
+                 { monitors: [/scan], on: omission, ftti: 500ms, leaves: driving }",
+        );
+        assert!(why(&dwelt, &plan).contains("waits for the dwell of the level above it"));
         // A reaction to a fault that is no silence has no such row.
         let reported = contract.replace("on: omission", "on: loss");
         assert!(on_quiet(&reported, &plan).silences.is_empty());
