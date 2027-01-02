@@ -317,7 +317,8 @@ pub(crate) const STATED_COSTS: &str = "the stated costs of its callbacks (`budge
 /// records either yet; the names are the premises a run will report.
 pub(crate) const PUBLISH_PREMISE: &str = "each sender of a message that releases it publishes \
      once per run of its callback, no sooner than the stream's best case after that run's release \
-     (premises publish_not_before_best and one_publish_per_job, not yet recorded by a run, #718)";
+     (the premises single_publish and publish_not_before_best, which check --against judges from \
+     a run, #718)";
 
 /// One path of a real-time node.
 #[derive(Debug, Clone)]
@@ -1079,6 +1080,11 @@ struct RunPremise {
     premise: String,
     status: String,
     detail: String,
+    /// `publish_not_before_best` only (#718): by real-time node, the least
+    /// time from a run's start to a message it sent on a topic that releases
+    /// a real-time node, and the messages sent outside any run.
+    #[serde(default)]
+    offsets: Option<BTreeMap<String, RunOffsets>>,
     /// `middleware_locks` only: the longest counted hold in a real-time
     /// process, ns, so a check stating another longest judges it again.
     #[serde(default)]
@@ -1337,6 +1343,17 @@ fn judge_single_level(q: &RunPremise, stated: &super::host_terms::RunFacts) -> O
     }
     (!why.is_empty()).then(|| format!("{SINGLE_LEVEL_PREMISE} failed ({})", why.join("; ")))
 }
+
+#[derive(Debug, serde::Deserialize)]
+struct RunOffsets {
+    #[serde(default)]
+    least_ns: Option<u64>,
+    #[serde(default)]
+    outside: u64,
+}
+
+/// The premise a run records for when a callback publishes (#718).
+const PUBLISH_PREMISE_NAME: &str = "publish_not_before_best";
 
 #[derive(Debug, serde::Deserialize)]
 struct RunNode {
@@ -7221,6 +7238,116 @@ fn route_shape(
 }
 
 impl Responses {
+    /// #718: a bound proved through the messages that release it rests on
+    /// each stream's sender publishing no sooner than the stream's best case
+    /// after its run's release. The run records, by node, the least time from
+    /// a run's start to such a message; a stream whose sender published
+    /// sooner than its best case, or outside any run, or was not recorded,
+    /// lowers every bound proved through messages, naming it. A stream with
+    /// no best case asks nothing of it.
+    fn judge_publishes(&mut self, read: Option<&RunPremises>, run: &std::path::Path) {
+        if !self.paths.iter().any(|p| p.by_message) {
+            return;
+        }
+        let window = read.map_or_else(
+            || format!("the run at {}", run.display()),
+            |p| {
+                format!(
+                    "the run at {} ({} to {})",
+                    run.display(),
+                    utc(p.run.start_unix_ms),
+                    utc(p.run.end_unix_ms)
+                )
+            },
+        );
+        let node_of = |callback: &str| -> Option<String> {
+            self.paths
+                .iter()
+                .find(|p| p.callbacks.iter().any(|c| c == callback))
+                .map(|p| p.node.clone())
+        };
+        let mut why: Vec<String> = Vec::new();
+        let recorded = read.and_then(|p| {
+            p.premises
+                .iter()
+                .find(|q| q.premise == PUBLISH_PREMISE_NAME)
+        });
+        // Recorded with no offsets (interception off), or unknown (events
+        // were lost): not shown.
+        let offsets = recorded
+            .filter(|q| q.status == NOT_JUDGED || q.status == "held")
+            .and_then(|q| q.offsets.as_ref());
+        for (system, names) in &self.systems {
+            for st in &system.streams {
+                if st.best == 0 {
+                    continue;
+                }
+                let sender = names[ix(st.producer.case)][ix(st.producer.task)].clone();
+                let Some(offsets) = offsets else {
+                    why.push(match recorded {
+                        None => "not recorded".to_string(),
+                        Some(q) => format!("{} ({})", q.status, q.detail),
+                    });
+                    break;
+                };
+                let best = st.best;
+                match node_of(&sender).and_then(|n| offsets.get(&n).map(|o| (n, o))) {
+                    None => why.push(format!("{sender}: no message of its node was recorded")),
+                    Some((n, o)) if o.outside > 0 => why.push(format!(
+                        "{n} sent {} message(s) outside any run of a callback, whose offset is \
+                         not known",
+                        o.outside
+                    )),
+                    Some((
+                        n,
+                        RunOffsets {
+                            least_ns: Some(least),
+                            ..
+                        },
+                    )) if *least < best => why.push(format!(
+                        "{n} published {:.3} ms after a run's start, sooner than the best \
+                             case of {:.3} ms its stream to {} states",
+                        *least as f64 / MS,
+                        best as f64 / MS,
+                        names[ix(st.consumer.case)][ix(st.consumer.task)]
+                    )),
+                    Some((_, RunOffsets { least_ns: None, .. })) => {
+                        why.push(format!("{sender}: no run of its node published"))
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        why.sort();
+        why.dedup();
+        if why.is_empty() {
+            return;
+        }
+        let status = why.join("; ");
+        let mut lowered = 0;
+        for p in self.paths.iter_mut().filter(|p| p.by_message) {
+            if let Kind::Proved { row } = p.kind {
+                lowered += 1;
+                p.kind = Kind::Bounded {
+                    row,
+                    why: format!(
+                        "a premise was not shown to hold on {window}: {PUBLISH_PREMISE_NAME} \
+                         {status}"
+                    ),
+                };
+            }
+        }
+        if lowered > 0
+            && let Some(backed) = &mut self.backed_by
+        {
+            backed.push_str(&format!(
+                ", except {lowered} bound{} proved through the messages that release them \
+                 ({PUBLISH_PREMISE_NAME})",
+                if lowered == 1 { "" } else { "s" }
+            ));
+        }
+    }
+
     /// Judge the proved bounds against the premises a recorded run read
     /// (`premises.json`; realization map 5.3). Every premise must read held:
     /// one that failed or was not shown lowers each proved bound to bounded,
@@ -7263,6 +7390,8 @@ impl Responses {
                             && q.premise != DISPATCH_LAG_PREMISE
                             && q.premise != CLUSTER_INTERRUPTS_PREMISE
                             && q.premise != POOL_CONFINED_PREMISE
+                            // #718: judged against each stream's best case.
+                            && q.premise != PUBLISH_PREMISE_NAME
                             // #714: evidence only, until a resource is stated.
                             && q.premise != "accelerator_clocks"
                             && q.premise != "accelerator_exclusive"
@@ -7426,6 +7555,8 @@ impl Responses {
         // #694: each pool case's `confined`, from the run's reading of its
         // own set; never the stated `true` over a run.
         self.judge_pools(read.as_ref().ok(), run);
+        // #718: how soon the senders of the streams published.
+        self.judge_publishes(read.as_ref().ok(), run);
         let Some(why) = why else {
             // Each bound needs the costs of the nodes it rests on.
             let Some((window, nodes)) = read.as_ref().ok().and_then(|p| {
@@ -16694,6 +16825,113 @@ overrides:
     /// - a sender the checker does not bound: the same.
     ///
     /// With no proof, nothing is named as assumed.
+    /// #718: a bound proved through streams rests on each stream's sender
+    /// publishing no sooner than its best case after its run's start. The
+    /// run's least offset per node, against each stream's best case: held
+    /// keeps them proved; sooner, outside any run, or not recorded, lowers
+    /// each of them, naming it; lidar, released by its timer, stays proved.
+    #[test]
+    fn a_run_that_published_sooner_than_a_streams_best_case_lowers_its_bounds() {
+        let apart = PLAN
+            .replace(
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 2,",
+                "detect: { sched_class: SCHED_FIFO, priority: 20, core: 3,",
+            )
+            .replace(
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 2,",
+                "brake: { sched_class: SCHED_FIFO, priority: 25, core: 4,",
+            );
+        let Some(exe) =
+            real_checker("a_run_that_published_sooner_than_a_streams_best_case_lowers_its_bounds")
+        else {
+            return;
+        };
+        let mut r = on_quiet(CONTRACT, &apart);
+        r.check_with_lean(&Checker::Found(exe));
+        assert!(r.paths.iter().any(|p| p.by_message), "{:?}", r.paths);
+        // Each stream states a best case of 2 ms.
+        for st in &mut r.systems[0].0.streams {
+            st.best = 2_000_000;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let against = |offsets: &str| {
+            let premises = format!(
+                r#"{{"format":1,"run":{{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000}},
+                "premises":[{{"premise":"priorities","status":"held","detail":"d"}},
+                {{"premise":"throttling","status":"held","detail":"d"}},
+                {{"premise":"suspension","status":"held","detail":"d"}},
+                {{"premise":"single_publish","status":"held","detail":"d"}},
+                {{"premise":"middleware_locks","status":"held","detail":"d","largest_ns":0}},
+                {{"premise":"callback_costs","status":"held","detail":"d","nodes":{{
+                "/lidar":{{"status":"held","detail":"d"}},"/detect":{{"status":"held","detail":"d"}},
+                "/brake":{{"status":"held","detail":"d"}}}}}}{offsets}]}}"#
+            );
+            std::fs::write(dir.path().join("premises.json"), premises).unwrap();
+            let mut b = r.clone();
+            b.against_run(dir.path());
+            b
+        };
+        let entry = |lidar: &str, detect: &str| {
+            format!(
+                r#",{{"premise":"publish_not_before_best","status":"not_judged","detail":"d",
+                "offsets":{{"/lidar":{lidar},"/detect":{detect}}}}}"#
+            )
+        };
+        let proved = |b: &Responses, node: &str| matches!(kind(b, node), Kind::Proved { .. });
+        let lowered_why = |b: &Responses, node: &str| match kind(b, node) {
+            Kind::Bounded { why, .. } => why,
+            k => panic!("{node}: {k:?}"),
+        };
+        let through: Vec<String> = r
+            .paths
+            .iter()
+            .filter(|p| p.by_message)
+            .map(|p| p.node.clone())
+            .collect();
+        // Held: every sender published 2 ms or more after its run's start.
+        let b = against(&entry(
+            r#"{"least_ns":2000000,"outside":0}"#,
+            r#"{"least_ns":3000000,"outside":0}"#,
+        ));
+        for n in &through {
+            assert!(proved(&b, n), "{n}: {:?}", kind(&b, n));
+        }
+        // Sooner than the best case: each bound proved through messages is
+        // lowered, naming the node and the figures.
+        let b = against(&entry(
+            r#"{"least_ns":1000000,"outside":0}"#,
+            r#"{"least_ns":3000000,"outside":0}"#,
+        ));
+        for n in &through {
+            let why = lowered_why(&b, n);
+            assert!(
+                why.contains("publish_not_before_best")
+                    && why.contains(
+                        "/lidar published 1.000 ms after a run's start, sooner than \
+                                     the best case of 2.000 ms"
+                    ),
+                "{why}"
+            );
+        }
+        assert!(proved(&b, "/lidar"), "lidar is released by its timer");
+        // A message outside any run: its offset is not known.
+        let b = against(&entry(
+            r#"{"least_ns":2000000,"outside":3}"#,
+            r#"{"least_ns":3000000,"outside":0}"#,
+        ));
+        for n in &through {
+            assert!(lowered_why(&b, n).contains("outside any run"), "{n}");
+        }
+        // Not recorded.
+        let b = against("");
+        for n in &through {
+            assert!(
+                lowered_why(&b, n).contains("publish_not_before_best not recorded"),
+                "{n}"
+            );
+        }
+    }
+
     #[test]
     fn a_stream_that_holds_proves_what_a_message_releases() {
         let table_of = |r: &Responses| r.render();

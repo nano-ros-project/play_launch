@@ -142,6 +142,21 @@ pub struct Premise {
     /// `pool_confined` only: each pinned pool's readings (#694).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pools: Option<Vec<crate::execution::irq_confinement::PoolState>>,
+    /// `publish_not_before_best` only: by real-time node, how soon after a
+    /// run's start its callbacks published on a topic that releases a
+    /// real-time node (#718).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offsets: Option<BTreeMap<String, NodeOffsets>>,
+}
+
+/// One node's publishes on topics that release a real-time node (#718).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct NodeOffsets {
+    /// The least time from a run's start to a message it sent, ns; `None`
+    /// where no run sent one.
+    pub least_ns: Option<u64>,
+    /// Messages its threads sent outside any run of a callback.
+    pub outside: u64,
 }
 
 /// One thread's dispatch lag (#653).
@@ -344,6 +359,7 @@ pub fn judge(
         throttling(host),
         suspension(rows, expected),
         single_publish(rows, expected),
+        publish_not_before_best(rows, expected),
         message_order(rows, expected),
         middleware_locks(locks),
         single_level_locks(findings, locks),
@@ -509,6 +525,7 @@ fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
         threads: None,
         interrupts: None,
         pools: None,
+        offsets: None,
     }
 }
 
@@ -1193,6 +1210,7 @@ const FROM_EVENTS: &[&str] = &[
     "middleware_locks",
     CALLBACK_COSTS,
     SINGLE_LEVEL_LOCKS,
+    PUBLISH_NOT_BEFORE_BEST,
 ];
 
 /// Events lost from the interceptor (P22): each ring's count by its node's
@@ -1823,6 +1841,56 @@ fn suspension(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
     )
 }
 
+pub const PUBLISH_NOT_BEFORE_BEST: &str = "publish_not_before_best";
+
+/// How soon after a run's start each real-time node's callbacks published on
+/// a topic that releases a real-time node (#718). ros-contract's stream lets
+/// a callback publish before it ends, but no sooner than the stream's best
+/// case after its run's release; the run records the least offset, and
+/// `check --against` judges it against each stream's best case, which only
+/// it knows. A run's start is its callback's start on the wall clock (the
+/// interceptor's end less its elapsed time), never before its release, so
+/// the offset from the release is never less than the one recorded.
+fn publish_not_before_best(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
+    let Some(expected) = expected else {
+        return premise(
+            PUBLISH_NOT_BEFORE_BEST,
+            Status::Unknown,
+            "the interceptor reports no callbacks (interception is off), so when a run \
+             published is not known"
+                .to_string(),
+        );
+    };
+    let mut offsets: BTreeMap<String, NodeOffsets> = BTreeMap::new();
+    for r in rows {
+        for o in &r.publish_offsets {
+            let n = offsets.entry(r.node.clone()).or_default();
+            n.least_ns = match (n.least_ns, o.least_ns) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            n.outside += o.outside;
+        }
+    }
+    let ran: usize = expected
+        .iter()
+        .filter(|n| rows.iter().any(|r| &r.node == *n && r.runs > 0))
+        .count();
+    Premise {
+        offsets: Some(offsets),
+        ..premise(
+            PUBLISH_NOT_BEFORE_BEST,
+            Status::NotJudged,
+            format!(
+                "the least time from a run's start to a message on a topic that releases a \
+                 real-time node, for each of {ran} real-time nodes that ran; check --against \
+                 judges it against each stream's best case. Messages from another thread or \
+                 inside one process are not seen"
+            ),
+        )
+    }
+}
+
 /// A run releases a subscriber once (#393). A message from another thread than
 /// the callback's, or inside one process, is not seen; the detail says so.
 fn single_publish(rows: &[CallbackUse], expected: Option<&[String]>) -> Premise {
@@ -1957,6 +2025,8 @@ pub fn conditions(premises: &[Premise]) -> Vec<Condition> {
                 && p.premise != SINGLE_LEVEL_LOCKS
                 && p.premise != DISPATCH_LAG
                 && p.premise != CLUSTER_INTERRUPTS
+                // Judged against each stream's best case by check (#718).
+                && p.premise != PUBLISH_NOT_BEFORE_BEST
                 // One issue per pool instead (`sched::pool_conditions`).
                 && p.premise != POOL_CONFINED
                 // One issue per device or client instead (`accelerator`).
@@ -2851,10 +2921,11 @@ mod tests {
             &TieInputs::default(),
         );
         // Every premise held but `single_level_locks`, whose stated parts
-        // the run does not judge (#628 P3).
+        // the run does not judge (#628 P3), and `publish_not_before_best`,
+        // judged against each stream's best case by check (#718).
         assert!(
             ok.iter().all(|p| p.status
-                == if p.premise == SINGLE_LEVEL_LOCKS {
+                == if p.premise == SINGLE_LEVEL_LOCKS || p.premise == PUBLISH_NOT_BEFORE_BEST {
                     Status::NotJudged
                 } else {
                     Status::Held
