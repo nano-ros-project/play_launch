@@ -862,6 +862,11 @@ pub struct Responses {
     pub chains: Vec<ChainResponse>,
     /// The hazards' levels that a silence starts (format 20, #616).
     pub silences: Vec<SilenceRoute>,
+    /// The levels a shed set is stated for (#715). Empty until ros-contract
+    /// #262 gives the set a spelling: nothing is shed today, and no
+    /// `modes.<m>.overrides` target reaches a response-time input (they set
+    /// requirements), so a level's tasks and costs are the steady ones.
+    pub shed_levels: BTreeSet<String>,
     /// What the bounds rest on besides the facts given, beyond what every
     /// one does (the closing note of `render`).
     pub premises: BTreeSet<String>,
@@ -9390,7 +9395,7 @@ impl Responses {
             }
         }
         for s in &self.silences {
-            out.push_str(&s.render());
+            out.push_str(&s.render(self.shed_levels.contains(&s.level)));
         }
         if !notes.is_empty() {
             out.push_str("  Missing:\n");
@@ -16139,6 +16144,28 @@ overrides:
             matches!(&r.silences[0].lean, Some(RouteVerdict::Unknown(w)) if w.contains("did not bound /detect/scan")),
             "{:?}",
             r.silences[0].lean
+        );
+    }
+
+    /// #715: a level's route says its bound through the switch is the steady
+    /// one, since nothing is shed or changed there; once a shed set is stated
+    /// for the level, it says the switch is not analysed instead.
+    #[test]
+    fn a_levels_route_says_nothing_changes_at_the_switch() {
+        let (contract, plan) = silent();
+        let mut r = on_quiet(&contract, &plan);
+        let level = r.silences[0].level.clone();
+        let steady = format!(
+            "nothing is shed or changed at the switch into '{level}' in this run's plan, so its \
+             bound is the steady one"
+        );
+        assert!(r.render().contains(&steady), "{}", r.render());
+        r.shed_levels.insert(level.clone());
+        let text = r.render();
+        assert!(!text.contains(&steady), "{text}");
+        assert!(
+            text.contains(&format!("a shed set is stated for '{level}'")),
+            "{text}"
         );
     }
 
