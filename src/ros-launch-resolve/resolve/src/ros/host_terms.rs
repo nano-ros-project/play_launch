@@ -58,6 +58,12 @@ pub struct Host {
     irq_rows: BTreeMap<String, IrqRow>,
     /// `measured.<target>.middleware_transport` (ros-contract v0.3.94, #628).
     platform_transport: Option<hf::MiddlewareTransportBounds>,
+    /// `measured.<target>.middleware_tasks` (ros-contract v0.3.102, #171):
+    /// each RMW's threads as tasks, by role, with the target they are of.
+    platform_tasks: Option<(String, MiddlewareTasks)>,
+    /// The RMW each real-time process runs, by process (the executor's
+    /// name), as the launch and the environment set it (#643).
+    process_rmw: BTreeMap<String, String>,
 }
 
 /// The dispatch lag Δ of a target's clusters, and where it was read.
@@ -323,6 +329,9 @@ impl ThreadRow {
     }
 }
 
+/// `measured.<target>.middleware_tasks`: by RMW, then by role.
+pub type MiddlewareTasks = BTreeMap<String, BTreeMap<String, hf::MiddlewareTask>>;
+
 /// The member a thread's name says it is of.
 fn member_of(thread: &str) -> &str {
     thread.split_once('#').map_or(thread, |(m, _)| m)
@@ -501,6 +510,9 @@ impl Host {
         if let Some((target, terms)) = platform {
             out.fold_platform(target, terms);
             out.platform_transport = terms.middleware_transport.clone();
+            if !terms.middleware_tasks.is_empty() {
+                out.platform_tasks = Some((target.to_string(), terms.middleware_tasks.clone()));
+            }
         }
         Ok(out)
     }
@@ -1271,6 +1283,35 @@ impl Host {
 
     /// Name, for each CPU, why its real-time processes' middleware locks
     /// are not analysable there (#124 C).
+    /// The platform file's middleware tasks (#643), with their target. `None`
+    /// where it states none, or a `--host` file lists the threads one by one
+    /// (`terms.middleware_threads.threads`), which wins as every `--host` term
+    /// does.
+    pub fn middleware_tasks(&self) -> Option<(&str, &MiddlewareTasks)> {
+        if self.middleware_rows().is_some() {
+            return None;
+        }
+        self.platform_tasks.as_ref().map(|(t, m)| (t.as_str(), m))
+    }
+
+    /// Where a `--host` file's thread rows replace the platform file's tasks:
+    /// the target whose tasks are not read.
+    pub fn middleware_tasks_ignored(&self) -> Option<&str> {
+        self.middleware_rows()
+            .and(self.platform_tasks.as_ref())
+            .map(|(t, _)| t.as_str())
+    }
+
+    /// The RMW each process runs, by the executor's name (#643).
+    pub fn set_process_rmw(&mut self, rmw: BTreeMap<String, String>) {
+        self.process_rmw = rmw;
+    }
+
+    /// The RMW `process` runs, where known.
+    pub fn rmw_of(&self, process: &str) -> Option<&str> {
+        self.process_rmw.get(process).map(String::as_str)
+    }
+
     pub fn set_lock_reasons(&mut self, reasons: BTreeMap<u32, Vec<String>>) {
         self.lock_reasons = reasons;
     }

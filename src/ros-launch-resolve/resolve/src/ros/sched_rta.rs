@@ -3119,6 +3119,9 @@ impl<'a> Builder<'a> {
             if let (Some(c), Some(rows)) = (cpu, self.host.middleware_rows()) {
                 host_loads.retain(|l| l.name != MIDDLEWARE_NAME);
                 self.middleware_threads(*c, rows, &planned, core);
+            } else if let (Some(c), Some((target, tasks))) = (cpu, self.host.middleware_tasks()) {
+                host_loads.retain(|l| l.name != MIDDLEWARE_NAME);
+                self.middleware_tasks(*c, target, tasks, core);
             }
             if let Some(c) = cpu {
                 let here: Vec<OnCpu> = core
@@ -3248,6 +3251,166 @@ impl<'a> Builder<'a> {
                 }],
                 missing: vec![],
             });
+        }
+        core.loads.extend(missing.into_iter().map(|m| Load {
+            name: MIDDLEWARE_NAME.into(),
+            above: None,
+            also: Vec::new(),
+            work: Fact::Missing(m),
+            after: None,
+        }));
+    }
+
+    /// The middleware's threads of each real-time process on `cpu` as tasks,
+    /// from the platform file's `measured.<target>.middleware_tasks` (#643,
+    /// ros-contract #171): for the RMW the process runs, `count` threads of
+    /// each role, at the process's priority, named `<process>#<role>` (the
+    /// role names a lock's takers will use, ros-contract #250).
+    ///
+    /// A timed role is released by its period and jitter. A `per_message`
+    /// role runs a job for every message the process takes: one callback for
+    /// each subscription of each node it runs (a sampled one too), released
+    /// as that subscription is (its sender's stream, or the arrival bound
+    /// stated for its topic, never a nominal rate), and one for `extra`, the
+    /// traffic no contract states. Without `extra` that traffic has no bound, and the
+    /// thread says so. Every one of the `count` threads is charged every
+    /// message, since which of them takes one is not known.
+    ///
+    /// What cannot be stated is a load named for it, never a CPU picked: a
+    /// process whose RMW is not known, an RMW the target states no tasks
+    /// for, and a process free on a set of CPUs.
+    fn middleware_tasks(
+        &self,
+        cpu: u32,
+        target: &str,
+        tasks: &super::host_terms::MiddlewareTasks,
+        core: &mut Core,
+    ) {
+        use ros_launch_manifest_types::host_facts::{self as hf, Role, TaskReleases};
+        let key = format!("measured.{target}.middleware_tasks");
+        let mut missing = Vec::new();
+        let free = |list: &[(Vec<u32>, Thread)]| {
+            list.iter()
+                .filter(|(set, _)| set.contains(&cpu))
+                .map(|(set, t)| (set.clone(), t.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        for (set, name) in free(&self.pools.borrow())
+            .into_iter()
+            .chain(free(&self.clustered.borrow()))
+        {
+            missing.push(format!(
+                "CPU time on CPU {cpu} of the middleware's threads of {name}, which is free on \
+                 CPUs {set:?}: `{key}` states a process's threads at its one CPU"
+            ));
+        }
+        let term = |t: &hf::Term, role: Role, what: &str| match t.bound(role) {
+            Some(d) => Fact::Known(d.as_nanos().max(0) as Ns),
+            None => Fact::Missing(format!("{what}: `{key}` states no bound")),
+        };
+        let processes: Vec<Thread> = core
+            .threads
+            .iter()
+            .filter(|t| !t.name.contains('#'))
+            .cloned()
+            .collect();
+        for t in &processes {
+            let Some(rmw) = self.host.rmw_of(&t.name) else {
+                missing.push(format!(
+                    "CPU time of the middleware's threads of {}: which RMW it runs is not \
+                     known, so `{key}` does not say which threads it has",
+                    t.name
+                ));
+                continue;
+            };
+            let Some(roles) = tasks.get(rmw) else {
+                missing.push(format!(
+                    "CPU time of the middleware's threads of {}: `{key}` states none for {rmw}",
+                    t.name
+                ));
+                continue;
+            };
+            for (role, task) in roles {
+                let cost = term(
+                    &task.cost,
+                    Role::Cost,
+                    &format!("the cost of {rmw}'s {role}"),
+                );
+                let mut releases: Vec<(String, Vec<Release>)> = Vec::new();
+                match &task.releases {
+                    TaskReleases::Timed { period, jitter } => {
+                        let what = format!("the release of {rmw}'s {role}");
+                        let arrival = match (
+                            term(period, Role::Spacing, &what),
+                            term(jitter, Role::Cost, &what),
+                        ) {
+                            (Fact::Known(period), Fact::Known(jitter)) => {
+                                Fact::Known(Arrival { period, jitter })
+                            }
+                            (Fact::Missing(m), _) | (_, Fact::Missing(m)) => Fact::Missing(m),
+                        };
+                        releases.push((String::new(), vec![Release::Every(arrival)]));
+                    }
+                    TaskReleases::PerMessage { extra } => {
+                        // Every subscription of every node the process runs,
+                        // a sampled one too: each message is a job.
+                        for (node, n) in &self.graph.nodes {
+                            if self.executor(node) != t.name {
+                                continue;
+                            }
+                            for e in n.subscribers.keys() {
+                                releases.push((format!(":{node}/{e}"), self.releases(node, e)));
+                            }
+                        }
+                        let what = format!("the traffic no contract states to {rmw}'s {role}");
+                        let arrival = match extra {
+                            Some(x) => match (
+                                term(&x.period, Role::Spacing, &what),
+                                term(&x.jitter, Role::Cost, &what),
+                            ) {
+                                (Fact::Known(period), Fact::Known(jitter)) => {
+                                    Fact::Known(Arrival { period, jitter })
+                                }
+                                (Fact::Missing(m), _) | (_, Fact::Missing(m)) => Fact::Missing(m),
+                            },
+                            None => Fact::Missing(format!(
+                                "{what}: `{key}.{rmw}.{role}.releases` states no `extra`, so \
+                                 a job for each message no contract states has no bound"
+                            )),
+                        };
+                        releases.push((":extra".to_string(), vec![Release::Every(arrival)]));
+                    }
+                }
+                for i in 0..task.count.max(1) {
+                    let name = if task.count > 1 {
+                        format!("{}#{role}.{i}", t.name)
+                    } else {
+                        format!("{}#{role}", t.name)
+                    };
+                    let callbacks = releases
+                        .iter()
+                        .map(|(suffix, r)| {
+                            let mut r = r.clone();
+                            self.woken_late(&mut r);
+                            Callback {
+                                name: format!("{name}{suffix}"),
+                                cost: cost.clone(),
+                                best: None,
+                                releases: r,
+                                rank: UNRANKED,
+                                tail: 0,
+                            }
+                        })
+                        .collect();
+                    core.threads.push(Thread {
+                        name,
+                        priority: t.priority,
+                        dispatch: Dispatch::AnyOrder,
+                        callbacks,
+                        missing: vec![],
+                    });
+                }
+            }
         }
         core.loads.extend(missing.into_iter().map(|m| Load {
             name: MIDDLEWARE_NAME.into(),
@@ -16467,6 +16630,181 @@ overrides:
                     locks.join(", ")
                 ),
             )
+    }
+
+    /// `measured.posix.middleware_tasks` for an RMW `rmw_test`, one role
+    /// `rx` (threads named `<process>#rx`, as the `--host` rows of
+    /// [`listed_terms`] are), released as `releases` says.
+    fn tasks_yaml(releases: &str) -> String {
+        format!(
+            "middleware_tasks:\n  rmw_test:\n    rx:\n      match: {{ comm: rx }}\n      \
+             count: 1\n      unit: timer\n      cost: {{ max: 100us, source: measured }}\n      \
+             releases: {releases}\n"
+        )
+    }
+
+    /// #643: the middleware's threads stated as tasks in the platform file
+    /// give the same bounds as the same threads listed in a `--host` file,
+    /// with the same plain locks, taken by `<process>#<role>`. Controls: a
+    /// `per_message` role without `extra`, a process whose RMW is not known,
+    /// an RMW the platform file states nothing for, and a `per_message` role
+    /// whose process takes a topic with no arrival bound each leave the
+    /// bounds missing, named.
+    #[test]
+    fn middleware_tasks_from_the_platform_file_are_stated_threads() {
+        let level = PLAN
+            .replace("priority: 20", "priority: 30")
+            .replace("priority: 25", "priority: 30");
+        let nodes = ["/lidar", "/detect", "/brake"];
+        let model = hosts::model("6.8.0-rt", true, -1);
+        let listed = listed_terms("plain", ", nested: false", [30; 3]);
+        let hosted = {
+            let host = [model.clone(), listed.clone()];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(LAUNCH, CONTRACT, &level, &host, false)
+        };
+        // The same terms with the threads taken out of the `--host` file.
+        let start = listed.find("middleware_threads:").unwrap();
+        let end = start + listed[start..].find("\n").unwrap();
+        let locks_only = format!(
+            "{}middleware_threads: {{ cost: 0us, period: 10ms, source: test }}{}",
+            &listed[..start],
+            &listed[end..]
+        );
+        let rmw = |name: &str| -> BTreeMap<String, String> {
+            nodes
+                .iter()
+                .map(|n| (n.to_string(), name.to_string()))
+                .collect()
+        };
+        let on = |yaml: &str, rmw: Option<BTreeMap<String, String>>, contract: &str| {
+            let mut host = hosts::with_platform(&[&model, &locks_only], yaml);
+            if let Some(r) = rmw {
+                host.set_process_rmw(r);
+            }
+            run_on(
+                LAUNCH,
+                contract,
+                &level,
+                &host,
+                crate::ros::composable_processes::ComposableProcesses::from_mode(false),
+                false,
+            )
+        };
+        let timed = tasks_yaml(
+            "{ period: { min: 20ms, source: measured }, jitter: { max: 0us, source: measured } }",
+        );
+        let r = on(&timed, Some(rmw("rmw_test")), CONTRACT);
+        for n in nodes {
+            assert!(ms(&hosted, n).is_some(), "{n}: {}", hosted.render());
+            assert_eq!(ms(&r, n), ms(&hosted, n), "{n}: {}", r.render());
+        }
+        assert!(r.plain_lock, "{}", r.render());
+        // The `--host` rows win where both are given.
+        let both = {
+            let mut host = hosts::with_platform(&[&model, &listed], &timed);
+            host.set_process_rmw(rmw("rmw_test"));
+            assert_eq!(host.middleware_tasks_ignored(), Some("posix"));
+            assert!(host.middleware_tasks().is_none());
+            host
+        };
+        let _ = both;
+
+        let per_message = |extra: &str| tasks_yaml(&format!("{{ per_message: true{extra} }}"));
+        let extra = ", extra: { period: { min: 20ms, source: measured }, \
+                     jitter: { max: 0us, source: measured } }";
+        let r = on(&per_message(extra), Some(rmw("rmw_test")), CONTRACT);
+        for n in nodes {
+            assert!(figure(&r, n).is_some(), "{n}: {}", r.render());
+        }
+        for (why, r) in [
+            (
+                "states no `extra`",
+                on(&per_message(""), Some(rmw("rmw_test")), CONTRACT),
+            ),
+            ("which RMW it runs is not known", on(&timed, None, CONTRACT)),
+            (
+                "states none for rmw_other",
+                on(&timed, Some(rmw("rmw_other")), CONTRACT),
+            ),
+        ] {
+            for n in nodes {
+                assert_eq!(ms(&r, n), None, "{why}: {n}");
+            }
+            assert!(r.render().contains(why), "{why}: {}", r.render());
+        }
+        // detect reads /scan as sampled input, from outside the launch, whose
+        // rate is stated and whose arrivals are not: its own callback is its
+        // timer's, and its receiving thread still runs a job for each /scan
+        // message, which has no bound, never one read from the rate.
+        let outside = CONTRACT
+            .replace(
+                "    sub: { scan: { link: local } }",
+                "    sub: { scan: { link: local, min_rate: 50Hz, sampled: true } }",
+            )
+            .replace(
+                "      detect: { trigger: { input: [scan] }, output: [obstacles], max_latency: 12ms }",
+                "      detect: { trigger: { timer: { rate: 50Hz } }, reads: [scan], output: [obstacles], \
+                 max_latency: 12ms }",
+            )
+            .replace(
+                "  /scan: { type: std_msgs/msg/Header, pub: [lidar/scan], sub: [detect/scan] }",
+                "  /scan: { type: std_msgs/msg/Header, sub: [detect/scan], external: { side: pub } }",
+            )
+            .replace("    pub: { scan: {} }\n", "")
+            .replace(
+                "      sample: { trigger: { timer: { rate: 50Hz } }, output: [scan], max_latency: 5ms }\n",
+                "      sample: { trigger: { timer: { rate: 50Hz } }, max_latency: 5ms }\n",
+            );
+        assert_ne!(outside, CONTRACT);
+        // Nominal rate only: no bound, named, whatever the role.
+        let r = on(&per_message(extra), Some(rmw("rmw_test")), &outside);
+        for n in nodes {
+            assert_eq!(ms(&r, n), None, "{n}: {}", r.render());
+        }
+        assert!(
+            r.render().contains("how often /scan is published"),
+            "{}",
+            r.render()
+        );
+        // With an arrival curve on it, each /scan message is a job of detect's
+        // receiving thread: lidar, on its level, takes longer than with the
+        // timed role, which charges one job per 20 ms whatever arrives.
+        let curved = outside.replace(
+            "min_rate: 50Hz, sampled: true",
+            "min_rate: 10Hz, sampled: true, arrival_curve: { rate: 20Hz, burst: 1 }",
+        );
+        assert_ne!(curved, outside);
+        let t = on(&timed, Some(rmw("rmw_test")), &curved);
+        let m = on(&per_message(extra), Some(rmw("rmw_test")), &curved);
+        let (timed_ms, per_ms) = (
+            ms(&t, "/lidar").unwrap_or_else(|| panic!("{}", t.render())),
+            ms(&m, "/lidar").unwrap_or_else(|| panic!("{}", m.render())),
+        );
+        assert!(per_ms > timed_ms, "{per_ms} against {timed_ms}");
+        // A process free on a set of CPUs has no one CPU for its middleware's
+        // threads: none is picked, and the CPU's bounds name it.
+        let spread = level.replace(
+            "priority: 30, core: 2, budget: 8ms",
+            "priority: 30, cpus: [2, 3], budget: 8ms",
+        );
+        assert_ne!(spread, level);
+        let mut host = hosts::with_platform(&[&model, &locks_only], &timed);
+        host.set_process_rmw(rmw("rmw_test"));
+        let r = run_on(
+            LAUNCH,
+            CONTRACT,
+            &spread,
+            &host,
+            crate::ros::composable_processes::ComposableProcesses::from_mode(false),
+            false,
+        );
+        assert_eq!(ms(&r, "/lidar"), None, "{}", r.render());
+        assert!(
+            r.render().contains("which is free on CPUs [2, 3]"),
+            "{}",
+            r.render()
+        );
     }
 
     /// The middleware's plain locks, each taken on one level of one CPU only,
