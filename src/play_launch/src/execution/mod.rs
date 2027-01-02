@@ -10,6 +10,7 @@ pub mod e2e;
 mod futex_waker_probe;
 pub mod host_model;
 pub mod intra_process_off;
+pub mod irq_confinement;
 pub mod isolation;
 pub mod lifecycle_autostart;
 pub mod memory_lock;

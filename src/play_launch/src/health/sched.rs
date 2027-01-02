@@ -253,6 +253,52 @@ pub fn monitor_conditions(findings: &[monitor::Finding]) -> Vec<Condition> {
 }
 
 /// Other programs can run on the real-time CPUs again.
+/// One issue per pinned pool whose `confined` premise failed over the run
+/// (#694): a device interrupt that can run on two or more of its CPUs, seen
+/// at launch or moved there later (irqbalance), which only the Health sweep
+/// sees after the launch's warning. It stays open for the run, as the
+/// premise does: a later clean reading does not back the run.
+pub fn pool_conditions(states: &[crate::execution::irq_confinement::PoolState]) -> Vec<Condition> {
+    use crate::execution::irq_confinement::ranges;
+    states
+        .iter()
+        .filter(|s| s.failed())
+        .map(|s| {
+            let set = ranges(&s.cpus);
+            let lines: Vec<String> = s
+                .spanning
+                .iter()
+                .map(|(l, c)| format!("irq {} {} on CPUs {}", l.irq, l.name, ranges(c)))
+                .collect();
+            Condition {
+                key: format!("pool_irq:{set}"),
+                kind: "pool_irq",
+                severity: Severity::Warning,
+                subject: Subject {
+                    kind: "host",
+                    name: format!("CPUs {set}"),
+                },
+                title: format!(
+                    "device interrupts can run on two or more CPUs of the pool {}",
+                    s.members.join(", ")
+                ),
+                detail: format!(
+                    "{}. Its `confined` premise does not hold, so its certified bound is not \
+                     backed by this run{}. The launch's warning gives the commands, as root, that \
+                     keep the lines off the set",
+                    lines.join(", "),
+                    if s.irqbalance {
+                        "; irqbalance runs and can move a line back"
+                    } else {
+                        ""
+                    }
+                ),
+                link: None,
+            }
+        })
+        .collect()
+}
+
 pub fn partition_condition(why: String) -> Condition {
     Condition {
         key: "rt_partition_lost".to_string(),
@@ -574,5 +620,47 @@ mod budget_tests {
         );
         assert!(loose.contains("a smaller overrun is not seen"), "{loose}");
         assert!(!detail(true).contains("a smaller overrun"));
+    }
+}
+
+#[cfg(test)]
+mod pool_irq_tests {
+    use super::*;
+    use crate::execution::irq_confinement::{Line, Managed, PoolState};
+
+    /// #694: an issue for each pool whose premise failed, keyed by its set,
+    /// naming the lines; none for one that held or was not known.
+    #[test]
+    fn a_failed_pool_opens_an_issue_and_a_held_one_does_not() {
+        let pool = |cpus: &[u32]| PoolState {
+            members: vec!["/box".into()],
+            cpus: cpus.to_vec(),
+            readings: 3,
+            irqbalance: true,
+            ..Default::default()
+        };
+        let mut failed = pool(&[2, 3]);
+        failed.spanning = vec![(
+            Line {
+                irq: 9,
+                name: "acpi".into(),
+                cpus: vec![0],
+                allowed: Some(vec![0, 1, 2, 3]),
+                managed: Managed::Unknown,
+            },
+            vec![2, 3],
+        )];
+        let mut unknown = pool(&[6, 7]);
+        unknown.unread = vec![41];
+        let c = pool_conditions(&[pool(&[4, 5]), failed, unknown]);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].key, "pool_irq:2-3");
+        assert_eq!(c[0].kind, "pool_irq");
+        assert!(
+            c[0].detail.starts_with("irq 9 acpi on CPUs 2-3"),
+            "{}",
+            c[0].detail
+        );
+        assert!(c[0].detail.contains("irqbalance runs"), "{}", c[0].detail);
     }
 }

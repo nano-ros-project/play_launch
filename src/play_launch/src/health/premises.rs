@@ -139,6 +139,9 @@ pub struct Premise {
     /// `cluster_interrupts` only: what the run saw.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interrupts: Option<InterruptsPremise>,
+    /// `pool_confined` only: each pinned pool's readings (#694).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pools: Option<Vec<crate::execution::irq_confinement::PoolState>>,
 }
 
 /// One thread's dispatch lag (#653).
@@ -499,7 +502,93 @@ fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
         window: None,
         threads: None,
         interrupts: None,
+        pools: None,
     }
+}
+
+/// The premise that no device interrupt can run on two or more of a pinned
+/// pool's CPUs (#694): format 11's `confined`, as ros-contract rules it
+/// (#172, comment 8297886192, and nros 241's follow-up). A line's allowed
+/// mask meeting two or more CPUs of the set in any reading, or its delivery
+/// over the run doing so, fails it; an unreadable mask is not known. A line
+/// allowed on one CPU of the set keeps it, and is listed for the
+/// certificate to charge as an `above` entry there, as are the per-CPU
+/// sources (the local timer, the IPIs), which it does not cover. Judged at
+/// run time only, a warning under every `--sched-apply` mode: IRQ routing
+/// is a premise of the proof, not part of the plan.
+pub const POOL_CONFINED: &str = "pool_confined";
+
+/// `pool_confined` from the run's readings; `None` without a pinned pool.
+pub fn pool_confined(states: &[crate::execution::irq_confinement::PoolState]) -> Option<Premise> {
+    if states.is_empty() {
+        return None;
+    }
+    let cpus = |c: &[u32]| c.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let mut parts = Vec::new();
+    for st in states {
+        let who = format!("{} on CPUs {}", st.members.join(", "), cpus(&st.cpus));
+        if st.readings == 0 {
+            parts.push(format!("{who}: not read"));
+            continue;
+        }
+        let mut line = if st.failed() {
+            let spanning: Vec<String> = st
+                .spanning
+                .iter()
+                .map(|(l, c)| format!("irq {} {} on CPUs {}", l.irq, l.name, cpus(c)))
+                .collect();
+            format!(
+                "{who}: may run on two or more of its CPUs: {}",
+                spanning.join(", ")
+            )
+        } else if !st.unread.is_empty() {
+            format!(
+                "{who}: not known, the allowed CPUs of irq {} were unreadable",
+                st.unread
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            format!("{who}: no device interrupt may run on two or more of its CPUs")
+        };
+        if !st.pinned.is_empty() {
+            line += &format!(
+                "; allowed on one of its CPUs, to be charged there: {}",
+                st.pinned
+                    .iter()
+                    .map(|(l, c)| format!("irq {} {} on CPU {c}", l.irq, l.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        parts.push(line);
+    }
+    let failed = states.iter().any(|s| s.failed());
+    let held = states.iter().all(|s| s.held());
+    let irqbalance = states.iter().any(|s| s.irqbalance);
+    let per_cpu = states
+        .first()
+        .map(|s| s.per_cpu.join(", "))
+        .unwrap_or_default();
+    let detail = format!(
+        "{}{}. The per-CPU sources ({per_cpu}) are on every CPU and are not covered by this \
+         premise: the certificate must charge each on each CPU of the set",
+        parts.join("; "),
+        if irqbalance { "; irqbalance runs" } else { "" }
+    );
+    let status = if failed {
+        Status::Failed
+    } else if held {
+        Status::Held
+    } else {
+        Status::Unknown
+    };
+    Some(Premise {
+        pools: Some(states.to_vec()),
+        ..premise(POOL_CONFINED, status, detail)
+    })
 }
 
 /// The premise that a cluster's stated dispatch lag covers how late a
@@ -1862,6 +1951,8 @@ pub fn conditions(premises: &[Premise]) -> Vec<Condition> {
                 && p.premise != SINGLE_LEVEL_LOCKS
                 && p.premise != DISPATCH_LAG
                 && p.premise != CLUSTER_INTERRUPTS
+                // One issue per pool instead (`sched::pool_conditions`).
+                && p.premise != POOL_CONFINED
         })
         .map(|p| {
             let (kind, severity, verb) = match p.status {
@@ -3130,5 +3221,97 @@ mod callback_costs_tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].key, "rt_tie_unyielded:/c");
         assert!(c[0].detail.contains("thread 7") && c[0].detail.contains("thread 8"));
+    }
+}
+
+#[cfg(test)]
+mod pool_confined_premise {
+    use super::*;
+    use crate::execution::irq_confinement::{Line, Managed, PoolState};
+
+    fn line(irq: u32, name: &str, cpus: &[u32]) -> Line {
+        Line {
+            irq,
+            name: name.into(),
+            cpus: cpus.to_vec(),
+            allowed: Some(cpus.to_vec()),
+            managed: Managed::Unknown,
+        }
+    }
+
+    fn state(readings: u64) -> PoolState {
+        PoolState {
+            members: vec!["/box".into()],
+            cpus: vec![2, 3],
+            readings,
+            per_cpu: vec!["LOC".into(), "RES".into()],
+            irqbalance: true,
+            ..Default::default()
+        }
+    }
+
+    /// #694: held naming what is allowed on one CPU of the set and the
+    /// per-CPU sources it does not cover; failed naming the line and its
+    /// CPUs; unknown where a pool was never read or a mask was unreadable;
+    /// absent without a pool.
+    #[test]
+    fn a_pools_premise_names_what_it_covers_and_what_it_does_not() {
+        assert!(pool_confined(&[]).is_none());
+        let mut held = state(3);
+        held.pinned = vec![(line(40, "nvme0q1", &[2]), 2)];
+        let p = pool_confined(&[held.clone()]).unwrap();
+        assert_eq!(p.status, Status::Held, "{}", p.detail);
+        assert!(
+            p.detail
+                .contains("no device interrupt may run on two or more"),
+            "{}",
+            p.detail
+        );
+        assert!(
+            p.detail
+                .contains("to be charged there: irq 40 nvme0q1 on CPU 2"),
+            "{}",
+            p.detail
+        );
+        assert!(
+            p.detail.contains("The per-CPU sources (LOC, RES)"),
+            "{}",
+            p.detail
+        );
+        assert!(
+            p.detail.contains("not covered by this premise"),
+            "{}",
+            p.detail
+        );
+        assert!(p.detail.contains("irqbalance runs"), "{}", p.detail);
+        assert_eq!(p.pools.as_ref().unwrap().len(), 1);
+
+        let mut failed = state(3);
+        failed.spanning = vec![(line(9, "acpi", &[0, 1, 2, 3]), vec![2, 3])];
+        failed.failed_readings = 1;
+        let p = pool_confined(&[held.clone(), failed]).unwrap();
+        assert_eq!(p.status, Status::Failed);
+        assert!(
+            p.detail.contains(
+                "/box on CPUs 2,3: may run on two or more of its CPUs: irq 9 acpi on CPUs 2,3"
+            ),
+            "{}",
+            p.detail
+        );
+
+        let p = pool_confined(&[held.clone(), state(0)]).unwrap();
+        assert_eq!(p.status, Status::Unknown);
+        assert!(p.detail.contains("not read"), "{}", p.detail);
+
+        let mut unread = state(2);
+        unread.unread = vec![41];
+        let p = pool_confined(&[held, unread]).unwrap();
+        assert_eq!(p.status, Status::Unknown);
+        assert!(
+            p.detail
+                .contains("the allowed CPUs of irq 41 were unreadable"),
+            "{}",
+            p.detail
+        );
     }
 }

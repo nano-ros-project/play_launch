@@ -949,6 +949,7 @@ pub const CONDITION_KINDS: &[&str] = &[
     "param_ignored",
     "param_unchecked",
     "participants_over_limit",
+    "pool_irq",
     "qos_incompatible",
     "rt_host",
     "rt_host_changed",
@@ -1237,6 +1238,13 @@ pub async fn run_health_task(inputs: HealthInputs) {
                 let mut read = read;
                 read.push(premises::callback_costs(&rows, jobs::expected_figures()));
                 read.extend(premises::dispatch(&premises::DispatchInputs::of_run()));
+                {
+                    use crate::execution::irq_confinement as irq;
+                    if irq::has_pools() {
+                        irq::observe(&irq::read_host(), unix_ms(now));
+                        read.extend(premises::pool_confined(&irq::states()));
+                    }
+                }
                 premises::after_loss(&mut read, &crate::interception::monitor::losses());
                 premise_windows.track(&mut read, unix_ms(now), &lock_inputs);
                 premises::write(&log_dir, started_ms, unix_ms(now), &read);
@@ -1248,6 +1256,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
             ));
             sched_conds.extend(sched::cpu_conditions(&cpu_watch::findings()));
             sched_conds.extend(partition::lost().map(sched::partition_condition));
+            sched_conds.extend(sched::pool_conditions(
+                &crate::execution::irq_confinement::states(),
+            ));
             sched_conds.extend(sched::callback_conditions(&jobs::latest()));
             sched_conds.extend(sched::monitor_conditions(&monitor::findings()));
         }

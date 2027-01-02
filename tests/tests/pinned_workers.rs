@@ -203,6 +203,41 @@ fn a_real_time_multi_threaded_container_runs_one_pinned_worker_per_cpu() {
     let run = dir.join("play_log/latest");
     assert!(changed(&run).is_empty(), "{:?}", changed(&run));
 
+    // #694: the pool's `confined` premise is read at launch and by each
+    // audit sweep, keyed by the set the certificate writes.
+    let premises: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(run.join("premises.json")).expect("premises.json"),
+    )
+    .expect("premises.json parses");
+    let confined = premises["premises"]
+        .as_array()
+        .and_then(|a| a.iter().find(|p| p["premise"] == "pool_confined"))
+        .unwrap_or_else(|| panic!("no pool_confined premise: {premises}"));
+    let pool = &confined["pools"][0];
+    assert_eq!(
+        pool["cpus"],
+        serde_json::json!(set),
+        "keyed by the pool's set: {confined}"
+    );
+    assert!(pool["readings"].as_u64().unwrap() >= 2, "{confined}");
+    assert_ne!(confined["status"], "unknown", "{confined}");
+    // Where it failed (on a host whose lines are allowed on every CPU, as
+    // most are), the Health sweep opens the pool's issue, keyed by its set.
+    if confined["status"] == "failed" {
+        let journal = std::fs::read_to_string(run.join("health.jsonl")).unwrap_or_default();
+        assert!(
+            journal.contains("pool_irq:"),
+            "a failed pool_confined opened no pool_irq issue: {confined}"
+        );
+    }
+    assert!(
+        confined["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not covered by this premise"),
+        "{confined}"
+    );
+
     // #572: every group stays in the pool. play_launch tells the container
     // so, and the container starts no thread of its own for a group.
     let environ = std::fs::read(format!("/proc/{pid}/environ")).expect("environ");

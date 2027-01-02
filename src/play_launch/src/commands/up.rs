@@ -1648,6 +1648,7 @@ pub(crate) async fn play(
                 // #522: a real-time multi-threaded container on several
                 // CPUs runs each worker alone on one of them.
                 use crate::execution::pinned_workers;
+                let mut pools = Vec::new();
                 for ctx in &mut container_contexts {
                     let Some(fqn) = ctx.node_context.model_fqn.clone() else {
                         continue;
@@ -1683,6 +1684,27 @@ pub(crate) async fn play(
                         pinned_workers::GROUPS_IN_POOL.into(),
                     );
                     plan.pin_workers(&fqn);
+                    pools.push(crate::execution::irq_confinement::Pool {
+                        members: vec![fqn.clone()],
+                        cpus: cpus.cpus().to_vec(),
+                    });
+                }
+                // #694: a pinned pool's certificate states `confined`: no
+                // device interrupt moves between its CPUs. Read before the
+                // first spawn, and by the Health task after.
+                // A warning under every mode, strict included: IRQ routing is
+                // a premise of the proof that play_launch neither sets nor can
+                // set unprivileged, unlike the reservation partition, which is
+                // part of the plan and which strict refuses without.
+                if !pools.is_empty() {
+                    use crate::execution::irq_confinement as irq;
+                    let reading = irq::read_host();
+                    for w in irq::warnings(&pools, &reading) {
+                        tracing::warn!("{w}");
+                        plan.warnings.push(w);
+                    }
+                    irq::set_pools(pools);
+                    irq::observe(&reading, crate::execution::irq_confinement::unix_ms_now());
                 }
             }
             // Only the real-time processes pay for reading their callbacks.
