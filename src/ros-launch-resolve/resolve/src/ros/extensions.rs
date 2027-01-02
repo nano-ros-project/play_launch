@@ -1719,11 +1719,41 @@ fn statement(claims: &[(rlx::ast::Direction, String)]) -> String {
         .join("; ")
 }
 
+/// One answer per key for the whole process, each found once.
+///
+/// Callers that ask for a key together wait for one run and read its answer;
+/// the map is not locked during a run, so other keys run beside it. Each used
+/// to run its own and insert it, the last one winning, so one caller could
+/// read two answers for a key where a run depends on the time it gets (#699).
+#[cfg(feature = "smt")]
+struct OncePerKey<V>(std::sync::Mutex<std::collections::HashMap<String, Cell<V>>>);
+
+#[cfg(feature = "smt")]
+type Cell<V> = std::sync::Arc<std::sync::OnceLock<V>>;
+
+#[cfg(feature = "smt")]
+impl<V: Clone> OncePerKey<V> {
+    fn new() -> Self {
+        Self(std::sync::Mutex::default())
+    }
+
+    fn get(&self, key: String, run: impl FnOnce() -> V) -> V {
+        let cell = Cell::clone(self.0.lock().expect("not poisoned").entry(key).or_default());
+        cell.get_or_init(run).clone()
+    }
+}
+
 /// Prove `item`'s worst-case claims at the contract's point `inputs`: its
 /// tables' keys as written, and its values the point a suggested domain
-/// must admit. The result is a pure function of the extension's text and
-/// the point, so it is memoized for the process: the settle lookup asks once
-/// per (hazard, rung).
+/// must admit. The extension's text and the point decide the result, so it is
+/// kept for the process ([`OncePerKey`]): the settle lookup asks once per
+/// (hazard, rung).
+///
+/// The one exception is a proof that ran out of time, which another run might
+/// have decided. That `worst-case-unknown` is kept as well: a process that
+/// checks again later, as `launch` may when it builds a model, still reports
+/// it until it is restarted. This is accepted: it claims less than is true,
+/// never more, and one process gives one answer.
 #[cfg(feature = "smt")]
 fn worst_case(
     ext: &LoadedExt,
@@ -1732,11 +1762,8 @@ fn worst_case(
     inputs: &Inputs,
 ) -> WorstCase {
     use rlx::prove::{Options, Verdict};
-    use std::{
-        collections::HashMap,
-        sync::{Mutex, OnceLock},
-    };
-    static MEMO: OnceLock<Mutex<HashMap<String, Vec<rlx::prove::Claim>>>> = OnceLock::new();
+    static MEMO: std::sync::LazyLock<OncePerKey<Vec<rlx::prove::Claim>>> =
+        std::sync::LazyLock::new(OncePerKey::new);
     if stated_claims(checked, item).is_empty() {
         return WorstCase {
             line: None,
@@ -1755,15 +1782,7 @@ fn worst_case(
         ..Options::default()
     };
     let key = format!("{}|{item:?}|{inputs:?}", ext.sha256);
-    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-    let cached = memo.lock().expect("not poisoned").get(&key).cloned();
-    let claims = cached.unwrap_or_else(|| {
-        let claims = rlx::prove::prove(checked, item, &opts);
-        memo.lock()
-            .expect("not poisoned")
-            .insert(key, claims.clone());
-        claims
-    });
+    let claims = MEMO.get(key, || rlx::prove::prove(checked, item, &opts));
     let proved: Vec<(rlx::ast::Direction, String)> = claims
         .iter()
         .filter(|c| c.verdict == Verdict::Proved)
@@ -2448,4 +2467,62 @@ pub fn run_checks(index: &mut ManifestIndex) {
         !(d.rule_id == WORST_CASE_REFUTED || d.rule_id == WORST_CASE_UNKNOWN)
             || seen.insert((d.rule_id.clone(), d.path.clone(), d.message.clone()))
     });
+}
+
+#[cfg(all(test, feature = "smt"))]
+mod once_per_key_tests {
+    use super::OncePerKey;
+    use std::{
+        sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    /// #699: a run whose answer differs each time, as a proof near its time
+    /// limit can, asked for by eight threads together: one run, one answer.
+    #[test]
+    fn threads_that_ask_for_one_key_together_get_one_answer() {
+        let memo = OncePerKey::new();
+        let (runs, together) = (AtomicUsize::new(0), Barrier::new(8));
+        let ask = || {
+            together.wait();
+            memo.get("key".into(), || {
+                // Long enough for every other thread to ask meanwhile.
+                thread::sleep(Duration::from_millis(100));
+                runs.fetch_add(1, Ordering::SeqCst)
+            })
+        };
+        let answers: Vec<usize> = thread::scope(|s| {
+            let asked: Vec<_> = (0..8).map(|_| s.spawn(ask)).collect();
+            asked.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(answers, [0; 8]);
+        assert_eq!(memo.get("key".into(), || unreachable!()), 0);
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    /// Two keys run at the same time: each run ends only once it has heard
+    /// from the other, which a lock held over a run would never let start.
+    #[test]
+    fn two_keys_run_at_the_same_time() {
+        let memo = OncePerKey::new();
+        let (to_a, from_b) = mpsc::channel();
+        let (to_b, from_a) = mpsc::channel();
+        let run = |key: &str, tell: mpsc::Sender<()>, hear: mpsc::Receiver<()>| {
+            memo.get(key.into(), || {
+                let _ = tell.send(());
+                hear.recv_timeout(Duration::from_secs(10)).is_ok()
+            })
+        };
+        let met = thread::scope(|s| {
+            let a = s.spawn(|| run("a", to_b, from_b));
+            let b = s.spawn(|| run("b", to_a, from_a));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(met, (true, true));
+    }
 }
