@@ -23,8 +23,9 @@ public:
     deadline_ms_ = this->declare_parameter<double>("deadline_ms", 60.0);
 
     // The contract's `max_outage` on obstacles, evaluated here on the
-    // node's own clock (mechanism: application), and the tick that
-    // evaluates it (`emergency_stop`, a timer path). 0 turns the silence
+    // steady clock (mechanism: application), which no step of the system
+    // clock moves (#583), and the tick that evaluates it
+    // (`emergency_stop`, a timer path). 0 turns the silence
     // check off; a "lost" message is still acted on at the next tick.
     max_outage_ms_ = this->declare_parameter<double>("max_outage_ms", 0.0);
     const double watch_hz = this->declare_parameter<double>("watch_hz", 100.0);
@@ -50,7 +51,7 @@ public:
           return;
         }
         if (!seen_) {return;}
-        const double since_ms = (this->now() - last_obstacles_).nanoseconds() / 1.0e6;
+        const double since_ms = rt_av_demo::ms_since(last_obstacles_);
         const bool silent = max_outage_ms_ > 0.0 && since_ms >= max_outage_ms_;
         if (!lost_ && !silent) {return;}
         emergency_ = true;
@@ -64,7 +65,7 @@ public:
     sub_ = this->create_subscription<rt_av_demo::msg::Stamped>(
       "obstacles", 10,
       [this](const rt_av_demo::msg::Stamped::SharedPtr in) {
-        last_obstacles_ = this->now();
+        last_obstacles_ = std::chrono::steady_clock::now();
         seen_ = true;
         if (in->payload == "lost") {
           lost_ = true;
@@ -95,7 +96,7 @@ public:
 private:
   double burn_ms_, deadline_ms_, max_outage_ms_;
   size_t total_ {0}, missed_ {0};
-  rclcpp::Time last_obstacles_ {0, 0, RCL_ROS_TIME};
+  std::chrono::steady_clock::time_point last_obstacles_ {};
   bool seen_ {false}, lost_ {false}, emergency_ {false};
   rclcpp::TimerBase::SharedPtr watch_;
   rclcpp::Publisher<rt_av_demo::msg::Stamped>::SharedPtr pub_;

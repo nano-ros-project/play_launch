@@ -49,14 +49,19 @@ realization:
 
 # ros-contract K59: what a silence's detection is charged besides its bound
 # (`play_launch measure` on a `just fault` run on host118,
-# play_log/2026-12-30_15-44-09). Only the clock: the hazard's detectors are
-# obstacle_detector's own watchdog and the scan's QoS lease, and the
-# monitor figures `measure` prints are play_launch's runtime monitor's, not
-# the node's, so they are not stated here. With the clock known the lease is
-# charged (its time + the clock error); the watchdog stays uncharged until
-# the node's credit lag is stated.
+# play_log/2026-12-30_15-44-09). The clock is measured; the credit lag is
+# stated from the contract, since the monitor figures `measure` prints are
+# play_launch's runtime monitor's, not the node's. The hazard's detectors are
+# obstacle_detector's own watchdog and the scan's QoS lease, and the sum
+# charges the faster one, the lease (ros-contract #249).
 measured:
   posix:
+    monitor:
+      # A watchdog learns of a message in the callback that records it, so
+      # that callback's response bounds the lag. One figure per target, so
+      # it covers both watchdogs: obstacle_detector's (detect, max_latency
+      # 12 ms) and brake_controller's (brake, 10 ms).
+      credit_lag: { max: 12ms, source: stated, run: "bringup.contract.yaml: detect's max_latency, the longer of the two recording callbacks" }
     clock:
       # clock_getres(CLOCK_MONOTONIC) on host118.
       granularity: { max: 1ns, source: measured, n: 1, run: "host118 play_log/2026-12-30_15-44-09: clock_getres(CLOCK_MONOTONIC)" }

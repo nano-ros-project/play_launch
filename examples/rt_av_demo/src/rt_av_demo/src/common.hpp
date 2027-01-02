@@ -59,6 +59,15 @@ inline void burn_ms(double ms)
   (void)sink;
 }
 
+/// Milliseconds on the steady clock since `then`. A watchdog's window is timed
+/// with this, never with a node's `now()`: that is the system clock, which NTP
+/// or an operator can step.
+inline double ms_since(std::chrono::steady_clock::time_point then)
+{
+  return std::chrono::duration<double, std::milli>(
+    std::chrono::steady_clock::now() - then).count();
+}
+
 /// Stamp a message with the current ROS time.
 ///
 /// Every hop copies the ORIGINAL stamp forward rather than re-stamping, so

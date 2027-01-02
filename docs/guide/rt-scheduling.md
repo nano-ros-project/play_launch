@@ -1446,6 +1446,13 @@ no drift. State the oscillator's specification instead, for example
 `drift: { max: 50us, source: stated, run: "<board> datasheet" }` for 50 ppm.
 PTP (`ptp4l`) tracking is not read yet.
 
+The figure from chrony is the error of its frequency correction. It leaves out
+slewing: while chrony corrects an offset, `CLOCK_MONOTONIC` runs faster or
+slower by up to `maxslewrate`, 83333 ppm unless the configuration sets it
+([chrony.conf](https://chrony-project.org/doc/4.5/chrony.conf.html)). A
+response time charges no difference between the host's clocks, and
+`check --explain` lists that as an ASSUMED premise (#707).
+
 What stays at ordinary priority: writing the log and `runtime_violations.jsonl`,
 the statistics, the web UI and the Health page. A violation is *judged* on time;
 you can read about it later than that. `--enforce-rules strict` also ends the
@@ -1744,6 +1751,21 @@ terms:
           - { thread: /safety/brake_box, section: 384us }
           - { thread: "/safety/brake_box#dds", section: 384us }
 ```
+
+The threads can come from the target's platform file instead, as
+`measured.<target>.middleware_tasks`, which `play_launch measure` writes from a
+run with `--measure-middleware`. There they are stated once per RMW and role,
+not per process. Each real-time process gets `count` threads of each role, at
+its own CPU and priority, named `<process>#<role>`, so a lock's takers use
+that name. A `per_message` role runs a job for each message the process takes:
+every subscription of its nodes, sampled ones too, released by what
+`check` knows of that topic's arrivals (its publisher's stream, or an
+`arrival_curve`; a rate alone gives no bound). Add `extra` for the traffic no
+contract states (discovery, the builtin topics); without it that traffic has
+no bound and the response time says so. A process free on a set of CPUs, a
+process whose RMW is not known, and an RMW the file states no tasks for are
+named, never placed. A `--host` file's `threads:` list wins where both are
+given.
 
 `nested: true` says a thread can take one of these locks while it holds
 another, which Fast DDS does. On one priority nothing waits for either, so the
@@ -2137,6 +2159,18 @@ not backed by that run. Nothing here needs root; whether a line is one the
 kernel will not move at all (a per-queue interrupt) is only readable as root,
 and is reported as unknown otherwise.
 
+**In the certificate.** `check --explain` writes the pool case with
+`confined: true` as a stated assumption where no run is given, and says
+`confined: stated, no run`. With `--against <run>`, the run's reading of that
+pool's own CPUs decides, and the stated value is never used:
+- `false` where the run read a line on two or more of them, so the checker
+  does not certify the pool;
+- left out, "not known", where the run did not read that pool or could not
+  read a line's allowed CPUs;
+- `true` only where every reading held, said as `probed`.
+
+One pool's failure does not touch another pool's case.
+
 rclcpp's own `component_container_mt`, and any container play_launch does not
 pin, keeps the stock rule, and what follows applies to it.
 
@@ -2158,8 +2192,21 @@ again, whether or not anything is ready; the worker that ran it signals the
 executor and asks for the lock; and a worker that gets the lock goes back to
 waiting. A figure that leaves out the look is too low. State that as
 `terms.executor_handoff` in a `--host` file. Without it, such a node is NOT
-BOUNDED, naming the term. Its bounds are never proved, and nothing else on its
-CPU is proved either, since no certificate states such an executor. Under
+BOUNDED, naming the term. Its bounds are never proved, since no certificate
+states such an executor. What else is on its CPU can be proved only where all of
+it is more urgent than the executor: the CPU's certificate then leaves the
+executor out, as it leaves out any less urgent thread. A thread at or below the
+executor's priority keeps the CPU from a certificate, naming the executor.
+
+On one CPU a `component_container_mt` gains nothing but concurrency for a
+callback that waits on another callback of its own executor (a
+`SyncParametersClient`, `rclcpp::wait_for_message`, an action client's
+`spin_until_future_complete`, any future another callback completes). No
+contract can state that none of its callbacks waits so, so play_launch does not
+change its executor. If its composables have no such wait, use
+`component_container`, whose real-time callbacks run by rank and can be proved.
+Otherwise give the container several CPUs, so play_launch pins it (below).
+Under
 `SCHED_RR` it is NOT BOUNDED: a slice that expires puts the running worker behind
 another, which can start a callback. Until 2026-12-28, an isolated composable of a
 multi-threaded container was analysed as one thread with nothing charged for

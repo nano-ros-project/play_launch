@@ -1331,7 +1331,13 @@ fn render_k59(run_arg: &Path) -> (String, String) {
                 ));
             }
             match (f.tracking, f.tracking_unread) {
-                (Some(t), _) => clock.push(format!(
+                (Some(t), _) => {
+                    notes.push_str(
+                        "# clock.drift: chrony's frequency error only. It leaves out slewing: \
+                         while chrony corrects an\n# offset the clock may run off by up to its \
+                         `maxslewrate` (#707)\n",
+                    );
+                    clock.push(format!(
                     "      drift: {{ max: {:.3}us, source: measured, n: 1, run: \"{label}: chrony \
                      tracking against {}, stratum {}: residual {} ppm + skew {} ppm\" }}",
                     t.drift_ppm(),
@@ -1339,7 +1345,8 @@ fn render_k59(run_arg: &Path) -> (String, String) {
                     t.stratum,
                     t.residual_ppm,
                     t.skew_ppm
-                )),
+                ))
+                }
                 (None, why) => notes.push_str(&format!(
                     "# clock.drift: not measured ({}). A clock's rate error shows only against a \
                      reference,\n# so this host cannot measure its own: state its oscillator's \
@@ -1981,6 +1988,9 @@ mod tests {
         assert!((f.check_latency_ms.unwrap() - 12.0).abs() < 1e-9, "{f:?}");
         assert_eq!(f.granularity_ms, Some(1e-6));
         assert!((f.drift_ms_per_s.unwrap() - 0.000531).abs() < 1e-9, "{f:?}");
+        // chrony's estimate is not a bound while it slews, and the fragment
+        // says so (#707).
+        assert!(fragment.contains("leaves out slewing"), "{fragment}");
         assert!(
             fragment.contains("play_launch's runtime monitor's facts"),
             "{fragment}"
