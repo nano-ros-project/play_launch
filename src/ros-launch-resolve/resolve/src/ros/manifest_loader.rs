@@ -2891,6 +2891,48 @@ fn unstated(gaps: &[LevelGap], h: &ResolvedHazard, rung: &str) -> Vec<String> {
     out
 }
 
+/// What a level lacks, each with where on its route the time would be spent,
+/// for an overrun that ends the route partway ([`super::supervision`]): at 0
+/// what comes before the route or cannot be placed on it, at `2 * i + 1` the
+/// hop `i` itself, at `2 * i + 2` a call it makes. The settle is not listed:
+/// it follows the whole route.
+fn overrun_gaps(
+    gaps: &[LevelGap],
+    (h, rung): (&ResolvedHazard, &str),
+    waited: &[(bool, String)],
+    walk: Option<&ReactionWalk>,
+    calls: &[((String, String), String)],
+) -> Vec<(usize, String)> {
+    let hops = walk.map_or(&[][..], |w| &w.hops);
+    let place = |why: &String| {
+        if waited.iter().any(|(_, w)| w == why) {
+            return 0;
+        }
+        if let Some(i) = hops.iter().position(|hop| hop.missing.contains(why)) {
+            return 2 * i + 1;
+        }
+        calls
+            .iter()
+            .filter(|(_, w)| w == why)
+            .map(|((node, path), _)| {
+                hops.iter()
+                    .position(|hop| &hop.node == node && &hop.path == path)
+                    .map_or(0, |i| 2 * i + 2)
+            })
+            .min()
+            .unwrap_or(0)
+    };
+    let own: Vec<LevelGap> = gaps
+        .iter()
+        .filter(|g| g.part != GapPart::Settle)
+        .cloned()
+        .collect();
+    unstated(&own, h, rung)
+        .into_iter()
+        .map(|why| (place(&why), why))
+        .collect()
+}
+
 /// A level whose time rests on a fact nothing states is not verified, and
 /// never a pass (play_launch #731). `stated` is the sum of the stated terms,
 /// written out, where there is one.
@@ -3160,6 +3202,8 @@ pub(crate) struct ReactionHop {
     /// It waits for a release whose jitter no one states, so the wait is
     /// charged as if the release were never late.
     pub(crate) jitter_unstated: bool,
+    /// What `ms` lacks because no one states it.
+    pub(crate) missing: BTreeSet<String>,
 }
 
 impl std::fmt::Display for ReactionHop {
@@ -3475,6 +3519,7 @@ fn walk_with(
             ms: hop_ms,
             jitter_unstated: sampling_ms.is_some()
                 && cx.graph.read_wait_without_jitter(node_fqn, &path.path_name),
+            missing: missing.clone(),
         };
         // Does this path command the safe state on a sink — or, failing a
         // declared safe_state, simply publish onto one?
@@ -4056,8 +4101,9 @@ pub(crate) struct CallVerdict {
     /// (`<node FQN>/<endpoint>`, ms), for [`ManifestIndex::call_reaction_routes`].
     pub(crate) reaction_routes: Vec<(String, f64)>,
     /// Why the route has no bound because of a call: one the client may wait
-    /// on forever, or whose failure branch has an unknown length.
-    pub(crate) unbounded: Vec<String>,
+    /// on forever, or whose failure branch has an unknown length. Each with
+    /// the (node, path) that calls.
+    pub(crate) unbounded: Vec<((String, String), String)>,
 }
 
 /// The rung a call's route is judged on, for [`judge_calls`].
@@ -4101,7 +4147,10 @@ fn fallback_route(
         Some(w) => Some((
             w.charged(after_deadline).0,
             walk_keys(index, &w, after_deadline),
-            w.missing,
+            uncounted_calls(index, graph, &w)
+                .into_iter()
+                .chain(w.missing)
+                .collect(),
         )),
         None => sp.path.max_latency.ms().map(|ms| {
             (
@@ -4111,6 +4160,50 @@ fn fallback_route(
             )
         }),
     }
+}
+
+fn no_timeout(no_timeout: bool, no_on_timeout: bool) -> &'static str {
+    match (no_timeout, no_on_timeout) {
+        (true, true) => "no `timeout:` and no `on_timeout:`",
+        (true, false) => "no `timeout:`",
+        _ => "no `on_timeout:`",
+    }
+}
+
+fn waits_forever(c: &CallCross, missing: &str) -> String {
+    format!(
+        "the call {} -> {} has {missing}, so the client may wait forever",
+        c.client_ref(),
+        c.service
+    )
+}
+
+/// What a route [`judge_calls`] does not judge (an overrun's reaction, the one
+/// a timeout falls to) lacks because of its calls. Only the success branch is
+/// in such a route's time.
+pub(crate) fn uncounted_calls(
+    index: &ManifestIndex,
+    graph: &super::manifest_graph::GlobalDataflowGraph,
+    w: &ReactionWalk,
+) -> Vec<String> {
+    w.calls
+        .iter()
+        .filter(|c| supervised_effect(index, w, c).is_none())
+        .map(|c| {
+            let props = graph.nodes.get(&c.node).and_then(|n| n.clients.get(&c.ep));
+            let timeout = props.is_some_and(|p| p.timeout.is_some());
+            let on_timeout = props.is_some_and(|p| p.on_timeout.is_some());
+            if timeout && on_timeout {
+                format!(
+                    "what a timeout of the call {} -> {} costs on this route is not counted",
+                    c.client_ref(),
+                    c.service
+                )
+            } else {
+                waits_forever(c, no_timeout(!timeout, !on_timeout))
+            }
+        })
+        .collect()
 }
 
 /// The supervised budget on `w` that bounds the effect of `call` (phase
@@ -4189,6 +4282,7 @@ pub(crate) fn judge_calls(
     let mut notes: Vec<String> = Vec::new();
     let mut worst_failure: Option<(f64, Vec<TermKey>, String)> = None;
     for c in &calls {
+        let caller = || (c.node.clone(), c.path.clone());
         if c.on_route && c.transport_from == "cli" {
             charged.insert(format!("cli:{}", c.client_ref()));
         }
@@ -4359,11 +4453,7 @@ pub(crate) fn judge_calls(
             );
         }
         let (Some(t), Some(ot)) = (timeout, on_timeout) else {
-            let missing = match (timeout.is_none(), on_timeout.is_none()) {
-                (true, true) => "no `timeout:` and no `on_timeout:`",
-                (true, false) => "no `timeout:`",
-                _ => "no `on_timeout:`",
-            };
+            let missing = no_timeout(timeout.is_none(), on_timeout.is_none());
             // Phase 95 decision 5: an error where a stated wait can bound
             // the call, because the rung has a lower rung for `on_timeout:`
             // to fall to. On the floor nothing lower exists, so no timeout
@@ -4398,11 +4488,9 @@ pub(crate) fn judge_calls(
                     ),
                 );
             }
-            verdict.unbounded.push(format!(
-                "the call {} -> {} has {missing}, so the client may wait forever",
-                c.client_ref(),
-                c.service
-            ));
+            verdict
+                .unbounded
+                .push((caller(), waits_forever(c, missing)));
             notes.push(format!(
                 "call {} -> {}: UNBOUNDED ({missing}, not supervised)",
                 c.client_ref(),
@@ -4411,10 +4499,13 @@ pub(crate) fn judge_calls(
             continue;
         };
         let Some(timeout_ms) = t.ms() else {
-            verdict.unbounded.push(format!(
-                "the timeout of the call {} -> {} has no value",
-                c.client_ref(),
-                c.service
+            verdict.unbounded.push((
+                caller(),
+                format!(
+                    "the timeout of the call {} -> {} has no value",
+                    c.client_ref(),
+                    c.service
+                ),
             ));
             notes.push(format!(
                 "call {} -> {}: failure branch unknown (`timeout: {}` has no value)",
@@ -4427,10 +4518,13 @@ pub(crate) fn judge_calls(
         let (Some(attempts), Some(target), true) =
             (ot.attempts(), ot.reaction.as_deref(), retry_bounded)
         else {
-            verdict.unbounded.push(format!(
-                "the client of the call {} -> {} may retry forever",
-                c.client_ref(),
-                c.service
+            verdict.unbounded.push((
+                caller(),
+                format!(
+                    "the client of the call {} -> {} may retry forever",
+                    c.client_ref(),
+                    c.service
+                ),
             ));
             notes.push(format!(
                 "call {} -> {}: failure branch unbounded (the retry has no bound)",
@@ -4448,10 +4542,13 @@ pub(crate) fn judge_calls(
         let Some((fallback_ms, fallback_terms, fallback_missing)) =
             fallback_route(index, graph, h, target, r.after_deadline)
         else {
-            verdict.unbounded.push(format!(
-                "a timeout of the call {} -> {} falls to '{target}', which has no route",
-                c.client_ref(),
-                c.service
+            verdict.unbounded.push((
+                caller(),
+                format!(
+                    "a timeout of the call {} -> {} falls to '{target}', which has no route",
+                    c.client_ref(),
+                    c.service
+                ),
             ));
             push(
                 "reaction-unreachable",
@@ -4470,7 +4567,9 @@ pub(crate) fn judge_calls(
                 .reaction_routes
                 .push((format!("{}/{}", c.node, c.ep), fallback_ms));
         }
-        verdict.unbounded.extend(fallback_missing);
+        verdict
+            .unbounded
+            .extend(fallback_missing.into_iter().map(|m| (caller(), m)));
         let failure = wait + fallback_ms;
         let retries = if attempts > 1 {
             format!(
@@ -5857,6 +5956,7 @@ fn check_fault_reaction(
             // Phase 95: the calls the route crosses, and the failure branch
             // when it is the longer.
             let mut governing: Option<String> = None;
+            let mut call_gaps = Vec::new();
             let (route_ms, route_note) = match (&walk, route_ms) {
                 (Some(w), Some(ms)) => {
                     let v = judge_calls(
@@ -5878,7 +5978,8 @@ fn check_fault_reaction(
                     if v.governing.is_some() {
                         route_terms = v.terms.clone();
                     }
-                    lacks.extend(v.unbounded.iter().map(|u| (false, u.clone())));
+                    lacks.extend(v.unbounded.iter().map(|(_, u)| (false, u.clone())));
+                    call_gaps = v.unbounded.clone();
                     governing = v.governing;
                     let note = match (route_note.is_empty(), v.note.is_empty()) {
                         (_, true) => route_note,
@@ -6262,7 +6363,13 @@ fn check_fault_reaction(
                     ftti_ms: Some(ftti),
                     fdti_ms: Some(fdti),
                     waited_ms: waited,
-                    unstated: &unstated,
+                    gaps: overrun_gaps(
+                        &gaps,
+                        (h, rung_name),
+                        &waited_gaps,
+                        walk.as_ref(),
+                        &call_gaps,
+                    ),
                     walk: walk.as_ref(),
                     after_deadline,
                     prior_terms: [fdti_keys.clone(), waited_terms.clone()].concat(),
@@ -6321,7 +6428,7 @@ fn check_fault_reaction(
         );
         let floor_name = rungs.last().map(|(n, _)| n.clone()).unwrap_or_default();
         hazard_levels.push((h.scope_id, h.name.clone(), floor_name.clone()));
-        for (assumed, why) in std::mem::take(&mut waited_gaps) {
+        for (assumed, why) in waited_gaps.clone() {
             note_gaps(
                 &mut gaps,
                 (h, &floor_name),
@@ -6597,6 +6704,7 @@ fn check_fault_reaction(
         }
         // Phase 95: the calls the floor's route crosses.
         let mut floor_call_terms: Option<Vec<TermKey>> = None;
+        let mut call_gaps = Vec::new();
         let (frti_route, route_note, floor_split) = match &walk {
             Some(w) => {
                 let v = judge_calls(
@@ -6623,9 +6731,10 @@ fn check_fault_reaction(
                     (h, &floor_name),
                     GapPart::Reaction,
                     false,
-                    v.unbounded.iter().cloned(),
+                    v.unbounded.iter().map(|(_, u)| u.clone()),
                 );
                 route_unstated |= !v.unbounded.is_empty();
+                call_gaps = v.unbounded.clone();
                 let route_note = match &v.governing {
                     Some(g) => format!("{route_note}; the call's failure branch governs: {g}"),
                     None => route_note,
@@ -6764,7 +6873,13 @@ fn check_fault_reaction(
                 ftti_ms,
                 fdti_ms,
                 waited_ms: waited,
-                unstated: &unstated,
+                gaps: overrun_gaps(
+                    &gaps,
+                    (h, &floor_name),
+                    &waited_gaps,
+                    walk.as_ref(),
+                    &call_gaps,
+                ),
                 walk: walk.as_ref(),
                 after_deadline: floor_after_deadline,
                 prior_terms: [

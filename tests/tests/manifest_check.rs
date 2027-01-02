@@ -2118,15 +2118,17 @@ fn the_model_carries_each_degradation_levels_route() {
         rungs("odd_exit"),
         vec![
             ("takeover".to_string(), LevelRole::Dwell, Some(206.0)),
-            ("comfortable".to_string(), LevelRole::Level, Some(192.33)),
-            ("estop".to_string(), LevelRole::Mrc, Some(182.33)),
+            // #731: /comfort_op/operate and /estop_op/on_timer state no
+            // max_latency, so neither route has a length.
+            ("comfortable".to_string(), LevelRole::Level, None),
+            ("estop".to_string(), LevelRole::Mrc, None),
         ],
         "{yaml}"
     );
     let hpc = rungs("hpc_loss");
     assert_eq!(
         hpc.last(),
-        Some(&("estop".to_string(), LevelRole::Mrc, Some(239.33))),
+        Some(&("estop".to_string(), LevelRole::Mrc, None)),
         "{yaml}"
     );
     let floor = model
@@ -4858,7 +4860,7 @@ fn supervised_budgets_print_their_overrun_case() {
     };
     assert_eq!(code, 0, "{out}");
     for needle in [
-        "info[supervised-fit]",
+        "warning[supervised-fit]",
         "hazard 'hpc_loss', degradation level 'estop': if `nodes.handler.paths.call_mrm.max_latency` overruns, \
          before it 500.00ms + budget 110.00ms + detection 1.05ms (tick 1.00ms + switch 0.05ms \
          (timer)) + reaction /handler/brake_now 38.33ms + settle 2033.33ms = 2682.72ms fits the \
@@ -4867,7 +4869,9 @@ fn supervised_budgets_print_their_overrun_case() {
          (follow's `work`)",
         "covers slowness, not a hang",
         "hpc_loss  estop (nodes.handler.paths.call_mrm.max_latency)        overrun  500.00      \
-         0.00  149.38   2033.33 derived   2682.72   3000.00    317.28",
+         0.00  149.38   2033.33 derived  not bounded   3000.00      -",
+        // #731: the stated terms alone, and what they leave out.
+        "the stated terms alone take 2682.72",
         "SOURCES                        LEVEL",
         "runtime monitor (route-deadline-runtime: reaction /handler/brake_now, timer)",
         "runtime monitor (route-deadline-runtime: reaction /planner/stop_now, executor)",
@@ -5219,10 +5223,13 @@ fn a_supervised_settle_charges_the_whole_settle() {
                   observation 156.00ms (/handler/kinematic_state: period 100.00ms \
                   (/kinematic_state rate 10 Hz) + max_transport 56.00ms) + detection 1.05ms \
                   (tick 1.00ms + switch 0.05ms (timer)) + reaction event chain 'sys.estop' \
-                  143.33ms + settle 4165.33ms = 26045.38ms fits the fault-tolerant time \
-                  interval 30000.00ms with 3954.62ms of slack";
+                  143.33ms + settle 4165.33ms = 26045.38ms is not verified against the fault-tolerant time \
+                  interval 30000.00ms: that sum leaves out what nothing states \
+                  (/comfort_op/operate states no max_latency; /estop_op/on_timer states no max_latency; \
+                  the call /handler/estop_operate -> /estop/operate has no `timeout:` and no \
+                  `on_timeout:`, so the client may wait forever)";
     assert!(out.contains(needle), "expected `{needle}`:\n{out}");
-    assert!(out.contains("info[supervised-fit]"), "{out}");
+    assert!(out.contains("warning[supervised-fit]"), "{out}");
     // The response is a term of the supervised settle: no
     // `measured-unsupervised` for it.
     assert!(
@@ -5290,8 +5297,11 @@ fn a_resuming_supervision_charges_the_gap_once() {
                   (tick 1.00ms + switch 0.05ms (timer)) + reaction event chain 'sys.estop' \
                   143.33ms + resume gap 101.05ms (3 periods of /estop_op/on_timer 33.33ms + \
                   detection 1.05ms (tick 1.00ms + switch 0.05ms (timer))) + settle 4165.33ms = \
-                  26146.43ms fits the fault-tolerant time interval 30000.00ms with 3853.57ms of \
-                  slack";
+                  26146.43ms is not verified against the fault-tolerant time \
+                  interval 30000.00ms: that sum leaves out what nothing states \
+                  (/comfort_op/operate states no max_latency; /estop_op/on_timer states no max_latency; \
+                  the call /handler/estop_operate -> /estop/operate has no `timeout:` and no \
+                  `on_timeout:`, so the client may wait forever)";
     assert!(out.contains(needle), "expected `{needle}`:\n{out}");
     let Some((code, out)) = check_supervised_edited(with("50ms")) else {
         return;
@@ -5524,7 +5534,10 @@ fn a_settle_response_check_charges_its_own_row() {
          observation 156.00ms (/handler/kinematic_state: period 100.00ms (/kinematic_state \
          rate 10 Hz) + max_transport 56.00ms) + detection 1.05ms (tick 1.00ms + switch 0.05ms \
          (timer)) + reaction event chain 'sys.estop' 143.33ms + settle 4165.33ms = 17048.72ms \
-         fits the fault-tolerant time interval 30000.00ms with 12951.28ms of slack",
+         is not verified against the fault-tolerant time interval 30000.00ms: that sum leaves \
+         out what nothing states (/comfort_op/operate states no max_latency; /estop_op/on_timer \
+         states no max_latency; the call /handler/estop_operate -> /estop/operate has no \
+         `timeout:` and no `on_timeout:`, so the client may wait forever)",
         // The whole settle's row stays.
         "if `nodes.comfort_op.paths.operate.safe_state.settle` overruns, before it 10640.00ms \
          + settle 10939.67ms",

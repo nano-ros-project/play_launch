@@ -836,6 +836,7 @@ mod tests {
                 target: sched_loader::platform_target(&dump, plan, &[], false, "posix"),
                 provider: true,
                 realization: sched_loader::platform_realization(&dump, plan, &[], false, "posix"),
+                supervision: sched_loader::platform_supervision(&dump, plan, &[], false, "posix"),
                 ..Default::default()
             },
         )
@@ -994,6 +995,60 @@ mod tests {
                 "{said:?}"
             );
         }
+    }
+
+    /// A budget's overrun case lacks what comes before the overrun and what its
+    /// own reaction lacks, and not what the level would have done after it
+    /// (#731). It fits once those are stated.
+    #[test]
+    fn an_overrun_lacks_only_what_it_goes_through() {
+        let said = |edits: &[(&str, &str)], term: &str| -> Vec<(Severity, String)> {
+            index("contract_supervised", edits)
+                .merge_diagnostics
+                .iter()
+                .filter(|d| {
+                    d.rule_id == "supervised-fit"
+                        && d.message.contains("'comfortable'")
+                        && d.message.contains(term)
+                })
+                .map(|d| (d.severity, d.message.clone()))
+                .collect()
+        };
+        let operate = "/comfort_op/operate states no max_latency";
+        // `call_mrm` overruns before the operator is asked, and its reaction
+        // goes through the emergency stop's operator instead.
+        let first = said(&[], "`nodes.handler.paths.call_mrm.max_latency`");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].0, Severity::Warning);
+        for named in [
+            "/estop_op/on_timer states no max_latency",
+            "the call /handler/estop_operate -> /estop/operate has no `timeout:`",
+        ] {
+            assert!(first[0].1.contains(named), "{first:?}");
+        }
+        assert!(!first[0].1.contains(operate), "{first:?}");
+        // `follow` runs after it.
+        let follow = "`nodes.planner.paths.follow.max_latency`";
+        let after = said(&[], follow);
+        assert!(
+            after.len() == 1 && after[0].0 == Severity::Warning && after[0].1.contains(operate),
+            "{after:?}"
+        );
+        let stated = [
+            (
+                "        output: [velocity_limit]\n        safe_state:",
+                "        output: [velocity_limit]\n        max_latency: 10ms\n        safe_state:",
+            ),
+            (
+                "{ max: 4ms, n: 20 } } } } }\n",
+                "{ max: 4ms, n: 20 } } } } }\n        safe_state: { emits: cmd, settle: 200ms }\n",
+            ),
+        ];
+        let fits = said(&stated, follow);
+        assert!(
+            fits.len() == 1 && fits[0].0 == Severity::Info && fits[0].1.contains(" fits "),
+            "{fits:?}"
+        );
     }
 
     /// The stated terms alone past the interval are a miss whatever the
