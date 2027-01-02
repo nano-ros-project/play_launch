@@ -2422,12 +2422,19 @@ held a callback for 692 ms.
   nanosecond and the stream's delivery, which the route must fit as
   written. A route format 7 does not carry reads `route: not checked by
   format 7: <why>`: an earliest route, a clock or a wait on it (a timer
-  hop, a sampled read), a cache, a `sync:` path, or a callback on a CPU
-  no stream joins.
+  hop, a sampled read), a cache, a `sync:` path, or a callback whose
+  CPU has no certificate.
   A subscription that stores the chain's input (`sampled: true`) and also
   triggers the path on the route is an ordinary triggered hop there: the
   path runs once per message, and only the other paths, which read the
   stored message, wait for a release of their own.
+- Where no message joins two CPUs (each subscription's releases are its own
+  `arrival_curve`), a route over caches still needs its writers and readers
+  in one system: the CPUs' cases are written once more as one, with no
+  stream, for the route alone. A cache's writer needs a case on one CPU to
+  be in it. A writer that is not real-time, one on a cluster (certified
+  alone, in format 12), and one whose CPU has no certificate are each
+  refused, and the line says which.
 - A chain that passes through a node with no real-time schedule (a node
   `check` gives no response time) is written as a chain of routes
   (ros-contract's format 10): the run of hops before it, an *external leg*
