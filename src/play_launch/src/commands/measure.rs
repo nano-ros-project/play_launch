@@ -1242,7 +1242,11 @@ fn with_k59(alarm: String, run_arg: &Path, target: &str) -> String {
 ///   late or cut short.
 /// - `clock.granularity`: `clock_getres(CLOCK_MONOTONIC)`, measured.
 /// - `clock.drift`: only from chrony's tracking against its reference,
-///   where it was synchronised; never from this host alone.
+///   where it was synchronised; never from this host alone. Its slew limit
+///   is in it (#707): the frequency error alone holds only while chrony
+///   corrects no offset.
+/// - `clock.cost_skew`: the same with the whole frequency correction, which
+///   CPU time does not get.
 ///
 /// These are play_launch's own monitor's facts. A hazard whose detector is
 /// a node's own watchdog is charged that node's, which this run does not
@@ -1330,23 +1334,69 @@ fn render_k59(run_arg: &Path) -> (String, String) {
                      clock_getres(CLOCK_MONOTONIC)\" }}"
                 ));
             }
+            if let Some(r) = &f.rate {
+                notes.push_str(&format!(
+                    "# clock: in this run CLOCK_MONOTONIC's rate was at most {:.3} ppm from \
+                     CLOCK_MONOTONIC_RAW's, which nothing adjusts ({} windows, the longest \
+                     {:.1} s).\n# That is what the run showed, not a bound\n",
+                    r.max_ppm, r.windows, r.longest_s
+                ));
+            }
             match (f.tracking, f.tracking_unread) {
-                (Some(t), _) => {
-                    notes.push_str(
-                        "# clock.drift: chrony's frequency error only. It leaves out slewing: \
-                         while chrony corrects an\n# offset the clock may run off by up to its \
-                         `maxslewrate` (#707)\n",
-                    );
-                    clock.push(format!(
-                    "      drift: {{ max: {:.3}us, source: measured, n: 1, run: \"{label}: chrony \
-                     tracking against {}, stratum {}: residual {} ppm + skew {} ppm\" }}",
-                    t.drift_ppm(),
-                    t.reference,
-                    t.stratum,
-                    t.residual_ppm,
-                    t.skew_ppm
-                ))
-                }
+                (Some(t), _) => match &f.slew {
+                    None => notes.push_str(&format!(
+                        "# clock.drift, clock.cost_skew: not stated. chrony's frequency error was \
+                         {:.3} ppm, but while it corrects an\n# offset it slews the clock by up to \
+                         its maxslewrate, which is not known here ({})\n",
+                        t.frequency_error_ppm(),
+                        f.slew_unread
+                            .as_deref()
+                            .unwrap_or("this run recorded none: run it again")
+                    )),
+                    // The limit is no bound on a clock that went past it.
+                    Some(slew)
+                        if f.rate
+                            .as_ref()
+                            .is_some_and(|r| r.max_ppm > t.cost_skew_ppm(slew) + 1.0) =>
+                    {
+                        notes.push_str(&format!(
+                            "# clock.drift, clock.cost_skew: not stated. The clock went past what \
+                             chrony may do here ({:.3} ppm: {}),\n# so something else adjusts it \
+                             too\n",
+                            t.cost_skew_ppm(slew),
+                            slew.by
+                        ));
+                    }
+                    Some(slew) => {
+                        if slew.max_ppm > 1000.0 {
+                            notes.push_str(&format!(
+                                "# clock.drift: nearly all of it is chrony's slew limit, {:.1} ms \
+                                 in each second. `maxslewrate 500` in chrony's\n# configuration \
+                                 (then restart chronyd) makes it 0.5 ms\n",
+                                slew.max_ppm / 1000.0
+                            ));
+                        }
+                        let at = format!(
+                            "{label}: chrony tracking against {}, stratum {}",
+                            t.reference, t.stratum
+                        );
+                        let by = slew.by.replace(['"', '\\'], "'");
+                        clock.push(format!(
+                            "      drift: {{ max: {}us, source: measured, n: 1, run: \"{at}: \
+                             residual {} ppm + skew {} ppm, and {by}\" }}",
+                            up_to_ns(t.drift_ppm(slew)),
+                            t.residual_ppm,
+                            t.skew_ppm
+                        ));
+                        clock.push(format!(
+                            "      cost_skew: {{ max: {}us, source: measured, n: 1, run: \"{at}: \
+                             frequency {} ppm + skew {} ppm, and {by}\" }}",
+                            up_to_ns(t.cost_skew_ppm(slew)),
+                            t.frequency_ppm,
+                            t.skew_ppm
+                        ));
+                    }
+                },
                 (None, why) => notes.push_str(&format!(
                     "# clock.drift: not measured ({}). A clock's rate error shows only against a \
                      reference,\n# so this host cannot measure its own: state its oscillator's \
@@ -1369,6 +1419,11 @@ fn render_k59(run_arg: &Path) -> (String, String) {
         lines.push('\n');
     }
     (notes, lines)
+}
+
+/// Microseconds to three places, rounded up: a bound is never printed low.
+fn up_to_ns(us: f64) -> String {
+    format!("{:.3}", (us * 1000.0).ceil() / 1000.0)
 }
 
 /// The container whose executor ran `node` in this run; `None` when the node had
@@ -1965,13 +2020,23 @@ mod tests {
         };
         std::fs::write(dir.join("monitor.json"), monitor(0)).unwrap();
         let clock = crate::interception::clock::ClockFacts {
-            format: 1,
+            format: 2,
             monotonic_res_ns: Some(1),
             tracking: crate::interception::clock::parse_chrony(
                 "3A,ref.example,2,1.0,0,0,0,-6.448,-0.038,0.493,0,0,1027.0,Normal",
             )
             .ok(),
             tracking_unread: None,
+            slew: Some(crate::interception::clock::SlewLimit {
+                max_ppm: 500.0,
+                by: "maxslewrate 500, /etc/chrony/conf.d/rt.conf:1".into(),
+            }),
+            slew_unread: None,
+            rate: Some(crate::interception::clock::RateSeen {
+                windows: 60,
+                max_ppm: 12.5,
+                longest_s: 1.1,
+            }),
         };
         std::fs::write(
             dir.join("clock.json"),
@@ -1987,10 +2052,37 @@ mod tests {
         assert_eq!(f.credit_lag_ms, Some(0.0));
         assert!((f.check_latency_ms.unwrap() - 12.0).abs() < 1e-9, "{f:?}");
         assert_eq!(f.granularity_ms, Some(1e-6));
-        assert!((f.drift_ms_per_s.unwrap() - 0.000531).abs() < 1e-9, "{f:?}");
-        // chrony's estimate is not a bound while it slews, and the fragment
-        // says so (#707).
-        assert!(fragment.contains("leaves out slewing"), "{fragment}");
+        // #707: 0.531 ppm of frequency error, and chrony's slew limit.
+        assert!((f.drift_ms_per_s.unwrap() - 0.500532).abs() < 1e-9, "{f:?}");
+        assert!(
+            fragment.contains("cost_skew: { max: 506.945us"),
+            "{fragment}"
+        );
+        assert!(fragment.contains("at most 12.500 ppm"), "{fragment}");
+        assert!(!fragment.contains("`maxslewrate 500`"), "{fragment}");
+
+        // No figure where the limit is unknown, as in a run before #707, or
+        // where the clock went past it; the default is charged in full.
+        let with = |edit: &dyn Fn(&mut crate::interception::clock::ClockFacts)| {
+            let mut c = clock.clone();
+            edit(&mut c);
+            std::fs::write(dir.join("clock.json"), serde_json::to_string(&c).unwrap()).unwrap();
+            with_k59(String::new(), tmp.path(), "posix")
+        };
+        for (fragment, why) in [
+            (with(&|c| c.slew = None), "run it again"),
+            (
+                with(&|c| c.rate.as_mut().unwrap().max_ppm = 600.0),
+                "something else adjusts it",
+            ),
+        ] {
+            assert!(fragment.contains(why), "{fragment}");
+            assert!(!fragment.contains("\n      drift: {"), "{fragment}");
+            assert!(!fragment.contains("\n      cost_skew: {"), "{fragment}");
+        }
+        let default = with(&|c| c.slew.as_mut().unwrap().max_ppm = 83333.334);
+        assert!(default.contains("drift: { max: 83333."), "{default}");
+        assert!(default.contains("`maxslewrate 500`"), "{default}");
         assert!(
             fragment.contains("play_launch's runtime monitor's facts"),
             "{fragment}"

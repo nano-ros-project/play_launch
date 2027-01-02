@@ -69,8 +69,10 @@ measured:
       # clock_getres(CLOCK_MONOTONIC) on host118.
       granularity: { max: 1ns, source: measured, n: 1, run: "host118 play_log/2026-12-30_15-44-09: clock_getres(CLOCK_MONOTONIC)" }
       # chrony's tracking against its NTP reference (stratum 2) at that
-      # run: residual frequency 0.037 ppm + skew 1.119 ppm = 1.156 ppm, i.e.
-      # 1.156 us per second. CLOCK_MONOTONIC is slewed by chrony's frequency
-      # correction, so its rate error is chrony's residual. From chrony, not
-      # from this host alone and not from an oscillator specification.
-      drift: { max: 1.156us, source: measured, n: 1, run: "host118 play_log/2026-12-30_15-44-09: chronyc tracking, residual 0.037 ppm + skew 1.119 ppm" }
+      # run: residual frequency 0.037 ppm + skew 1.119 ppm = 1.156 ppm. That
+      # is its frequency error only. While it corrects an offset it also
+      # slews the clock, by up to its maxslewrate (#707). That run did not
+      # record the limit, so this is the most chrony can set on Linux,
+      # 100000 ppm (chrony.conf(5)): 0.1 s in each second. A new `measure`
+      # on that host gives the limit it runs with.
+      drift: { max: 100001.272us, source: stated, run: "chrony.conf(5): maxslewrate is at most 100000 ppm on Linux; and host118 play_log/2026-12-30_15-44-09: residual 0.037 ppm + skew 1.119 ppm" }

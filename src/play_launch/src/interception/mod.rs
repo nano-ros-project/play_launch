@@ -933,6 +933,8 @@ pub async fn run_interception_task(
     // `stats` there is nothing to record; `events_switch` was built knowing
     // that. Opened and closed on the poll below as the switch moves.
     let mut next_snapshot_ns: u64 = 0;
+    // #707: how far the monotonic clock was slewed through the run.
+    let mut clock_rate = clock::RateWatch::default();
     let mut event_log: Option<EventLog> = None;
     let mut records_before: u64 = 0;
     let mut events_failed = false;
@@ -1005,6 +1007,7 @@ pub async fn run_interception_task(
                 if crate::runtime_enforcement::monotonic_now_ns() >= next_jobs_ns {
                     next_jobs_ns = crate::runtime_enforcement::monotonic_now_ns() + 1_000_000_000;
                     endpoints.publish_jobs(&members, &names.names);
+                    clock_rate.sample();
                     if locks::is_measuring() {
                         let member_of = |ring: usize| members.get(ring).cloned().unwrap_or_default();
                         endpoints.locks.publish(&member_of);
@@ -1094,7 +1097,7 @@ pub async fn run_interception_task(
         warn!("Interception: {} not written: {e}", monitor::FILE_NAME);
     }
     // #583: the clock facts K59 charges a silence's detection with.
-    if let Err(e) = clock::write(&interception_dir) {
+    if let Err(e) = clock::write(&interception_dir, clock_rate.seen()) {
         warn!("Interception: {} not written: {e}", clock::FILE_NAME);
     }
     // play_launch #142: whether a verdict's timing can be taken for granted.

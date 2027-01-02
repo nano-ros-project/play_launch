@@ -1430,7 +1430,8 @@ read from `measured.<target>.monitor` and `.clock` in the platform file.
 | `monitor.credit_lag` | 0, by construction (`source: stated`) | the monitor credits a take at the take's own timestamp |
 | `monitor.check_latency` | measured | `monitor.json`'s longest sweep delay plus `outage_hold_max_ms`, the longest a silence was held behind a take whose publish was not yet read |
 | `clock.granularity` | measured | `clock_getres(CLOCK_MONOTONIC)`, in `interception/clock.json` |
-| `clock.drift` | measured only under chrony | chrony's tracking, residual plus skew, against the reference it names |
+| `clock.drift` | measured only under chrony | chrony's tracking, residual plus skew, against the reference it names, and its slew limit |
+| `clock.cost_skew` | measured only under chrony | chrony's frequency correction plus skew, and its slew limit |
 
 These are play_launch's own runtime monitor's facts. A hazard whose detector
 is a node's own watchdog is charged that node's credit lag and check latency,
@@ -1446,12 +1447,24 @@ no drift. State the oscillator's specification instead, for example
 `drift: { max: 50us, source: stated, run: "<board> datasheet" }` for 50 ppm.
 PTP (`ptp4l`) tracking is not read yet.
 
-The figure from chrony is the error of its frequency correction. It leaves out
-slewing: while chrony corrects an offset, `CLOCK_MONOTONIC` runs faster or
-slower by up to `maxslewrate`, 83333 ppm unless the configuration sets it
-([chrony.conf](https://chrony-project.org/doc/4.5/chrony.conf.html)). A
-response time charges no difference between the host's clocks, and
-`check --explain` lists that as an ASSUMED premise (#707).
+While chrony corrects an offset, `CLOCK_MONOTONIC` runs faster or slower by up
+to `maxslewrate`, so that limit is part of both figures (#707). `measure` takes
+it from the configuration of the running `chronyd`. Where the configuration
+states none, chrony's own default applies, 83333 ppm
+([chrony.conf](https://chrony-project.org/doc/4.5/chrony.conf.html)): 83 ms in
+each second, and about 9 ms on a silence of 100 ms. On a real-time host set
+`maxslewrate 500`, which makes it 0.5 ms in each second, and restart `chronyd`.
+The cost is that an offset of 1 ms then takes at least 2 s to correct.
+
+Neither figure is printed when the limit cannot be read, when the configuration
+changed after `chronyd` started, or when the clock moved further in the run than
+chrony's limit allows. `interception/clock.json` has the largest difference
+between the rates of `CLOCK_MONOTONIC` and `CLOCK_MONOTONIC_RAW` over about one
+second. That is what the run showed, not a bound.
+
+`clock.cost_skew` is how far the clock's rate can be from the one CPU time is
+counted at. A response time charges no such difference yet, and
+`check --explain` lists that as an ASSUMED premise (#680).
 
 What stays at ordinary priority: writing the log and `runtime_violations.jsonl`,
 the statistics, the web UI and the Health page. A violation is *judged* on time;
