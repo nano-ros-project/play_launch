@@ -59,8 +59,19 @@ function AgeLine({ age }) {
             <span title="Most common topic the data began on">from <b>${age.source}</b> (${pct(age.source_share)})</span>
             ${age.estimated_share > 0 && html`
                 <span class="ent-sep">·</span>
-                <span class="chain-estimated" title="Publishes whose age passed through a sampled hop, or an input whose publish was not seen">
+                <span class="chain-estimated" title="Publishes whose age passed through a sampled hop whose cache write was not confirmed complete, or an input whose publish was not seen">
                     ${pct(age.estimated_share)} estimated</span>`}
+            ${age.by_source.map((b) => html`
+                <div class="chain-age-input">
+                    <span title="The age through this input, each publish reading its latest completed write">through <b>${b.input}</b></span>
+                    <span>p50 ${fmtMs(b.p50_ms)}</span>
+                    <span class="ent-sep">·</span>
+                    <span>max ${fmtMs(b.max_ms)}</span>
+                    <span class="ent-sep">·</span>
+                    <span title="Measured: the callback that stored the input was seen to end">${b.confirmed} confirmed</span>
+                    ${b.unconfirmed > 0 && html`<span class="chain-estimated" title="Cache write not confirmed complete: the process reports no callback ends">${b.unconfirmed} not confirmed</span>`}
+                    ${b.unseen > 0 && html`<span class="chain-estimated" title="The input's publish was not seen">${b.unseen} unseen</span>`}
+                </div>`)}
         </div>
     `;
 }
