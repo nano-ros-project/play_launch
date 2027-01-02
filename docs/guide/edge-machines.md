@@ -572,6 +572,29 @@ dispatched simultaneously. Set it to `0` for the old unbounded behaviour. It
 governs the service path only — on the socket path there is no call to be in
 flight, and the container paces its own spawns against `MemAvailable`.
 
+## The GPU beside a real-time launch
+
+On a board with an integrated GPU or DLA (Jetson), the Health page watches two
+things that decide whether a GPU segment takes as long on the road as it did
+when measured. Both need nothing but read access to `/sys` and `/proc`.
+
+- **Clocks.** The GPU's devfreq minimum and maximum should be one frequency,
+  and its current frequency should never drop below it. An unlocked GPU, or one a
+  power or thermal cap slows, opens a `gpu_clocks` issue. On Jetson,
+  `sudo jetson_clocks` locks them. The frequencies the launch started under
+  are in `host_model.json`.
+- **Other users.** A process outside the launch that holds the GPU's device
+  file open (a display server, rviz, another workload) shares the device and
+  can run between the launch's work. Each opens a `gpu_foreign_client`
+  issue. Other users' processes can't be read without privilege, so such a
+  run records "not known" rather than "none".
+
+Both are written to `premises.json` as `accelerator_clocks` and
+`accelerator_exclusive`. For now they are evidence: no response-time bound
+rests on them until a contract can state an accelerator as a resource. The
+issues are warnings where the plan has real-time nodes, and information
+otherwise.
+
 ## Full config reference
 
 ```yaml
