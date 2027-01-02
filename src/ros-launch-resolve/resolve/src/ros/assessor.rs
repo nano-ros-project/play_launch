@@ -942,6 +942,60 @@ mod tests {
         }
     }
 
+    /// The same for an extension's check that reads the reaction time and for
+    /// a level's own deadline (#731): each passes with the fact stated, and
+    /// without it is a warning that names it.
+    #[test]
+    fn a_missing_fact_reaches_every_verdict_on_the_total() {
+        let of = |index: &ManifestIndex, rule: &str| -> Vec<(Severity, String)> {
+            index
+                .merge_diagnostics
+                .iter()
+                .filter(|d| d.rule_id == rule)
+                .map(|d| (d.severity, d.message.clone()))
+                .collect()
+        };
+        for (fixture, rule, edit, passes, named) in [
+            (
+                "contract_ext_machinery",
+                "extension-check",
+                (
+                    "        max_latency: 5ms\n        safe_state",
+                    "        safe_state",
+                ),
+                Some("safety_distance PASS"),
+                "/safety/brake_controller/emergency_stop states no max_latency",
+            ),
+            (
+                "contract_ladder",
+                "level-within",
+                (
+                    "estop_operate]\n        max_latency: 110ms",
+                    "estop_operate]",
+                ),
+                None,
+                "/handler/call_mrm states no max_latency",
+            ),
+        ] {
+            let said = of(&index(fixture, &[]), rule);
+            match passes {
+                Some(pass) => assert!(
+                    said.len() == 1 && said[0].0 == Severity::Info && said[0].1.contains(pass),
+                    "{said:?}"
+                ),
+                None => assert!(said.is_empty(), "{said:?}"),
+            }
+            let said = of(&index(fixture, &[edit]), rule);
+            assert!(
+                said.len() == 1
+                    && said[0].0 == Severity::Warning
+                    && said[0].1.contains(named)
+                    && said[0].1.to_lowercase().contains("not verified"),
+                "{said:?}"
+            );
+        }
+    }
+
     /// The stated terms alone past the interval are a miss whatever the
     /// missing one is, so that stays an error (#731).
     #[test]
