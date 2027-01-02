@@ -24,6 +24,8 @@ public:
     // on this subscription, evaluated by the node itself on a 5 ms tick
     // (mechanism: application). Past it the `declare_lost` path, that tick,
     // publishes an "unknown obstacles" message once, so the brake reacts.
+    // The window is timed on the steady clock: `now()` is the system clock,
+    // and a step of it would raise the alarm early or hold it back (#583).
     watchdog_ms_ = this->declare_parameter<double>("watchdog_ms", 0.0);
     // `just fault-detector`: after `silent_after` seconds this node stops
     // publishing anything, its watchdog's "lost" included, as a detector
@@ -38,7 +40,7 @@ public:
         std::chrono::milliseconds(5),
         [this]() {
           if (!seen_scan_ || lost_ || silent()) {return;}
-          const double since_ms = (this->now() - last_scan_).nanoseconds() / 1.0e6;
+          const double since_ms = rt_av_demo::ms_since(last_scan_);
           if (since_ms >= watchdog_ms_) {
             lost_ = true;
             std::printf("SCAN_LOST after_ms=%.1f\n", since_ms);
@@ -69,7 +71,7 @@ public:
     sub_ = this->create_subscription<rt_av_demo::msg::Stamped>(
       "scan", 10,
       [this](const rt_av_demo::msg::Stamped::SharedPtr in) {
-        last_scan_ = this->now();
+        last_scan_ = std::chrono::steady_clock::now();
         seen_scan_ = true;
         if (silent()) {
           if (!said_silent_) {
@@ -97,7 +99,7 @@ private:
   double burn_jitter_ms_;
   double watchdog_ms_;
   uint64_t seq_{0};
-  rclcpp::Time last_scan_ {0, 0, RCL_ROS_TIME};
+  std::chrono::steady_clock::time_point last_scan_ {};
   bool seen_scan_ {false}, lost_ {false};
   rclcpp::TimerBase::SharedPtr watchdog_;
   rclcpp::Publisher<rt_av_demo::msg::Stamped>::SharedPtr pub_;

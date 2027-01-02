@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// only stated takers.
 pub const NOT_TASKS: &str = "its middleware's threads are load, not tasks stated with a level, a \
                              cost per job and a release bound (ros-contract #138 counts only \
-                             stated takers; no platform key states them yet, ros-contract #171)";
+                             stated takers; state them as `measured.<target>.middleware_tasks`, \
+                             which `play_launch measure` writes)";
 
 #[derive(Default)]
 struct Process {
@@ -45,6 +46,35 @@ struct Process {
     cpus: BTreeSet<u32>,
     /// A task of it is not confined to one CPU.
     roams: bool,
+}
+
+/// The RMW each process of the model runs (#643), by process (the
+/// executor's name): what its launch sets, else what the launch starts
+/// from, else the distribution's default. `inherited` reads the
+/// environment the launch starts from.
+pub fn rmw_per_process(
+    model: &SystemModel,
+    processes: &crate::ros::composable_processes::ComposableProcesses,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let nodes = &model.structure.nodes;
+    let mut out = BTreeMap::new();
+    for name in nodes.keys() {
+        let process = process_of(model, name, processes);
+        let Some(node) = nodes.get(process) else {
+            continue;
+        };
+        let rmw = match declared(node, "RMW_IMPLEMENTATION") {
+            Some(own) => own,
+            None => inherited("RMW_IMPLEMENTATION"),
+        }
+        .filter(|v| !v.is_empty())
+        .or_else(|| dds_env::default_of("RMW_IMPLEMENTATION").map(str::to_string));
+        if let Some(rmw) = rmw {
+            out.insert(process.to_string(), rmw);
+        }
+    }
+    out
 }
 
 /// For each CPU a real-time process is confined to, one line per such
