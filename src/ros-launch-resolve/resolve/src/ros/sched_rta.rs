@@ -15036,6 +15036,78 @@ overrides:
         );
     }
 
+    /// #681: a plan with no stream writes every route, not only a cached
+    /// one. With each subscription released by its own arrival curve, detect
+    /// to brake is a curve hop (format 22), and a chain that ends at detect is
+    /// a route of one callback (format 7).
+    #[test]
+    fn a_plan_with_no_stream_writes_curve_and_one_callback_routes() {
+        let curve = |c: &str, sub: &str| {
+            let from = format!("sub: {{ {sub}: {{ link: local }} }}");
+            assert!(c.contains(&from), "{sub}");
+            c.replace(
+                &from,
+                &format!(
+                    "sub: {{ {sub}: {{ link: local, arrival_curve: {{ rate: 50Hz, burst: 1 }} }} }}"
+                ),
+            )
+        };
+        let curved = curve(&curve(CONTRACT, "scan"), "obstacles");
+        let one = curved.replace(
+            "input: [/scan] }, output: [/cmd]",
+            "input: [/scan] }, output: [/obstacles]",
+        );
+        assert_ne!(one, curved);
+        let (_, plan) = caches_alone();
+        // The link into detect is off the bound, and counted beside it. Curve
+        // hop: detect 1 + link 1 + brake 1. One callback: detect 1.
+        for (what, c, format, hops, total) in [
+            ("curve", &curved, 22, 1, 3_000_000),
+            ("one callback", &one, 7, 0, 1_000_000),
+        ] {
+            let r = on_quiet(c, &plan);
+            let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+            assert!(stop.lean.is_none(), "{what}: {:?}", stop.lean);
+            let system = &r.systems[0].0;
+            assert!(system.streams.is_empty(), "{what}");
+            let route = &system.route_list()[0];
+            let on = route.hops.as_deref().unwrap_or_default();
+            assert!(
+                on.len() == hops && on.iter().all(|h| matches!(h, certificate::Hop::Curve(_))),
+                "{what}: {on:?}"
+            );
+            assert_eq!(r.routes[0].total, total, "{what}");
+            assert_eq!(system.routes_copy().unwrap().format, format, "{what}");
+
+            let Some(exe) =
+                real_checker("a_plan_with_no_stream_writes_curve_and_one_callback_routes")
+            else {
+                return;
+            };
+            let at = |bound: Ns| {
+                let mut r = r.clone();
+                r.systems[0].0.routes.as_mut().unwrap()[0].bound = bound;
+                r.check_with_lean(&Checker::Found(exe.clone()));
+                assert!(
+                    r.lean_rejected.is_empty() || bound < total,
+                    "{what}: {:?}",
+                    r.lean_rejected
+                );
+                let stop = r.chains.into_iter().find(|c| c.name == "stop").unwrap();
+                stop.lean.unwrap()
+            };
+            // Exactly the total is certified, one nanosecond less is not.
+            let v = at(total);
+            assert!(
+                matches!(&v, RouteVerdict::Certified { proved: true, curves, .. }
+                    if curves.len() == hops),
+                "{what}: {v:?}"
+            );
+            let v = at(total - 1);
+            assert!(matches!(v, RouteVerdict::Exceeds { .. }), "{what}: {v:?}");
+        }
+    }
+
     /// #681: a cache whose writer has no case on one CPU is refused, and the
     /// refusal says why: the writer is not real-time, runs on a cluster, or
     /// its CPU has no certificate.
