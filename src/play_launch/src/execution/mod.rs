@@ -24,6 +24,10 @@ pub mod sched_apply;
 pub mod sched_audit;
 pub mod sched_plan;
 pub mod screen;
+// #715 E1b: the mechanism alone, driven by tests, until ros-contract #262
+// gives a level's shed set a spelling.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod shed;
 pub mod start_delay;
 pub mod startup_governor;
 pub mod startup_order;

@@ -1,0 +1,1 @@
+- **Changed:** the note under a hazard's level route says "its bound is the steady one" only where the route has a verdict; a route not checked or not written says only that nothing is shed or changed at the switch (#715).

@@ -287,10 +287,13 @@ impl SilenceRoute {
         };
         out += &format!("from the last {}\n", start.topic);
         let Some(v) = &self.lean else {
-            return format!("{out}{ROUTE}not checked\n{}", self.switch(shed));
+            return format!("{out}{ROUTE}not checked\n{}", self.switch(shed, false));
         };
         if let RouteVerdict::NotWritten(why) = v {
-            return format!("{out}{ROUTE}not written: {why}\n{}", self.switch(shed));
+            return format!(
+                "{out}{ROUTE}not written: {why}\n{}",
+                self.switch(shed, false)
+            );
         }
         out += &format!("{ROUTE}{}", route_words(v));
         if matches!(v, RouteVerdict::Certified { .. }) {
@@ -311,13 +314,14 @@ impl SilenceRoute {
             .iter()
             .map(|(what, ns)| format!("{what} {:.3} ms", *ns as f64 / MS))
             .collect();
-        out + &format!("             = {}\n", terms.join(" + ")) + &self.switch(shed)
+        out + &format!("             = {}\n", terms.join(" + ")) + &self.switch(shed, true)
     }
 
     /// #715: what the switch into the level changes. With nothing shed and no
     /// response-time input changed (a mode's overrides set requirements
     /// only), the modes' union (ros-contract #245) is the steady case.
-    fn switch(&self, shed: bool) -> String {
+    /// `bounded`: the route has a verdict, so a bound to call steady.
+    fn switch(&self, shed: bool, bounded: bool) -> String {
         if shed {
             format!(
                 "             a shed set is stated for '{}': its bound through the switch is \
@@ -327,8 +331,13 @@ impl SilenceRoute {
         } else {
             format!(
                 "             nothing is shed or changed at the switch into '{}' in this run's \
-                 plan, so its bound is the steady one\n",
-                self.level
+                 plan{}\n",
+                self.level,
+                if bounded {
+                    ", so its bound is the steady one"
+                } else {
+                    ""
+                }
             )
         }
     }
