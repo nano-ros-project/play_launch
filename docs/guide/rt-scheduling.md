@@ -2474,6 +2474,23 @@ held a callback for 692 ms.
   triggers the path on the route is an ordinary triggered hop there: the
   path runs once per message, and only the other paths, which read the
   stored message, wait for a release of their own.
+- A hazard whose monitored topic falls silent has a line of its own,
+  `hazard <h>, level <l>, from the last <topic>` (ros-contract's format 20).
+  Its route starts at the watchdog, the timer path the subscription's
+  `fault_reaction` names, and its time counts from the last message
+  published: that message's delivery, the response of the callback that
+  records it, `max_outage`, the clock's granularity, the watchdog's tick and
+  jitter, then the route from the watchdog to the safe state's command. The
+  terms are printed. It has to fit the `ftti` (or the level's `within`) less
+  the settle, and a sum past that is a `chain-response-time` warning. Every
+  time is in the host's own clock. It is written for one monitored topic
+  with one publisher, a subscription that reacts by `mechanism:
+  application`, and a target that states `measured.<target>.clock.granularity`;
+  otherwise the line says what is missing.
+- A chain whose first path runs only once its input is silent (that
+  watchdog, with `in_mode`) reads `route: starts at a silence: judged under
+  hazard <h>`. No message of its input travels it, so no time counted from
+  one is reported as certified.
 - Where no message joins two CPUs (each subscription's releases are its own
   `arrival_curve`), a route over caches still needs its writers and readers
   in one system: the CPUs' cases are written once more as one, with no

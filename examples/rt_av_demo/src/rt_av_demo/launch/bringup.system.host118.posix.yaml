@@ -60,7 +60,10 @@ measured:
       # A watchdog learns of a message in the callback that records it, so
       # that callback's response bounds the lag. One figure per target, so
       # it covers both watchdogs: obstacle_detector's (detect, max_latency
-      # 12 ms) and brake_controller's (brake, 10 ms).
+      # 12 ms) and brake_controller's (brake, 10 ms). `just check-certified`
+      # bounds detect's scan callback at 10.963 ms under terms-one-level's
+      # figures, which are not this host's: nothing bounds it here, so
+      # the declared limit is what is stated.
       credit_lag: { max: 12ms, source: stated, run: "bringup.contract.yaml: detect's max_latency, the longer of the two recording callbacks" }
     clock:
       # clock_getres(CLOCK_MONOTONIC) on host118.

@@ -512,6 +512,8 @@ pub struct LevelBudget {
     /// Every node on ROUTE, in order.
     pub route_nodes: Vec<String>,
     pub route_output: Vec<String>,
+    /// The event chain the level's reaction names: its scope and name.
+    pub reaction: Option<(usize, String)>,
     /// The hazard's scope, so the model files the row under the right
     /// hazard when two contracts name one alike.
     pub scope_id: usize,
@@ -5502,6 +5504,7 @@ fn check_fault_reaction(
                         .map(|hop| hop.node.clone()),
                     route_nodes: route_nodes(walk.as_ref()),
                     route_output: rp.output_topics.clone(),
+                    reaction: Some((rp.scope_id, rp.path_name.clone())),
                     scope_id: h.scope_id,
                     hazard: h.name.clone(),
                     rung: rung_name.clone(),
@@ -5619,6 +5622,7 @@ fn check_fault_reaction(
                         .map(|hop| hop.node.clone()),
                     route_nodes: route_nodes(walk.as_ref()),
                     route_output: rp.output_topics.clone(),
+                    reaction: Some((rp.scope_id, rp.path_name.clone())),
                     scope_id: h.scope_id,
                     hazard: h.name.clone(),
                     rung: rung_name.clone(),
@@ -5644,6 +5648,7 @@ fn check_fault_reaction(
                     .map(|hop| hop.node.clone()),
                 route_nodes: route_nodes(walk.as_ref()),
                 route_output: rp.output_topics.clone(),
+                reaction: Some((rp.scope_id, rp.path_name.clone())),
                 scope_id: h.scope_id,
                 hazard: h.name.clone(),
                 rung: rung_name.clone(),
@@ -6051,6 +6056,7 @@ fn check_fault_reaction(
                 .map(|hop| hop.node.clone()),
             route_nodes: route_nodes(walk.as_ref()),
             route_output: reaction.output_topics.clone(),
+            reaction: Some((reaction.scope_id, reaction.path_name.clone())),
             scope_id: h.scope_id,
             hazard: h.name.clone(),
             rung: floor_name.clone(),

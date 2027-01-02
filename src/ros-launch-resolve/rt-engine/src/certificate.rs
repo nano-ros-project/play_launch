@@ -61,8 +61,8 @@ pub use ros_launch_manifest_cert::format::{
     ClusterClaim, ClusterFacts, CoreCase as Case, CoreClaim as Claim, CoreFacts as Facts,
     CoreTask as Task, CurveStream, ExternalLeg, Found, Hop, Leg, LockFacts, LockProtocol, Origin,
     PinnedBy, Policy, Pool as PoolHead, PoolCase, PoolClaim, PoolFacts, PoolJob, Priority,
-    Producer, REnds, Releases, Route, RouteSeg as RouteLeg, SetLate, Stream, SystemCase, TailCosts,
-    Taker, TaskRef as End, TaskTailCost as TailCost, Timer, Tree,
+    Producer, REnds, Releases, Route, RouteSeg as RouteLeg, SetLate, Silence, SilenceClock, Stream,
+    SystemCase, TailCosts, Taker, TaskRef as End, TaskTailCost as TailCost, Timer, Tree,
 };
 
 /// The case format this writes (`format` in rlm's document) where no
@@ -214,6 +214,12 @@ pub const FORMAT_TREES: u64 = 21;
 /// `sampled_route_sound`), and the producer must emit in order into it
 /// (`J + R + dmax <= T + best + dmin`).
 pub const FORMAT_SAMPLED: u64 = 19;
+
+/// The format of a system with a route that starts at a silence
+/// (ros-contract v0.3.98, `silence_route_sound`; play_launch #616): format
+/// 19 with a route's `silence`, whose first task is the watchdog that
+/// notices it. [`silence_charge`] is what the checker adds before the walk.
+pub const FORMAT_SILENCE: u64 = 20;
 
 /// Routes with curve hops (ros-contract v0.3.102, #237; play_launch #679):
 /// format 20 with `curve_streams`, each a hop into a callback whose
@@ -594,9 +600,13 @@ impl SystemCaseExt for SystemCase {
             return None;
         }
         let mut copy = self.clone();
+        let silent = copy.route_list().iter().any(|r| r.silence.is_some());
         let hops = copy.route_list().iter().filter_map(|r| r.hops.as_deref());
         if hops.clone().flatten().any(|h| matches!(h, Hop::Curve(_))) {
             copy.format = FORMAT_CURVE;
+        } else if silent {
+            copy.format = FORMAT_SILENCE;
+            copy.curve_streams = None;
         } else if hops.count() > 0 {
             copy.format = FORMAT_SAMPLED;
             copy.curve_streams = None;
@@ -755,6 +765,47 @@ pub fn hops_total(s: &SystemCase, start: End, hops: &[Hop]) -> Result<Ns, String
         }
     }
     Ok(total)
+}
+
+/// What ros-contract's checker charges a route that starts at `silence`, up
+/// to the release of the job of `watchdog` that reports it
+/// (`silenceCharge`): the silent stream's `dmax`, its consumer's claimed `R`
+/// (the credit lag), the timeout and allowance with the clock's error, and
+/// the watchdog's tick gap and jitter. The route's walk, [`hops_total`], is
+/// added to it. `Err` where the checker answers `unknown`.
+pub fn silence_charge(s: &SystemCase, watchdog: End, silence: &Silence) -> Result<Ns, String> {
+    let st = s
+        .streams
+        .get(ix(silence.stream))
+        .ok_or_else(|| format!("no stream {}", silence.stream))?;
+    let lag = s
+        .claimed(st.consumer)
+        .ok_or_else(|| "the callback that records the silent stream has no claim".to_string())?;
+    let task = &s.cases[ix(watchdog.case)].facts.tasks[ix(watchdog.task)];
+    let max_gap = match task.timer {
+        Some(Timer { max_gap }) if task.period > 0 => max_gap,
+        _ => return Err("the watchdog states no tick gap".into()),
+    };
+    let c = silence.clock;
+    if c.drift >= c.per {
+        return Err("the watchdog's clock drifts by its whole rate".into());
+    }
+    let wait = silence
+        .timeout
+        .saturating_add(silence.allowance.unwrap_or_default());
+    let error = (u128::from(wait.saturating_add(c.granularity)) * u128::from(c.drift))
+        .div_ceil(u128::from(c.per - c.drift));
+    Ok([
+        st.dmax,
+        lag,
+        wait,
+        Ns::try_from(error).unwrap_or(Ns::MAX),
+        c.granularity,
+        max_gap,
+        task.jitter,
+    ]
+    .into_iter()
+    .fold(0, Ns::saturating_add))
 }
 
 /// The tasks with each one's tail charged to its cost: what the checker
