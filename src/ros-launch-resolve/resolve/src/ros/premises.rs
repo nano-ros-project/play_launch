@@ -4,6 +4,7 @@
 //! enforced, monitored or named as assumed.
 
 use super::{
+    host_clock::HostClock,
     manifest_loader::ManifestIndex,
     sched_loader::{Costs, DerivedSchedPlan},
 };
@@ -54,7 +55,9 @@ pub fn premises(
     reacting: &BTreeSet<String>,
     by_rank: &dyn Fn(&str) -> bool,
     each_its_own: &dyn Fn(&str) -> bool,
+    clock: HostClock,
 ) -> Vec<Premise> {
+    let rate = |ns: ros_launch_rt_engine::Ns| format!("{} us", ns as f64 / 1e3);
     if !matches!(derived.target.as_str(), "posix" | "native") {
         return Vec::new();
     }
@@ -143,14 +146,49 @@ pub fn premises(
              holds that for the container it was measured in; nothing checks one written by hand"
                 .into(),
         ),
-        p(
-            "the host's clocks run at the rate of real time",
-            Backing::Assumed,
-            "periods and time limits are in CLOCK_MONOTONIC, whose rate NTP changes, also while \
-             it corrects an offset. Costs are in CPU time, which NTP does not change. The \
-             response times take both clocks as real time, and no difference is charged (#707)"
-                .into(),
-        ),
+        match clock.cost_skew {
+            Some(ns) => p(
+                "CPU time and the host's clock keep to their stated difference in rate",
+                Backing::Assumed,
+                format!(
+                    "costs are in CPU time, which NTP does not change, and the response times in \
+                     CLOCK_MONOTONIC, which it does. Each cost is charged as the time it can take \
+                     there: up to {} longer in each second (`measured.<target>.clock.cost_skew`). \
+                     `play_launch measure` prints what a run saw",
+                    rate(ns)
+                ),
+            ),
+            None => p(
+                "CPU time passes at the rate of the host's clock",
+                Backing::Assumed,
+                "costs are in CPU time, which NTP does not change, and the response times in \
+                 CLOCK_MONOTONIC, which it does, also while it corrects an offset. The target \
+                 states no `measured.<target>.clock.cost_skew`, so no difference is charged \
+                 (#680)"
+                    .into(),
+            ),
+        },
+        match clock.drift {
+            Some(ns) => p(
+                "the host's clock keeps to its stated drift",
+                Backing::Assumed,
+                format!(
+                    "periods are in CLOCK_MONOTONIC, and limits, links and arrival rates in real \
+                     time. Each is converted with the most that clock gains or loses, {} in each \
+                     second (`measured.<target>.clock.drift`). `play_launch measure` prints what \
+                     a run saw",
+                    rate(ns)
+                ),
+            ),
+            None => p(
+                "the host's clock runs at the rate of real time",
+                Backing::Assumed,
+                "periods are in CLOCK_MONOTONIC, whose rate NTP changes, also while it corrects \
+                 an offset. The target states no `measured.<target>.clock.drift`, so limits and \
+                 arrival rates are taken to be in that clock (#680)"
+                    .into(),
+            ),
+        },
         p(
             "an executor wakes up only for a callback",
             Backing::Assumed,
@@ -370,6 +408,7 @@ mod tests {
                 &BTreeSet::new(),
                 &|_| false,
                 &|_| false,
+                HostClock::default(),
             )
             .into_iter()
             .find(|p| p.claim.contains("eager preemption"))
@@ -410,7 +449,14 @@ mod tests {
         let costs = Costs::of(&ros_launch_manifest_sched::parse_platform_file(&file).unwrap());
         let plan = derived("posix", &[("/a", "SCHED_FIFO")]);
         let backing = |exact: bool| {
-            let p = premises(&plan, &costs, &BTreeSet::new(), &|_| false, &|_| exact);
+            let p = premises(
+                &plan,
+                &costs,
+                &BTreeSet::new(),
+                &|_| false,
+                &|_| exact,
+                HostClock::default(),
+            );
             let p = p
                 .into_iter()
                 .find(|p| p.claim.contains("longer than its stated execution time"))
@@ -427,7 +473,14 @@ mod tests {
     fn only_a_reservation_enforces_the_cpus_and_a_missing_budget_is_counted() {
         let isolation = |plan: &DerivedSchedPlan| {
             let budgets = std::collections::BTreeMap::from([("/a".to_string(), 5000)]).into();
-            let p = premises(plan, &budgets, &BTreeSet::new(), &|_| false, &|_| false);
+            let p = premises(
+                plan,
+                &budgets,
+                &BTreeSet::new(),
+                &|_| false,
+                &|_| false,
+                HostClock::default(),
+            );
             let find = |claim: &str| p.iter().find(|p| p.claim.contains(claim)).unwrap();
             let budget = &find("longer than its stated execution time").by;
             assert!(budget.starts_with("1 of 2"), "{budget}");
@@ -449,7 +502,8 @@ mod tests {
                 &Costs::default(),
                 &BTreeSet::new(),
                 &|_| false,
-                &|_| false
+                &|_| false,
+                HostClock::default(),
             ))
             .contains("ASSUMED")
         );
@@ -459,9 +513,14 @@ mod tests {
     fn the_order_is_enforced_only_when_every_node_has_our_executor() {
         let plan = derived("posix", &[("/a", "SCHED_FIFO"), ("/b", "SCHED_FIFO")]);
         let order = |by_rank: &dyn Fn(&str) -> bool| {
-            premises(&plan, &Costs::default(), &BTreeSet::new(), by_rank, &|_| {
-                false
-            })
+            premises(
+                &plan,
+                &Costs::default(),
+                &BTreeSet::new(),
+                by_rank,
+                &|_| false,
+                HostClock::default(),
+            )
             .into_iter()
             .find(|p| p.claim.contains("order the analysis takes"))
             .unwrap()
@@ -477,9 +536,16 @@ mod tests {
         let plan = derived("posix", &[("/a", "SCHED_FIFO"), ("/b", "SCHED_OTHER")]);
         let last = |nodes: &[&str]| {
             let reacting = nodes.iter().map(|n| n.to_string()).collect();
-            premises(&plan, &Costs::default(), &reacting, &|_| false, &|_| false)
-                .pop()
-                .unwrap()
+            premises(
+                &plan,
+                &Costs::default(),
+                &reacting,
+                &|_| false,
+                &|_| false,
+                HostClock::default(),
+            )
+            .pop()
+            .unwrap()
         };
         assert_eq!(last(&["/a"]).backing, Backing::Monitored);
         let both = last(&["/a", "/b"]);
@@ -491,23 +557,50 @@ mod tests {
         );
     }
 
-    /// Periods and costs come from two clocks, and no difference between
-    /// them is charged, so every plan says so (#680, #707).
+    /// Costs, periods and limits come from three times (#680). What the
+    /// target states of the two clocks is charged, and a rate it does not
+    /// state is assumed to be none.
     #[test]
-    fn the_rate_of_the_hosts_clocks_is_assumed() {
-        let all = premises(
-            &derived("posix", &[("/a", "SCHED_FIFO")]),
-            &Costs::default(),
-            &BTreeSet::new(),
-            &|_| false,
-            &|_| false,
+    fn each_rate_between_the_hosts_clocks_is_charged_or_assumed() {
+        let said = |clock| {
+            let all = premises(
+                &derived("posix", &[("/a", "SCHED_FIFO")]),
+                &Costs::default(),
+                &BTreeSet::new(),
+                &|_| false,
+                &|_| false,
+                clock,
+            );
+            let of = |what: &str| {
+                let p = all.iter().find(|p| p.claim.contains(what)).unwrap();
+                assert_eq!(p.backing, Backing::Assumed);
+                (p.claim, p.by.clone())
+            };
+            (of("CPU time"), of("the host's clock "))
+        };
+        let (cost, real) = said(HostClock::default());
+        assert!(
+            cost.0.contains("at the rate of the host's clock"),
+            "{cost:?}"
         );
-        let p = all
-            .iter()
-            .find(|p| p.claim.contains("clocks run at the rate"))
-            .expect("the premise is listed");
-        assert_eq!(p.backing, Backing::Assumed);
-        assert!(p.by.contains("CLOCK_MONOTONIC") && p.by.contains("CPU time"));
+        assert!(real.0.contains("at the rate of real time"), "{real:?}");
+        let (cost, real) = said(HostClock {
+            drift: Some(50_000),
+            cost_skew: None,
+        });
+        assert!(cost.0.contains("at the rate of"), "{cost:?}");
+        assert!(
+            real.0.contains("stated drift") && real.1.contains("50 us in each second"),
+            "{real:?}"
+        );
+        let (cost, _) = said(HostClock {
+            drift: None,
+            cost_skew: Some(1_500),
+        });
+        assert!(
+            cost.0.contains("stated difference") && cost.1.contains("1.5 us longer"),
+            "{cost:?}"
+        );
     }
 
     #[test]
@@ -519,7 +612,8 @@ mod tests {
                 &none,
                 &BTreeSet::new(),
                 &|_| false,
-                &|_| false
+                &|_| false,
+                HostClock::default(),
             )
             .is_empty()
         );
@@ -529,7 +623,8 @@ mod tests {
                 &none,
                 &BTreeSet::new(),
                 &|_| false,
-                &|_| false
+                &|_| false,
+                HostClock::default(),
             )
             .is_empty()
         );

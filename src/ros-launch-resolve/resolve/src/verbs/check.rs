@@ -443,6 +443,7 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
                     )
                     .exact()
                 },
+                crate::ros::host_clock::HostClock::of(&index),
             ));
             if !premises.is_empty() {
                 crate::say_raw!("{premises}");

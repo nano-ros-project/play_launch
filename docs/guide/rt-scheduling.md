@@ -1463,8 +1463,24 @@ between the rates of `CLOCK_MONOTONIC` and `CLOCK_MONOTONIC_RAW` over about one
 second. That is what the run showed, not a bound.
 
 `clock.cost_skew` is how far the clock's rate can be from the one CPU time is
-counted at. A response time charges no such difference yet, and
-`check --explain` lists that as an ASSUMED premise (#680).
+counted at.
+
+A response time is in the host's `CLOCK_MONOTONIC`, and both rates are charged
+where the platform file states them (#680):
+
+- `cost_skew` makes everything that takes CPU time take that much longer: a
+  `budget`, an interrupt, a lock, the kernel's own sections. A reservation's
+  runtime, deadline and period are counted by the kernel in CPU time's clock,
+  so all three stretch with it. Runs released exactly a period apart can then
+  come faster than the reservation serves them, and such a node has no bound.
+- `drift` is taken off every limit a contract states, which is in real time,
+  and added to every `max_transport`; messages can arrive that much closer
+  together. `check --explain` prints both figures: `12 ms (10.80 ms on the
+  host's clock)`.
+
+Where one is not stated, no response time changes, and `check --explain` lists
+it as an ASSUMED premise. At chrony's default slew limit both are about 10%;
+with `maxslewrate 500` they are about 0.05%.
 
 What stays at ordinary priority: writing the log and `runtime_violations.jsonl`,
 the statistics, the web UI and the Health page. A violation is *judged* on time;
@@ -2553,7 +2569,8 @@ held a callback for 692 ms.
   jitter, then the route from the watchdog to the safe state's command. The
   terms are printed. It has to fit the `ftti` (or the level's `within`) less
   the settle, and a sum past that is a `chain-response-time` warning. Every
-  time is in the host's own clock. The proof covers the run's first silence,
+  time is in the host's own clock, with a stated `clock.drift` off the `ftti`.
+  The proof covers the run's first silence,
   and one that lasts: a run in which the topic comes back later is outside
   what ros-contract has proved so far (ros-contract #252). It is written for one monitored topic
   with one publisher, a subscription that reacts by `mechanism:

@@ -5,8 +5,8 @@
 //! Everything in the certificate is in one host's clock: the costs, the
 //! periods, the links and the watchdog's own timeout. So the watchdog's clock
 //! is written with no drift against the case's and with its granularity as the
-//! target states it. How fast the host's clock runs against real time is a
-//! premise of its own (`premises.rs`, #680, #707).
+//! target states it. The bound is in real time, and is converted to that clock
+//! where the target states its drift (`host_clock.rs`, #680).
 
 use super::*;
 use ros_launch_manifest_types::{DetectMechanism, FaultKind};

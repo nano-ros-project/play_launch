@@ -301,7 +301,7 @@ impl<'a> Search<'a> {
         for p in &r.paths {
             let hop = (p.node.clone(), p.path.clone());
             windows.insert(hop.clone(), window(&p.outcome));
-            if let Some(limit) = p.max_latency_ms {
+            if let Some(limit) = p.limit_ms() {
                 out.insert(hop, limit);
             }
         }
@@ -326,7 +326,7 @@ impl<'a> Search<'a> {
                 })
                 .collect();
             let all: f64 = costs.iter().map(|(_, c)| c).sum();
-            let free = (c.max_latency_ms - rest) * tighter.get(&key(c)).unwrap_or(&1.0);
+            let free = (c.limit_ms() - rest) * tighter.get(&key(c)).unwrap_or(&1.0);
             for (hop, cost) in costs {
                 let share = free * cost / all;
                 let limit = out.entry(hop.clone()).or_insert(share);
@@ -558,7 +558,7 @@ fn key(c: &sched_rta::ChainResponse) -> String {
 pub(super) fn misses(r: &Responses) -> Vec<Miss> {
     let late = |w: Option<f64>, limit: f64| w.is_none_or(|w| w > limit + 1e-9);
     let paths = r.paths.iter().filter_map(|p| {
-        let (w, limit) = (window(&p.outcome), p.max_latency_ms?);
+        let (w, limit) = (window(&p.outcome), p.limit_ms()?);
         late(w, limit).then(|| Miss {
             what: format!("{}/{}", p.node, p.path),
             window_ms: w,
@@ -569,11 +569,11 @@ pub(super) fn misses(r: &Responses) -> Vec<Miss> {
     let chains = r
         .chains
         .iter()
-        .filter(|c| late(Some(c.total_ms), c.max_latency_ms))
+        .filter(|c| late(Some(c.total_ms), c.limit_ms()))
         .map(|c| Miss {
             what: format!("event chain {}", c.name),
             window_ms: Some(c.total_ms),
-            limit_ms: c.max_latency_ms,
+            limit_ms: c.limit_ms(),
             nodes: c.hops.iter().map(|h| h.0.clone()).collect(),
         });
     paths.chain(chains).collect()
@@ -590,11 +590,11 @@ pub(super) fn rooms(r: &Responses) -> Vec<f64> {
     let paths = r
         .paths
         .iter()
-        .filter_map(|p| Some(left(window(&p.outcome), p.max_latency_ms?)));
+        .filter_map(|p| Some(left(window(&p.outcome), p.limit_ms()?)));
     let chains = r
         .chains
         .iter()
-        .map(|c| left(Some(c.total_ms), c.max_latency_ms));
+        .map(|c| left(Some(c.total_ms), c.limit_ms()));
     let mut out: Vec<f64> = paths.chain(chains).collect();
     out.sort_by(f64::total_cmp);
     out
@@ -675,8 +675,8 @@ pub(super) fn search_with(
             *table = plan.clone();
         }
         let mut tightened = false;
-        for c in r.chains.iter().filter(|c| c.total_ms > c.max_latency_ms) {
-            *tighter.entry(key(c)).or_insert(1.0) *= c.max_latency_ms / c.total_ms;
+        for c in r.chains.iter().filter(|c| c.total_ms > c.limit_ms()) {
+            *tighter.entry(key(c)).or_insert(1.0) *= c.limit_ms() / c.total_ms;
             tightened = true;
         }
         if !changed && !tightened {
