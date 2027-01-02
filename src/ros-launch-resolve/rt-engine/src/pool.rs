@@ -38,8 +38,11 @@
 //! states the pool as such ([`crate::certificate::Unfit::Pooled`]). The
 //! serialised core is stated, its pool split into tasks of one level served
 //! in any order, and ros-contract's checker judges its arithmetic: that the
-//! core gives the pool's bound, not that the core bounds the pool, which is
-//! ros-contract #172 ([`Settled::serialised`]).
+//! core gives the pool's bound, not that the core bounds the pool. That is
+//! proved for a pool that is work-conserving and whose blocked wake-ups are
+//! bounded (ros-contract's `pool_serialised_sound`). Neither is proved of an
+//! executor: play_launch's pinned container is work-conserving by a test, and
+//! rclcpp's is assumed to be ([`Settled::serialised`]).
 
 use crate::{
     Analysis, Arrival, Blocking, Callback, Core, Dispatch, Fact, Load, Ns, Outcome, Release,
