@@ -6934,13 +6934,6 @@ impl Responses {
         }
     }
 
-    /// Judge each written cluster case against a dispatch-lag measurement
-    /// run (#653). A run can refute a cluster's stated dispatch lag or
-    /// interrupt sources, never confirm them, so a run that measured nothing
-    /// changes nothing. Where it refutes them, or its figure is incomplete
-    /// (unknown), every bound from that cluster loses its Certified word,
-    /// naming why; where only the lag was past, the claim at the run's lag
-    /// is given beside it as a figure of that run, not a bound.
     /// Set each pool case's `confined` from the run (#694; ros-contract #172,
     /// nros 241's ruling): `false` where the run's reading of the pool's own
     /// set failed, absent where it was not known or the run did not read that
@@ -7004,6 +6997,13 @@ impl Responses {
         }
     }
 
+    /// Judge each written cluster case against a dispatch-lag measurement
+    /// run (#653). A run can refute a cluster's stated dispatch lag or
+    /// interrupt sources, never confirm them, so a run that measured nothing
+    /// changes nothing. Where it refutes them, or its figure is incomplete
+    /// (unknown), every bound from that cluster loses its Certified word,
+    /// naming why; where only the lag was past, the claim at the run's lag
+    /// is given beside it as a figure of that run, not a bound.
     fn judge_clusters(&mut self, p: &RunPremises, run: &std::path::Path) {
         let lag = p
             .premises
@@ -18028,9 +18028,9 @@ overrides:
             why.contains("probed by the run at") && why.contains("held over 3 readings"),
             "{why}"
         );
-        let (c, why, _) = against(&[pool("[2,3]", "[]", "[41]", 3)]);
+        let (c, why, unread) = against(&[pool("[2,3]", "[]", "[41]", 3)]);
         assert_eq!(c, None, "a mask not read: {why}");
-        let (c, why, _) = against(&[pool("[4,5]", "[]", "[]", 3)]);
+        let (c, why, elsewhere) = against(&[pool("[4,5]", "[]", "[]", 3)]);
         assert_eq!(c, None, "the run did not read the set: {why}");
         assert!(why.contains("did not read CPUs 2-3"), "{why}");
         // No premises.json: not known, never the stated true.
@@ -18046,6 +18046,19 @@ overrides:
             "{:?}",
             failed.pool_verdicts
         );
+        // Not known is never read as held: the checker does not certify it.
+        for (what, mut x) in [
+            ("a mask not read", unread),
+            ("a set not read", elsewhere),
+            ("no premises.json", none),
+        ] {
+            x.check_with_lean(&Checker::Found(exe.clone()));
+            assert!(
+                !matches!(x.pool_verdicts[0].1, PoolVerdict::Certified { .. }),
+                "{what}: {:?}",
+                x.pool_verdicts
+            );
+        }
         let mut held = held;
         held.check_with_lean(&Checker::Found(exe));
         assert!(
