@@ -29,6 +29,7 @@ use crate::{
     util::self_cost,
 };
 
+pub mod accelerator;
 pub mod calls;
 pub mod chains;
 pub mod dds_report;
@@ -934,6 +935,9 @@ pub const CONDITION_KINDS: &[&str] = &[
     "failed",
     "fd_growth",
     "foreign_node",
+    "gpu_clocks",
+    "gpu_context_late",
+    "gpu_foreign_client",
     "intra_process_off",
     "intra_process_still_on",
     "large_udp_message",
@@ -1103,6 +1107,10 @@ pub async fn run_health_task(inputs: HealthInputs) {
         .unwrap_or(0);
     let mut log_watcher = logs::LogWatcher::default();
     let mut ticks: u64 = 0;
+    // #714: whether the host has an accelerator to watch; cleared once a
+    // reading finds none.
+    let mut accel_present = true;
+    let mut accel_watch = accelerator::Watch::default();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // Self-cost readings for the display (last few seconds) and the rule
     // (the last SELF_COST_WINDOW).
@@ -1210,6 +1218,31 @@ pub async fn run_health_task(inputs: HealthInputs) {
             conditions.extend(intra_process::off_conditions(off));
         }
         ticks += 1;
+        // #714: the accelerators, every audit period, where the host has one.
+        if accel_present && ticks.is_multiple_of(sched_audit::AUDIT_PERIOD.as_secs()) {
+            let reading = accelerator::read(std::path::Path::new("/"));
+            accel_present = !reading.devices.is_empty()
+                || !reading.holders.is_empty()
+                || reading.unreadable > 0;
+            let members: std::collections::BTreeSet<u32> = match members.get() {
+                Some(handle) => handle
+                    .list_members()
+                    .await
+                    .iter()
+                    .filter_map(|m| m.pid)
+                    .chain(std::iter::once(std::process::id()))
+                    .collect(),
+                None => std::iter::once(std::process::id()).collect(),
+            };
+            let root = std::path::Path::new("/");
+            let foreign =
+                accelerator::foreign(&reading, &members, |pid| accelerator::parent(root, pid));
+            accel_watch.observe(&reading, &foreign);
+        }
+        conditions.extend(accel_watch.conditions(real_time_nodes));
+        conditions.extend(accelerator::context_conditions(
+            &crate::interception::gpu::snapshot(crate::interception::gpu::startup_ns()),
+        ));
         if ticks.is_multiple_of(sched_audit::AUDIT_PERIOD.as_secs()) {
             let findings = sched_audit::sweep();
             sched_conds = sched::conditions(&findings);
@@ -1245,6 +1278,12 @@ pub async fn run_health_task(inputs: HealthInputs) {
                         read.extend(premises::pool_confined(&irq::states()));
                     }
                 }
+                // #714: the accelerators, as evidence.
+                read.extend(accel_watch.premises());
+                read.extend(accelerator::context_premise(
+                    &crate::interception::gpu::snapshot(crate::interception::gpu::startup_ns()),
+                    crate::interception::gpu::startup_ns().is_some(),
+                ));
                 premises::after_loss(&mut read, &crate::interception::monitor::losses());
                 premise_windows.track(&mut read, unix_ms(now), &lock_inputs);
                 premises::write(&log_dir, started_ms, unix_ms(now), &read);
@@ -1403,6 +1442,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
                     let mut book = startup_book.lock().unwrap();
                     if summary_done {
                         book.mark_complete();
+                        if let Some(ns) = book.complete_ns() {
+                            crate::interception::gpu::startup_complete(ns);
+                        }
                     }
                     book.timeline(
                         &list,

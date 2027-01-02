@@ -286,6 +286,19 @@ pub enum EventKind {
     /// thread since the look before, `stamp_sec` = its policy (-1 unread),
     /// `stamp_nanosec` = 1 while its ranked loop runs, 0 after.
     YieldTally = 47,
+    /// GPU segments ended since the last reading (#714, `crate::gpu`), once
+    /// a second: `handle` = how many, `cpu_ns` = the longest of them in ns
+    /// (wall time, from the stream's first enqueue to its completion seen),
+    /// `tid` = the thread that saw it end, `topic_hash` = enqueues the
+    /// library could not track since the last reading, `_pad[0]` = how the
+    /// driver was reached (1 direct, 2 `dlsym`, 4 `cuGetProcAddress`),
+    /// `monotonic_ns` = the reading.
+    GpuSegments = 48,
+    /// A GPU context created (#714), once: `handle` = its place,
+    /// `monotonic_ns` = when, `stamp_sec` = the device, `_pad[0]` = 1 a
+    /// device's primary context retained (the CUDA runtime's), 2 one created,
+    /// `tid` = the thread.
+    GpuContext = 49,
 }
 
 /// A single interception event (64 bytes, `#[repr(C)]`).

@@ -485,6 +485,12 @@ fn ranked_ties(ties: &TieInputs) -> Option<Premise> {
     ))
 }
 
+/// A premise recorded as evidence, with nothing beside its status and
+/// detail (#714's accelerator premises).
+pub(crate) fn evidence(premise: &'static str, status: Status, detail: String) -> Premise {
+    self::premise(premise, status, detail)
+}
+
 fn premise(premise: &'static str, status: Status, detail: String) -> Premise {
     Premise {
         premise,
@@ -1953,6 +1959,10 @@ pub fn conditions(premises: &[Premise]) -> Vec<Condition> {
                 && p.premise != CLUSTER_INTERRUPTS
                 // One issue per pool instead (`sched::pool_conditions`).
                 && p.premise != POOL_CONFINED
+                // One issue per device or client instead (`accelerator`).
+                && p.premise != super::accelerator::ACCELERATOR_CLOCKS
+                && p.premise != super::accelerator::ACCELERATOR_EXCLUSIVE
+                && p.premise != super::accelerator::ACCELERATOR_CONTEXTS
         })
         .map(|p| {
             let (kind, severity, verb) = match p.status {

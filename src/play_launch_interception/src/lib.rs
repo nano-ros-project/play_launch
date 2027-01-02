@@ -34,6 +34,7 @@ mod endpoints;
 mod event;
 mod ffi_ext;
 mod fields;
+mod gpu;
 mod intra;
 mod introspection;
 mod jobs;
@@ -1161,6 +1162,7 @@ fn try_open_producer() -> Option<Arc<Mutex<Producer<InterceptionEvent>>>> {
     let producer = Arc::new(Mutex::new(producer));
     jobs::enable(&producer);
     locks::enable(&producer);
+    gpu::enable(&producer);
     ties::enable(&producer);
     spin::enable(&producer);
     intra::enable(&producer);

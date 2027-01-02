@@ -16,6 +16,7 @@ pub(crate) mod discovery;
 pub(crate) mod endpoint_stats;
 pub mod executor_work;
 pub mod fields;
+pub mod gpu;
 pub(crate) mod intra;
 pub mod jobs;
 mod latency;
@@ -232,6 +233,10 @@ pub enum EventKind {
     /// `stamp_sec` = its policy (-1 unread), `stamp_nanosec` = 1 while its
     /// ranked loop runs.
     YieldTally = 47,
+    /// GPU segments ended since the last reading (#714, `gpu`).
+    GpuSegments = 48,
+    /// A GPU context created (#714, `gpu`).
+    GpuContext = 49,
 }
 
 /// Interception event (64 bytes, matches play_launch_interception::event::InterceptionEvent).
@@ -1412,6 +1417,9 @@ fn process_event(
         EventKind::YieldTally => {
             // Kept by `ties::TieBook`.
         }
+        EventKind::GpuSegments | EventKind::GpuContext => {
+            // Kept by `gpu` (#714).
+        }
         EventKind::FirstSpin => {
             // Judged by the contract monitor (`runtime_enforcement::creation`).
         }
@@ -1483,6 +1491,9 @@ fn write_summaries(
 ) -> eyre::Result<()> {
     let interception_dir = log_dir.join("interception");
     std::fs::create_dir_all(&interception_dir)?;
+    if let Err(e) = gpu::write(&interception_dir, gpu::startup_ns()) {
+        warn!("Interception: {} not written: {e:#}", gpu::FILE_NAME);
+    }
 
     // Frontier summary
     if !frontiers.is_empty() {

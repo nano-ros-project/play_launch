@@ -572,6 +572,53 @@ dispatched simultaneously. Set it to `0` for the old unbounded behaviour. It
 governs the service path only — on the socket path there is no call to be in
 flight, and the container paces its own spawns against `MemAvailable`.
 
+## The GPU beside a real-time launch
+
+On a board with an integrated GPU or DLA (Jetson), the Health page watches two
+things that decide whether a GPU segment takes as long on the road as it did
+when measured. Both need nothing but read access to `/sys` and `/proc`.
+
+- **Clocks.** The GPU's devfreq minimum and maximum should be one frequency,
+  and its current frequency should never drop below it. An unlocked GPU, or one a
+  power or thermal cap slows, opens a `gpu_clocks` issue. On Jetson,
+  `sudo jetson_clocks` locks them. The frequencies the launch started under
+  are in `host_model.json`.
+- **Other users.** A process outside the launch that holds the GPU's device
+  file open (a display server, rviz, another workload) shares the device and
+  can run between the launch's work. Each opens a `gpu_foreign_client`
+  issue. Linux lets a process read only its own user's open files, so on
+  almost every host some processes (root's display server, system services)
+  can't be read, and the run records "not known" rather than "none". The
+  read needs `CAP_SYS_PTRACE` or running as root; play_launch asks for
+  neither. To settle the question on a deployed board, check once by hand:
+  `sudo fuser -v /dev/nvgpu/igpu0/* /dev/nvhost-gpu` lists every holder.
+
+Where interception is on, play_launch also preloads `libplay_launch_gpu.so`
+into every node and container, after the interceptor (`interception.gpu`:
+`auto`, the default, does so only on a host with an accelerator; `on` and
+`off` force it). It wraps the CUDA driver's entry points, however a process
+reaches them (linked directly, through `dlsym`, or through
+`cuGetProcAddress`, which the CUDA runtime uses), and changes nothing they
+do. Two things come of it:
+
+- **Segments.** A segment is a stream's work from its first enqueue (a
+  kernel or graph launch, an asynchronous copy) to the moment the process
+  sees it complete (a synchronisation returns, or a query says it is done).
+  `interception/gpu.json` has each process's count and longest, a largest
+  seen, never a bound.
+- **Late contexts.** Creating a GPU context disturbs work already running on
+  the device, by about 100 ms on Orin. A context created after startup
+  completes opens a `gpu_context_late` issue naming the process, and fails
+  `accelerator_contexts`. Create every context during startup, for
+  example by initialising CUDA in a node's constructor.
+
+All three are written to `premises.json` as `accelerator_clocks`,
+`accelerator_exclusive` and `accelerator_contexts`. For now they are
+evidence: no response-time bound rests on them until a contract can state an
+accelerator as a resource. The clock and other-user issues are warnings where
+the plan has real-time nodes, and information otherwise; a late context is
+always a warning.
+
 ## Full config reference
 
 ```yaml

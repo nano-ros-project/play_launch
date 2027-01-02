@@ -49,6 +49,9 @@ pub struct HostModel {
     pub core_types: BTreeMap<String, Vec<u32>>,
     /// Interrupts that have fired since boot.
     pub interrupts: Vec<Interrupt>,
+    /// The accelerators' frequency controls (#714), where the host has any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accelerators: Vec<crate::health::accelerator::Device>,
 }
 
 /// One way the host is weaker than a real-time bound needs.
@@ -172,6 +175,7 @@ pub(crate) fn read(root: &Path) -> HostModel {
         }
     }
     m.core_siblings = siblings.into_iter().collect();
+    m.accelerators = crate::health::accelerator::devices(root);
     m.core_types = core_types(&cpus, get);
     m.interrupts = get("proc/interrupts")
         .map(|t| fired_interrupts(&t))

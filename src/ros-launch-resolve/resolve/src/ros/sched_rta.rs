@@ -7240,6 +7240,10 @@ impl Responses {
                             && q.premise != DISPATCH_LAG_PREMISE
                             && q.premise != CLUSTER_INTERRUPTS_PREMISE
                             && q.premise != POOL_CONFINED_PREMISE
+                            // #714: evidence only, until a resource is stated.
+                            && q.premise != "accelerator_clocks"
+                            && q.premise != "accelerator_exclusive"
+                            && q.premise != "accelerator_contexts"
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();

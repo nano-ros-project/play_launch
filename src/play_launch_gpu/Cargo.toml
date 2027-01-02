@@ -1,0 +1,17 @@
+[package]
+name = "play_launch_gpu"
+version = "0.1.0"
+edition = "2024"
+description = "LD_PRELOAD library that times a process's GPU segments and notes its GPU contexts"
+license = "Apache-2.0"
+
+# The shipped library is src/gpu.c compiled alone (`just build-gpu`). This
+# crate's tests build it the same way, with a stub libcuda and programs that
+# reach the stub the three ways a real process does, and run them preloaded.
+[lib]
+crate-type = ["rlib"]
+
+# Not part of the main workspace: built standalone (no colcon deps).
+[workspace]
+
+[dependencies]

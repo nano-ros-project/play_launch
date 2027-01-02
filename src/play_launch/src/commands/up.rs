@@ -1312,6 +1312,18 @@ pub(crate) async fn play(
                         ),
                     }
                 }
+                // #714: GPU segments and contexts, after the interceptor in
+                // LD_PRELOAD, in every node and container (an isolated
+                // container's composables inherit it).
+                if let Some(lib) = crate::interception::gpu::decide(runtime_config.interception.gpu)
+                {
+                    for ctx in &mut pure_node_contexts {
+                        crate::interception::gpu::inject(&mut ctx.cmdline.env, &lib);
+                    }
+                    for ctx in &mut container_contexts {
+                        crate::interception::gpu::inject(&mut ctx.node_context.cmdline.env, &lib);
+                    }
+                }
                 debug!(
                     "Interception: {} consumers created",
                     interception_consumers.len()

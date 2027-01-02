@@ -1377,6 +1377,8 @@ impl RuleEngine {
                 | EventKind::ThreadStart
                 | EventKind::LockBlocked
                 | EventKind::YieldTally
+                | EventKind::GpuSegments
+                | EventKind::GpuContext
         ) {
             return;
         }
@@ -1883,6 +1885,8 @@ impl RuleEngine {
             | EventKind::ThreadStart
             | EventKind::LockBlocked
             | EventKind::YieldTally
+            | EventKind::GpuSegments
+            | EventKind::GpuContext
             | EventKind::FirstSpin
             | EventKind::ServiceClientInit
             | EventKind::ServiceServerInit
