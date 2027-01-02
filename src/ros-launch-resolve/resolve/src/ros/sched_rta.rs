@@ -17603,9 +17603,87 @@ overrides:
         let x = run(LAUNCH, &contract, PLAN, &without, false);
         assert!(x.cases.is_empty(), "{}", x.certificates().unwrap());
         assert_eq!(figure(&x, "/lidar"), None, "{}", x.render());
+        // A ceiling lock stated as one (`longest`): every thread, the pool's
+        // workers among them, is taken to hold it at most that long, so the
+        // case charges it, pool or not.
+        let ceiling: Vec<String> = q
+            .iter()
+            .map(|t| {
+                t.replace(
+                    "middleware_locks: { longest: 0us",
+                    "middleware_locks: { longest: 40us",
+                )
+                .replace("protocol: ceiling }", "protocol: ceiling, nested: false }")
+            })
+            .collect();
+        assert_ne!(ceiling, q);
+        let mut with: Vec<&str> = ceiling.iter().map(String::as_str).collect();
+        with.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let l = run(LAUNCH, &contract, PLAN, &with, false);
+        above_a_pool(&l, &["/lidar"], &["/detect"]);
+        let blocking: Vec<u64> = l
+            .cases
+            .iter()
+            .flat_map(|(c, _)| {
+                serde_json::to_value(c).unwrap()["claims"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            })
+            .map(|c| c["found"]["blocking"].as_u64().unwrap())
+            .collect();
+        assert!(
+            !blocking.is_empty() && blocking.iter().all(|&b| b == 40_000),
+            "the lock's hold: {blocking:?}"
+        );
+        // Locks stated one by one, each process's taken by its executor and
+        // its middleware thread (which runs at its process's priority). The
+        // pool's own middleware thread is then a task at the pool's priority,
+        // so on one CPU the case is refused by condition 1, naming the pool.
+        let listed = |plan: &str| {
+            let terms = listed_terms("ceiling", ", nested: false", [30, 20, 25]).replacen(
+                "terms:\n",
+                "terms:\n  executor_handoff: { longest: 100us, source: test }\n",
+                1,
+            );
+            let host = [hosts::model("6.8.0-rt", true, -1), terms];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(LAUNCH, &contract, plan, &host, false)
+        };
+        let one = listed(PLAN);
+        assert!(one.cases.is_empty(), "{}", one.certificates().unwrap());
+        assert!(
+            matches!(kind(&one, "/lidar"), Kind::Bounded { why, .. }
+                if why.contains("/detect#rx at priority 20 is not more urgent")),
+            "{:?}",
+            kind(&one, "/lidar")
+        );
+        // A pool free on CPUs 2 and 3 is a thread of no one CPU, so a lock it
+        // takes with a thread on CPU 2 has no bound there: the CPU's
+        // blocking is missing and it has no case, never one with that lock
+        // at 0.
+        let spread = PLAN.replace("priority: 20, core: 2,", "priority: 20, cpus: [2, 3],");
+        assert_ne!(spread, PLAN);
+        let x = listed(&spread);
+        assert!(x.cases.is_empty(), "{}", x.certificates().unwrap());
+        assert!(
+            x.render()
+                .contains("/detect takes it, and is not a real-time thread"),
+            "{}",
+            x.render()
+        );
         let Some(exe) = real_checker("a_case_leaves_out_a_pool_only_below_every_task") else {
             return;
         };
+        // The checker accepts the charged hold, and lidar is proved with it.
+        let mut checked_locks = l.clone();
+        checked_locks.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(
+            matches!(kind(&checked_locks, "/lidar"), Kind::Proved { .. }),
+            "{:?} {:?}",
+            kind(&checked_locks, "/lidar"),
+            checked_locks.lean
+        );
         let mut checked = r.clone();
         checked.check_with_lean(&Checker::Found(exe));
         assert!(

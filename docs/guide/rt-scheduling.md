@@ -2132,8 +2132,21 @@ again, whether or not anything is ready; the worker that ran it signals the
 executor and asks for the lock; and a worker that gets the lock goes back to
 waiting. A figure that leaves out the look is too low. State that as
 `terms.executor_handoff` in a `--host` file. Without it, such a node is NOT
-BOUNDED, naming the term. Its bounds are never proved, and nothing else on its
-CPU is proved either, since no certificate states such an executor. Under
+BOUNDED, naming the term. Its bounds are never proved, since no certificate
+states such an executor. What else is on its CPU can be proved only where all of
+it is more urgent than the executor: the CPU's certificate then leaves the
+executor out, as it leaves out any less urgent thread. A thread at or below the
+executor's priority keeps the CPU from a certificate, naming the executor.
+
+On one CPU a `component_container_mt` gains nothing but concurrency for a
+callback that waits on another callback of its own executor (a
+`SyncParametersClient`, `rclcpp::wait_for_message`, an action client's
+`spin_until_future_complete`, any future another callback completes). No
+contract can state that none of its callbacks waits so, so play_launch does not
+change its executor. If its composables have no such wait, use
+`component_container`, whose real-time callbacks run by rank and can be proved.
+Otherwise give the container several CPUs, so play_launch pins it (below).
+Under
 `SCHED_RR` it is NOT BOUNDED: a slice that expires puts the running worker behind
 another, which can start a callback. Until 2026-12-28, an isolated composable of a
 multi-threaded container was analysed as one thread with nothing charged for
