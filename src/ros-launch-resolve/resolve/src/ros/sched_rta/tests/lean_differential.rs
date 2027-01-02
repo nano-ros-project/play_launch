@@ -218,7 +218,7 @@ fn claimed(r: &Responses) -> Vec<(String, usize, String, bool)> {
     for (case, names) in &r.cases {
         add(&case.id, case, names, false);
     }
-    for (system, names) in &r.systems {
+    for (system, names) in r.joined_by_streams() {
         for (case, names) in system.cases.iter().zip(names) {
             add(&case.id, case, names, true);
         }

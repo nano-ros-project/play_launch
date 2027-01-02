@@ -771,6 +771,11 @@ three containers:
   cycles (`gc` and `dq.user` wake each other), which ros-contract #239's
   rule refuses, so those roles stay unstated unless the cycle is broken by a
   timeout arm.
+- `play_launch measure` prints, under each thread another thread woke, a
+  line naming its wakers with their roles where they are tasks (or `not a
+  task`, `not measured`, another process), and then each cycle among a
+  process's signalers by thread name. They are comments: #239's key is not
+  in the pinned ros-contract.
 - **Not covered.**
   - Coalescing: a condition variable signaled while its waiter is busy
     makes no system call, so the number of signals one wake served is not

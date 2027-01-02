@@ -1,0 +1,1 @@
+- **Added:** `play_launch measure` now lists, under each middleware thread another thread woke, who woke it and how often, naming each waker's role where it is a task (#684). It also names any cycle among them, which ros-contract #239's proposed `unit: wait` refuses. These are comments only: that key is not in the pinned ros-contract.

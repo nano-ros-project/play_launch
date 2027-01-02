@@ -779,7 +779,9 @@ pub struct Responses {
     pub cases: Vec<(Case, Vec<String>)>,
     /// The CPUs whose callbacks messages release, as one system with its
     /// streams (ros-contract format 6, #234), with the callback of each task
-    /// of each case.
+    /// of each case. Where no message joins two CPUs, at most one system with
+    /// no stream, for its routes alone (#681): its cases are `cases` again,
+    /// written and answered there ([`Self::joined_by_streams`]).
     pub systems: Vec<(SystemCase, Vec<Vec<String>>)>,
     /// Each of `systems` with its streams restated from its own claims
     /// (#206, [`joint::restate`]).
@@ -1361,6 +1363,9 @@ struct Builder<'a> {
     cases: std::cell::RefCell<Vec<(Case, Vec<String>)>>,
     /// As [`Responses::systems`].
     systems: std::cell::RefCell<Vec<(SystemCase, Vec<Vec<String>>)>>,
+    /// Where no message joins two CPUs, every CPU's case as one system with
+    /// no stream, for the routes alone (#681, [`attach_routes`]).
+    joinable: std::cell::RefCell<Option<(SystemCase, Vec<Vec<String>>)>>,
     /// As [`Responses::restated`] and [`Responses::before_wake`].
     restated: std::cell::RefCell<Vec<RestatedSystem>>,
     /// As [`Responses::trees`].
@@ -1558,6 +1563,22 @@ impl<'a> Builder<'a> {
             }
         }
         if streams.is_empty() {
+            // A route's cache streams can still need the CPUs in one system
+            // (#681): kept aside, and written only where a route is.
+            // `case` and not `all`: with no stream, no claim beside a
+            // message's releases is proved here.
+            *self.joinable.borrow_mut() = Some((
+                certificate::system_case(
+                    "system",
+                    Producer {
+                        name: "play_launch check".into(),
+                        version: crate::producer::DEFAULT_VERSION.into(),
+                    },
+                    parts.iter().map(|p| p.case.clone()).collect(),
+                    Vec::new(),
+                ),
+                parts.iter().map(|p| p.names.clone()).collect(),
+            ));
             let mut cases = self.cases.borrow_mut();
             for part in parts {
                 if !part.case.claims.is_empty() {
@@ -1948,6 +1969,7 @@ impl<'a> Builder<'a> {
             messages: Default::default(),
             cases: Default::default(),
             systems: Default::default(),
+            joinable: Default::default(),
             restated: Default::default(),
             trees: Default::default(),
             before_wake: Default::default(),
@@ -5712,11 +5734,11 @@ pub(super) fn responses_of(
     out.trees = builder.trees.take();
     out.before_wake = builder.before_wake.take();
     out.wake = builder.latency().unwrap_or_default();
-    attach_routes(&mut out);
+    out.cluster_callbacks = builder.cluster_callbacks.take();
+    attach_routes(&mut out, builder.joinable.take());
     out.pool_twins = builder.pool_twins.take();
     out.loose_concurrency = builder.loose_concurrency.take();
     out.clusters = builder.clusters.take();
-    out.cluster_callbacks = builder.cluster_callbacks.take();
     // What backs each callback a cluster bounds (#648), until a checker
     // answers.
     for p in &mut out.paths {
@@ -5948,13 +5970,22 @@ fn chains(
 /// ros-contract format 7): its first charged hop's task, then the stream
 /// from each hop to the next, with the chain's `max_latency` as the bound.
 /// A chain that cannot be written records why in [`ChainResponse::lean`].
-fn attach_routes(out: &mut Responses) {
+///
+/// Where no message joins two CPUs there is no such system, and the routes
+/// are written into `joinable`, every CPU's case with no stream between them
+/// (#681): a cache stream needs its writer and its reader in one system and
+/// releases neither. It is kept only where a route is written.
+fn attach_routes(out: &mut Responses, joinable: Option<(SystemCase, Vec<Vec<String>>)>) {
+    let joined = out.systems.is_empty();
+    if joined {
+        out.systems.extend(joinable);
+    }
     for (c, chain) in out.chains.iter_mut().enumerate() {
         if let Err(why) = &chain.shape {
             chain.lean = Some(RouteVerdict::NotWritten(why.clone()));
             continue;
         }
-        let written = route_of(chain, &out.paths, &mut out.systems);
+        let written = route_of(chain, &out.paths, &out.cluster_callbacks, &mut out.systems);
         match written {
             Ok((system, route, legs, total, entry)) => out.routes.push(RouteCase {
                 chain: c,
@@ -5967,6 +5998,36 @@ fn attach_routes(out: &mut Responses) {
             Err(why) => chain.lean = Some(RouteVerdict::NotWritten(why)),
         }
     }
+    if joined && out.routes.is_empty() {
+        out.systems.clear();
+    }
+}
+
+/// Why no CPU's certificate has a task for the callback `name`, so that no
+/// route can cross it (#681).
+fn no_task(name: &str, paths: &[PathResponse], clusters: &ClusterCallbacks) -> String {
+    if let Some((set, ..)) = clusters.get(name) {
+        let cpus: Vec<String> = set.iter().map(u32::to_string).collect();
+        return format!(
+            "{name} runs on the cluster of CPUs {}, which is certified alone (format 12), and no \
+             format joins a cluster to another CPU's case",
+            cpus.join(", ")
+        );
+    }
+    let why = paths
+        .iter()
+        .find(|p| p.callbacks.iter().any(|c| c == name))
+        .and_then(|p| match (&p.kind, &p.outcome) {
+            (Kind::Bounded { why, .. }, _) => Some(why.clone()),
+            (_, Outcome::Unbounded { missing, .. }) if !missing.is_empty() => {
+                Some(format!("its response time needs {}", missing.join("; ")))
+            }
+            _ => None,
+        });
+    format!(
+        "{name}'s CPU has no certificate for the route to cross{}",
+        why.map_or(String::new(), |w| format!(": {w}"))
+    )
 }
 
 /// `chain`'s route in one of `systems`: (system, its index, whether it is a
@@ -5981,6 +6042,7 @@ fn attach_routes(out: &mut Responses) {
 fn route_of(
     chain: &ChainResponse,
     paths: &[PathResponse],
+    clusters: &ClusterCallbacks,
     systems: &mut [(SystemCase, Vec<Vec<String>>)],
 ) -> Result<(usize, usize, bool, Ns, Option<Ns>), String> {
     /// The cache a task reads the task before it through, with the link's
@@ -6001,7 +6063,13 @@ fn route_of(
         let p = paths
             .iter()
             .find(|p| p.node == node && p.path == path)
-            .ok_or_else(|| format!("{node}/{path} has no response time"))?;
+            .ok_or_else(|| {
+                if paths.iter().any(|p| p.node == node) {
+                    format!("{node}/{path} has no response time")
+                } else {
+                    format!("{node} is not a real-time node, and a cache's writer is a task")
+                }
+            })?;
         let [one] = p.callbacks.as_slice() else {
             return Err(format!(
                 "{node}/{path} is not one callback, so not one task"
@@ -6105,9 +6173,7 @@ fn route_of(
         .iter()
         .position(|(_, names)| place(names, first).is_some())
     else {
-        return Err(format!(
-            "{first} is in no system of CPUs joined by streams, so format 7 has no task for it"
-        ));
+        return Err(no_task(first, paths, clusters));
     };
     let (system, names) = &mut systems[s];
     // Each run of tasks is a route leg; each leg between them is external.
@@ -6244,7 +6310,7 @@ fn route_of(
                     Some(k) if i == 0 => Some(system.streams[ix(k)].consumer),
                     _ => place(names, name),
                 }
-                .ok_or_else(|| format!("{name} is not in the system its route starts in"))?;
+                .ok_or_else(|| no_task(name, paths, clusters))?;
                 if system.claimed(end).is_none() {
                     return Err(format!("{name} has no claim to check"));
                 }
@@ -7144,7 +7210,9 @@ impl Responses {
         // Each system judged jointly (format 13), and its routes in a format
         // 7 copy, since format 13 takes none.
         for (s, _) in &self.systems {
-            put(&s.plain_joint())?;
+            if !s.streams.is_empty() {
+                put(&s.plain_joint())?;
+            }
             if let Some(copy) = s.routes_copy() {
                 put(&copy)?;
             }
@@ -7178,13 +7246,18 @@ impl Responses {
         Ok(out)
     }
 
+    /// The systems whose CPUs messages join. One with no stream is for its
+    /// routes alone (#681), and its claims are answered in `cases`.
+    fn joined_by_streams(&self) -> impl Iterator<Item = &(SystemCase, Vec<Vec<String>>)> {
+        self.systems.iter().filter(|(s, _)| !s.streams.is_empty())
+    }
+
     /// Every case, each with the callback of each task: those written alone,
     /// then those of each system.
     pub fn all_cases(&self) -> impl Iterator<Item = (&Case, &Vec<String>)> {
         let alone = self.cases.iter().map(|(c, n)| (c, n));
         let systems = self
-            .systems
-            .iter()
+            .joined_by_streams()
             .flat_map(|(s, names)| s.cases.iter().zip(names));
         alone.chain(systems)
     }
@@ -7372,7 +7445,7 @@ impl Responses {
         let mut by_stream: BTreeMap<&str, String> = BTreeMap::new();
         // The callbacks whose answer in `by_callback` came from a system.
         let mut from_systems: BTreeSet<&str> = BTreeSet::new();
-        for (system, names) in &self.systems {
+        for (system, names) in self.systems.iter().filter(|(s, _)| !s.streams.is_empty()) {
             for (case, names) in system.cases.iter().zip(names) {
                 for claim in &case.claims {
                     let answer = said(&case.id, ix(claim.task));
@@ -14679,7 +14752,8 @@ overrides:
                         for (s, _) in &mut systems {
                             s.routes = None;
                         }
-                        let (s, ..) = route_of(&chain, &r.paths, &mut systems).unwrap();
+                        let (s, ..) =
+                            route_of(&chain, &r.paths, &r.cluster_callbacks, &mut systems).unwrap();
                         let (system, names) = &systems[s];
                         let route = &system.route_list()[0];
                         let entry = &system.streams[ix(route.entry.unwrap())];
@@ -14998,6 +15072,217 @@ overrides:
             matches!(&stop.lean, Some(RouteVerdict::Unknown(w)) if w.contains("out_of_order")),
             "{:?}",
             stop.lean
+        );
+    }
+
+    /// #681: lidar, detect and brake each on a CPU of its own, and both
+    /// hops read through a cache. Each subscription states an arrival curve,
+    /// so no message joins two CPUs and no system has a stream.
+    fn caches_alone() -> (String, String) {
+        let hop = |c: &str, from: &str, to: &str| {
+            let out = c.replace(from, to);
+            assert_ne!(out, c, "{from}");
+            out
+        };
+        let c = hop(
+            CONTRACT,
+            "sub: { scan: { link: local } }",
+            "sub: { scan: { link: local, sampled: true, arrival_curve: { rate: 200Hz, burst: 1 } } }",
+        );
+        let c = hop(
+            &c,
+            "detect: { trigger: { input: [scan] },",
+            "detect: { trigger: { timer: { rate: 200Hz } }, reads: [scan],",
+        );
+        let c = hop(
+            &c,
+            "sub: { obstacles: { link: local } }",
+            "sub: { obstacles: { link: local, sampled: true, arrival_curve: { rate: 200Hz, \
+             burst: 1 } } }",
+        );
+        let c = hop(
+            &c,
+            "brake: { trigger: { input: [obstacles] },",
+            "brake: { trigger: { timer: { rate: 200Hz } }, reads: [obstacles],",
+        );
+        let p = hop(
+            PLAN,
+            "priority: 20, core: 2, budget: 8ms",
+            "priority: 20, core: 3, budget: 1ms",
+        );
+        let p = hop(
+            &p,
+            "priority: 25, core: 2, budget: 3ms",
+            "priority: 25, core: 4, budget: 1ms",
+        );
+        (c, p)
+    }
+
+    /// #681: a route over caches alone is certified though no message joins
+    /// its CPUs: their cases are one system with no stream, written for the
+    /// route only, and each CPU keeps its own line and answer.
+    #[test]
+    fn a_route_over_caches_alone_joins_its_cpus() {
+        let (c, p) = caches_alone();
+        let fresh = || on_quiet(&c, &p);
+        let r = fresh();
+        let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+        assert!(stop.lean.is_none(), "{:?}", stop.lean);
+        assert_eq!((r.cases.len(), r.systems.len(), r.routes.len()), (3, 1, 1));
+        assert!(r.systems[0].0.streams.is_empty());
+        // lidar 2 + 1, wait 5 + detect 2 + 1, wait 5 + brake 2.
+        assert_eq!(r.routes[0].total, 18_000_000);
+        // Three lone cases and the route's copy: no joint line of no stream,
+        // and no case counted twice.
+        let lines = r.certificates().unwrap();
+        assert_eq!(lines.lines().count(), 4, "{lines}");
+        assert!(!lines.contains("\"format\":13"), "{lines}");
+        assert_eq!(r.all_cases().count(), 3);
+
+        let Some(exe) = real_checker("a_route_over_caches_alone_joins_its_cpus") else {
+            return;
+        };
+        let checked = |mut r: Responses| {
+            r.check_with_lean(&Checker::Found(exe.clone()));
+            r.chains
+                .into_iter()
+                .find(|c| c.name == "stop")
+                .unwrap()
+                .lean
+                .unwrap()
+        };
+        let v = checked(fresh());
+        assert!(
+            matches!(&v, RouteVerdict::Certified { total: 18_000_000, proved: true, lossless, clocks, .. }
+                if lossless.len() == 2 && clocks == &["/detect/detect", "/brake/brake"]),
+            "{v:?}"
+        );
+        // A bound one nanosecond below the total is not certified.
+        let mut tight = fresh();
+        tight.systems[0].0.routes.as_mut().unwrap()[0].bound = 18_000_000 - 1;
+        let v = checked(tight);
+        assert!(matches!(v, RouteVerdict::Exceeds { .. }), "{v:?}");
+        // Nor is the route where its writer's claim is below its response: the
+        // joined case is the CPU's own, checked again there.
+        let mut low = fresh();
+        let writer = low.systems[0].0.cache_streams.as_ref().unwrap()[0].producer;
+        for k in &mut low.systems[0].0.cases[ix(writer.case)].claims {
+            k.r -= 1;
+        }
+        low.routes[0].total -= 1;
+        let v = checked(low);
+        assert!(
+            matches!(&v, RouteVerdict::Unknown(w) if w.contains("did not bound /lidar/sample")),
+            "{v:?}"
+        );
+    }
+
+    /// #681: a plan with no stream writes every route, not only a cached
+    /// one. With each subscription released by its own arrival curve, detect
+    /// to brake is a curve hop (format 22), and a chain that ends at detect is
+    /// a route of one callback (format 7).
+    #[test]
+    fn a_plan_with_no_stream_writes_curve_and_one_callback_routes() {
+        let curve = |c: &str, sub: &str| {
+            let from = format!("sub: {{ {sub}: {{ link: local }} }}");
+            assert!(c.contains(&from), "{sub}");
+            c.replace(
+                &from,
+                &format!(
+                    "sub: {{ {sub}: {{ link: local, arrival_curve: {{ rate: 50Hz, burst: 1 }} }} }}"
+                ),
+            )
+        };
+        let curved = curve(&curve(CONTRACT, "scan"), "obstacles");
+        let one = curved.replace(
+            "input: [/scan] }, output: [/cmd]",
+            "input: [/scan] }, output: [/obstacles]",
+        );
+        assert_ne!(one, curved);
+        let (_, plan) = caches_alone();
+        // The link into detect is off the bound, and counted beside it. Curve
+        // hop: detect 1 + link 1 + brake 1. One callback: detect 1.
+        for (what, c, format, hops, total) in [
+            ("curve", &curved, 22, 1, 3_000_000),
+            ("one callback", &one, 7, 0, 1_000_000),
+        ] {
+            let r = on_quiet(c, &plan);
+            let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+            assert!(stop.lean.is_none(), "{what}: {:?}", stop.lean);
+            let system = &r.systems[0].0;
+            assert!(system.streams.is_empty(), "{what}");
+            let route = &system.route_list()[0];
+            let on = route.hops.as_deref().unwrap_or_default();
+            assert!(
+                on.len() == hops && on.iter().all(|h| matches!(h, certificate::Hop::Curve(_))),
+                "{what}: {on:?}"
+            );
+            assert_eq!(r.routes[0].total, total, "{what}");
+            assert_eq!(system.routes_copy().unwrap().format, format, "{what}");
+
+            let Some(exe) =
+                real_checker("a_plan_with_no_stream_writes_curve_and_one_callback_routes")
+            else {
+                return;
+            };
+            let at = |bound: Ns| {
+                let mut r = r.clone();
+                r.systems[0].0.routes.as_mut().unwrap()[0].bound = bound;
+                r.check_with_lean(&Checker::Found(exe.clone()));
+                assert!(
+                    r.lean_rejected.is_empty() || bound < total,
+                    "{what}: {:?}",
+                    r.lean_rejected
+                );
+                let stop = r.chains.into_iter().find(|c| c.name == "stop").unwrap();
+                stop.lean.unwrap()
+            };
+            // Exactly the total is certified, one nanosecond less is not.
+            let v = at(total);
+            assert!(
+                matches!(&v, RouteVerdict::Certified { proved: true, curves, .. }
+                    if curves.len() == hops),
+                "{what}: {v:?}"
+            );
+            let v = at(total - 1);
+            assert!(matches!(v, RouteVerdict::Exceeds { .. }), "{what}: {v:?}");
+        }
+    }
+
+    /// #681: a cache whose writer has no case on one CPU is refused, and the
+    /// refusal says why: the writer is not real-time, runs on a cluster, or
+    /// its CPU has no certificate.
+    #[test]
+    fn a_cache_writer_with_no_case_to_join_is_refused_by_name() {
+        let (c, p) = caches_alone();
+        let why = |p: &str| {
+            let r = on_quiet(&c, p);
+            assert!(r.systems.is_empty() && r.routes.is_empty());
+            let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+            match &stop.lean {
+                Some(RouteVerdict::NotWritten(w)) => w.clone(),
+                v => panic!("{v:?}"),
+            }
+        };
+        let lidar = "  lidar: { sched_class: SCHED_FIFO, priority: 30, core: 2, budget: 2ms }\n";
+        assert!(p.contains(lidar));
+        assert_eq!(
+            why(&p.replace(lidar, "")),
+            "the writer of the cache /detect/scan: /lidar is not a real-time node, and a \
+             cache's writer is a task"
+        );
+        assert_eq!(
+            why(&p.replace("priority: 30, core: 2", "priority: 30, cpus: [6, 7]")),
+            "/lidar/sample runs on the cluster of CPUs 6, 7, which is certified alone (format \
+             12), and no format joins a cluster to another CPU's case"
+        );
+        let w = why(&p.replace("core: 2, budget: 2ms", "core: 2"));
+        assert!(
+            w.starts_with(
+                "/lidar/sample's CPU has no certificate for the route to cross: its response \
+                 time needs "
+            ) && w.contains("budget"),
+            "{w}"
         );
     }
 
@@ -15846,7 +16131,8 @@ overrides:
         for (s, _) in &mut systems {
             s.routes = None;
         }
-        let (_, _, _, total, _) = route_of(&chain, &r.paths, &mut systems).unwrap();
+        let (_, _, _, total, _) =
+            route_of(&chain, &r.paths, &r.cluster_callbacks, &mut systems).unwrap();
         assert_eq!(total, r.routes[0].total);
         let want = systems[0].0.route_list()[0].clone();
         // A path of the hop's node that is not the hop, listed first.
@@ -15875,7 +16161,7 @@ overrides:
         for (s, _) in &mut systems {
             s.routes = None;
         }
-        route_of(&chain, &paths, &mut systems).unwrap();
+        route_of(&chain, &paths, &ClusterCallbacks::new(), &mut systems).unwrap();
         let got = &systems[0].0.route_list()[0];
         assert_eq!(got.start, want.start);
         assert_eq!(got.streams, vec![want.streams[0] + 1]);
