@@ -861,6 +861,11 @@ pub struct CheckArgs {
     /// Only meaningful together with a resolved scheduling platform file
     /// (`--sched`, or one resolved via the overlay/provider channels) — a
     /// no-op note is printed otherwise (not an error).
+    ///
+    /// Then the same times under a safety assessor's names: FDTI and FRTI
+    /// against the FTTI, each event chain's reaction time and the separation
+    /// distance, each with how it is known (certified, computed, assumed or
+    /// not bounded).
     #[arg(long)]
     pub explain: bool,
 

@@ -520,6 +520,40 @@ pub struct LevelBudget {
     /// The level's own deadline, `modes.<m>.within` (rlm v0.3.18), judged
     /// against `total_ms` beside `ftti_ms` (`level-within`).
     pub within_ms: Option<f64>,
+    /// How DETECT was derived, in words.
+    pub fdti_why: String,
+    /// How many of `terms`, from the first, are DETECT's.
+    pub fdti_terms: usize,
+    /// The waits for a clock inside ROUTE: the path that waits, and how
+    /// long. Empty where a call's failure branch is ROUTE.
+    pub route_waits: Vec<(String, f64)>,
+}
+
+/// Which part of a level's fault reaction time a [`LevelGap`] is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GapPart {
+    Detection,
+    Reaction,
+    Settle,
+}
+
+/// A fact the fault-reaction arithmetic did not have (play_launch #717).
+///
+/// The budget rows read some unstated facts as no time at all: a hop with no
+/// `max_latency`, a level with no settle. A reader who takes the row's total
+/// for a bound has to be told, so each place that does it says so here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LevelGap {
+    pub scope_id: usize,
+    pub hazard: String,
+    /// The level it concerns; `None` for every level of the hazard.
+    pub rung: Option<String>,
+    pub part: GapPart,
+    pub why: String,
+    /// The language takes the missing fact as no time (a delivery with no
+    /// `max_transport`, a timer with no `jitter`): an assumption under the
+    /// total, where any other gap leaves the level with no bound.
+    pub assumed: bool,
 }
 
 /// A stated budget in a contract (phase 10 B7): the scope whose manifest
@@ -641,6 +675,14 @@ pub struct ManifestIndex {
     /// The fault-reaction arithmetic per (hazard, rung), for `--explain`
     /// (phase 83).
     pub budgets: Vec<LevelBudget>,
+    /// The levels each hazard falls through, in order, as (scope, hazard,
+    /// level): a level the fault removes is left out, one with no budget row
+    /// is not.
+    pub hazard_levels: Vec<(usize, String, String)>,
+    /// What the budget rows read as no time for want of a fact.
+    pub level_gaps: Vec<LevelGap>,
+    /// The extension checks that compare two lengths, for `--explain`.
+    pub distance_checks: Vec<super::extensions::DistanceCheck>,
     /// R per service client, keyed `<node FQN>/<endpoint>`: the route the
     /// walk charged the reaction its `on_timeout` falls to, the largest over
     /// the hazards whose walk crosses it (play_launch #187). It reaches the
@@ -2751,6 +2793,75 @@ pub(crate) struct ReactionWalk {
     /// The cycles the walk met and did not follow round (#23), each as the
     /// paths of one lap, `node/path -> ... -> node/path`, smallest first.
     pub(crate) cycles: BTreeSet<String>,
+    /// The facts `route_ms` reads as 0 because no one states them, on any
+    /// branch: a shorter branch with an unknown hop may be the longer one.
+    pub(crate) missing: BTreeSet<String>,
+}
+
+/// The waits for a clock on a route, as [`LevelBudget::route_waits`]: without
+/// the timer's jitter, which is a stated term of its own.
+fn route_waits(walk: Option<&ReactionWalk>) -> Vec<(String, f64)> {
+    walk.iter()
+        .flat_map(|w| &w.hops)
+        .filter_map(|h| {
+            let ms = h.sampling_ms? - h.jitter_ms.unwrap_or(0.0);
+            Some((format!("{}/{}", h.node, h.path), ms))
+        })
+        .collect()
+}
+
+/// What a walked route takes as no time because the language says an absent
+/// fact contributes nothing there: a delivery with no `max_transport`, a
+/// timer with no `jitter`.
+fn route_assumes(w: &ReactionWalk, after_deadline: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if !after_deadline
+        && w.link.is_none()
+        && let Some(h) = w.hops.first()
+    {
+        out.push(format!("the delivery of the monitored topic to {}", h.node));
+    }
+    for pair in w.hops.windows(2) {
+        let [from, to] = pair else { continue };
+        let called = w
+            .calls
+            .iter()
+            .any(|c| c.on_route && !c.continues && c.node == from.node);
+        if from.node != to.node && !called {
+            out.push(format!("the delivery from {} to {}", from.node, to.node));
+        }
+    }
+    for c in &w.calls {
+        if c.on_route && c.transport_from == "none" {
+            out.push(format!(
+                "the request from {} to {}",
+                c.client_ref(),
+                c.service
+            ));
+        }
+    }
+    for h in w.hops.iter().filter(|h| h.jitter_unstated) {
+        out.push(format!("how late {}/{} can be released", h.node, h.path));
+    }
+    out
+}
+
+/// What one level's reaction lacks: the route's, each call's, and the settle.
+fn note_gaps(
+    gaps: &mut Vec<LevelGap>,
+    (h, rung): (&ResolvedHazard, &str),
+    part: GapPart,
+    assumed: bool,
+    why: impl IntoIterator<Item = String>,
+) {
+    gaps.extend(why.into_iter().map(|why| LevelGap {
+        scope_id: h.scope_id,
+        hazard: h.name.clone(),
+        rung: (!rung.is_empty()).then(|| rung.to_string()),
+        part,
+        why,
+        assumed,
+    }));
 }
 
 fn route_nodes(walk: Option<&ReactionWalk>) -> Vec<String> {
@@ -2781,6 +2892,9 @@ pub(crate) struct CallCross {
     /// the response leg).
     pub(crate) continues: bool,
     pub(crate) wait_ms: f64,
+    /// A blocking call's server states no bound on its response, so
+    /// `wait_ms` holds none.
+    pub(crate) response_unknown: bool,
     /// On the longest branch, whose number `route_ms` is. A call kept from
     /// a shorter branch is judged, but its charges are not in the route.
     pub(crate) on_route: bool,
@@ -2825,6 +2939,9 @@ fn keep_by(best: &mut Option<ReactionWalk>, mut cand: ReactionWalk, fewest_reads
             let cycles: BTreeSet<String> = b.cycles.union(&cand.cycles).cloned().collect();
             b.cycles = cycles.clone();
             cand.cycles = cycles;
+            let missing: BTreeSet<String> = b.missing.union(&cand.missing).cloned().collect();
+            b.missing = missing.clone();
+            cand.missing = missing;
             let cand_wins = wins(b, &cand);
             let (mut winner, loser) = if cand_wins {
                 (
@@ -2972,6 +3089,9 @@ pub(crate) struct ReactionHop {
     /// sampling period above. `dwell-expiry` reads the first hop's, because
     /// after a window that hop is the node noticing the deadline (phase 84).
     pub(crate) ms: f64,
+    /// It waits for a release whose jitter no one states, so the wait is
+    /// charged as if the release were never late.
+    pub(crate) jitter_unstated: bool,
 }
 
 impl std::fmt::Display for ReactionHop {
@@ -3266,12 +3386,27 @@ fn walk_with(
             _ => (None, None),
         };
         let hop_ms = path.path.max_latency.ms().unwrap_or(0.0) + sampling_ms.unwrap_or(0.0);
+        let mut missing: BTreeSet<String> = BTreeSet::new();
+        if path.path.max_latency.ms().is_none() {
+            missing.insert(format!(
+                "{node_fqn}/{} states no max_latency",
+                path.path_name
+            ));
+        }
+        if sampled && sampling_ms.is_none() {
+            missing.insert(format!(
+                "how long {node_fqn}/{} waits before it reads its input is not known",
+                path.path_name
+            ));
+        }
         let hop = ReactionHop {
             node: node_fqn.to_string(),
             path: path.path_name.clone(),
             sampling_ms,
             jitter_ms,
             ms: hop_ms,
+            jitter_unstated: sampling_ms.is_some()
+                && cx.graph.read_wait_without_jitter(node_fqn, &path.path_name),
         };
         // Does this path command the safe state on a sink — or, failing a
         // declared safe_state, simply publish onto one?
@@ -3308,6 +3443,13 @@ fn walk_with(
                 let mut c = c.clone();
                 c.continues = true;
                 w.route_ms += c.wait_ms;
+                if c.response_unknown {
+                    w.missing.insert(format!(
+                        "no server of {} states how long it takes to answer {}",
+                        c.service,
+                        c.client_ref()
+                    ));
+                }
                 w.calls.insert(0, c);
             }
         };
@@ -3319,6 +3461,7 @@ fn walk_with(
                 link: None,
                 calls: Vec::new(),
                 cycles: BTreeSet::new(),
+                missing,
             };
             continuing(&mut w);
             return Some(w);
@@ -3339,6 +3482,7 @@ fn walk_with(
                 if let Some(mut w) = from_topic(t_fqn, false, commanded, cx, lap) {
                     continuing(&mut w);
                     w.route_ms += hop_ms;
+                    w.missing.extend(missing.iter().cloned());
                     w.hops.insert(0, hop.clone());
                     keep_by(&mut longest, w, cx.fewest_reads);
                 }
@@ -3353,6 +3497,7 @@ fn walk_with(
                 if let Some(mut w) = from_service(s_fqn, commanded, cx, lap) {
                     let c = call_cross(node_fqn, &path.path_name, out_ep, s_fqn, s, cx.graph);
                     w.route_ms += hop_ms + c.transport_ms;
+                    w.missing.extend(missing.iter().cloned());
                     w.calls.insert(0, c);
                     w.hops.insert(0, hop.clone());
                     keep_by(&mut longest, w, cx.fewest_reads);
@@ -3393,10 +3538,10 @@ fn walk_with(
         };
         let blocking =
             props.and_then(|p| p.call) == Some(ros_launch_manifest_types::CallMode::Blocking);
-        let response_ms = service
+        let responses: Vec<Option<f64>> = service
             .servers
             .iter()
-            .filter_map(|r| {
+            .map(|r| {
                 let (n, e) = split_endpoint_ref_for_check(r)?;
                 let node = graph.nodes.get(&n)?;
                 node.servers
@@ -3416,7 +3561,8 @@ fn walk_with(
                             .reduce(f64::max)
                     })
             })
-            .fold(0.0_f64, f64::max);
+            .collect();
+        let response_ms = responses.iter().flatten().copied().fold(0.0_f64, f64::max);
         CallCross {
             node: node_fqn.to_string(),
             ep: ep.to_string(),
@@ -3426,6 +3572,8 @@ fn walk_with(
             transport_from,
             blocking,
             continues: false,
+            response_unknown: blocking
+                && (responses.is_empty() || responses.iter().any(Option::is_none)),
             on_route: true,
             wait_ms: if blocking {
                 2.0 * transport_ms + response_ms
@@ -3839,6 +3987,9 @@ pub(crate) struct CallVerdict {
     /// Each judged client's reaction route after its last attempt, as
     /// (`<node FQN>/<endpoint>`, ms), for [`ManifestIndex::call_reaction_routes`].
     pub(crate) reaction_routes: Vec<(String, f64)>,
+    /// Why the route has no bound because of a call: one the client may wait
+    /// on forever, or whose failure branch has an unknown length.
+    pub(crate) unbounded: Vec<String>,
 }
 
 /// The rung a call's route is judged on, for [`judge_calls`].
@@ -3862,7 +4013,7 @@ fn fallback_route(
     h: &ResolvedHazard,
     target: &str,
     after_deadline: bool,
-) -> Option<(f64, Vec<TermKey>)> {
+) -> Option<(f64, Vec<TermKey>, BTreeSet<String>)> {
     let path_name = index
         .modes
         .iter()
@@ -3882,11 +4033,13 @@ fn fallback_route(
         Some(w) => Some((
             w.charged(after_deadline).0,
             walk_keys(index, &w, after_deadline),
+            w.missing,
         )),
         None => sp.path.max_latency.ms().map(|ms| {
             (
                 ms,
                 vec![(sp.scope_id, format!("event_chains.{path_name}.max_latency"))],
+                BTreeSet::from([format!("no reaction leads to event chain '{path_name}'")]),
             )
         }),
     }
@@ -3947,6 +4100,7 @@ pub(crate) fn judge_calls(
         terms: Vec::new(),
         governing: None,
         reaction_routes: Vec::new(),
+        unbounded: Vec::new(),
     };
     if w.calls.is_empty() {
         return verdict;
@@ -4176,6 +4330,11 @@ pub(crate) fn judge_calls(
                     ),
                 );
             }
+            verdict.unbounded.push(format!(
+                "the call {} -> {} has {missing}, so the client may wait forever",
+                c.client_ref(),
+                c.service
+            ));
             notes.push(format!(
                 "call {} -> {}: UNBOUNDED ({missing}, not supervised)",
                 c.client_ref(),
@@ -4184,6 +4343,11 @@ pub(crate) fn judge_calls(
             continue;
         };
         let Some(timeout_ms) = t.ms() else {
+            verdict.unbounded.push(format!(
+                "the timeout of the call {} -> {} has no value",
+                c.client_ref(),
+                c.service
+            ));
             notes.push(format!(
                 "call {} -> {}: failure branch unknown (`timeout: {}` has no value)",
                 c.client_ref(),
@@ -4195,6 +4359,11 @@ pub(crate) fn judge_calls(
         let (Some(attempts), Some(target), true) =
             (ot.attempts(), ot.reaction.as_deref(), retry_bounded)
         else {
+            verdict.unbounded.push(format!(
+                "the client of the call {} -> {} may retry forever",
+                c.client_ref(),
+                c.service
+            ));
             notes.push(format!(
                 "call {} -> {}: failure branch unbounded (the retry has no bound)",
                 c.client_ref(),
@@ -4208,9 +4377,14 @@ pub(crate) fn judge_calls(
             .and_then(|r| r.backoff)
             .map_or(0.0, |d| d.as_millis_f64());
         let wait = timeout_ms * f64::from(attempts) + backoff * f64::from(attempts - 1);
-        let Some((fallback_ms, fallback_terms)) =
+        let Some((fallback_ms, fallback_terms, fallback_missing)) =
             fallback_route(index, graph, h, target, r.after_deadline)
         else {
+            verdict.unbounded.push(format!(
+                "a timeout of the call {} -> {} falls to '{target}', which has no route",
+                c.client_ref(),
+                c.service
+            ));
             push(
                 "reaction-unreachable",
                 Severity::Error,
@@ -4222,6 +4396,7 @@ pub(crate) fn judge_calls(
             );
             continue;
         };
+        verdict.unbounded.extend(fallback_missing);
         verdict
             .reaction_routes
             .push((format!("{}/{}", c.node, c.ep), fallback_ms));
@@ -4638,13 +4813,25 @@ fn check_window_expiry(
     warned: &mut HashSet<(usize, String)>,
     budgets: &mut [LevelBudget],
     diags: &mut Vec<Diagnostic>,
-) {
+) -> Vec<String> {
     let first = walk.and_then(|w| w.hops.first());
+    // What the route below leaves out of the time to notice a deadline.
+    let mut uncharged: Vec<String> = Vec::new();
     for w in windows.iter_mut() {
         let Some(owner) = &w.owner else {
+            uncharged.push(format!(
+                "which node ends the dwell of '{}', and when it notices the end, is not stated",
+                w.rung
+            ));
             continue;
         };
         let by_tick = ticked && first.is_some_and(|f| &f.node == owner);
+        if w.notice.is_none() && !by_tick {
+            uncharged.push(format!(
+                "when {owner} notices the end of the dwell of '{}' is not stated",
+                w.rung
+            ));
+        }
         if w.notice.is_none() && !by_tick && warned.insert((scope_id, w.rung.clone())) {
             diags.push(Diagnostic {
                 rule_id: "dwell-expiry".to_string(),
@@ -4689,6 +4876,12 @@ fn check_window_expiry(
             }
         };
         if let Some(problem) = problem {
+            if w.notice.is_some() {
+                uncharged.push(format!(
+                    "the time {owner} takes to notice the end of the dwell of '{}' is not charged",
+                    w.rung
+                ));
+            }
             diags.push(Diagnostic {
                 rule_id: "dwell-expiry".to_string(),
                 severity: Severity::Error,
@@ -4739,6 +4932,7 @@ fn check_window_expiry(
             row.note = note;
         }
     }
+    uncharged
 }
 
 fn check_fault_reaction(
@@ -4749,6 +4943,8 @@ fn check_fault_reaction(
 
     let mut diags: Vec<Diagnostic> = Vec::new();
     let mut budgets: Vec<LevelBudget> = Vec::new();
+    let mut gaps: Vec<LevelGap> = Vec::new();
+    let mut hazard_levels: Vec<(usize, String, String)> = Vec::new();
     // `dwell-expiry`'s warning is about the declaration, once per window
     // however many hazards wait it out (phase 84).
     let mut expiry_warned: HashSet<(usize, String)> = HashSet::new();
@@ -4937,6 +5133,13 @@ fn check_fault_reaction(
                         path: format!("{at}.guards"),
                         span: None,
                     });
+                    note_gaps(
+                        &mut gaps,
+                        (h, ""),
+                        GapPart::Detection,
+                        false,
+                        [format!("no contract declares '{member}'")],
+                    );
                     continue;
                 };
                 let period_ms = topic
@@ -4967,6 +5170,8 @@ fn check_fault_reaction(
                 for &kind in &kinds {
                     let mut best: Option<Detection> = None;
                     let mut pending: Vec<String> = Vec::new();
+                    // What the governing report's charge reads as no time.
+                    let mut unstated: Vec<(bool, String)> = Vec::new();
                     if kind == FaultKind::Reported {
                         // The guard IS a detector's output. Detection = its
                         // input period + its own path latency, both derived,
@@ -5003,6 +5208,38 @@ fn check_fault_reaction(
                             if let Some(period) = period_ms {
                                 let v = period + jitter + lat;
                                 if best.as_ref().is_none_or(|(b, _, _)| v < *b) {
+                                    unstated.clear();
+                                    if publishing().next().is_none() {
+                                        unstated.push((
+                                            false,
+                                            format!("no path of {node_fqn} publishes {ep}"),
+                                        ));
+                                    }
+                                    for p in publishing() {
+                                        if p.path.max_latency.ms().is_none() {
+                                            unstated.push((
+                                                false,
+                                                format!(
+                                                    "{node_fqn}/{}, which reports the fault, \
+                                                     states no max_latency",
+                                                    p.path_name
+                                                ),
+                                            ));
+                                        }
+                                        if matches!(
+                                            p.path.effective_trigger(),
+                                            ros_launch_manifest_types::EffectiveTrigger::Timer { .. }
+                                        ) && p.path.timer_jitter().is_none()
+                                        {
+                                            unstated.push((
+                                                true,
+                                                format!(
+                                                    "how late {node_fqn}/{} can be released",
+                                                    p.path_name
+                                                ),
+                                            ));
+                                        }
+                                    }
                                     // Phase 10 B7: the stated keys inside it.
                                     let mut keys: Vec<TermKey> = Vec::new();
                                     for p in publishing() {
@@ -5094,6 +5331,9 @@ fn check_fault_reaction(
                             }
                         }
                     }
+                    for (assumed, why) in unstated {
+                        note_gaps(&mut gaps, (h, ""), GapPart::Detection, assumed, [why]);
+                    }
                     if best.is_none() && !pending.is_empty() {
                         unverified_kinds.push((kind, pending));
                         continue;
@@ -5122,6 +5362,20 @@ fn check_fault_reaction(
                             topic.qos.as_ref(),
                             &format!("{at}.guards"),
                         ));
+                        note_gaps(
+                            &mut gaps,
+                            (h, ""),
+                            GapPart::Detection,
+                            false,
+                            [format!(
+                                "nothing detects {} on '{member}'",
+                                missing
+                                    .iter()
+                                    .map(|k| fault_kind_name(*k))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )],
+                        );
                         continue;
                     }
                     for (kind, who) in unverified_kinds {
@@ -5146,6 +5400,20 @@ fn check_fault_reaction(
                             topic.qos.as_ref(),
                             &format!("{at}.guards"),
                         ));
+                        note_gaps(
+                            &mut gaps,
+                            (h, ""),
+                            GapPart::Detection,
+                            false,
+                            [format!(
+                                "nothing detects {} on '{member}'",
+                                missing
+                                    .iter()
+                                    .map(|k| fault_kind_name(*k))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )],
+                        );
                         continue;
                     }
                 };
@@ -5243,6 +5511,15 @@ fn check_fault_reaction(
                 path: format!("{at}.guards"),
                 span: None,
             });
+            note_gaps(
+                &mut gaps,
+                (h, ""),
+                GapPart::Detection,
+                false,
+                fdti_unverified.iter().map(|u| {
+                    format!("for target '{target}', the time to detect {u} is not stated")
+                }),
+            );
             fdti_worst = None;
         }
 
@@ -5270,6 +5547,13 @@ fn check_fault_reaction(
         // FRTI: the reaction's derived route + the sink's settle.
         let rk = h.decl.entry_key();
         let Some(reaction_name) = h.decl.entry() else {
+            note_gaps(
+                &mut gaps,
+                (h, ""),
+                GapPart::Reaction,
+                false,
+                ["it names neither a mode it leaves nor a reaction".to_string()],
+            );
             if h.decl.ftti.is_some() {
                 diags.push(Diagnostic {
                     rule_id: "reaction-unreachable".to_string(),
@@ -5299,6 +5583,15 @@ fn check_fault_reaction(
         let Some((rungs, terminal)) =
             resolve_ladder(h, reaction_name, &modes, &removed, &mut diags, &at)
         else {
+            note_gaps(
+                &mut gaps,
+                (h, ""),
+                GapPart::Reaction,
+                false,
+                [format!(
+                    "'{reaction_name}' leads to no level it can fall to"
+                )],
+            );
             continue;
         };
         let mode_of = |name: &str| {
@@ -5319,7 +5612,14 @@ fn check_fault_reaction(
             .as_ref()
             .map(|(_, _, k)| k.clone())
             .unwrap_or_default();
+        let fdti_why = fdti_worst
+            .as_ref()
+            .map(|(_, why, _)| why.clone())
+            .unwrap_or_default();
         let guard_topics: Vec<String> = h.guards.iter().flat_map(|g| g.members.clone()).collect();
+        // What the levels waited out on the way lack, which every level below
+        // them lacks too.
+        let mut waited_gaps: Vec<(bool, String)> = Vec::new();
         // Phase 83: windowed rungs the hazard passes through on the way to a
         // later rung. Each is charged to every rung below it: the system
         // waits the window out before it moves on. Phase 84: the charge ends
@@ -5392,7 +5692,24 @@ fn check_fault_reaction(
                 });
                 continue;
             }
+            hazard_levels.push((h.scope_id, h.name.clone(), rung_name.clone()));
+            for (assumed, why) in &waited_gaps {
+                note_gaps(
+                    &mut gaps,
+                    (h, rung_name),
+                    GapPart::Reaction,
+                    *assumed,
+                    [why.clone()],
+                );
+            }
             let Some(rp) = reaction_chain(index, &scope_paths, h.scope_id, rung_path) else {
+                note_gaps(
+                    &mut gaps,
+                    (h, rung_name),
+                    GapPart::Reaction,
+                    false,
+                    [format!("its reaction '{rung_path}' is no event chain")],
+                );
                 continue;
             };
             let sinks: HashSet<&str> = rp.output_topics.iter().map(String::as_str).collect();
@@ -5443,6 +5760,17 @@ fn check_fault_reaction(
                     .into_iter()
                     .collect(),
             };
+            let mut lacks: Vec<(bool, String)> = match &walk {
+                Some(w) => route_assumes(w, after_deadline)
+                    .into_iter()
+                    .map(|a| (true, a))
+                    .chain(w.missing.iter().map(|m| (false, m.clone())))
+                    .collect(),
+                None => vec![(
+                    false,
+                    format!("no reaction leads from its monitors to '{rung_path}'"),
+                )],
+            };
             // Phase 95: the calls the route crosses, and the failure branch
             // when it is the longer.
             let mut governing: Option<String> = None;
@@ -5467,6 +5795,7 @@ fn check_fault_reaction(
                     if v.governing.is_some() {
                         route_terms = v.terms.clone();
                     }
+                    lacks.extend(v.unbounded.iter().map(|u| (false, u.clone())));
                     governing = v.governing;
                     let note = match (route_note.is_empty(), v.note.is_empty()) {
                         (_, true) => route_note,
@@ -5476,6 +5805,20 @@ fn check_fault_reaction(
                     (Some(v.route_ms), note)
                 }
                 _ => (route_ms, route_note),
+            };
+            for (assumed, why) in &lacks {
+                note_gaps(
+                    &mut gaps,
+                    (h, rung_name),
+                    GapPart::Reaction,
+                    *assumed,
+                    [why.clone()],
+                );
+            }
+            let waits = if governing.is_none() {
+                route_waits(walk.as_ref())
+            } else {
+                Vec::new()
             };
             let waited_terms: Vec<TermKey> = windows
                 .iter()
@@ -5502,6 +5845,28 @@ fn check_fault_reaction(
                     Some(w) if w.settle.is_some() => settle_of(w, rung_name, &mut diags),
                     _ => super::value_rules::Settle::default(),
                 };
+                if dwell_settle.how != "none"
+                    && !dwell_settle.how.is_empty()
+                    && dwell_settle.ms.is_none()
+                {
+                    note_gaps(
+                        &mut gaps,
+                        (h, rung_name),
+                        GapPart::Settle,
+                        false,
+                        ["its settle time has no value".to_string()],
+                    );
+                }
+                if let Some(above) = windows.last() {
+                    note_gaps(
+                        &mut gaps,
+                        (h, rung_name),
+                        GapPart::Reaction,
+                        true,
+                        [format!("noticing the end of the dwell of '{}'", above.rung)],
+                    );
+                }
+                waited_gaps.append(&mut lacks);
                 let dwell_total =
                     fdti_ms.map(|f| f + windows_ms(&windows) + r + dwell_settle.ms.unwrap_or(0.0));
                 // Phase 84: who enforces the window, and on what clock it
@@ -5555,6 +5920,9 @@ fn check_fault_reaction(
                     },
                     route_note,
                     terms: [fdti_keys.clone(), waited_terms.clone(), rung_terms.clone()].concat(),
+                    fdti_why: fdti_why.clone(),
+                    fdti_terms: fdti_keys.len(),
+                    route_waits: waits.clone(),
                     ..Default::default()
                 });
                 if let (Some(w), Some(t)) = (within_ms, dwell_total) {
@@ -5583,7 +5951,7 @@ fn check_fault_reaction(
                 });
                 continue;
             }
-            check_window_expiry(
+            let uncharged = check_window_expiry(
                 &mut windows,
                 walk.as_ref(),
                 ticked,
@@ -5596,10 +5964,29 @@ fn check_fault_reaction(
                 &mut budgets,
                 &mut diags,
             );
+            note_gaps(
+                &mut gaps,
+                (h, rung_name),
+                GapPart::Reaction,
+                false,
+                uncharged,
+            );
             let settle = match &walk {
                 Some(w) => settle_of(w, rung_name, &mut diags),
                 None => super::value_rules::Settle::default(),
             };
+            if settle.ms.is_none() {
+                note_gaps(
+                    &mut gaps,
+                    (h, rung_name),
+                    GapPart::Settle,
+                    false,
+                    [format!(
+                        "no path that reaches {} states a settle time",
+                        rp.output_topics.join(", ")
+                    )],
+                );
+            }
             if walk.is_some() && settle.ms.is_none() {
                 diags.push(Diagnostic {
                     rule_id: "reaction-unbudgeted".to_string(),
@@ -5621,6 +6008,17 @@ fn check_fault_reaction(
                 continue;
             };
             if ftti_ms.is_none() && within_ms.is_none() {
+                note_gaps(
+                    &mut gaps,
+                    (h, rung_name),
+                    GapPart::Reaction,
+                    false,
+                    [
+                        "neither the hazard nor the level states a time limit, so its time is not \
+                      computed"
+                            .to_string(),
+                    ],
+                );
                 continue;
             }
             let settle_ms = settle.ms.unwrap_or(0.0);
@@ -5660,6 +6058,9 @@ fn check_fault_reaction(
                     within_ms,
                     route_note,
                     terms: [fdti_keys.clone(), waited_terms.clone(), route_terms.clone()].concat(),
+                    fdti_why: fdti_why.clone(),
+                    fdti_terms: fdti_keys.len(),
+                    route_waits: waits.clone(),
                     ..Default::default()
                 });
                 continue;
@@ -5692,6 +6093,9 @@ fn check_fault_reaction(
                 within_ms,
                 route_note,
                 terms: [fdti_keys.clone(), waited_terms.clone(), route_terms.clone()].concat(),
+                fdti_why: fdti_why.clone(),
+                fdti_terms: fdti_keys.len(),
+                route_waits: waits.clone(),
                 ..Default::default()
             });
             super::supervision::overrun_rows(
@@ -5744,7 +6148,25 @@ fn check_fault_reaction(
             &format!("{at}.{rk}"),
             &mut diags,
         );
+        let floor_name = rungs.last().map(|(n, _)| n.clone()).unwrap_or_default();
+        hazard_levels.push((h.scope_id, h.name.clone(), floor_name.clone()));
+        for (assumed, why) in std::mem::take(&mut waited_gaps) {
+            note_gaps(
+                &mut gaps,
+                (h, &floor_name),
+                GapPart::Reaction,
+                assumed,
+                [why],
+            );
+        }
         let Some(reaction) = reaction_chain(index, &scope_paths, h.scope_id, &terminal) else {
+            note_gaps(
+                &mut gaps,
+                (h, &floor_name),
+                GapPart::Reaction,
+                false,
+                [format!("its reaction '{terminal}' is no event chain")],
+            );
             diags.push(Diagnostic {
                 rule_id: "reaction-unreachable".to_string(),
                 severity: Severity::Error,
@@ -5789,8 +6211,7 @@ fn check_fault_reaction(
             graph,
         );
         note_reaction_cycles(walk.as_ref(), &mut diags);
-        let floor_name = rungs.last().map(|(n, _)| n.clone()).unwrap_or_default();
-        check_window_expiry(
+        let uncharged = check_window_expiry(
             &mut windows,
             walk.as_ref(),
             ticked,
@@ -5802,6 +6223,13 @@ fn check_fault_reaction(
             &mut expiry_warned,
             &mut budgets,
             &mut diags,
+        );
+        note_gaps(
+            &mut gaps,
+            (h, &floor_name),
+            GapPart::Reaction,
+            false,
+            uncharged,
         );
         // Phase 103 D7: with no walk, the settle is still the plant's: the
         // safe state a path commands on the reaction's own output. It used to
@@ -5947,6 +6375,38 @@ fn check_fault_reaction(
                 (0.0, "unknown route".to_string())
             }
         };
+        match &walk {
+            Some(w) => {
+                let assumes = route_assumes(w, floor_after_deadline);
+                for (assumed, why) in [
+                    (true, assumes),
+                    (false, w.missing.iter().cloned().collect()),
+                ] {
+                    note_gaps(&mut gaps, (h, &floor_name), GapPart::Reaction, assumed, why);
+                }
+            }
+            None => note_gaps(
+                &mut gaps,
+                (h, &floor_name),
+                GapPart::Reaction,
+                false,
+                [format!(
+                    "no reaction leads from its monitors to '{terminal}'"
+                )],
+            ),
+        }
+        if settle_ms.is_none() {
+            note_gaps(
+                &mut gaps,
+                (h, &floor_name),
+                GapPart::Settle,
+                false,
+                [format!(
+                    "no path that reaches {} states a settle time",
+                    reaction.output_topics.join(", ")
+                )],
+            );
+        }
         if walk.is_some() && settle_ms.is_none() {
             diags.push(Diagnostic {
                 rule_id: "reaction-unbudgeted".to_string(),
@@ -5985,6 +6445,13 @@ fn check_fault_reaction(
                 if v.governing.is_some() {
                     floor_call_terms = Some(v.terms.clone());
                 }
+                note_gaps(
+                    &mut gaps,
+                    (h, &floor_name),
+                    GapPart::Reaction,
+                    false,
+                    v.unbounded.iter().cloned(),
+                );
                 let route_note = match &v.governing {
                     Some(g) => format!("{route_note}; the call's failure branch governs: {g}"),
                     None => route_note,
@@ -6100,6 +6567,13 @@ fn check_fault_reaction(
             within_ms: floor_within,
             route_note: floor_split,
             terms: floor_terms,
+            fdti_why: fdti_why.clone(),
+            fdti_terms: fdti_keys.len(),
+            route_waits: if floor_call_terms.is_none() {
+                route_waits(walk.as_ref())
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         });
         super::supervision::overrun_rows(
@@ -6190,6 +6664,10 @@ fn check_fault_reaction(
     diags.retain(|d| seen.insert((d.rule_id.clone(), d.path.clone(), d.message.clone())));
     index.merge_diagnostics.extend(diags);
     index.budgets = budgets;
+    gaps.sort();
+    gaps.dedup();
+    index.level_gaps = gaps;
+    index.hazard_levels = hazard_levels;
     index.call_reaction_routes = reaction_routes;
     index.charged_transport = charged_links;
 }

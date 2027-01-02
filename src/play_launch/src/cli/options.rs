@@ -647,6 +647,11 @@ pub struct CheckArgs {
     /// hops), SETTLE (time to settle, and how it was obtained), TOTAL
     /// (DETECT + DWELLS + ROUTE + SETTLE), FTTI (the hazard's fault-tolerant
     /// time interval) and SLACK (FTTI - TOTAL).
+    ///
+    /// Then the same times under a safety assessor's names: FDTI and FRTI
+    /// against the FTTI, each event chain's reaction time and the separation
+    /// distance, each with how it is known (certified, computed, assumed or
+    /// not bounded).
     #[arg(long)]
     pub explain: bool,
 

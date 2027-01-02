@@ -145,6 +145,7 @@ build: check-submodules
     just build-e2e
     just build-memlock
     just build-locks
+    just build-gpu
     just build-bpf-helper
     just build-partition-helper
     # The layer-2 developer binary. `play_launch` carries every verb a user
@@ -355,6 +356,19 @@ build-locks:
     cc -std=gnu11 -O2 -fPIC -shared -Wall -Werror -o target/release/libplay_launch_locks.so \
         src/locks.c -ldl
     echo "Built: src/play_launch_locks/target/release/libplay_launch_locks.so"
+
+# The library that times GPU segments and notes GPU contexts (#714). Plain C
+# compiled alone, with the flags its test builds it with: it interposes
+# `dlsym`, whose fast path must compile to a tail call (the test checks).
+build-gpu:
+    #!/usr/bin/env bash
+    set -e
+    cd src/play_launch_gpu
+    mkdir -p target/release
+    cc -std=gnu11 -O2 -fPIC -shared -Wall -Werror -o target/release/libplay_launch_gpu.so \
+        src/gpu.c -ldl
+    ./check_tail_call.sh target/release/libplay_launch_gpu.so
+    echo "Built: src/play_launch_gpu/target/release/libplay_launch_gpu.so"
 
 # Build the helper that watches real-time CPUs, beside the colcon-built ones.
 # Needs clang: its kernel program is compiled from C.
@@ -670,7 +684,7 @@ clean:
     # standalone build, while a fresh container had only colcon's redirected
     # target dir and nothing in the canonical path.
     rm -rf src/ros-launch-resolve/target
-    rm -rf src/play_launch_interception/target src/spsc_shm/target src/play_launch_e2e/target src/play_launch_memlock/target src/play_launch_locks/target src/play_launch_bpf_helper/target src/play_launch_partition_helper/target
+    rm -rf src/play_launch_interception/target src/spsc_shm/target src/play_launch_e2e/target src/play_launch_memlock/target src/play_launch_locks/target src/play_launch_gpu/target src/play_launch_bpf_helper/target src/play_launch_partition_helper/target
     rm -rf .cargo/config.toml
     rm -rf play_log tmp *.egg-info
     scripts/bundle_wheel.sh --clean
@@ -835,6 +849,7 @@ build-test-fixtures:
     just build-e2e
     just build-memlock
     just build-locks
+    just build-gpu
     just build-bpf-helper
     just build-partition-helper
     (cd src/play_launch && cargo build --release --example e2e_rclrs_listener 2>&1 | tail -1)
@@ -1629,6 +1644,11 @@ check:
     # release, since it also measures what each lock and unlock costs.
     step "play_launch_locks (clippy + rustfmt + tests)" \
         bash -c 'cd src/play_launch_locks && cargo +nightly fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q --release'
+
+    # The GPU segment library (#714): its test runs the C it ships against a
+    # stub libcuda, preloaded, the three ways a process reaches the driver.
+    step "play_launch_gpu (clippy + rustfmt + tests)" \
+        bash -c 'cd src/play_launch_gpu && cargo +nightly fmt --check && cargo clippy --all-targets -- -D warnings && cargo test -q --release'
 
     step "Python (ruff)" python3 -m ruff check python/
     # #107: the parity comparator reads a node-keyed param section as that

@@ -393,6 +393,31 @@ impl GlobalDataflowGraph {
             .reduce(f64::max)
     }
 
+    /// Whether [`Self::read_wait_ms`] charges the wait as if what releases
+    /// the path were never late, because no one states how late it can be.
+    pub fn read_wait_without_jitter(&self, node: &str, path: &str) -> bool {
+        use ros_launch_manifest_types::EffectiveTrigger;
+        let Some(n) = self.nodes.get(node) else {
+            return false;
+        };
+        let Some(decl) = n.paths.get(path) else {
+            return false;
+        };
+        match decl.effective_trigger() {
+            EffectiveTrigger::Timer { .. } => decl.timer_jitter().is_none(),
+            EffectiveTrigger::Input(eps) => eps.iter().any(|ep| {
+                n.subscribers
+                    .get(ep)
+                    .is_none_or(|s| s.max_outage.ms().is_none())
+                    && self
+                        .topic_of_sub(node, ep)
+                        .and_then(|t| self.producer_jitter_ms(t))
+                        .is_none()
+            }),
+            _ => false,
+        }
+    }
+
     /// The wait a sampled read by `path` of `node` adds to a route (design
     /// issue 65, rlm `consequence::read_wait_ms`): the reader's next
     /// release. A timer reader waits its period plus jitter. An

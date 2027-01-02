@@ -378,6 +378,7 @@ impl EndpointTracker {
             | EventKind::ThreadStart
             | EventKind::LockBlocked => self.locks.observe(child, event),
             EventKind::YieldTally => self.ties.observe(member, event),
+            EventKind::GpuSegments | EventKind::GpuContext => super::gpu::observe(member, event),
             EventKind::JobEnd => {
                 let node = self
                     .owners
@@ -386,6 +387,10 @@ impl EndpointTracker {
                     .or_else(|| self.calls.endpoint(child, event.handle).map(|c| c.1))
                     .and_then(|h| self.node_names.get(&h));
                 self.jobs.observe(child, member, node, event);
+                // #721: a callback's end completes the cache write of the
+                // take that started it (trigger 1: a message).
+                self.chains
+                    .job_end(child, event.tid, event.handle, event._pad[0] == 1);
             }
             EventKind::EmptyWake => self.jobs.woken_for_nothing(child, event),
             EventKind::IntraBind => {
@@ -520,6 +525,7 @@ impl EndpointTracker {
                     Direction::Sub => self.chains.take(
                         node,
                         event.tid,
+                        event.handle,
                         event.topic_hash,
                         stamp,
                         event.monotonic_ns,

@@ -117,6 +117,9 @@ struct Origin {
     source: u64,
     /// A sampled hop, or an input whose publish was not seen, on the way.
     estimated: bool,
+    /// An input whose publish was not seen, on the way (#721): the part of
+    /// `estimated` that is not a sampled hop.
+    unseen: bool,
     /// The stamp of the oldest publish, if it had one: which message on
     /// `source` the data began as (#552).
     source_stamp: Option<u64>,
@@ -137,6 +140,7 @@ impl Origin {
             ns,
             source: topic,
             estimated,
+            unseen: estimated,
             source_stamp: stamp,
             path,
             path_ns,
@@ -178,6 +182,12 @@ struct Pending {
     at_ns: u64,
     /// (input, its stamp, take time, sampled hop).
     from: Option<(u64, Option<u64>, u64, bool)>,
+    /// Whether that sampled input's write is confirmed complete.
+    from_confirmed: bool,
+    /// #721: every input of the node, each from its latest completed write
+    /// before the publish (ros-contract #251 ruling e): (input, its stamp,
+    /// take time, confirmed, carried: the publish carries its stamp).
+    inputs: Vec<(u64, Option<u64>, u64, bool, bool)>,
 }
 
 /// Publishes held for their input's origin, at most; beyond, the take time
@@ -190,6 +200,29 @@ const PENDING_EXPIRY_NS: u64 = 1_000_000_000;
 struct Origins {
     at: HashMap<u64, Origin>,
     order: VecDeque<u64>,
+}
+
+/// A take whose callback has not been seen to end: (node, topic, handle,
+/// take time, stamp).
+type OpenTake = (NodeKey, u64, u64, u64, Option<u64>);
+
+/// The age of a topic's publishes through one of the node's inputs (#721).
+#[derive(Debug, Default)]
+struct SourceAge {
+    latency: Latency,
+    /// Samples whose every sampled hop's write was confirmed complete and
+    /// whose every input publish was seen.
+    confirmed: u64,
+    /// Samples through a cache write the run did not confirm complete (no
+    /// `JobEnd` for the callback that stored it).
+    unconfirmed: u64,
+    /// Samples through an input whose publish was not seen.
+    unseen: u64,
+    /// Samples whose origin passed an unconfirmed sampled hop upstream.
+    estimated_upstream: u64,
+    /// Samples where the publish carried the input's stamp: evidence the
+    /// output depends on the input.
+    carried: u64,
 }
 
 #[derive(Debug, Default)]
@@ -237,6 +270,18 @@ pub(crate) struct ChainBook {
     origin_watch: Option<OriginWatch>,
     /// The latest monitor sweep read.
     swept_ns: u64,
+    /// #721: rings that report `JobEnd` (their callbacks' ends are seen).
+    jobs_rings: HashSet<usize>,
+    /// (ring, thread) -> the latest take on it: (node, topic, handle, take
+    /// time, stamp), until the callback that took it ends.
+    open_take: HashMap<(usize, u32), OpenTake>,
+    /// (node, topic) -> the latest take whose callback was seen to end: a
+    /// completed write of the node's cache of that topic (take time, stamp).
+    completed: HashMap<(NodeKey, u64), (u64, Option<u64>)>,
+    /// node -> the topics it has taken.
+    inputs: HashMap<NodeKey, HashSet<u64>>,
+    /// (output topic, input topic) -> age through that input.
+    by_source: HashMap<(u64, u64), SourceAge>,
 }
 
 /// The rule engine's watched topics and the queue to it (#552). The engine
@@ -281,6 +326,7 @@ impl ChainBook {
         &mut self,
         node: NodeKey,
         tid: u32,
+        handle: u64,
         topic: u64,
         stamp: Option<u64>,
         at_ns: u64,
@@ -288,6 +334,9 @@ impl ChainBook {
         if tid != 0 && !INFRASTRUCTURE_HASHES.contains(&topic) {
             self.last_take.insert((node, tid), topic);
             self.latest_input.insert((node, topic), (at_ns, stamp));
+            self.inputs.entry(node).or_default().insert(topic);
+            self.open_take
+                .insert((node.0, tid), (node, topic, handle, at_ns, stamp));
         }
         let Some(stamp) = stamp else { return };
         let t = self.taken.entry(node).or_default();
@@ -299,6 +348,39 @@ impl ChainBook {
             }
             t.order.push_back(stamp);
         }
+    }
+
+    /// A callback ended on `ring`'s thread `tid` (`JobEnd`, #721): where it
+    /// was started by the take that thread last made, of subscription
+    /// `handle`, that take's write to the node's cache is complete.
+    pub(crate) fn job_end(&mut self, ring: usize, tid: u32, handle: u64, message: bool) {
+        self.jobs_rings.insert(ring);
+        if !message {
+            return;
+        }
+        if let Some(&(node, topic, h, take_ns, stamp)) = self.open_take.get(&(ring, tid))
+            && h == handle
+        {
+            self.open_take.remove(&(ring, tid));
+            self.completed.insert((node, topic), (take_ns, stamp));
+        }
+    }
+
+    /// The write a read at `at_ns` by `node` takes from its cache of
+    /// `input`: the latest completed one where the ring reports callbacks'
+    /// ends, else the latest take, not confirmed complete.
+    fn write_read(
+        &self,
+        node: NodeKey,
+        input: u64,
+        at_ns: u64,
+    ) -> Option<(u64, Option<u64>, bool)> {
+        if self.jobs_rings.contains(&node.0) {
+            let &(take_ns, stamp) = self.completed.get(&(node, input))?;
+            return (take_ns <= at_ns).then_some((take_ns, stamp, true));
+        }
+        let &(take_ns, stamp) = self.latest_input.get(&(node, input))?;
+        (take_ns <= at_ns).then_some((take_ns, stamp, false))
     }
 
     /// A publish: a triggered edge when `node` took this stamp, else a sampled
@@ -320,6 +402,8 @@ impl ChainBook {
             .copied();
         // The input's origin: (input, its stamp, take time, sampled?).
         let mut from: Option<(u64, Option<u64>, u64, bool)> = None;
+        let mut from_confirmed = false;
+        let mut inputs = Vec::new();
         if let Some((input, take_ns)) = triggered {
             if input != topic && take_ns <= at_ns {
                 self.edges
@@ -327,17 +411,34 @@ impl ChainBook {
                     .or_default()
                     .observe(at_ns, at_ns - take_ns);
                 from = Some((input, stamp, take_ns, false));
+                inputs.push((input, stamp, take_ns, true, true));
             }
-        } else if tid != 0
-            && let Some(&input) = self.last_take.get(&(node, tid))
-        {
-            let (take_ns, take_stamp) = self.latest_input[&(node, input)];
-            if input != topic && take_ns <= at_ns {
-                self.sampled
-                    .entry((input, node, topic))
-                    .or_default()
-                    .observe(at_ns, at_ns - take_ns);
-                from = Some((input, take_stamp, take_ns, true));
+        } else {
+            if tid != 0
+                && let Some(&input) = self.last_take.get(&(node, tid))
+            {
+                let (take_ns, take_stamp) = self.latest_input[&(node, input)];
+                if input != topic && take_ns <= at_ns {
+                    self.sampled
+                        .entry((input, node, topic))
+                        .or_default()
+                        .observe(at_ns, at_ns - take_ns);
+                    from = Some((input, take_stamp, take_ns, true));
+                    from_confirmed = self
+                        .write_read(node, input, at_ns)
+                        .is_some_and(|(t, _, c)| c && t == take_ns);
+                }
+            }
+            // #721: every cached input, from its own latest completed write.
+            if let Some(all) = self.inputs.get(&node) {
+                for &input in all {
+                    if input == topic {
+                        continue;
+                    }
+                    if let Some((take_ns, s, confirmed)) = self.write_read(node, input, at_ns) {
+                        inputs.push((input, s, take_ns, confirmed, false));
+                    }
+                }
             }
         }
         let p = Pending {
@@ -345,6 +446,8 @@ impl ChainBook {
             stamp,
             at_ns,
             from,
+            from_confirmed,
+            inputs,
         };
         // A stamped input whose publish has not been read yet: its process's
         // ring may simply drain after this one. Wait for the pass to end.
@@ -359,13 +462,15 @@ impl ChainBook {
 
     /// Whether a publish's input origin can be resolved now.
     fn ready(&self, p: &Pending) -> bool {
-        match p.from {
-            Some((input, Some(s), _, _)) => self
+        let known = |input: u64, s: Option<u64>| match s {
+            Some(s) => self
                 .origins
                 .get(&input)
                 .is_some_and(|r| r.at.contains_key(&s)),
-            _ => true,
-        }
+            None => true,
+        };
+        p.from.is_none_or(|(input, s, _, _)| known(input, s))
+            && p.inputs.iter().all(|&(input, s, ..)| known(input, s))
     }
 
     /// Resolve publishes that waited for their input's publish; call after
@@ -424,9 +529,34 @@ impl ChainBook {
             } else {
                 self.resolve(input, s, take_ns)
             };
-            o.estimated |= sampled;
+            // A sampled hop is measured only where its write was confirmed
+            // complete (#721).
+            o.estimated |= sampled && !p.from_confirmed;
             o
         });
+        // #721: the age through each input.
+        for &(input, s, take_ns, confirmed, carried) in &p.inputs {
+            let o = if fallback {
+                Origin::born(input, take_ns, true, s)
+            } else {
+                self.resolve(input, s, take_ns)
+            };
+            if o.visited(p.topic) || o.ns > p.at_ns {
+                continue;
+            }
+            let a = self.by_source.entry((p.topic, input)).or_default();
+            a.latency.add(p.at_ns, p.at_ns - o.ns);
+            a.carried += carried as u64;
+            if o.unseen {
+                a.unseen += 1;
+            } else if o.estimated {
+                a.estimated_upstream += 1;
+            } else if !confirmed {
+                a.unconfirmed += 1;
+            } else {
+                a.confirmed += 1;
+            }
+        }
         let (topic, at_ns) = (p.topic, p.at_ns);
         // A hop that brings the data back to a topic it passed closes a
         // feedback loop: the time since it passed there is one traversal of
@@ -590,11 +720,25 @@ impl ChainBook {
                 .then_with(|| x.from.cmp(&y.from))
         });
         let mut ages: Vec<TopicAge> = Vec::new();
-        for (t, a) in &self.ages {
+        // A topic with an age through one of its node's inputs (#721) is
+        // listed even where no origin was carried to it (no take on the
+        // publishing thread).
+        let empty = Age::default();
+        let mut topics: HashSet<u64> = self
+            .ages
+            .iter()
+            .filter(|(_, a)| a.latency.run.samples() >= CHAIN_MIN_SAMPLES)
+            .map(|(t, _)| *t)
+            .collect();
+        topics.extend(
+            self.by_source
+                .iter()
+                .filter(|(_, b)| b.latency.run.samples() >= CHAIN_MIN_SAMPLES)
+                .map(|((out, _), _)| *out),
+        );
+        for t in &topics {
+            let a = self.ages.get(t).unwrap_or(&empty);
             let run = &a.latency.run;
-            if run.samples() < CHAIN_MIN_SAMPLES {
-                continue;
-            }
             let Some(topic) = topic_names.get(t) else {
                 continue;
             };
@@ -608,6 +752,39 @@ impl ChainBook {
                 .map(|(s, n)| (*s, *n))
                 .unwrap_or_default();
             let recent = a.latency.recent(now_ns);
+            let name = |t: &u64| {
+                topic_names
+                    .get(t)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{t:#x}"))
+            };
+            let mut by_source: Vec<SourceAgeView> = self
+                .by_source
+                .iter()
+                .filter(|((out, _), _)| out == t)
+                .map(|((_, input), b)| {
+                    let r = &b.latency.run;
+                    SourceAgeView {
+                        input: name(input),
+                        samples: r.samples(),
+                        p50_ms: r.quantile_ms(0.5),
+                        p99_ms: r.quantile_ms(0.99),
+                        max_ms: r.max_ms(),
+                        recent_p50_ms: b.latency.recent(now_ns).quantile_ms(0.5),
+                        dependence: if b.carried > 0 {
+                            "carried"
+                        } else {
+                            "candidate"
+                        },
+                        carried: b.carried,
+                        confirmed: b.confirmed,
+                        unconfirmed: b.unconfirmed,
+                        estimated_upstream: b.estimated_upstream,
+                        unseen: b.unseen,
+                    }
+                })
+                .collect();
+            by_source.sort_by(|x, y| x.input.cmp(&y.input));
             ages.push(TopicAge {
                 topic: topic.clone(),
                 samples: run.samples(),
@@ -615,12 +792,25 @@ impl ChainBook {
                 p99_ms: run.quantile_ms(0.99),
                 max_ms: run.max_ms(),
                 recent_p50_ms: recent.quantile_ms(0.5),
-                estimated_share: a.estimated as f64 / run.samples() as f64,
-                source: topic_names
-                    .get(&source)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{source:#x}")),
-                source_share: n as f64 / run.samples() as f64,
+                estimated_share: if run.samples() == 0 {
+                    0.0
+                } else {
+                    a.estimated as f64 / run.samples() as f64
+                },
+                source: if run.samples() == 0 {
+                    String::new()
+                } else {
+                    topic_names
+                        .get(&source)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{source:#x}"))
+                },
+                source_share: if run.samples() == 0 {
+                    0.0
+                } else {
+                    n as f64 / run.samples() as f64
+                },
+                by_source,
             });
         }
         ages.sort_by(|x, y| x.topic.cmp(&y.topic));
@@ -712,12 +902,51 @@ pub struct TopicAge {
     pub max_ms: Option<f64>,
     /// Over the last 10 to 20 s.
     pub recent_p50_ms: Option<f64>,
-    /// Publishes whose age passed through a sampled hop, or through an input
-    /// whose publish was not seen: approximate, not measured.
+    /// Publishes whose age passed through a sampled hop whose cache write was
+    /// not confirmed complete, or through an input whose publish was not
+    /// seen: approximate, not measured.
     pub estimated_share: f64,
     /// The topic the oldest data most often began on, and how often.
     pub source: String,
     pub source_share: f64,
+    /// #721: the age through each input of the publishing node, each from
+    /// its latest completed write before the publish (ros-contract #251,
+    /// ruling e). Only `confirmed` samples are measured; the others are
+    /// estimates and never refute a bound. Nor does a `candidate` entry.
+    pub by_source: Vec<SourceAgeView>,
+}
+
+/// A topic's age through one input (#721).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(all(test, feature = "bindings"), ts(export))]
+pub struct SourceAgeView {
+    pub input: String,
+    /// `carried`: some publish carried a stamp the node took on the input,
+    /// so the output depends on it. `candidate`: the node reads the input
+    /// and publishes the topic, and nothing shows the one depends on the
+    /// other (two pipelines in one node each list the other's input). A
+    /// candidate refutes no bound.
+    pub dependence: &'static str,
+    /// Samples where the publish carried the input's stamp.
+    pub carried: u64,
+    pub samples: u64,
+    pub p50_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
+    pub max_ms: Option<f64>,
+    pub recent_p50_ms: Option<f64>,
+    /// Samples whose sampled hops' writes were confirmed complete (the
+    /// callback that stored the input was seen to end) and whose input
+    /// publishes were seen: measured.
+    pub confirmed: u64,
+    /// Samples through a cache write not confirmed complete: the process
+    /// reports no callback ends (`interception.jobs` covers real-time
+    /// processes only).
+    pub unconfirmed: u64,
+    /// Samples whose origin passed an unconfirmed sampled hop upstream.
+    pub estimated_upstream: u64,
+    /// Samples through an input whose publish was not seen.
+    pub unseen: u64,
 }
 
 /// How long a topic's information takes to come back to it around a
@@ -1044,9 +1273,9 @@ mod tests {
         // The guard publishes stamp 7; a reactor takes it and publishes it
         // on, carried; a relay takes that on thread 5 and re-stamps (9).
         b.publish((0, 1), 0, guard, Some(7), 100 * MS);
-        b.take((1, 2), 4, guard, Some(7), 101 * MS);
+        b.take((1, 2), 4, 0, guard, Some(7), 101 * MS);
         b.publish((1, 2), 4, mid, Some(7), 102 * MS);
-        b.take((2, 3), 5, mid, Some(7), 103 * MS);
+        b.take((2, 3), 5, 0, mid, Some(7), 103 * MS);
         b.publish((2, 3), 5, cmd, Some(9), 104 * MS);
         b.swept(105 * MS);
         b.settle(106 * MS);
@@ -1075,7 +1304,7 @@ mod tests {
         );
         // A publish waiting for its input's publish holds the watermark
         // back, and its origin comes once the input is read.
-        b.take((1, 2), 4, guard, Some(8), 110 * MS);
+        b.take((1, 2), 4, 0, guard, Some(8), 110 * MS);
         b.publish((1, 2), 4, mid, Some(8), 111 * MS);
         b.swept(120 * MS);
         b.settle(121 * MS);
@@ -1109,7 +1338,7 @@ mod tests {
     #[test]
     fn a_stamp_taken_and_republished_by_one_node_is_an_edge() {
         let mut b = ChainBook::default();
-        b.take((0, 1), 0, 1, Some(7), 100 * MS);
+        b.take((0, 1), 0, 0, 1, Some(7), 100 * MS);
         b.publish((0, 1), 0, 2, Some(7), 103 * MS);
         let s = b.snapshot(110 * MS, &names(), label);
         assert_eq!(s.edges.len(), 1);
@@ -1125,10 +1354,10 @@ mod tests {
     fn a_stamp_shared_by_two_nodes_is_no_edge() {
         // Node 1 took it; node 2 publishes the same stamp from elsewhere.
         let mut b = ChainBook::default();
-        b.take((0, 1), 0, 1, Some(7), 100 * MS);
+        b.take((0, 1), 0, 0, 1, Some(7), 100 * MS);
         b.publish((0, 2), 0, 2, Some(7), 103 * MS);
         // Same node, same topic in and out: a relay, not a hop between topics.
-        b.take((1, 3), 0, 3, Some(8), 100 * MS);
+        b.take((1, 3), 0, 0, 3, Some(8), 100 * MS);
         b.publish((1, 3), 0, 3, Some(8), 101 * MS);
         assert!(b.is_empty());
     }
@@ -1136,7 +1365,7 @@ mod tests {
     #[test]
     fn infrastructure_topics_are_not_edges() {
         let mut b = ChainBook::default();
-        b.take((0, 1), 0, 1, Some(7), 100 * MS);
+        b.take((0, 1), 0, 0, 1, Some(7), 100 * MS);
         b.publish((0, 1), 0, 9, Some(7), 101 * MS);
         assert!(!b.is_empty());
         assert!(b.snapshot(110 * MS, &names(), label).edges.is_empty());
@@ -1147,15 +1376,15 @@ mod tests {
         let mut b = ChainBook::default();
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 100 * MS;
-            b.take((0, 1), 0, 1, Some(i), t);
+            b.take((0, 1), 0, 0, 1, Some(i), t);
             b.publish((0, 1), 0, 2, Some(i), t + MS);
-            b.take((0, 2), 0, 2, Some(i), t + 2 * MS);
+            b.take((0, 2), 0, 0, 2, Some(i), t + 2 * MS);
             b.publish((0, 2), 0, 3, Some(i), t + 5 * MS);
-            b.take((0, 3), 0, 3, Some(i), t + 6 * MS);
+            b.take((0, 3), 0, 0, 3, Some(i), t + 6 * MS);
             b.publish((0, 3), 0, 4, Some(i), t + 7 * MS);
         }
         // A side branch seen too rarely to count.
-        b.take((0, 4), 0, 2, Some(999), 50 * MS);
+        b.take((0, 4), 0, 0, 2, Some(999), 50 * MS);
         b.publish((0, 4), 0, 9, Some(999), 51 * MS);
         let s = b.snapshot(10_000 * MS, &names(), label);
         assert_eq!(s.chains.len(), 1, "{:?}", s.chains);
@@ -1168,7 +1397,7 @@ mod tests {
     fn the_stamps_a_node_remembers_are_bounded() {
         let mut b = ChainBook::default();
         for s in 1..=(STAMPS_PER_NODE as u64 + 1) {
-            b.take((0, 1), 0, 1, Some(s), s * MS);
+            b.take((0, 1), 0, 0, 1, Some(s), s * MS);
         }
         b.publish((0, 1), 0, 2, Some(1), 10_000 * MS);
         assert!(b.is_empty(), "stamp 1 was forgotten");
@@ -1184,7 +1413,7 @@ mod tests {
         for i in 1..=40u64 {
             let t = i * 100 * MS;
             let input = if i % 4 == 0 { 2 } else { 1 };
-            b.take((0, 1), 7, input, Some(i), t);
+            b.take((0, 1), 7, 0, input, Some(i), t);
             b.publish((0, 1), 7, 3, Some(10_000 + i), t + 2 * MS);
         }
         let s = b.snapshot(10_000 * MS, &names(), label);
@@ -1204,7 +1433,7 @@ mod tests {
         let mut b = ChainBook::default();
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 100 * MS;
-            b.take((0, 1), 7, 1, Some(i), t);
+            b.take((0, 1), 7, 0, 1, Some(i), t);
             b.publish((0, 1), 7, 2, Some(i), t + MS);
             // Another thread of the same node publishes /d, unstamped.
             b.publish((0, 1), 8, 4, None, t + MS);
@@ -1222,8 +1451,8 @@ mod tests {
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 1000 * MS;
             // Thread 7 took /a long ago; thread 8 took it again just now.
-            b.take((0, 1), 7, 1, None, t);
-            b.take((0, 1), 8, 1, None, t + 900 * MS);
+            b.take((0, 1), 7, 0, 1, None, t);
+            b.take((0, 1), 8, 0, 1, None, t + 900 * MS);
             b.publish((0, 1), 7, 2, None, t + 901 * MS);
         }
         let s = b.snapshot(100_000 * MS, &names(), label);
@@ -1235,12 +1464,147 @@ mod tests {
         let mut b = ChainBook::default();
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 100 * MS;
-            b.take((0, 1), 7, 1, None, t);
+            b.take((0, 1), 7, 0, 1, None, t);
             b.publish((0, 1), 7, 2, None, t + 3 * MS);
         }
         let s = b.snapshot(10_000 * MS, &names(), label);
         assert_eq!(s.sampled.len(), 1);
         assert_eq!(s.sampled[0].share, 1.0);
+    }
+
+    fn through<'a>(s: &'a ChainSnapshot, topic: &str, input: &str) -> &'a SourceAgeView {
+        age(s, topic)
+            .by_source
+            .iter()
+            .find(|b| b.input == input)
+            .unwrap_or_else(|| panic!("no age of {topic} through {input}: {:?}", s.ages))
+    }
+
+    /// A writer (node 1) publishes /a once a second; a reader (node 2) takes
+    /// it on thread 1 and its timer publishes /b every 100 ms on thread 2.
+    /// `confirm` says whether the reader's process reports callback ends,
+    /// each take's callback ending 1 ms after it.
+    fn faster_reader(confirm: bool) -> ChainSnapshot {
+        let mut b = ChainBook::default();
+        for sec in 1..=3u64 {
+            let t = sec * 1000 * MS;
+            b.publish((0, 1), 5, 1, Some(sec), t);
+            b.take((1, 2), 1, 77, 1, Some(sec), t + MS);
+            if confirm {
+                b.job_end(1, 1, 77, true);
+            }
+            for tick in 1..=9u64 {
+                b.publish((1, 2), 2, 2, None, t + tick * 100 * MS);
+            }
+        }
+        b.settle(10_000 * MS);
+        b.snapshot(10_000 * MS, &names(), label)
+    }
+
+    /// #721 (ros-contract #251 ruling e): a read takes the latest completed
+    /// write across threads. The reader's ticks each read the second's write,
+    /// so the age grows from that write's publish over the ticks (100 to
+    /// 900 ms), and resets at the next write. With callback ends reported,
+    /// every sample is confirmed; without, every one is an estimate, "cache
+    /// write not confirmed complete".
+    #[test]
+    fn a_sampled_hop_reads_the_latest_completed_write_across_threads() {
+        let s = faster_reader(true);
+        let b = through(&s, "/b", "/a");
+        assert_eq!(b.samples, 27);
+        assert_eq!((b.confirmed, b.unconfirmed, b.unseen), (27, 0, 0));
+        assert_eq!((b.dependence, b.carried), ("candidate", 0));
+        assert!(
+            b.max_ms.unwrap() >= 900.0 && b.max_ms.unwrap() < 1000.0,
+            "{b:?}"
+        );
+        assert!(b.p50_ms.unwrap() >= 400.0, "{b:?}");
+
+        let s = faster_reader(false);
+        let b = through(&s, "/b", "/a");
+        assert_eq!((b.confirmed, b.unconfirmed, b.unseen), (0, 27, 0));
+    }
+
+    /// The negative control: the old rule took the input from the publishing
+    /// thread's latest take, and the reader's timer thread takes nothing, so
+    /// no origin is carried to /b at all; the age through /a is there.
+    #[test]
+    fn the_publishing_threads_latest_take_sees_no_input_on_a_timer_thread() {
+        let s = faster_reader(true);
+        let a = age(&s, "/b");
+        assert_eq!(a.samples, 0, "the old rule carries nothing: {a:?}");
+        assert_eq!(a.by_source.len(), 1);
+    }
+
+    /// A take whose callback has not ended by the read is not yet a
+    /// completed write: the read takes the previous one.
+    #[test]
+    fn a_take_still_in_its_callback_is_not_read() {
+        let mut b = ChainBook::default();
+        for i in 1..=CHAIN_MIN_SAMPLES {
+            let t = i * 1000 * MS;
+            b.publish((0, 1), 5, 1, Some(2 * i), t);
+            b.take((1, 2), 1, 77, 1, Some(2 * i), t + MS);
+            b.job_end(1, 1, 77, true);
+            // A newer write, still in its callback at the read.
+            b.publish((0, 1), 5, 1, Some(2 * i + 1), t + 500 * MS);
+            b.take((1, 2), 1, 77, 1, Some(2 * i + 1), t + 501 * MS);
+            b.publish((1, 2), 2, 2, None, t + 600 * MS);
+            b.job_end(1, 1, 77, true);
+        }
+        b.settle(100_000 * MS);
+        let s = b.snapshot(100_000 * MS, &names(), label);
+        let b = through(&s, "/b", "/a");
+        // From the first write's publish (600 ms), not the second's (100 ms).
+        assert_eq!(b.max_ms, Some(600.0), "{b:?}");
+        assert_eq!(b.confirmed, CHAIN_MIN_SAMPLES);
+    }
+
+    /// Two cached inputs: one age through each, from its own latest write.
+    #[test]
+    fn each_input_has_its_own_age() {
+        let mut b = ChainBook::default();
+        for i in 1..=CHAIN_MIN_SAMPLES {
+            let t = i * 1000 * MS;
+            b.publish((0, 1), 5, 1, Some(i), t);
+            b.take((1, 2), 1, 77, 1, Some(i), t + MS);
+            b.job_end(1, 1, 77, true);
+            b.publish((0, 3), 6, 3, Some(i), t + 300 * MS);
+            b.take((1, 2), 1, 78, 3, Some(i), t + 301 * MS);
+            b.job_end(1, 1, 78, true);
+            b.publish((1, 2), 2, 2, None, t + 400 * MS);
+        }
+        b.settle(100_000 * MS);
+        let s = b.snapshot(100_000 * MS, &names(), label);
+        assert_eq!(through(&s, "/b", "/a").max_ms, Some(400.0));
+        assert_eq!(through(&s, "/b", "/c").max_ms, Some(100.0));
+    }
+
+    /// A triggered hop is evidence: the entry through its input is
+    /// `carried`. An upstream unconfirmed sampled hop counts as
+    /// `estimated_upstream`, not `unseen`.
+    #[test]
+    fn carried_inputs_and_upstream_estimates_are_told_apart() {
+        let mut b = ChainBook::default();
+        for i in 1..=CHAIN_MIN_SAMPLES {
+            let t = i * 1000 * MS;
+            // /a from node 1; node 2 samples it on the same thread (no JobEnd)
+            // onto /b, stamped
+            // i; node 3 takes /b and republishes its stamp on /c.
+            b.publish((0, 1), 5, 1, Some(i), t);
+            b.take((1, 2), 1, 77, 1, Some(i), t + MS);
+            b.publish((1, 2), 1, 2, Some(1000 + i), t + 100 * MS);
+            b.take((2, 3), 3, 88, 2, Some(1000 + i), t + 101 * MS);
+            b.publish((2, 3), 3, 3, Some(1000 + i), t + 102 * MS);
+        }
+        b.settle(100_000 * MS);
+        let s = b.snapshot(100_000 * MS, &names(), label);
+        let c = through(&s, "/c", "/b");
+        assert_eq!((c.dependence, c.carried), ("carried", CHAIN_MIN_SAMPLES));
+        assert_eq!((c.estimated_upstream, c.unseen), (CHAIN_MIN_SAMPLES, 0));
+        let bb = through(&s, "/b", "/a");
+        assert_eq!(bb.dependence, "candidate");
+        assert_eq!((bb.unconfirmed, bb.unseen), (CHAIN_MIN_SAMPLES, 0));
     }
 
     fn age<'a>(s: &'a ChainSnapshot, topic: &str) -> &'a TopicAge {
@@ -1257,9 +1621,9 @@ mod tests {
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 100 * MS;
             b.publish((0, 1), 1, 1, Some(i), t);
-            b.take((0, 2), 2, 1, Some(i), t + MS);
+            b.take((0, 2), 2, 0, 1, Some(i), t + MS);
             b.publish((0, 2), 2, 2, Some(i), t + 3 * MS);
-            b.take((0, 3), 3, 2, Some(i), t + 4 * MS);
+            b.take((0, 3), 3, 0, 2, Some(i), t + 4 * MS);
             b.publish((0, 3), 3, 3, Some(i), t + 7 * MS);
         }
         let s = b.snapshot(10_000 * MS, &names(), label);
@@ -1280,7 +1644,7 @@ mod tests {
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 100 * MS;
             b.publish((0, 1), 1, 1, Some(i), t);
-            b.take((0, 2), 2, 1, Some(i), t + MS);
+            b.take((0, 2), 2, 0, 1, Some(i), t + MS);
             b.publish((0, 2), 2, 2, Some(1000 + i), t + 10 * MS);
         }
         let s = b.snapshot(10_000 * MS, &names(), label);
@@ -1298,10 +1662,10 @@ mod tests {
         for i in 1..=200u64 {
             t += 5 * MS;
             b.publish((0, 1), 1, 1, Some(2 * i), t);
-            b.take((0, 2), 2, 1, Some(2 * i), t + MS);
+            b.take((0, 2), 2, 0, 1, Some(2 * i), t + MS);
             t += 5 * MS;
             b.publish((0, 2), 2, 2, Some(2 * i + 1), t);
-            b.take((0, 1), 1, 2, Some(2 * i + 1), t + MS);
+            b.take((0, 1), 1, 0, 2, Some(2 * i + 1), t + MS);
         }
         let s = b.snapshot(t + MS, &names(), label);
         for a in &s.ages {
@@ -1320,8 +1684,8 @@ mod tests {
         let mut names = names();
         names.insert(pe, "/parameter_events".into());
         let mut b = ChainBook::default();
-        b.take((0, 1), 7, 1, Some(1), 0);
-        b.take((0, 1), 7, pe, Some(2), 10 * MS);
+        b.take((0, 1), 7, 0, 1, Some(1), 0);
+        b.take((0, 1), 7, 0, pe, Some(2), 10 * MS);
         for i in 1..=CHAIN_MIN_SAMPLES {
             b.publish((0, 1), 7, 2, None, (100 + i) * MS);
         }
@@ -1336,13 +1700,13 @@ mod tests {
         let mut b = ChainBook::default();
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 100 * MS;
-            b.take((0, 1), 1, 1, Some(i), t);
+            b.take((0, 1), 1, 0, 1, Some(i), t);
             b.publish((0, 1), 1, 2, Some(i), t + MS);
-            b.take((0, 2), 2, 2, Some(i), t + 2 * MS);
+            b.take((0, 2), 2, 0, 2, Some(i), t + 2 * MS);
             b.publish((0, 2), 2, 3, Some(10_000 + i), t + 6 * MS);
-            b.take((0, 3), 3, 1, Some(i), t + 2 * MS);
+            b.take((0, 3), 3, 0, 1, Some(i), t + 2 * MS);
             b.publish((0, 3), 3, 4, Some(i), t + 3 * MS);
-            b.take((0, 4), 4, 4, Some(i), t + 4 * MS);
+            b.take((0, 4), 4, 0, 4, Some(i), t + 4 * MS);
             b.publish((0, 4), 4, 2, Some(i), t + 5 * MS);
         }
         let s = b.snapshot(10_000 * MS, &names(), label);
@@ -1365,9 +1729,9 @@ mod tests {
         let mut b = ChainBook::default();
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 100 * MS;
-            b.take((1, 2), 2, 1, Some(i), t + MS);
+            b.take((1, 2), 2, 0, 1, Some(i), t + MS);
             b.publish((1, 2), 2, 2, Some(i), t + 3 * MS);
-            b.take((2, 3), 3, 2, Some(i), t + 4 * MS);
+            b.take((2, 3), 3, 0, 2, Some(i), t + 4 * MS);
             b.publish((2, 3), 3, 3, Some(i), t + 6 * MS);
             b.publish((0, 1), 1, 1, Some(i), t);
             b.settle(t + 10 * MS);
@@ -1383,7 +1747,7 @@ mod tests {
         let mut b = ChainBook::default();
         for i in 1..=CHAIN_MIN_SAMPLES {
             let t = i * 100 * MS;
-            b.take((1, 2), 2, 1, Some(i), t);
+            b.take((1, 2), 2, 0, 1, Some(i), t);
             b.publish((1, 2), 2, 2, Some(i), t + 3 * MS);
         }
         b.settle(CHAIN_MIN_SAMPLES * 100 * MS + 10 * MS);

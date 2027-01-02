@@ -142,6 +142,11 @@ impl StartupBook {
         self.complete_ns.get_or_insert_with(now_ns);
     }
 
+    /// When startup completed, CLOCK_MONOTONIC ns.
+    pub fn complete_ns(&self) -> Option<u64> {
+        self.complete_ns
+    }
+
     pub fn is_complete(&self) -> bool {
         self.complete_ns.is_some()
     }
