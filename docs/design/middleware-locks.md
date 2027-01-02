@@ -621,9 +621,12 @@ never from its name (`execution::middleware_jobs::classify`):
   a shared-memory transport's signal, whose signaler is not stated (nros
   241 on ros-contract #171).
 
-It prints the fragment commented out (the key is newer than the pinned
-ros-contract), with every figure a term `{ max|min, source: measured, n,
-run, conditions }`. Under it come, per process, the threads that are not
+It prints the key under `measured.<target>`, with every figure a term
+`{ max|min, source: measured, n, run, conditions }`, and `check` reads it
+(#643): each real-time process gets `count` threads of each role of its
+RMW, at its CPU and priority, named `<process>#<role>` (the names a lock's
+takers will use, ros-contract #250), a `per_message` role released by
+every subscription of the process's nodes plus `extra`. Under it come, per process, the threads that are not
 tasks and why, and the premises a task's lock rests on:
 - `takers_complete`: every taker of a middleware lock is a task; the main
   thread is taken to be the executor, whose callbacks are stated elsewhere.
