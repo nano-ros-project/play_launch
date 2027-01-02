@@ -97,3 +97,9 @@
 }
 
 .chain-note { margin: -6px 0 10px; font-size: 0.8rem; }
+.chain-age-input {
+    display: flex;
+    flex-basis: 100%;
+    gap: 6px;
+    padding-left: 12px;
+}
