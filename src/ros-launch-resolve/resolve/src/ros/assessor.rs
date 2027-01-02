@@ -545,7 +545,7 @@ impl Times {
         out
     }
 
-    /// One array of its own in `--format json`.
+    /// The `times` list of `--format json`; an array of its own in version 1.
     pub fn json(&self) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         for h in &self.hazards {

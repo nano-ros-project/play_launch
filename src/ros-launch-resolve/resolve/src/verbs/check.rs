@@ -60,6 +60,9 @@ pub struct CheckInputs {
     pub target: String,
     /// Output format: `terminal` (default, with source excerpts) or `json`.
     pub format: String,
+    /// The shape `--format json` prints: 1, a stream of arrays, or 2, one
+    /// object. `None` is 1 with a note that the next release's default is 2.
+    pub json_version: Option<u8>,
     /// Show only diagnostics from these rule ids. Empty = no filter.
     pub rule: Vec<String>,
     /// Print the merged scheduling plan with per-node provenance.
@@ -184,9 +187,100 @@ impl CheckInputs {
     }
 }
 
+/// The version of `--format json`'s one-object report.
+const JSON_VERSION: u8 = 2;
+
+/// What `--format json` prints (#727). Version 1 is a stream of arrays, one
+/// per group, each printed as it is made. Version 2 is one object, printed
+/// when the verdict is known, so that it can carry the exit status.
+enum JsonReport {
+    Stream,
+    Document(serde_json::Map<String, serde_json::Value>),
+}
+
+impl JsonReport {
+    fn of(inputs: &CheckInputs) -> Result<Option<Self>> {
+        if inputs.format != "json" {
+            if inputs.json_version.is_some() {
+                eyre::bail!("--json-version needs --format json");
+            }
+            return Ok(None);
+        }
+        match inputs.json_version {
+            Some(JSON_VERSION) => {
+                let mut doc = Self::Document(serde_json::Map::new());
+                if inputs.explain {
+                    doc.set("times", serde_json::json!([]));
+                }
+                Ok(Some(doc))
+            }
+            None | Some(1) => {
+                crate::say!(
+                    "note: --format json prints several JSON arrays (version 1), which is \
+                     deprecated: the next release prints one object and refuses version 1. \
+                     Pass --json-version {JSON_VERSION} for the object now"
+                );
+                Ok(Some(Self::Stream))
+            }
+            Some(v) => eyre::bail!("--json-version {v}: this checker prints 1 and {JSON_VERSION}"),
+        }
+    }
+
+    /// Add one group of elements to the list `key`.
+    fn group(&mut self, key: &str, items: Vec<serde_json::Value>) -> Result<()> {
+        match self {
+            Self::Stream => println!("{}", serde_json::to_string_pretty(&items)?),
+            Self::Document(doc) => {
+                let list = doc
+                    .entry(key)
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                if let serde_json::Value::Array(list) = list {
+                    list.extend(items);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// State what the stream has no place for.
+    fn set(&mut self, key: &str, value: serde_json::Value) {
+        if let Self::Document(doc) = self {
+            doc.insert(key.to_string(), value);
+        }
+    }
+
+    fn finish(self, exit_code: i32) -> Result<()> {
+        // No `summary`: nothing was judged (`--emit`), so there is no report.
+        if let Self::Document(mut doc) = self
+            && doc.contains_key("summary")
+        {
+            doc.insert("version".into(), JSON_VERSION.into());
+            doc.insert("checker".into(), crate::producer::checker().into());
+            doc.insert("exit_code".into(), exit_code.into());
+            for list in ["diagnostics", "deviations"] {
+                doc.entry(list).or_insert_with(|| serde_json::json!([]));
+            }
+            for optional in ["expect", "times"] {
+                doc.entry(optional).or_insert(serde_json::Value::Null);
+            }
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        }
+        Ok(())
+    }
+}
+
 /// Run the contract checker. Returns the INTENDED process exit code — see the
 /// module-level exit contract. Never calls [`std::process::exit`].
 pub fn run(inputs: CheckInputs) -> Result<i32> {
+    let mut json = JsonReport::of(&inputs)?;
+    let code = judge(inputs, json.as_mut())?;
+    if let Some(json) = json {
+        json.finish(code)?;
+    }
+    Ok(code)
+}
+
+fn judge(inputs: CheckInputs, mut report: Option<&mut JsonReport>) -> Result<i32> {
     // Phase 85 I5: what reaches a log is ASCII, and as wide as asked.
     crate::util::out::configure(
         inputs.ascii || !std::io::IsTerminal::is_terminal(&std::io::stderr()),
@@ -247,6 +341,23 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
     // returns `Ok(0)` early, which is precisely how a `<timer>` could delete
     // a subtree and still be reported clean.
     let dropped_is_error = report_dropped_actions(&dump, inputs.allow_unsupported_actions);
+
+    if let Some(json) = report.as_deref_mut() {
+        let dropped: Vec<serde_json::Value> = dump
+            .dropped_actions
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "action": d.action,
+                    "file": d.file,
+                    "detail": d.detail,
+                    "severity": if dropped_is_error { "error" } else { "warning" },
+                })
+            })
+            .collect();
+        json.set("launch_file", launch_path.display().to_string().into());
+        json.set("dropped_actions", dropped.into());
+    }
 
     // Phase 89 D1: nodes the launch puts on another DDS network. A warning
     // and never a failure: a per-robot domain is often meant.
@@ -720,6 +831,10 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
             sources.provider
         );
         if index.merge_diagnostics.is_empty() {
+            if let Some(json) = report {
+                json.set("target", sources.target.name().into());
+                json.set("summary", Summary::of(&index, None).json());
+            }
             return Ok(if dropped_is_error { 1 } else { 0 });
         }
     }
@@ -733,16 +848,16 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
 
     // Render contracts that never loaded, before anything that tallies only
     // the files that did.
-    render_load_diagnostics(&index, &inputs.format, rule_filter.as_ref())?;
+    render_load_diagnostics(&index, report.as_deref_mut(), rule_filter.as_ref())?;
 
     // Render per-scope diagnostics
-    render_scope_diagnostics(&index, &inputs.format, rule_filter.as_ref())?;
+    render_scope_diagnostics(&index, report.as_deref_mut(), rule_filter.as_ref())?;
 
     // Render cross-scope diagnostics (consistency, dangling-entity, latency-bound-overflow)
-    render_cross_scope_diagnostics(&index, &inputs.format, rule_filter.as_ref())?;
+    render_cross_scope_diagnostics(&index, report.as_deref_mut(), rule_filter.as_ref())?;
 
     // Phase 85 D8: the findings the contracts acknowledge, apart.
-    render_acknowledged(&index, &inputs.format, rule_filter.as_ref())?;
+    render_acknowledged(&index, report.as_deref_mut(), rule_filter.as_ref())?;
 
     // Phase 100 F3: each hazard as one sentence.
     if inputs.explain && inputs.format != "json" {
@@ -759,9 +874,9 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
     // #717: the same times under the names an assessor asks for.
     if inputs.explain {
         let times = crate::ros::assessor::Times::of(&index, analysis.as_ref());
-        if inputs.format == "json" {
+        if let Some(json) = report.as_deref_mut() {
             if !times.is_empty() {
-                println!("{}", serde_json::to_string_pretty(&times.json())?);
+                json.group("times", times.json())?;
             }
         } else {
             crate::say_raw!("{}", times.render());
@@ -781,17 +896,24 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
     }
 
     // Summary
-    print_summary(&index, rule_filter.as_ref());
+    let summary = Summary::of(&index, rule_filter.as_ref());
+    print_summary(&index, &summary, rule_filter.as_ref());
+    if let Some(json) = report.as_deref_mut() {
+        json.set("target", sources.target.name().into());
+        json.set("summary", summary.json());
+    }
 
-    let refused = index
-        .load_diagnostics
-        .iter()
-        .filter(|d| d.rule_id == "manifest-parse" || d.rule_id == "manifest-args")
-        .count();
+    let refused = summary.refused;
 
     if !inputs.expect.is_empty() {
         let (code, line) = expect_verdict(&index, &inputs.expect, refused, dropped_is_error);
         crate::say!("{line}");
+        if let Some(json) = report {
+            json.set(
+                "expect",
+                serde_json::json!({ "ok": code == 0, "message": line }),
+            );
+        }
         return Ok(code);
     }
 
@@ -1751,10 +1873,13 @@ fn filter_diagnostics<'a>(
 /// Render diagnostics for all scopes in the index.
 fn render_scope_diagnostics(
     index: &manifest_loader::ManifestIndex,
-    format: &str,
+    json: Option<&mut JsonReport>,
     rule_filter: Option<&HashSet<&str>>,
 ) -> Result<()> {
-    for (scope_id, resolved) in &index.manifests {
+    let mut json = json;
+    let mut scopes: Vec<_> = index.manifests.iter().collect();
+    scopes.sort_by_key(|(id, _)| **id);
+    for (scope_id, resolved) in scopes {
         let filename = if let Some(ref pkg) = resolved.pkg {
             format!("{}/{}", pkg, resolved.file)
         } else {
@@ -1780,11 +1905,14 @@ fn render_scope_diagnostics(
             continue;
         }
 
-        if format == "json" {
-            print_diagnostics_json(
-                &filtered,
-                &label,
-                Some((&resolved.channel.to_string(), &resolved.contract_path)),
+        if let Some(json) = json.as_deref_mut() {
+            json.group(
+                "diagnostics",
+                diagnostics_json(
+                    &filtered,
+                    &label,
+                    Some((&resolved.channel.to_string(), &resolved.contract_path)),
+                ),
             )?;
         } else {
             // Re-run checks with spans to get a proper CheckResult for the emitter,
@@ -1935,7 +2063,7 @@ pub fn emit_diagnostics_params(index: &manifest_loader::ManifestIndex) -> String
 /// reading those first would mean reading a clean report about a subset.
 fn render_load_diagnostics(
     index: &manifest_loader::ManifestIndex,
-    format: &str,
+    json: Option<&mut JsonReport>,
     rule_filter: Option<&HashSet<&str>>,
 ) -> Result<()> {
     let filtered = filter_diagnostics(&index.load_diagnostics, rule_filter);
@@ -1943,8 +2071,8 @@ fn render_load_diagnostics(
         return Ok(());
     }
 
-    if format == "json" {
-        print_diagnostics_json(&filtered, "<load>", None)?;
+    if let Some(json) = json {
+        json.group("diagnostics", diagnostics_json(&filtered, "<load>", None))?;
     } else {
         crate::say!("\n── Contracts that failed to load ──");
         for diag in &filtered {
@@ -1958,7 +2086,7 @@ fn render_load_diagnostics(
 /// Render cross-scope diagnostics (consistency, dangling-entity, latency-bound-overflow).
 fn render_cross_scope_diagnostics(
     index: &manifest_loader::ManifestIndex,
-    format: &str,
+    json: Option<&mut JsonReport>,
     rule_filter: Option<&HashSet<&str>>,
 ) -> Result<()> {
     let filtered = filter_diagnostics(&index.merge_diagnostics, rule_filter);
@@ -1966,8 +2094,11 @@ fn render_cross_scope_diagnostics(
         return Ok(());
     }
 
-    if format == "json" {
-        print_diagnostics_json(&filtered, "<cross-scope>", None)?;
+    if let Some(json) = json {
+        json.group(
+            "diagnostics",
+            diagnostics_json(&filtered, "<cross-scope>", None),
+        )?;
     } else {
         crate::say!("\n── Cross-scope diagnostics ──");
         for diag in &filtered {
@@ -1997,7 +2128,7 @@ fn render_cross_scope_diagnostics(
 /// (`scope`).
 fn render_acknowledged(
     index: &manifest_loader::ManifestIndex,
-    format: &str,
+    json: Option<&mut JsonReport>,
     rule_filter: Option<&HashSet<&str>>,
 ) -> Result<()> {
     let shown: Vec<&crate::ros::acknowledge::Acknowledged> = index
@@ -2013,7 +2144,7 @@ fn render_acknowledged(
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    if format == "json" {
+    if let Some(json) = json {
         let items: Vec<serde_json::Value> = shown
             .iter()
             .map(|a| {
@@ -2040,7 +2171,7 @@ fn render_acknowledged(
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&items)?);
+        json.group("deviations", items)?;
     } else {
         crate::say!("\n── Deviations ──");
         for a in shown {
@@ -2059,37 +2190,82 @@ fn render_acknowledged(
 }
 
 /// Print summary line, accounting for the rule filter.
-fn print_summary(index: &manifest_loader::ManifestIndex, rule_filter: Option<&HashSet<&str>>) {
-    let (per_scope_errors, per_scope_warnings) = count_severities(
-        index.manifests.values().flat_map(|m| m.diagnostics.iter()),
-        rule_filter,
-    );
-    let (cross_errors, cross_warnings) =
-        count_severities(index.merge_diagnostics.iter(), rule_filter);
-    // Files that never became a manifest. Counted separately because they are
-    // absent from `index.manifests`, so the clean/with-errors split below
-    // cannot see them at all.
-    let (load_errors, load_warnings) = count_severities(index.load_diagnostics.iter(), rule_filter);
+/// The counts the summary line and the JSON report state.
+struct Summary {
+    contracts: usize,
+    clean: usize,
+    with_errors: usize,
+    /// Contract files the grammar refused, which no rule judged.
+    refused: usize,
+    errors: usize,
+    warnings: usize,
+    deviated: usize,
+}
 
-    let total_errors = per_scope_errors + cross_errors + load_errors;
-    let total_warnings = per_scope_warnings + cross_warnings + load_warnings;
-    // Phase 85 D8: acknowledged findings are not warnings any more; they are
-    // counted apart, and the count is printed only when there is one.
-    let acknowledged = index
-        .acknowledged
-        .iter()
-        .filter(|a| rule_filter.is_none_or(|set| set.contains(a.diagnostic.rule_id.as_str())))
-        .count();
-    let ack_note = if acknowledged > 0 {
-        format!(", {acknowledged} deviated")
+impl Summary {
+    fn of(index: &manifest_loader::ManifestIndex, rule_filter: Option<&HashSet<&str>>) -> Self {
+        let (per_scope_errors, per_scope_warnings) = count_severities(
+            index.manifests.values().flat_map(|m| m.diagnostics.iter()),
+            rule_filter,
+        );
+        let (cross_errors, cross_warnings) =
+            count_severities(index.merge_diagnostics.iter(), rule_filter);
+        // Files that never became a manifest. Counted separately because they
+        // are absent from `index.manifests`, so the clean/with-errors split
+        // below cannot see them at all.
+        let (load_errors, load_warnings) =
+            count_severities(index.load_diagnostics.iter(), rule_filter);
+        let (clean, with_errors) = tally_manifests(
+            index.manifests.values().map(|m| m.diagnostics.as_slice()),
+            cross_errors,
+            rule_filter,
+        );
+        Self {
+            contracts: index.manifests.len(),
+            clean,
+            with_errors,
+            refused: index
+                .load_diagnostics
+                .iter()
+                .filter(|d| d.rule_id == "manifest-parse" || d.rule_id == "manifest-args")
+                .count(),
+            errors: per_scope_errors + cross_errors + load_errors,
+            warnings: per_scope_warnings + cross_warnings + load_warnings,
+            // Phase 85 D8: a deviated finding is not a warning any more.
+            deviated: index
+                .acknowledged
+                .iter()
+                .filter(|a| {
+                    rule_filter.is_none_or(|set| set.contains(a.diagnostic.rule_id.as_str()))
+                })
+                .count(),
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "contracts": self.contracts,
+            "clean": self.clean,
+            "with_errors": self.with_errors,
+            "refused": self.refused,
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "deviated": self.deviated,
+        })
+    }
+}
+
+fn print_summary(
+    index: &manifest_loader::ManifestIndex,
+    summary: &Summary,
+    rule_filter: Option<&HashSet<&str>>,
+) {
+    // Printed only when there is one.
+    let ack_note = if summary.deviated > 0 {
+        format!(", {} deviated", summary.deviated)
     } else {
         String::new()
     };
-    let (clean_count, error_count) = tally_manifests(
-        index.manifests.values().map(|m| m.diagnostics.as_slice()),
-        cross_errors,
-        rule_filter,
-    );
 
     let filter_note = match rule_filter {
         Some(set) => format!(
@@ -2106,11 +2282,11 @@ fn print_summary(index: &manifest_loader::ManifestIndex, rule_filter: Option<&Ha
     }
     crate::say!(
         "\n{} manifest(s) checked: {} clean, {} with errors ({} errors, {} warnings{}){}",
-        index.manifests.len(),
-        clean_count,
-        error_count,
-        total_errors,
-        total_warnings,
+        summary.contracts,
+        summary.clean,
+        summary.with_errors,
+        summary.errors,
+        summary.warnings,
         ack_note,
         filter_note,
     );
@@ -2195,12 +2371,12 @@ fn has_filtered_errors(
     count_severities(combined, rule_filter).0 > 0
 }
 
-fn print_diagnostics_json(
+fn diagnostics_json(
     diagnostics: &[&Diagnostic],
     label: &str,
     channel_and_path: Option<(&str, &std::path::Path)>,
-) -> Result<()> {
-    let diags: Vec<serde_json::Value> = diagnostics
+) -> Vec<serde_json::Value> {
+    diagnostics
         .iter()
         .map(|d| {
             let mut obj = serde_json::json!({
@@ -2227,9 +2403,7 @@ fn print_diagnostics_json(
             }
             obj
         })
-        .collect();
-    println!("{}", serde_json::to_string_pretty(&diags)?);
-    Ok(())
+        .collect()
 }
 
 #[cfg(test)]

@@ -293,11 +293,12 @@ fn machine_readable_stdout_is_not_polluted_by_logs() {
 
     let err_launch = repo("tests/fixtures/contract_error/launch/bringup.launch.xml");
     let mut check = fixtures::play_launch_cmd(&env);
-    check.args(["check", err_launch.to_str().unwrap(), "--format", "json"]);
+    check.args(["check", err_launch.to_str().unwrap()]);
+    check.args(["--format", "json", "--json-version", "2"]);
     let out = check.output().expect("run");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.trim_start().starts_with('[') || stdout.trim_start().starts_with('{'),
+        serde_json::from_str::<serde_json::Value>(&stdout).is_ok(),
         "`check --format json` must write parseable JSON to stdout:\n{stdout}"
     );
     assert!(

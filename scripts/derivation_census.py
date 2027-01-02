@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -76,29 +75,24 @@ def count_authored(doc: dict, how: str) -> int:
 
 
 def run_check(bin_path: Path, launch: Path) -> list[dict]:
-    """`check --format json` prints one JSON array per section; read them all."""
+    """The findings of `check --format json --json-version 2`, deviated ones too.
+
+    A launch file `check` cannot read at all has an empty stdout and no
+    findings. Anything else that is not one version 2 object stops the census:
+    counted as no findings, it would read as full agreement.
+    """
     res = subprocess.run(
-        [str(bin_path), "check", "--format", "json", str(launch)],
+        [str(bin_path), "check", "--format", "json", "--json-version", "2", str(launch)],
         capture_output=True,
         text=True,
         check=False,
     )
-    out: list[dict] = []
-    dec = json.JSONDecoder()
-    text = res.stdout
-    i = 0
-    while True:
-        m = re.compile(r"\S").search(text, i)
-        if not m:
-            break
-        try:
-            val, j = dec.raw_decode(text, m.start())
-        except json.JSONDecodeError:
-            break
-        if isinstance(val, list):
-            out.extend(d for d in val if isinstance(d, dict))
-        i = j
-    return out
+    if not res.stdout.strip():
+        return []
+    doc = json.loads(res.stdout)
+    if doc.get("version") != 2:
+        raise SystemExit(f"{launch}: unexpected report version {doc.get('version')!r}")
+    return doc["diagnostics"] + doc["deviations"]
 
 
 @dataclass

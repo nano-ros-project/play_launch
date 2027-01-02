@@ -92,7 +92,7 @@ pub enum Feature {
 #[command(after_help = "Examples:\n  \
     ros-launch-resolve resolve autoware_launch planning_simulator.launch.xml -o autoware.yaml\n  \
     ros-launch-resolve check my_bringup system.launch.xml\n  \
-    ros-launch-resolve check my_bringup system.launch.xml --format json --explain\n  \
+    ros-launch-resolve check my_bringup system.launch.xml --format json --json-version 2 --explain\n  \
     ros-launch-resolve dump --output autoware.yaml launch autoware_launch planning_simulator.launch.xml\n  \
     ros-launch-resolve contract eject my_bringup system.launch.xml\n  \
     ros-launch-resolve plot play_log/latest")]
@@ -121,7 +121,7 @@ pub enum Command {
     /// required — the checker is a layer-2 crate.
     #[command(after_help = "Examples:\n  \
         ros-launch-resolve check my_bringup system.launch.xml\n  \
-        ros-launch-resolve check my_bringup system.launch.xml --format json\n  \
+        ros-launch-resolve check my_bringup system.launch.xml --format json --json-version 2\n  \
         ros-launch-resolve check --contracts ~/contracts launch/system.launch.xml mode:=lidar")]
     Check(CheckArgs),
 
@@ -848,6 +848,12 @@ pub struct CheckArgs {
     /// Output format: terminal (default, with source excerpts) or json
     #[arg(long, default_value = "terminal")]
     pub format: String,
+
+    /// Shape of `--format json`: 1 (default, deprecated), several arrays one
+    /// after another, or 2, one object that also has the totals and the exit
+    /// status. The next release defaults to 2 and refuses 1.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=2))]
+    pub json_version: Option<u8>,
 
     /// Show only diagnostics from these rules. Repeat to allow multiple.
     /// Example: --rule satisfiability --rule consistency

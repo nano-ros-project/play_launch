@@ -137,17 +137,16 @@ fn a_refusal_has_its_own_exit_code_and_json_entry() {
     let out = check("contract_unknown_key", &[]);
     assert_eq!(out.status.code(), Some(3), "{}", text(&out));
 
-    let out = check("contract_unknown_key", &["--format", "json"]);
+    let out = check("contract_unknown_key", &JSON_2);
     assert_eq!(out.status.code(), Some(3), "{}", text(&out));
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let report: serde_json::Value = serde_json::from_str(stdout.trim())
-        .unwrap_or_else(|e| panic!("stdout is not one JSON array ({e}):\n{stdout}"));
-    let entries = report.as_array().expect("an array");
+    let report = document(&out);
+    assert_eq!(report["summary"]["refused"], 1, "{report:#}");
+    let entries = report["diagnostics"].as_array().expect("an array");
     assert!(
         entries.iter().any(|d| d["rule"] == "manifest-parse"
             && d["file"] == "<load>"
             && d["severity"] == "error"),
-        "{stdout}"
+        "{report:#}"
     );
 
     // A rule failure is still 1.
@@ -473,21 +472,123 @@ fn integrity_follows_a_levels_command_path_to_the_commanded_topic() {
     }
 }
 
-/// Parse `check --format json`'s stdout: zero or more arrays, concatenated.
-fn json_elements(out: &Output) -> Vec<serde_json::Value> {
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let mut all = Vec::new();
-    let stream = serde_json::Deserializer::from_str(&stdout).into_iter::<serde_json::Value>();
-    for v in stream {
-        let v = v.unwrap_or_else(|e| panic!("stdout is not a JSON stream ({e}):\n{stdout}"));
-        all.extend(
-            v.as_array()
-                .expect("each group is an array")
-                .iter()
-                .cloned(),
+/// `check --format json --json-version 2`'s stdout, which is one object.
+fn document(out: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let doc: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON document ({e}):\n{}", text(out)));
+    assert_eq!(doc["version"], 2, "{doc:#}");
+    assert_eq!(doc["exit_code"].as_i64(), out.status.code().map(i64::from));
+    doc
+}
+
+const JSON_2: [&str; 4] = ["--format", "json", "--json-version", "2"];
+
+/// #727: version 2 is one object with what version 1 prints as several
+/// arrays, in the same order, and its totals are the findings'.
+#[test]
+fn the_json_report_is_one_object_with_the_same_findings() {
+    for (dir, explain) in [
+        ("contract_ack", false),
+        ("contract_unknown_key", false),
+        ("contract_error", false),
+        ("contract_ext_machinery", true),
+    ] {
+        let extra = |base: &[&'static str]| -> Vec<&'static str> {
+            let explain = explain.then_some("--explain");
+            base.iter().copied().chain(explain).collect()
+        };
+        let old = check(dir, &extra(&["--format", "json"]));
+        let stdout = String::from_utf8_lossy(&old.stdout);
+        let elements: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&stdout)
+            .into_iter::<Vec<serde_json::Value>>()
+            .flat_map(|group| group.expect("version 1 is a stream of arrays"))
+            .collect();
+        assert!(!elements.is_empty(), "{dir}: {}", text(&old));
+        assert!(
+            String::from_utf8_lossy(&old.stderr).contains("Pass --json-version 2"),
+            "{dir}: {}",
+            text(&old)
         );
+
+        let new = check(dir, &extra(&JSON_2));
+        assert_eq!(new.status.code(), old.status.code(), "{dir}");
+        assert!(
+            !text(&new).contains("deprecated: the next release"),
+            "{dir}"
+        );
+        let doc = document(&new);
+        let list = |key: &str| doc[key].as_array().cloned().unwrap_or_default();
+        let (found, deviated) = (list("diagnostics"), list("deviations"));
+        let count = |severity: &str| found.iter().filter(|d| d["severity"] == severity).count();
+        let summary = &doc["summary"];
+        assert_eq!(summary["errors"], count("error"), "{dir}: {doc:#}");
+        assert_eq!(summary["warnings"], count("warning"), "{dir}: {doc:#}");
+        assert_eq!(summary["deviated"], deviated.len(), "{dir}: {doc:#}");
+        assert_eq!(doc["times"].is_array(), explain, "{dir}: {doc:#}");
+        assert!(doc["expect"].is_null(), "{dir}: {doc:#}");
+        assert_eq!(doc["target"], "posix", "{dir}: {doc:#}");
+        let all: Vec<_> = [found, deviated, list("times")].concat();
+        assert_eq!(all, elements, "{dir}");
     }
-    all
+}
+
+/// #727: a launch tree with no contract still has a report, and an action
+/// the parser dropped, which alone makes the exit status 1, is in it.
+#[test]
+fn the_json_report_names_what_no_finding_does() {
+    let work = fixtures::WorkDir::new("check_dx-json");
+    let launch = work.path().join("dropped.launch.xml");
+    std::fs::write(
+        &launch,
+        "<launch><reset><set_env name=\"A\" value=\"1\"/></reset></launch>",
+    )
+    .unwrap();
+    let run = |extra: &[&str]| {
+        play_launch()
+            .arg("check")
+            .arg(&launch)
+            .args(JSON_2)
+            .args(extra)
+            .output()
+            .expect("play_launch check runs")
+    };
+    let out = run(&["--explain"]);
+    let doc = document(&out);
+    assert_eq!(doc["summary"]["contracts"], 0, "{doc:#}");
+    assert_eq!(doc["diagnostics"], serde_json::json!([]), "{doc:#}");
+    assert_eq!(doc["times"], serde_json::json!([]), "{doc:#}");
+    assert_eq!(doc["exit_code"], 1, "{doc:#}");
+    assert_eq!(doc["dropped_actions"][0]["action"], "reset", "{doc:#}");
+    assert_eq!(doc["dropped_actions"][0]["severity"], "error", "{doc:#}");
+    let doc = document(&run(&["--allow-unsupported-actions"]));
+    assert_eq!(doc["exit_code"], 0, "{doc:#}");
+    assert_eq!(doc["dropped_actions"][0]["severity"], "warning", "{doc:#}");
+    assert!(doc["times"].is_null(), "{doc:#}");
+
+    // `--expect` states its verdict.
+    let out = check(
+        "contract_error",
+        &[&JSON_2[..], &["--expect", "no-such-rule"]].concat(),
+    );
+    let doc = document(&out);
+    assert_eq!(doc["expect"]["ok"], false, "{doc:#}");
+    assert!(
+        doc["expect"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected error[no-such-rule] did not fire"),
+        "{doc:#}"
+    );
+
+    // The shape is chosen only where there is one.
+    let out = check("contract_error", &["--json-version", "2"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("--json-version needs --format json"),
+        "{}",
+        text(&out)
+    );
 }
 
 /// D8: a warning a contract acknowledges is printed as `ack[<rule>]` with its
@@ -524,12 +625,15 @@ fn an_acknowledged_warning_is_counted_apart_and_a_stale_entry_warns() {
     // A cross-scope diagnostic names its path, which is what an entry names.
     assert!(s.contains("    at deviations[1]"), "{s}");
 
-    let out = check("contract_ack", &["--format", "json"]);
+    let out = check("contract_ack", &JSON_2);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let all = json_elements(&out);
-    let acked: Vec<&serde_json::Value> = all.iter().filter(|d| d["deviated"] == true).collect();
-    assert_eq!(acked.len(), 1, "{all:#?}");
-    let a = acked[0];
+    let doc = document(&out);
+    let all = doc["diagnostics"].as_array().unwrap();
+    assert!(all.iter().all(|d| d["deviated"] == false), "{all:#?}");
+    let acked = doc["deviations"].as_array().unwrap();
+    assert_eq!(acked.len(), 1, "{acked:#?}");
+    assert_eq!(acked[0]["deviated"], true);
+    let a = &acked[0];
     assert_eq!(a["file"], "<deviations>");
     assert_eq!(a["rule"], "endpoint-unwired");
     assert_eq!(a["severity"], "warning");

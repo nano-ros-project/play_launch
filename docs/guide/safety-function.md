@@ -246,8 +246,8 @@ bounded" and name it. A delivery with no `max_transport`, or a timer with no
 `jitter`, is no time by the contract language's own rule; the block keeps the
 number and lists each under "taken as no time".
 
-`--format json` prints the same as an array of its own, each entry with
-`"file": "<times>"`.
+`--format json --json-version 2` prints the same as the report's `times` list,
+each entry with `"file": "<times>"`.
 
 ## Simplex, as a pattern
 

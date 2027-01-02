@@ -214,7 +214,7 @@ pub enum Command {
     /// a CI gate.
     #[command(after_help = "Examples:\n  \
         play_launch check autoware_launch planning_simulator.launch.xml\n  \
-        play_launch check autoware_launch planning_simulator.launch.xml --format json --explain\n  \
+        play_launch check autoware_launch planning_simulator.launch.xml --format json --json-version 2 --explain\n  \
         play_launch check --contracts ~/contracts /path/to/launch.py arg:=value\n  \
         play_launch check bringup.launch.xml --expect degradation-level-time\n\n\
         Exit status:\n  \
@@ -624,6 +624,12 @@ pub struct CheckArgs {
     /// Output format: terminal (default, with source excerpts) or json
     #[arg(long, default_value = "terminal")]
     pub format: String,
+
+    /// Shape of `--format json`: 1 (default, deprecated), several arrays one
+    /// after another, or 2, one object that also has the totals and the exit
+    /// status. The next release defaults to 2 and refuses 1.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..=2))]
+    pub json_version: Option<u8>,
 
     /// Show only diagnostics from these rules. Repeat to allow multiple.
     /// Example: --rule satisfiability --rule consistency

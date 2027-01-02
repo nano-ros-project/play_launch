@@ -357,7 +357,7 @@ RUST_LOG=play_launch=debug play_launch launch <pkg> <file>  # DEBUG level
 # Contracts
 play_launch check <pkg> <file> [args...]           # exit 0 / 1 errors / 3 refused
 play_launch check <pkg> <file> --expect <rule-id>  # pass only on exactly these errors
-play_launch check <pkg> <file> --format json       # diagnostics as JSON on stdout
+play_launch check <pkg> <file> --format json --json-version 2   # the report as one JSON object on stdout
 play_launch check <pkg> <file> --explain --ascii --width 120
 
 # Visualization
