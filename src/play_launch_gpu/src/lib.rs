@@ -107,6 +107,9 @@ mod tests {
             get("destroyed", "longest_ms") < 20,
             "a destroyed segment was kept: {text}"
         );
+        // 1000 streams (the table has 512 slots), each destroyed: the slots are freed, none unmeasured.
+        assert_eq!(get("many", "unmeasured"), 0, "{text}");
+        assert_eq!(get("many_segments", "segments"), 1000, "{text}");
     }
 
     /// What the `dlsym` interposition is for: without it the runtime's path

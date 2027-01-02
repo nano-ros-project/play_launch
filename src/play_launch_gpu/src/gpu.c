@@ -155,18 +155,36 @@ static uint64_t mix(uint64_t k) {
     return k;
 }
 
-// The stream's slot, taking a free one where `claim`; NULL where none.
+// A slot a destroyed stream left: free to claim, but not the end of a probe.
+#define PL_TOMB UINT64_MAX
+
+// The stream's slot, taking a free one where `claim`; NULL where none. Two
+// threads claiming one new stream at once can each take a slot; its
+// segments are then split between them, never lost.
 static struct pl_stream *stream_slot(uint64_t key, int claim) {
     uint64_t h = mix(key);
+    struct pl_stream *tomb = NULL;
     for (unsigned i = 0; i < PL_STREAMS; i++) {
         struct pl_stream *e = &streams[(h + i) % PL_STREAMS];
         uint64_t k = atomic_load_explicit(&e->key, memory_order_acquire);
         if (k == key) return e;
+        if (k == PL_TOMB) {
+            if (!tomb) tomb = e;
+            continue;
+        }
         if (k == 0) {
             if (!claim) return NULL;
+            if (tomb) {
+                uint64_t t = PL_TOMB;
+                if (atomic_compare_exchange_strong(&tomb->key, &t, key) || t == key) return tomb;
+            }
             uint64_t zero = 0;
             if (atomic_compare_exchange_strong(&e->key, &zero, key) || zero == key) return e;
         }
+    }
+    if (claim && tomb) {
+        uint64_t t = PL_TOMB;
+        if (atomic_compare_exchange_strong(&tomb->key, &t, key) || t == key) return tomb;
     }
     return NULL;
 }
@@ -206,15 +224,21 @@ static void seg_end(uint64_t key) {
 
 // The context's work is complete: every open segment ends.
 static void seg_end_all(void) {
-    for (unsigned i = 0; i < PL_STREAMS; i++)
-        if (atomic_load_explicit(&streams[i].key, memory_order_acquire)) seg_done(&streams[i]);
+    for (unsigned i = 0; i < PL_STREAMS; i++) {
+        uint64_t k = atomic_load_explicit(&streams[i].key, memory_order_acquire);
+        if (k && k != PL_TOMB) seg_done(&streams[i]);
+    }
 }
 
 // A stream destroyed: its open segment is dropped, not ended, since nothing
 // showed its work complete, and the handle may be reused.
 static void stream_gone(uint64_t key) {
     struct pl_stream *e = stream_slot(key, 0);
-    if (e) atomic_store(&e->start, 0);
+    if (!e) return;
+    atomic_store(&e->start, 0);
+    // Its slot is freed, so a run that creates streams without end does not
+    // fill the table.
+    if (key != PL_KEY_LEGACY) atomic_store_explicit(&e->key, PL_TOMB, memory_order_release);
 }
 
 static struct pl_event *event_slot(uint64_t ev, int claim) {

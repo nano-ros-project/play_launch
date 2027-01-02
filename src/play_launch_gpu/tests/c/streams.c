@@ -82,5 +82,17 @@ int main(void) {
     enq(S2);
     sync_stream(S2);
     show("destroyed");
+    // More streams than the table has slots, each destroyed in turn: a
+    // destroyed stream's slot is freed, so none goes unmeasured.
+    for (uintptr_t i = 0; i < 1000; i++) {
+        void *h = (void *)(0x100000 + i * 0x100);
+        enq(h);
+        sync_stream(h);
+        destroy(h);
+    }
+    struct reading r;
+    read_(&r);
+    printf("many unmeasured=%llu\n", (unsigned long long)r.unmeasured);
+    show("many_segments");
     return 0;
 }

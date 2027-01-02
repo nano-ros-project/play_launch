@@ -18,6 +18,7 @@ fn main() {
         "src/gpu.c",
         "tests/c/stub_cuda.c",
         "tests/c/runtime.c",
+        "tests/c/streams.c",
         "tests/c/driver.c",
         "tests/c/target.c",
         "tests/c/hook.c",
