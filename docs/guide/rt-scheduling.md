@@ -2435,6 +2435,26 @@ held a callback for 692 ms.
   be in it. A writer that is not real-time, one on a cluster (certified
   alone, in format 12), and one whose CPU has no certificate are each
   refused, and the line says which.
+- A certified route assumes that no message on it is lost. One way to lose
+  one is a full queue, and under each such chain `check` says, queue by
+  queue, whether that can happen: `queue of <callback>: holds every message
+  that can wait in it: at most 2 at once, and its depth is 5`. A message
+  waits from its arrival until its callback's run takes it, at most the
+  callback's certified bound and the wake-up before it, so the messages
+  that wait together arrived within one such window. `check` counts them
+  over every publisher, with the jitter the certificate states where the
+  message reaches the queue, after the link. The depth is the
+  subscription's `qos: { depth }`, or its topic's; with no `history` it is
+  read as `keep_last`'s. A queue whose depth is not stated, or whose history
+  is `keep_all` or `system_default`, is `NOT shown to hold them`, with the
+  depth that would do. So is a cache's, which is not counted.
+  This is `check`'s own arithmetic, not ros-contract's checker's. It takes
+  each run of the callback to take one message, as rclcpp's executors do,
+  and it says nothing of the way to the queue: a `best_effort` link, or a
+  publisher whose own history is too short, can still lose a message, so
+  the route's assumption stays.
+  A stated depth too small for a subscription that releases a path is
+  `warning[queue-depth]`, on a chain or not, with or without the checker.
 - A chain that passes through a node with no real-time schedule (a node
   `check` gives no response time) is written as a chain of routes
   (ros-contract's format 10): the run of hops before it, an *external leg*

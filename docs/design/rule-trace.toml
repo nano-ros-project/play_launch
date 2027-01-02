@@ -293,6 +293,10 @@ id = "qos-match-runtime"
 lean_none = "judges the middleware's own incompatible-QoS events; ros-contract's QoS compatibility is a static rule with no Lean model"
 
 [[rule]]
+id = "queue-depth"
+lean_none = "counts the messages that can wait in a subscription's queue, from the arrivals and the response bound its certificate states, and compares them with the stated depth; no certificate states a depth, so the comparison is play_launch's arithmetic"
+
+[[rule]]
 id = "rate-hierarchy-runtime"
 lean_none = "ros-contract's Lean model has no definition of this key yet"
 

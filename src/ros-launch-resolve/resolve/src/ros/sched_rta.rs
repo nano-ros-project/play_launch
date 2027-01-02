@@ -634,7 +634,8 @@ pub enum RouteVerdict {
     /// hop's producer and consumer (format 22, #679): that the consumer's
     /// stated releases count the producer's messages with every other
     /// publisher's, and that the producer's first job reading the change
-    /// sends, are assumed.
+    /// sends, are assumed. `queues` says of each subscription on the route
+    /// whether its queue holds what can wait in it (#674).
     Certified {
         total: Ns,
         proved: bool,
@@ -643,6 +644,7 @@ pub enum RouteVerdict {
         legs: Vec<String>,
         clocks: Vec<String>,
         curves: Vec<(String, String)>,
+        queues: Vec<(String, QueueDepth)>,
     },
     /// The sum of the claimed bounds and stated deliveries is over the
     /// chain's bound.
@@ -729,6 +731,86 @@ impl ChainResponse {
     }
 }
 
+/// Whether a subscription's queue holds every message that can wait in it
+/// (#674). A message waits from its arrival until its own run takes it, at
+/// most the callback's response bound and the wake-up before it. So those
+/// that wait at an instant arrived in one window of that length, and the
+/// arrivals the certificate states, counted at the queue, after the link,
+/// bound how many that is. play_launch's arithmetic on the certificate's
+/// facts: ros-contract's checker does not see a depth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueDepth {
+    /// At most `most` messages wait, and the queue keeps `depth`.
+    Holds { most: u64, depth: u32 },
+    /// Up to `most` can wait, more than the `depth` it keeps.
+    Short { most: u64, depth: u32 },
+    /// Not shown, and why; `most` where the arrivals give it.
+    Unknown { most: Option<u64>, why: String },
+}
+
+impl QueueDepth {
+    fn of(most: Result<u64, String>, depth: Result<u32, String>) -> Self {
+        match (most, depth) {
+            (Ok(most), Ok(depth)) if most <= u64::from(depth) => Self::Holds { most, depth },
+            (Ok(most), Ok(depth)) => Self::Short { most, depth },
+            (Ok(most), Err(why)) => Self::Unknown {
+                most: Some(most),
+                why,
+            },
+            (Err(why), _) => Self::Unknown { most: None, why },
+        }
+    }
+
+    /// As `check --explain` prints it, after the queue's name.
+    fn words(&self) -> String {
+        match self {
+            Self::Holds { most, depth } => format!(
+                "holds every message that can wait in it: at most {most} at once, and its \
+                 depth is {depth}"
+            ),
+            Self::Short { most, depth } => format!(
+                "NOT shown to hold them: up to {most} messages can wait in it at once, and its \
+                 depth is {depth}"
+            ),
+            Self::Unknown { most, why } => format!(
+                "NOT shown to hold them: {why}{}",
+                most.map_or(String::new(), |m| format!(
+                    " (a `keep_last` depth of {m} would hold them)"
+                ))
+            ),
+        }
+    }
+}
+
+/// The most messages that can wait at once in a queue fed by `releases`, each
+/// its arrivals at the queue and the longest one of its messages waits.
+/// `None` where there is no such number.
+fn most_waiting(releases: &[(Arrival, Ns)]) -> Option<u64> {
+    releases
+        .iter()
+        .try_fold(0u64, |n, (a, wait)| n.checked_add(a.eta(*wait)?))
+}
+
+/// How many messages a subscription of this QoS keeps, or why that is not
+/// known. A depth stated with no `history` is `keep_last`'s, the only history
+/// that has one.
+fn kept(qos: &ros_launch_manifest_types::QosDecl) -> Result<u32, String> {
+    match qos.history.as_deref() {
+        None | Some("keep_last") => match qos.depth {
+            Some(0) => Err("its depth is 0, which leaves it to the middleware".into()),
+            Some(d) => Ok(d),
+            None => Err("its contract states no depth (`qos: { depth }`)".into()),
+        },
+        Some("keep_all") => Err(
+            "its history is `keep_all`, which only the middleware's resource limits bound".into(),
+        ),
+        Some("system_default") => {
+            Err("its history is `system_default`, the middleware's and not the contract's".into())
+        }
+        Some(h) => Err(format!("its history is `{h}`, which has no value here")),
+    }
+}
+
 /// A chain's route as written: its system, its index there, and the total
 /// the checker is to find (the claimed `R`s and stated `dmax`es).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -795,6 +877,9 @@ pub struct Responses {
     pub before_wake: BTreeMap<String, Ns>,
     /// That wake-up, where the host states it.
     pub wake: Ns,
+    /// How many messages each subscription's queue keeps, by its callback, or
+    /// why that is not known (#674).
+    pub queue_depths: BTreeMap<String, Result<u32, String>>,
     /// The chains' routes written into `systems` (format 7, #372).
     pub routes: Vec<RouteCase>,
     /// What each stream that holds takes on trust, as the checker names it.
@@ -5677,6 +5762,17 @@ pub(super) fn responses_of(
         out.premises.insert(arrival_allowance_premise(a));
     }
     out.chains = chains(index, graph, &out.paths);
+    out.queue_depths = builder
+        .callbacks
+        .keys()
+        .filter_map(|&node| Some((node, graph.nodes.get(node)?)))
+        .flat_map(|(node, n)| {
+            n.subscribers.iter().map(move |(ep, props)| {
+                let qos = graph.sub_qos(node, ep, props.qos.as_ref());
+                (format!("{node}/{ep}"), kept(&qos))
+            })
+        })
+        .collect();
     out.cases = builder.cases.take();
     out.systems = builder.systems.take();
     out.restated = builder.restated.take();
@@ -6323,6 +6419,17 @@ fn route_of(
         .chain_total(&c)
         .ok_or_else(|| "a task on it has no claim".to_string())?;
     Ok((s, system.push_chain(c), true, total, entry))
+}
+
+/// The first task of the route, or of the chain's first route, `rc` names.
+fn route_start(system: &SystemCase, rc: &RouteCase) -> Option<certificate::End> {
+    if !rc.legs {
+        return Some(system.route_list().get(rc.route)?.start);
+    }
+    match system.chain_list().get(rc.route)?.legs.first()? {
+        certificate::Leg::Route(r) => Some(r.start),
+        certificate::Leg::External(_) => None,
+    }
 }
 
 /// What a certified route with curve hops takes on trust, beside a lost
@@ -7780,7 +7887,7 @@ impl Responses {
         for (words, ids) in by_words {
             note += &format!(", and these certificates were {words}: {}", ids.join(", "));
         }
-        note += &self.judge_routes(&route_answers, &unchecked);
+        note += &self.judge_routes(&route_answers, &answers, &unchecked);
         self.lean = Some(note);
     }
 
@@ -7803,9 +7910,66 @@ impl Responses {
     /// A route in a certificate the checker did not check (`unchecked`: no
     /// time for it, or an answer that does not read) is not answered, and no
     /// error of its own.
+    /// The most messages that can wait at once in the queue of `callback`'s
+    /// subscription, from every publisher: its tasks' arrivals over their
+    /// claimed bounds and the wake-up before each run, which a message waits
+    /// through as well. `accepted` says whether a claim was; `None` asks for
+    /// the analysis' own figure. `Err` says what it needs.
+    fn waiting(&self, callback: &str, accepted: Option<Accepted<'_>>) -> Result<u64, String> {
+        let cases = self
+            .systems
+            .iter()
+            .flat_map(|(s, names)| s.cases.iter().zip(names))
+            .chain(self.cases.iter().map(|(c, names)| (c, names)));
+        // A callback is on one CPU, so in one case (which `systems` and
+        // `cases` may both hold): a task per release.
+        for (case, names) in cases {
+            let tasks: Vec<usize> = (0..names.len())
+                .filter(|&i| certificate::split_base(&names[i]) == callback)
+                .collect();
+            if tasks.is_empty() {
+                continue;
+            }
+            let mut releases = Vec::new();
+            for i in tasks {
+                let task = &case.facts.tasks[i];
+                if task.releases == Some(certificate::Releases::Unproved) {
+                    return Err("how often a message reaches it is not known".into());
+                }
+                let claim = case
+                    .claims
+                    .iter()
+                    .find(|c| ix(c.task) == i)
+                    .filter(|c| accepted.is_none_or(|ok| ok(&case.id, c.task)))
+                    .ok_or("a response bound of its callback is not certified")?;
+                releases.push((
+                    Arrival {
+                        period: task.period,
+                        jitter: task.jitter,
+                    },
+                    claim.r.saturating_add(self.wake),
+                ));
+            }
+            return most_waiting(&releases)
+                .ok_or_else(|| "how often a message reaches it is not known".into());
+        }
+        Err("its callback has no certificate".into())
+    }
+
+    /// Whether `callback`'s queue holds every message that can wait in it.
+    fn queue_of(&self, callback: &str, accepted: Accepted<'_>) -> QueueDepth {
+        let depth = self
+            .queue_depths
+            .get(callback)
+            .cloned()
+            .unwrap_or_else(|| Err("it is not a subscription's queue".into()));
+        QueueDepth::of(self.waiting(callback, Some(accepted)), depth)
+    }
+
     fn judge_routes(
         &mut self,
         answers: &RouteAnswers,
+        claims: &Answers,
         unchecked: &BTreeMap<String, String>,
     ) -> String {
         let mut count = [0usize; 4]; // certified, exceeds, unknown, not written
@@ -7878,11 +8042,8 @@ impl Responses {
                                 })
                                 .map(|s| {
                                     format!(
-                                        "{} to {}, none coalesced either (its queue holds {}'s \
-                                         arrivals from every publisher over its response window; \
-                                         the depth is not checked)",
+                                        "{} to {}, none coalesced either",
                                         name(&s.producer),
-                                        name(&s.consumer),
                                         name(&s.consumer)
                                     )
                                 }),
@@ -7931,6 +8092,53 @@ impl Responses {
                         })
                         .map(|c| (name(&c.producer), name(&c.consumer)))
                         .collect();
+                    // Each queue a message of the route waits in (#674). The
+                    // route's own copy of a claim is the one that counts.
+                    let accepted = |case: &str, task: u64| {
+                        claims
+                            .get(&(certificate::routes_id(case), ix(task)))
+                            .is_some_and(|a| a == "bounded")
+                    };
+                    let on = |k: &str| {
+                        line.and_then(|v| v["assumed"][k].as_array())
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|k| Some(k.as_u64()? as usize))
+                            .collect::<Vec<_>>()
+                    };
+                    let first = rc
+                        .entry
+                        .and_then(|_| entry_link(chain))
+                        .and_then(|_| route_start(system, rc))
+                        .map(|e| name(&e));
+                    let streams = on("lossless")
+                        .into_iter()
+                        .filter_map(|k| Some(name(&system.streams.get(k)?.consumer)));
+                    let curved = on("lossless_curve").into_iter().filter_map(|k| {
+                        Some(name(&system.curve_streams.as_deref()?.get(k)?.consumer))
+                    });
+                    let mut queues: Vec<(String, QueueDepth)> = Vec::new();
+                    for c in first.into_iter().chain(streams).chain(curved) {
+                        let c = certificate::split_base(&c).to_string();
+                        if queues.iter().all(|(q, _)| *q != c) {
+                            let q = self.queue_of(&c, &accepted);
+                            queues.push((c, q));
+                        }
+                    }
+                    for k in on("lossless_cache") {
+                        let Some(c) = system.cache_streams.as_deref().and_then(|l| l.get(k)) else {
+                            continue;
+                        };
+                        queues.push((
+                            c.endpoint.clone(),
+                            QueueDepth::Unknown {
+                                most: None,
+                                why: "it is read as a cache, and only a queue whose callback \
+                                      runs once per message is counted"
+                                    .into(),
+                            },
+                        ));
+                    }
                     RouteVerdict::Certified {
                         total: rc.total + rc.entry.unwrap_or_default(),
                         proved: false,
@@ -7942,6 +8150,7 @@ impl Responses {
                         legs,
                         clocks,
                         curves,
+                        queues,
                     }
                 }
                 Some(serde_json::Value::String(a)) if a == "exceeds" => RouteVerdict::Exceeds {
@@ -8019,6 +8228,7 @@ impl Responses {
                     legs,
                     clocks,
                     curves,
+                    queues,
                     ..
                 } => {
                     // A stated leg is never checked, so a chain through one
@@ -8041,6 +8251,7 @@ impl Responses {
                         legs,
                         clocks,
                         curves,
+                        queues,
                     }
                 }
                 v => v,
@@ -8381,6 +8592,30 @@ impl Responses {
                 ));
             }
         }
+        // #674: more messages can wait in a subscription's queue than it
+        // keeps. Only where a depth is stated, and for a subscription that
+        // releases a path: one that only stores the newest loses nothing.
+        for (callback, depth) in &self.queue_depths {
+            let Some((node, ep)) = callback.rsplit_once('/') else {
+                continue;
+            };
+            if !self.paths.iter().any(|p| p.callbacks.contains(callback)) {
+                continue;
+            }
+            if let QueueDepth::Short { most, depth } =
+                QueueDepth::of(self.waiting(callback, None), depth.clone())
+            {
+                out.push(warning(
+                    "queue-depth",
+                    format!("nodes.{node}.sub.{ep}.qos.depth"),
+                    format!(
+                        "up to {most} messages can wait at once in the queue of {callback}, which \
+                         keeps {depth}: one can be pushed out before its callback takes it. A \
+                         depth of {most} holds them"
+                    ),
+                ));
+            }
+        }
         // Format 7 (#372): the checker's sum of the claims and deliveries is
         // over the bound where the engine's own total fits. Not a
         // contradiction (see `judge_routes`): the route is not certified.
@@ -8571,6 +8806,11 @@ impl Responses {
             ));
             if let Some(v) = &c.lean {
                 out.push_str(&format!("             route: {}\n", route_words(v)));
+                if let RouteVerdict::Certified { queues, .. } = v {
+                    for (c, q) in queues {
+                        out.push_str(&format!("             queue of {c}: {}\n", q.words()));
+                    }
+                }
             }
             let word = c.word(&self.paths);
             match &word {
@@ -8614,6 +8854,11 @@ impl Responses {
             .any(|p| matches!(p.kind, Kind::Proved { .. }))
         {
             out.push_str(PROVED_NOTE);
+        }
+        if self.chains.iter().any(
+            |c| matches!(&c.lean, Some(RouteVerdict::Certified { queues, .. }) if !queues.is_empty()),
+        ) {
+            out.push_str(QUEUE_NOTE);
         }
         // Format 12 (#407, ros-contract #151): each cluster's case, or why
         // none is written. The bounds above stay as they are: a dispatch lag
@@ -8705,6 +8950,9 @@ impl Responses {
 /// What a stream that holds takes on trust: (system id, stream, the premise in
 /// words).
 type Assumed = Vec<(String, usize, String)>;
+
+/// Whether the claim of a case's task, by the case's id, was accepted.
+type Accepted<'a> = &'a dyn Fn(&str, u64) -> bool;
 
 /// Each claim's answer by (case id, task).
 type Answers = BTreeMap<(String, usize), String>;
@@ -9001,6 +9249,12 @@ fn check_line(exe: &Path, line: &str, limit: Option<std::time::Duration>) -> eyr
     })
 }
 
+/// What the lines about a route's queues rest on (#674).
+const QUEUE_NOTE: &str = "  A queue on a route: counted by play_launch from the certified bounds \
+     and arrivals, not by ros-contract's checker. It takes each run of the callback to take one \
+     message, and every publisher to be in the contract. That the middleware delivers each \
+     message to the queue stays ASSUMED (a `best_effort` link, the publisher's own history).\n";
+
 /// A chain's route verdict as `check --explain` prints it.
 fn route_words(v: &RouteVerdict) -> String {
     let entered = |entry: &Option<String>| match entry {
@@ -9020,6 +9274,7 @@ fn route_words(v: &RouteVerdict) -> String {
             legs,
             clocks: _,
             curves: _,
+            queues: _,
         } if !legs.is_empty() => format!(
             "certified, with stated legs, by ros-contract's checker at {:.3} ms; never proved: \
              ASSUMED: each stated leg holds ({}) and no message on it is lost{}",
@@ -9035,6 +9290,7 @@ fn route_words(v: &RouteVerdict) -> String {
             legs: _,
             clocks,
             curves,
+            queues: _,
         } => format!(
             "certified by ros-contract's checker at {:.3} ms, ASSUMED: no message on it is lost{}{}{}{}{}",
             *total as f64 / MS,
@@ -13597,6 +13853,7 @@ overrides:
                 legs: vec![],
                 clocks: vec![],
                 curves: vec![],
+                queues: vec![],
             }),
         };
         assert!(
@@ -14641,6 +14898,286 @@ overrides:
         }
     }
 
+    /// `CONTRACT` with this `qos:` on detect's subscription.
+    fn scan_qos(contract: &str, qos: &str) -> String {
+        let to = format!("sub: {{ scan: {{ link: local, qos: {qos} }} }}");
+        let c = contract.replace("sub: { scan: { link: local } }", &to);
+        assert_ne!(c, contract);
+        c
+    }
+
+    /// `PLAN` with each node on a CPU of its own, so that each has a case.
+    fn a_cpu_each() -> String {
+        PLAN.replace("priority: 20, core: 2,", "priority: 20, core: 3,")
+            .replace("priority: 25, core: 2,", "priority: 25, core: 4,")
+    }
+
+    /// The `queue-depth` warnings, as (path, message).
+    fn queue_warnings(r: &Responses) -> Vec<(String, String)> {
+        r.diagnostics()
+            .into_iter()
+            .filter(|d| d.rule_id == "queue-depth")
+            .map(|d| (d.path, d.message))
+            .collect()
+    }
+
+    /// #674: a queue holds what can wait in it at a depth of exactly the
+    /// arrivals over the response window, and not at one less, which the
+    /// warning says with both numbers. Counted with the jitter the
+    /// certificate states at the queue: lidar's own, its response and the
+    /// link. Without it one message would seem to be enough.
+    #[test]
+    fn a_queue_holds_exactly_the_arrivals_of_its_response_window() {
+        let plan = a_cpu_each();
+        let late = CONTRACT.replace(
+            "timer: { rate: 50Hz }",
+            "timer: { rate: 50Hz, jitter: 12ms }",
+        );
+        assert_ne!(late, CONTRACT);
+        let all = |_: &str, _: u64| true;
+        let at = |qos: &str| {
+            let r = on_quiet(&scan_qos(&late, qos), &plan);
+            (r.queue_of("/detect/scan", &all), queue_warnings(&r))
+        };
+        let (held, warned) = at("{ history: keep_last, depth: 2 }");
+        assert_eq!(held, QueueDepth::Holds { most: 2, depth: 2 });
+        assert_eq!(warned, []);
+        let (short, warned) = at("{ depth: 1 }");
+        assert_eq!(short, QueueDepth::Short { most: 2, depth: 1 });
+        let [(path, message)] = &warned[..] else {
+            panic!("{warned:?}")
+        };
+        assert_eq!(path, "nodes./detect.sub.scan.qos.depth");
+        assert!(
+            message.contains("up to 2 messages can wait at once in the queue of /detect/scan")
+                && message.contains("keeps 1")
+                && message.contains("A depth of 2 holds them"),
+            "{message}"
+        );
+        // Without the jitter one place is enough, so the count above is the
+        // jitter's.
+        let r = on_quiet(&scan_qos(CONTRACT, "{ depth: 1 }"), &plan);
+        assert_eq!(
+            r.queue_of("/detect/scan", &all),
+            QueueDepth::Holds { most: 1, depth: 1 }
+        );
+        assert_eq!(queue_warnings(&r), []);
+    }
+
+    /// #674: every publisher's messages share the queue, each counted over
+    /// its own release; and a burst its arrival curve states is counted.
+    #[test]
+    fn a_queue_is_counted_over_every_publisher_and_burst() {
+        let plan = a_cpu_each();
+        let all = |_: &str, _: u64| true;
+        let two = CONTRACT
+            .replace("pub: { scan: {} }", "pub: { scan: {}, twin: {} }")
+            .replace(
+                "output: [scan], max_latency: 5ms }",
+                "output: [scan], max_latency: 5ms }\n      \
+                 again: { trigger: { timer: { rate: 20Hz } }, output: [twin], max_latency: 5ms }",
+            )
+            .replace("pub: [lidar/scan]", "pub: [lidar/scan, lidar/twin]");
+        let r = on_quiet(&scan_qos(CONTRACT, "{ depth: 1 }"), &plan);
+        assert_eq!(r.waiting("/detect/scan", None), Ok(1));
+        // detect takes 16 ms with a message of each waiting. In that window
+        // and 5 ms of jitter (lidar's two callbacks and the link), two of
+        // the 50 Hz messages arrive and one of the 20 Hz.
+        for (depth, warned) in [(3, 0), (2, 1)] {
+            let r = on_quiet(&scan_qos(&two, &format!("{{ depth: {depth} }}")), &plan);
+            assert_eq!(r.waiting("/detect/scan", None), Ok(3));
+            assert_eq!(queue_warnings(&r).len(), warned);
+        }
+        // A burst into the chain's first queue. Its route is not written: the
+        // burst makes brake's run-by-run bound shorter than the window a
+        // certificate states (#359), so this is asked without the checker.
+        let first = CONTRACT.replace(
+            "sub: { scan: { link: local } }",
+            "sub: { scan: { link: local, arrival_curve: { rate: 50Hz, burst: 2 }, qos: { depth: 1 } } }",
+        );
+        assert_eq!(
+            on_quiet(&first, &plan).queue_of("/detect/scan", &all),
+            QueueDepth::Short { most: 2, depth: 1 }
+        );
+        // The topic's depth, which the subscription takes over.
+        let burst = CONTRACT
+            .replace(
+                "sub: { obstacles: { link: local } }",
+                "sub: { obstacles: { link: local, arrival_curve: { rate: 50Hz, burst: 3 } } }",
+            )
+            .replace(
+                "/obstacles: { type: std_msgs/msg/Header,",
+                "/obstacles: { type: std_msgs/msg/Header, qos: { depth: 2 },",
+            );
+        let r = on_quiet(&burst, &plan);
+        assert_eq!(
+            r.queue_of("/brake/obstacles", &all),
+            QueueDepth::Short { most: 3, depth: 2 }
+        );
+    }
+
+    /// #674: what is not known is never a depth. No depth stated names the
+    /// one that would do; `keep_all` and `system_default` say why; a bound
+    /// the checker did not accept counts nothing; and the wake-up before a
+    /// run is time a message waits too.
+    #[test]
+    fn a_queue_with_an_unknown_fact_is_not_shown_to_hold() {
+        let plan = a_cpu_each();
+        let all = |_: &str, _: u64| true;
+        let r = on_quiet(CONTRACT, &plan);
+        let unstated = r.queue_of("/detect/scan", &all);
+        assert!(
+            matches!(&unstated, QueueDepth::Unknown { most: Some(1), why } if why.contains("no depth")),
+            "{unstated:?}"
+        );
+        assert!(
+            unstated
+                .words()
+                .contains("a `keep_last` depth of 1 would hold them")
+        );
+        for (qos, says) in [
+            ("{ history: keep_all, depth: 10 }", "keep_all"),
+            ("{ history: system_default, depth: 10 }", "system_default"),
+        ] {
+            let r = on_quiet(&scan_qos(CONTRACT, qos), &plan);
+            let q = r.queue_of("/detect/scan", &all);
+            assert!(
+                matches!(&q, QueueDepth::Unknown { why, .. } if why.contains(says)),
+                "{q:?}"
+            );
+            assert_eq!(queue_warnings(&r), []);
+        }
+        let mut r = on_quiet(&scan_qos(CONTRACT, "{ depth: 10 }"), &plan);
+        let q = r.queue_of("/detect/scan", &|_, _| false);
+        assert!(
+            matches!(&q, QueueDepth::Unknown { most: None, why } if why.contains("not certified")),
+            "{q:?}"
+        );
+        assert!(r.waiting("/detect/nothing", None).is_err());
+        assert_eq!(r.waiting("/detect/scan", None), Ok(1));
+        r.wake = 20_000_000;
+        assert_eq!(r.waiting("/detect/scan", None), Ok(2));
+    }
+
+    /// #674: the count against a queue run message by message: releases
+    /// anywhere their period and jitter allow, each taken no later than its
+    /// bound. It is never passed, and reached where all are as late as allowed.
+    #[test]
+    fn no_queue_holds_more_than_is_counted() {
+        let mut state = 7u64;
+        let mut below = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % n
+        };
+        let mut reached = 0;
+        for round in 0..3000 {
+            let streams: Vec<(Arrival, Ns)> = (0..1 + below(3))
+                .map(|_| {
+                    let (period, jitter) = (1 + below(20), below(40));
+                    (Arrival { period, jitter }, 1 + below(40))
+                })
+                .collect();
+            let most = most_waiting(&streams).unwrap();
+            let dense = round % 2 == 0;
+            // Waiting over [arrived, taken).
+            let mut waits = Vec::new();
+            for (a, r) in &streams {
+                for k in 0..40 {
+                    // As late as allowed until the jitter is used up, then on
+                    // time: the densest the stream can be.
+                    let nominal = k * a.period;
+                    let (from, stay) = if dense {
+                        (nominal.max(a.jitter), *r)
+                    } else {
+                        (nominal + below(a.jitter + 1), 1 + below(*r))
+                    };
+                    // All streams' bursts at one instant.
+                    let from = from + 100 - if dense { a.jitter } else { 0 };
+                    waits.push((from, from + stay));
+                }
+            }
+            let peak = waits
+                .iter()
+                .map(|(t, _)| waits.iter().filter(|(a, d)| a <= t && t < d).count())
+                .max()
+                .unwrap() as u64;
+            assert!(peak <= most, "{peak} > {most}: {streams:?}");
+            reached += u64::from(peak == most);
+        }
+        assert!(reached > 300, "{reached}");
+        let none = Arrival {
+            period: 0,
+            jitter: 0,
+        };
+        assert_eq!(most_waiting(&[(none, 1)]), None);
+    }
+
+    /// #674: a certified route says of each queue on it whether it holds what
+    /// can wait there, that this is not the checker's word, and what stays
+    /// assumed. A cache is not counted.
+    #[test]
+    fn a_certified_route_says_whether_its_queues_hold() {
+        let plan = a_cpu_each();
+        let Some(exe) = real_checker("a_certified_route_says_whether_its_queues_hold") else {
+            return;
+        };
+        let checked = |contract: &str| {
+            let mut r = on_quiet(contract, &plan);
+            r.check_with_lean(&Checker::Found(exe.clone()));
+            let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
+            let Some(RouteVerdict::Certified { queues, .. }) = &stop.lean else {
+                panic!("{:?} {:?}", stop.lean, r.lean_rejected)
+            };
+            (queues.clone(), r.render())
+        };
+        let (queues, table) = checked(&scan_qos(CONTRACT, "{ depth: 5 }"));
+        assert_eq!(
+            queues[0],
+            (
+                "/detect/scan".to_string(),
+                QueueDepth::Holds { most: 1, depth: 5 }
+            )
+        );
+        assert!(
+            matches!(&queues[1..], [(q, QueueDepth::Unknown { most: Some(1), .. })] if q == "/brake/obstacles"),
+            "{queues:?}"
+        );
+        assert!(
+            table.contains("queue of /detect/scan: holds every message that can wait in it")
+                && table.contains("queue of /brake/obstacles: NOT shown to hold them")
+                && table.contains("not by ros-contract's checker")
+                && table.contains("no message on it is lost"),
+            "{table}"
+        );
+        // A curve hop's, whose burst can wait at once.
+        let burst = CONTRACT.replace(
+            "sub: { obstacles: { link: local } }",
+            "sub: { obstacles: { link: local, arrival_curve: { rate: 50Hz, burst: 2 } } }",
+        );
+        let (queues, _) = checked(&burst);
+        assert!(
+            matches!(&queues[1..], [(q, QueueDepth::Unknown { most: Some(2), .. })] if q == "/brake/obstacles"),
+            "{queues:?}"
+        );
+        let sampled = CONTRACT
+            .replace(
+                "trigger: { input: [obstacles] }, output: [cmd]",
+                "trigger: { timer: { rate: 200Hz } }, reads: [obstacles], output: [cmd]",
+            )
+            .replace(
+                "sub: { obstacles: { link: local } }",
+                "sub: { obstacles: { link: local, sampled: true, qos: { depth: 1 } } }",
+            );
+        let (queues, _) = checked(&sampled);
+        assert!(
+            queues.iter().any(|(q, d)| q == "/brake/obstacles"
+                && matches!(d, QueueDepth::Unknown { most: None, why } if why.contains("cache"))),
+            "{queues:?}"
+        );
+    }
+
     /// A hop into a callback released by its own arrival curve (a
     /// subscription several publishers may feed) is a format 22 curve hop
     /// (#679): charged the producer's `R` and the link, then the consumer's
@@ -15552,14 +16089,16 @@ overrides:
         );
         assert!(!table.contains("the checker does not see"), "{table}");
         let (at, table) = verdict(curved("13ms"));
+        // The link play_launch counts ends at a queue too (#674).
         assert!(
             matches!(
-                at,
+                &at,
                 RouteVerdict::Certified {
                     total: 13_000_000,
                     entry: Some(_),
+                    queues,
                     ..
-                }
+                } if queues.iter().any(|(q, _)| q == "/detect/scan")
             ),
             "{at:?}"
         );
@@ -15687,6 +16226,14 @@ overrides:
                 legs: vec!["/relay within 7.000 ms".into()],
                 clocks: Vec::new(),
                 curves: Vec::new(),
+                // What waits behind the stated leg is the leg's own.
+                queues: vec![(
+                    "/detect/scan".into(),
+                    QueueDepth::Unknown {
+                        most: Some(1),
+                        why: "its contract states no depth (`qos: { depth }`)".into(),
+                    },
+                )],
             })
         );
         let table = r.render();
@@ -15715,7 +16262,7 @@ overrides:
                 "total": rc.total, "assumed": {"lossless": [], "legs": [{"from_out": "/relay", "bound": 7_000_000}]}}),
         );
         r.routes = vec![rc];
-        r.judge_routes(&a, &BTreeMap::new());
+        r.judge_routes(&a, &Answers::new(), &BTreeMap::new());
         let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
         assert!(
             matches!(
@@ -15809,7 +16356,7 @@ overrides:
         let answer = |r: &mut Responses, line: serde_json::Value| {
             let mut a = RouteAnswers::new();
             a.insert((certificate::routes_id("system"), "route", 0), line);
-            let note = r.judge_routes(&a, &BTreeMap::new());
+            let note = r.judge_routes(&a, &Answers::new(), &BTreeMap::new());
             let stop = r.chains.iter().find(|c| c.name == "stop").unwrap();
             (note, stop.lean.clone())
         };
@@ -15967,7 +16514,10 @@ overrides:
         let mut r = fresh();
         r.routes.clear();
         r.chains.clear();
-        assert_eq!(r.judge_routes(&RouteAnswers::new(), &BTreeMap::new()), "");
+        assert_eq!(
+            r.judge_routes(&RouteAnswers::new(), &Answers::new(), &BTreeMap::new()),
+            ""
+        );
     }
 
     /// #372, #34: a hop's callback is found by its own node and path, and a
