@@ -149,10 +149,57 @@ impl Run {
 
     /// A terminal's Ctrl-C: SIGINT to the launcher's process group.
     fn ctrl_c(&self) {
+        self.signal_group(libc::SIGINT);
+    }
+
+    fn signal_group(&self, signal: i32) {
         unsafe {
-            libc::kill(-(self.proc.id() as i32), libc::SIGINT);
+            libc::kill(-(self.proc.id() as i32), signal);
         }
     }
+
+    /// After a Ctrl-C, wait up to `bound` for the launcher to exit; if it
+    /// has not, SIGTERM its process group, then 5 s later SIGKILL it (#729).
+    /// Says which ended it, so a launcher that would not stop is told apart
+    /// from one that did something else.
+    fn stop_after_ctrl_c(&mut self, bound: Duration) -> Stopped {
+        let wait = |run: &mut Run, d: Duration| {
+            let from = Instant::now();
+            while from.elapsed() < d {
+                if run.proc.try_wait().is_some() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        if wait(self, bound) {
+            return Stopped::ByCtrlC;
+        }
+        self.signal_group(libc::SIGTERM);
+        if wait(self, Duration::from_secs(5)) {
+            return Stopped::Escalated {
+                after: bound,
+                by: "SIGTERM",
+            };
+        }
+        self.signal_group(libc::SIGKILL);
+        let ended = wait(self, Duration::from_secs(5));
+        assert!(ended, "the launcher survived SIGKILL of its process group");
+        Stopped::Escalated {
+            after: bound,
+            by: "SIGKILL",
+        }
+    }
+}
+
+/// How a launcher ended after a Ctrl-C.
+#[derive(Debug)]
+enum Stopped {
+    /// By itself, within the bound.
+    ByCtrlC,
+    /// Not within `after`; a signal to its process group ended it.
+    Escalated { after: Duration, by: &'static str },
 }
 
 /// The probe's events, as seconds after its START.
@@ -386,12 +433,25 @@ fn respawns_on_another_code(launcher: Launcher) {
     // launch walks its whole ladder: 5 s to SIGTERM, 10 s more to SIGKILL
     // (seen once under the full suite's load, #0094). The bound only has to
     // exceed that ladder; what this test checks is the respawning above.
-    assert!(
-        run.exit_within(run.started.elapsed() + Duration::from_secs(40))
-            .is_some(),
-        "{launcher:?}: did not stop after Ctrl-C:\n{}",
-        run.console()
-    );
+    let bound = Duration::from_secs(40);
+    match (run.stop_after_ctrl_c(bound), launcher) {
+        (Stopped::ByCtrlC, _) => {}
+        // Stock `ros2 launch` is the reference, not what is under test: one
+        // that does not stop under load is said, apart from any
+        // disagreement, and ended (#729).
+        (Stopped::Escalated { after, by }, Launcher::Stock) => eprintln!(
+            "NOTE: stock ros2 launch did not stop in {} s after Ctrl-C; {by} of its process \
+             group ended it. Its respawning, the comparison above, held.\n{}",
+            after.as_secs(),
+            run.console()
+        ),
+        (Stopped::Escalated { after, by }, _) => panic!(
+            "{launcher:?}: did not stop in {} s after Ctrl-C ({by} of its process group ended \
+             it):\n{}",
+            after.as_secs(),
+            run.console()
+        ),
+    }
 }
 
 #[test]
@@ -427,4 +487,37 @@ fn rust_parser_respawns_on_another_code() {
 #[test]
 fn python_parser_respawns_on_another_code() {
     respawns_on_another_code(Launcher::PlayLaunch("python"));
+}
+
+/// #729: a launcher that ignores the Ctrl-C is ended by SIGTERM of its
+/// group, and one that ignores SIGTERM too by SIGKILL, each said, in
+/// bounded time.
+#[test]
+fn a_launcher_that_will_not_stop_is_ended_and_said() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for (script, by) in [
+        ("trap '' INT; sleep 60 & wait", "SIGTERM"),
+        ("trap '' INT TERM; while :; do sleep 1; done", "SIGKILL"),
+    ] {
+        let log = tmp.path().join("console.log");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script])
+            .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
+            .stderr(Stdio::null());
+        let mut run = Run {
+            proc: ManagedProcess::spawn(&mut cmd).expect("spawn sh"),
+            log,
+            started: Instant::now(),
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        run.ctrl_c();
+        let began = Instant::now();
+        match run.stop_after_ctrl_c(Duration::from_secs(1)) {
+            Stopped::Escalated { after, by: got } => {
+                assert_eq!((after, got), (Duration::from_secs(1), by), "{script}")
+            }
+            Stopped::ByCtrlC => panic!("{script}: stopped by the Ctrl-C it ignores"),
+        }
+        assert!(began.elapsed() < Duration::from_secs(12), "{script}");
+    }
 }
