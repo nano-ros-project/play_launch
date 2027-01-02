@@ -573,6 +573,19 @@ fault-detector:
         sys.exit("ORACLE MISMATCH")
     PY
 
+# A step of the nodes' clock must neither raise a watchdog's alarm nor hold it
+# back (#583): both time their window on the steady clock. clock_step.py steps
+# `/clock` under `use_sim_time`, which needs no root.
+clock-step:
+    #!/usr/bin/env bash
+    set -e
+    source "/opt/ros/{{ ros_distro }}/setup.bash"
+    source "{{ justfile_directory() }}/install/setup.bash"
+    cd "{{ justfile_directory() }}"
+    rm -rf out/clock-step && mkdir -p out/clock-step
+    export ROS_DOMAIN_ID=$(( 40 + RANDOM % 20 ))
+    python3 clock_step.py "$(ros2 pkg prefix rt_av_demo)/lib/rt_av_demo" out/clock-step
+
 # Phase 102 E4: the safety model's times against runs. The lidar's PROCESS
 # exits at 8 s and the launch file respawns it, once after 0.1 s (a restart
 # the checker should credit) and once after 1.0 s (one it should not). For
