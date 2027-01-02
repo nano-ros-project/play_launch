@@ -1055,6 +1055,7 @@ pub fn case(
         lock_facts: None,
         nested: None,
         tail_lock: None,
+        budget_enforced: None,
     };
     let charged = charged(&facts);
     let mut claims = Vec::new();
@@ -2175,6 +2176,7 @@ mod tests {
                 lock_facts: None,
                 nested: None,
                 tail_lock: None,
+                budget_enforced: None,
             },
             origin: Origin::Actual,
             check: Check::Answer,
