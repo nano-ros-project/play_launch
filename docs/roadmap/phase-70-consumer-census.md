@@ -183,6 +183,21 @@ is **narrower than `chains:`'s was**: delete the derivable copies (the
 returns `Unknown`, and let the census say which is which. A blanket deletion
 would remove a fact, not a consequence.
 
+**Counted again, 2027-01-03** (#752). The census had looked for `rate_hz` and
+`min_rate_hz` since those keys became `rate` and `min_rate` (2026-11-15), so
+from then on it reported nothing authored. It now gives each written rate its
+own verdict, over 127 fixtures and 139 contracts:
+
+| field | authored | agree | disagree | no verdict |
+|---|---|---|---|---|
+| `topics.<t>.rate` | 23 | 2 | 2 | 19 |
+| `nodes.<n>.pub.<e>.min_rate` | 20 | 5 | 2 | 13 |
+
+All four disagreements are in fixtures built to disagree, so the result above
+still holds, on fewer derivable rates: the follow-through below deleted most
+copies. "No verdict" is wider than "underivable" was named: it also holds a
+publisher that promises less than the derived rate, or shares its topic.
+
 ### W3 follow-through — taking the census's advice (2026-09-06)
 
 The 18 `derivable-*` copies in our own fixtures are deleted (`rt_workspace`,

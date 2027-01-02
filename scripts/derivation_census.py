@@ -7,14 +7,20 @@ copy was redundant. That argument was right, and it was also unrepeatable —
 nothing counted, so nothing could say when the NEXT field had earned the
 same retirement.
 
-This counts. For every field the resolver can derive, it runs `check` over
-the fixture corpus and tallies the resolver's own verdicts:
+This counts. For every field the resolver can derive, it finds each place a
+contract in the fixture corpus writes it, runs `check`, and gives the place the
+resolver's own verdict:
 
   agree       the authored value equals the derived one  (`derivable-*`)
   disagree    the authored value differs                  (`*-mismatch`)
-  underivable authored, and the graph cannot derive it (no verdict — a
-              genuine absence of information: `once`, `spontaneous`, an
-              external publisher, a cycle)
+  no verdict  `check` says nothing: the graph cannot derive the rate (`once`,
+              `aperiodic`, an external publisher, a cycle), or a publisher
+              promises less than the derived rate, or shares its topic
+
+A place in a file that two includes run is one place; it disagrees if either
+run does. A contract `check` refused is left out, since nothing judged it. A
+verdict on a rate the census did not find written stops it: that is how it
+notices a renamed key, which it once did not (#752).
 
 The evidence for retiring an authored copy is `disagree == 0` with `agree`
 large: every number the corpus wrote by hand, the graph already knew. A
@@ -29,8 +35,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -38,10 +46,10 @@ import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 
-# field → (agree rule, disagree rule, how to count authored occurrences)
+# field → (agree rule, disagree rule)
 FIELDS = {
-    "topics.<t>.rate_hz": ("derivable-rate", "rate-mismatch", "topic_rate"),
-    "nodes.<n>.pub.<e>.min_rate_hz": ("derivable-min-rate", "min-rate-mismatch", "pub_min_rate"),
+    "topics.<t>.rate": ("derivable-rate", "rate-mismatch"),
+    "nodes.<n>.pub.<e>.min_rate": ("derivable-min-rate", "min-rate-mismatch"),
 }
 
 
@@ -59,26 +67,50 @@ def contracts_beside(launch: Path) -> list[Path]:
     return sorted(launch.parent.glob("*.contract.yaml"))
 
 
-def count_authored(doc: dict, how: str) -> int:
-    if how == "topic_rate":
-        return sum(
-            1 for t in (doc.get("topics") or {}).values() if isinstance(t, dict) and "rate_hz" in t
-        )
-    if how == "pub_min_rate":
-        n = 0
-        for node in (doc.get("nodes") or {}).values():
-            pubs = (node or {}).get("pub") or {}
-            if isinstance(pubs, dict):
-                n += sum(1 for p in pubs.values() if isinstance(p, dict) and "min_rate_hz" in p)
-        return n
-    raise ValueError(how)
+def mapping(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
 
 
-def run_check(bin_path: Path, launch: Path) -> list[dict]:
-    """The findings of `check --format json --json-version 2`, deviated ones too.
+def authored(doc: object) -> dict[str, list[tuple[str, ...]]]:
+    """Each place `doc` writes a field of FIELDS, by the names on its path."""
+    topics = mapping(mapping(doc).get("topics"))
+    nodes = mapping(mapping(doc).get("nodes"))
+    return {
+        "topics.<t>.rate": [(t,) for t, decl in topics.items() if "rate" in mapping(decl)],
+        "nodes.<n>.pub.<e>.min_rate": [
+            (n, e)
+            for n, node in nodes.items()
+            for e, decl in mapping(mapping(node).get("pub")).items()
+            if "min_rate" in mapping(decl)
+        ],
+    }
 
-    A launch file `check` cannot read at all has an empty stdout and no
-    findings. Anything else that is not one version 2 object stops the census:
+
+def names(field_: str, path: str) -> tuple[str, ...]:
+    """The names a finding's `path` has where `field_` has `<...>`."""
+    pattern = re.sub(r"<\w+>", "(.+)", re.escape(field_).replace(r"\<", "<").replace(r"\>", ">"))
+    m = re.fullmatch(pattern, path)
+    if m is None:
+        raise SystemExit(f"{path}: not a path of {field_}")
+    return m.groups()
+
+
+def wrote(place: tuple[str, ...], found: tuple[str, ...]) -> bool:
+    """Whether `place`, as its contract spells it, is what `found` names.
+
+    A finding names a topic or node in full, a contract relative to the
+    namespace its file runs in.
+    """
+    (name, *rest), (fqn, *found_rest) = place, found
+    same = fqn == name if name.startswith("/") else fqn.endswith("/" + name)
+    return same and rest == found_rest
+
+
+def run_check(bin_path: Path, launch: Path) -> dict | None:
+    """The report of `check --format json --json-version 2`.
+
+    A launch file `check` cannot read at all has an empty stdout: `None`.
+    Anything else that is not one version 2 object stops the census:
     counted as no findings, it would read as full agreement.
     """
     res = subprocess.run(
@@ -88,11 +120,11 @@ def run_check(bin_path: Path, launch: Path) -> list[dict]:
         check=False,
     )
     if not res.stdout.strip():
-        return []
+        return None
     doc = json.loads(res.stdout)
     if doc.get("version") != 2:
         raise SystemExit(f"{launch}: unexpected report version {doc.get('version')!r}")
-    return doc["diagnostics"] + doc["deviations"]
+    return doc
 
 
 @dataclass
@@ -103,8 +135,8 @@ class Tally:
     disagreements: list[str] = field(default_factory=list)
 
     @property
-    def underivable(self) -> int:
-        return max(self.authored - self.agree - self.disagree, 0)
+    def no_verdict(self) -> int:
+        return self.authored - self.agree - self.disagree
 
 
 def main() -> int:
@@ -119,47 +151,63 @@ def main() -> int:
 
     tallies = {f: Tally() for f in FIELDS}
     launches = fixtures()
-    for launch in launches:
-        for c in contracts_beside(launch):
-            try:
-                doc = yaml.safe_load(c.read_text()) or {}
-            except yaml.YAMLError:
-                continue
-            for f, (_, _, how) in FIELDS.items():
-                tallies[f].authored += count_authored(doc, how)
+    judged = contracts = 0
+    with ThreadPoolExecutor() as pool:
+        reports = list(pool.map(lambda x: run_check(args.bin, x), launches))
+    for launch, report in zip(launches, reports):
+        if report is None or report["summary"]["refused"]:
+            continue
+        beside = contracts_beside(launch)
+        judged += 1
+        contracts += len(beside)
         # A fixture that SAYS it is wrong is not a finding; it is the test
         # that keeps the rule honest. Reported, but marked.
         deliberate = any(
-            "DELIBERATELY" in "\n".join(c.read_text().splitlines()[:15])
-            for c in contracts_beside(launch)
+            "DELIBERATELY" in "\n".join(c.read_text().splitlines()[:15]) for c in beside
         )
-        for d in run_check(args.bin, launch):
-            for f, (agree, disagree, _) in FIELDS.items():
-                if d.get("rule") == agree:
-                    tallies[f].agree += 1
-                elif d.get("rule") == disagree:
-                    tallies[f].disagree += 1
+        written = [authored(yaml.safe_load(c.read_text())) for c in beside]
+        findings = report["diagnostics"] + report["deviations"]
+        for f, (agree, disagree) in FIELDS.items():
+            places = [p for w in written for p in w[f]]
+            verdicts: list[set[str]] = [set() for _ in places]
+            for d in findings:
+                if d["rule"] not in (agree, disagree):
+                    continue
+                found = names(f, d["path"])
+                hits = [v for p, v in zip(places, verdicts) if wrote(p, found)]
+                if not hits:
+                    raise SystemExit(
+                        f"{launch}: `check` judges {d['path']}, which no contract beside it "
+                        f"writes as {f}"
+                    )
+                for v in hits:
+                    v.add(d["rule"])
+                if d["rule"] == disagree:
                     tag = " (fixture built to disagree)" if deliberate else ""
                     tallies[f].disagreements.append(
-                        f"{launch.parent.parent.name}: {d.get('path')}{tag}"
+                        f"{launch.parent.parent.name}: {d['path']}{tag}"
                     )
+            tallies[f].authored += len(places)
+            tallies[f].disagree += sum(disagree in v for v in verdicts)
+            tallies[f].agree += sum(v == {agree} for v in verdicts)
 
     if args.json:
         print(
             json.dumps(
-                {f: {**t.__dict__, "underivable": t.underivable} for f, t in tallies.items()},
+                {f: {**t.__dict__, "no_verdict": t.no_verdict} for f, t in tallies.items()},
                 indent=2,
             )
         )
         return 0
 
     print(
-        f"{len(launches)} launch fixture(s), {sum(len(contracts_beside(x)) for x in launches)} contract file(s)\n"
+        f"{judged} launch fixture(s), {contracts} contract file(s); "
+        f"{len(launches) - judged} fixture(s) left out, refused or not read by `check`\n"
     )
     w = max(len(f) for f in FIELDS)
-    print(f"{'field':<{w}}  authored  agree  disagree  underivable")
+    print(f"{'field':<{w}}  authored  agree  disagree  no verdict")
     for f, t in tallies.items():
-        print(f"{f:<{w}}  {t.authored:>8}  {t.agree:>5}  {t.disagree:>8}  {t.underivable:>11}")
+        print(f"{f:<{w}}  {t.authored:>8}  {t.agree:>5}  {t.disagree:>8}  {t.no_verdict:>10}")
     print()
     for f, t in tallies.items():
         derivable = t.agree + t.disagree
@@ -168,7 +216,7 @@ def main() -> int:
         elif t.disagree == 0 and derivable:
             print(
                 f"{f}: every derivable authored value agrees ({t.agree}/{derivable}); "
-                f"{t.underivable} authored where the graph has no answer. "
+                f"{t.no_verdict} authored without a verdict. "
                 "Retirement evidence: the derivable copies are redundant."
             )
         elif t.disagree:
@@ -178,7 +226,7 @@ def main() -> int:
             for line in t.disagreements:
                 print(f"    {line}")
         else:
-            print(f"{f}: authored {t.authored} time(s), none derivable — the graph cannot say.")
+            print(f"{f}: authored {t.authored} time(s), no verdict on any.")
     return 0
 
 

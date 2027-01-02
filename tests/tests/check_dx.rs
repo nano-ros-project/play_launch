@@ -594,6 +594,32 @@ fn the_json_report_names_what_no_finding_does() {
 /// D8: a warning a contract acknowledges is printed as `ack[<rule>]` with its
 /// reason and counted apart; an entry that matches nothing is
 /// `warning[deviation-stale]`; the exit status is unchanged.
+/// The census of written rates against derived ones (#752): it finds the rates
+/// the fixtures write, and the graph disagrees only where a fixture says it is
+/// built to.
+#[test]
+fn the_derivation_census_finds_the_written_rates() {
+    let out = Command::new("python3")
+        .arg(fixtures::repo_root().join("scripts/derivation_census.py"))
+        .args(["--json", "--bin"])
+        .arg(fixtures::play_launch_bin())
+        .envs(test_env())
+        .output()
+        .expect("run the census");
+    assert!(out.status.success(), "{}", text(&out));
+    let census: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    for field in ["topics.<t>.rate", "nodes.<n>.pub.<e>.min_rate"] {
+        let f = &census[field];
+        for count in ["authored", "agree", "disagree", "no_verdict"] {
+            assert!(f[count].as_u64().unwrap() > 0, "{field} {count}: {f:#}");
+        }
+        for d in f["disagreements"].as_array().unwrap() {
+            let d = d.as_str().unwrap();
+            assert!(d.ends_with("(fixture built to disagree)"), "{field}: {d}");
+        }
+    }
+}
+
 #[test]
 fn an_acknowledged_warning_is_counted_apart_and_a_stale_entry_warns() {
     let out = check("contract_ack", &[]);
