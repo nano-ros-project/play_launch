@@ -138,6 +138,11 @@ pub fn read(
     let Ok(table) = get("proc/interrupts") else {
         return r;
     };
+    // One count per CPU column of the header.
+    let columns = table
+        .lines()
+        .next()
+        .map_or(0, |h| h.split_whitespace().count());
     for l in table.lines().skip(1) {
         let Some((head, rest)) = l.split_once(':') else {
             continue;
@@ -149,16 +154,17 @@ pub fn read(
             }
             continue;
         };
-        // After the per-CPU counts come the chip, the hardware number with
-        // its trigger, and the handlers' names, several on a shared line.
+        // After the per-CPU counts come the chip, the hardware number (with
+        // its trigger on x86, `2-edge`; apart on Arm's GIC, `30 Level`), and
+        // the handlers' names, several on a shared line.
         let words: Vec<&str> = rest.split_whitespace().collect();
-        let after = words
-            .iter()
-            .position(|w| w.parse::<u64>().is_err())
-            .unwrap_or(words.len());
-        let tail = &words[after..];
-        let name = if tail.len() > 2 {
-            tail[2..].join(" ")
+        let tail = words.get(columns..).unwrap_or(&[]);
+        let mut at = 2.min(tail.len());
+        if tail.get(at).is_some_and(|w| matches!(*w, "Level" | "Edge")) {
+            at += 1;
+        }
+        let name = if tail.len() > at {
+            tail[at..].join(" ")
         } else {
             tail.last().copied().unwrap_or("").to_string()
         };
@@ -548,6 +554,35 @@ mod tests {
 
     fn irqs(lines: &[&Line]) -> Vec<u32> {
         lines.iter().map(|l| l.irq).collect()
+    }
+
+    /// Arm's GIC writes the hardware number and its trigger apart; a
+    /// handler's name is not the trigger.
+    #[test]
+    fn an_arm_gic_line_is_named_by_its_handler() {
+        let table = "           CPU0       CPU1\n\
+         11:       1000       2000     GICv3  30 Level     arch_timer\n\
+         14:          0          0     GICv3  23 Level     arm-pmu\n\
+         56:          7          0     GICv3 448 Edge      3160000.i2c, spi\n\
+        IPI0:        10         11       Rescheduling interrupts\n";
+        let r = read(
+            &|p| match p {
+                "proc/interrupts" => Ok(table.to_string()),
+                _ if p.ends_with("smp_affinity_list") => Ok("0-1\n".into()),
+                _ => Err(Error::from(ErrorKind::NotFound)),
+            },
+            &Vec::new,
+        );
+        let names: Vec<(u32, &str)> = r.lines.iter().map(|l| (l.irq, l.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                (11, "arch_timer"),
+                (14, "arm-pmu"),
+                (56, "3160000.i2c, spi")
+            ]
+        );
+        assert_eq!(r.per_cpu, ["IPI0"]);
     }
 
     #[test]
