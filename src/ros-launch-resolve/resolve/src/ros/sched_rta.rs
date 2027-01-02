@@ -369,6 +369,9 @@ pub struct ClusterBacking {
     pub set: Vec<u32>,
     pub task: usize,
     pub state: ClusterState,
+    /// Why a run given to `check --against` refutes its cluster's stated
+    /// dispatch lag or interrupt sources, or leaves them unknown (#653).
+    pub refuted: Option<String>,
 }
 
 /// What backs a bound from a cluster's analysis (format 12, #648).
@@ -407,6 +410,9 @@ impl ClusterBacking {
     /// cluster does not back `outcome`.
     fn word(&self, outcome: &Outcome) -> Result<String, String> {
         let set = &self.set;
+        if let Some(why) = &self.refuted {
+            return Err(format!("its cluster on CPUs {set:?} {why}"));
+        }
         match &self.state {
             ClusterState::Answered {
                 bounded,
@@ -892,7 +898,8 @@ const TIES_PREMISE: &str = "ranked_ties";
 /// A dispatch-lag measurement run's readings (play_launch #653): the
 /// longest dispatch lag of a thread on a cluster, and the clusters'
 /// interrupt time. Recorded `not_judged`; they bear on cluster bounds only,
-/// and are not judged here yet.
+/// and are judged there ([`Responses::judge_clusters`]), not with the
+/// premises every bound rests on.
 const DISPATCH_LAG_PREMISE: &str = "dispatch_lag";
 const CLUSTER_INTERRUPTS_PREMISE: &str = "cluster_interrupts";
 /// One that no proof needs: the figures that count a callback's runs one by one,
@@ -940,6 +947,47 @@ struct RunPremise {
     /// its reading's.
     #[serde(default)]
     reading_interval_ms: Option<i64>,
+    /// `dispatch_lag` and `cluster_interrupts` only (#653): whether every
+    /// wait or interrupt was counted. Absent or `false` is incomplete.
+    #[serde(default)]
+    complete: Option<bool>,
+    /// `dispatch_lag` only: each timed thread.
+    #[serde(default)]
+    threads: Option<Vec<RunLagThread>>,
+    /// `cluster_interrupts` only.
+    #[serde(default)]
+    interrupts: Option<RunInterrupts>,
+}
+
+/// One thread a dispatch-lag measurement run timed (#653).
+#[derive(Debug, serde::Deserialize)]
+struct RunLagThread {
+    cpus: Vec<u32>,
+    longest_ns: u64,
+    complete: bool,
+}
+
+/// What a dispatch-lag measurement run read of the clusters' interrupt
+/// time (#653): each source, and each CPU's busiest two adjacent bins.
+#[derive(Debug, serde::Deserialize)]
+struct RunInterrupts {
+    bin_ns: u64,
+    sources: Vec<RunIrqSource>,
+    cpus: Vec<RunIrqCpu>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RunIrqSource {
+    kind: String,
+    #[serde(default)]
+    number: Option<u32>,
+    longest_ns: u64,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RunIrqCpu {
+    cpu: u32,
+    busiest_pair_ns: u64,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -4865,6 +4913,103 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// The softirq vectors, by number, as `include/linux/interrupt.h` names
+/// them (lower case, as a stated source's name may spell them).
+const SOFTIRQ_NAMES: [&str; 10] = [
+    "hi", "timer", "net_tx", "net_rx", "block", "irq_poll", "tasklet", "sched", "hrtimer", "rcu",
+];
+
+/// Whether a stated interrupt source's name names the source a run saw
+/// (#653): `irq 42`, `eth0 (irq 42)` or `irq/42` names hard interrupt or
+/// handler thread 42; a softirq vector's name (`net_rx`) names that softirq;
+/// `ksoftirqd` and `ktimers` name those threads. Any other name names none.
+fn names_source(name: &str, kind: &str, number: Option<u32>) -> bool {
+    let lower = name.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    match (kind, number) {
+        ("hard" | "thread", Some(n)) => {
+            let n = n.to_string();
+            words.windows(2).any(|w| w[0] == "irq" && w[1] == n)
+        }
+        ("soft", Some(v)) => SOFTIRQ_NAMES
+            .get(v as usize)
+            .is_some_and(|s| words.contains(s)),
+        ("ksoftirqd" | "ktimers", _) => words.contains(&kind),
+        _ => false,
+    }
+}
+
+/// How a run's interrupt time on cluster `set` refutes the sources its case
+/// states, or why it is unknown (#653). Each source seen is held to the
+/// cost of the stated source whose name names it, else to the largest
+/// stated cost. Each CPU's busiest two adjacent bins are held to what the
+/// stated sources charge over one bin: any one-bin window lies in two
+/// adjacent bins, so this can read a run as past its sources when every
+/// window kept them, never the reverse.
+fn judge_interrupts(q: &RunPremise, facts: &certificate::ClusterFacts, set: &[u32]) -> Vec<String> {
+    let Some(i) = q.interrupts.as_ref().filter(|_| q.complete == Some(true)) else {
+        return vec![format!(
+            "{CLUSTER_INTERRUPTS_PREMISE} is incomplete, so unknown: {}",
+            q.detail
+        )];
+    };
+    let stated: &[ros_launch_manifest_cert::format::IrqSource] =
+        facts.cluster.irq.as_deref().unwrap_or_default();
+    let largest = stated.iter().map(|s| s.cost).max().unwrap_or(0);
+    let mut why = Vec::new();
+    for s in &i.sources {
+        let seen = match s.number {
+            Some(n) => format!("{} {n}", s.kind),
+            None => s.kind.clone(),
+        };
+        let (limit, of) = match stated
+            .iter()
+            .find(|t| names_source(&t.name, &s.kind, s.number))
+        {
+            Some(t) => (
+                t.cost,
+                format!("the cost of its stated source '{}'", t.name),
+            ),
+            None => (largest, "the largest stated source's cost".to_string()),
+        };
+        if s.longest_ns > limit {
+            why.push(format!(
+                "{seen} ran {:.3} ms at once, past {of}, {:.3} ms",
+                s.longest_ns as f64 / MS,
+                limit as f64 / MS
+            ));
+        }
+    }
+    let w = i.bin_ns;
+    let charge: Ns = stated
+        .iter()
+        .filter(|s| s.period > 0)
+        .map(|s| {
+            let n = (w + s.jitter).div_ceil(s.period);
+            n.saturating_mul(s.cost)
+        })
+        .sum();
+    for c in i.cpus.iter().filter(|c| set.contains(&c.cpu)) {
+        if c.busiest_pair_ns > charge {
+            why.push(format!(
+                "CPU {} spent {:.3} ms in interrupts in its busiest two adjacent {} ms bins, \
+                 past the {:.3} ms its stated sources charge over {} ms (two bins can hold more \
+                 than one window, so this can be past where every window kept them, never the \
+                 reverse)",
+                c.cpu,
+                c.busiest_pair_ns as f64 / MS,
+                w / 1_000_000,
+                charge as f64 / MS,
+                w / 1_000_000
+            ));
+        }
+    }
+    why
+}
+
 /// The longest stall #407 measured: a ready thread on a cluster left behind
 /// a more urgent one for up to about 1 ms, on a loaded PREEMPT_RT host.
 const STALL_407: Ns = 1_000_000;
@@ -5550,6 +5695,7 @@ pub(super) fn responses_of(
                     set: set.clone(),
                     task: *task,
                     state,
+                    refuted: None,
                 })
             })
             .collect();
@@ -6651,6 +6797,11 @@ impl Responses {
                 ));
             }
         }
+        // #653: a cluster's stated lag and interrupt sources, against what a
+        // dispatch-lag measurement run read.
+        if let Ok(p) = &read {
+            self.judge_clusters(p, run);
+        }
         let Some(why) = why else {
             // Each bound needs the costs of the nodes it rests on.
             let Some((window, nodes)) = read.as_ref().ok().and_then(|p| {
@@ -6718,6 +6869,127 @@ impl Responses {
                 }
                 p.kind = Kind::Bounded { row, why: said };
             }
+        }
+    }
+
+    /// Judge each written cluster case against a dispatch-lag measurement
+    /// run (#653). A run can refute a cluster's stated dispatch lag or
+    /// interrupt sources, never confirm them, so a run that measured nothing
+    /// changes nothing. Where it refutes them, or its figure is incomplete
+    /// (unknown), every bound from that cluster loses its Certified word,
+    /// naming why; where only the lag was past, the claim at the run's lag
+    /// is given beside it as a figure of that run, not a bound.
+    fn judge_clusters(&mut self, p: &RunPremises, run: &std::path::Path) {
+        let lag = p
+            .premises
+            .iter()
+            .find(|q| q.premise == DISPATCH_LAG_PREMISE);
+        let irq = p
+            .premises
+            .iter()
+            .find(|q| q.premise == CLUSTER_INTERRUPTS_PREMISE);
+        if lag.is_none() && irq.is_none() {
+            return;
+        }
+        let window = format!(
+            "the run at {} ({} to {})",
+            run.display(),
+            utc(p.run.start_unix_ms),
+            utc(p.run.end_unix_ms)
+        );
+        // Why, and each task's claim at the run's lag where only it was past.
+        type Refuted = (String, Option<Vec<Option<Ns>>>);
+        let mut refuted: BTreeMap<Vec<u32>, Refuted> = BTreeMap::new();
+        for (set, c) in &self.clusters {
+            let Ok((case, _, _)) = c else { continue };
+            let facts = &case.facts;
+            let stated = facts.cluster.lag.unwrap_or(0);
+            let mut why = Vec::new();
+            let mut observed = None;
+            if let Some(q) = lag {
+                let on_set: Vec<&RunLagThread> = q
+                    .threads
+                    .iter()
+                    .flatten()
+                    .filter(|t| &t.cpus == set)
+                    .collect();
+                if q.complete != Some(true) || on_set.iter().any(|t| !t.complete) {
+                    why.push(format!(
+                        "{DISPATCH_LAG_PREMISE} is incomplete, so unknown: {}",
+                        q.detail
+                    ));
+                } else if let Some(m) = on_set.iter().map(|t| t.longest_ns).max()
+                    && m > stated
+                {
+                    why.push(format!(
+                        "a thread on it waited {:.3} ms while a CPU of its set ran less urgent \
+                         work or nothing, past the stated dispatch lag of {:.3} ms",
+                        m as f64 / MS,
+                        stated as f64 / MS
+                    ));
+                    observed = Some(m);
+                }
+            }
+            if let Some(q) = irq {
+                why.extend(judge_interrupts(q, facts, set));
+            }
+            if why.is_empty() {
+                continue;
+            }
+            // The claims at the run's lag, where the lag alone was past.
+            let figures = (observed.is_some() && why.len() == 1).then(|| {
+                let tasks: Vec<cluster::LevelTask> = facts
+                    .tasks
+                    .iter()
+                    .map(|t| cluster::LevelTask {
+                        level: t.level as u32,
+                        cost: t.cost,
+                        period: t.period,
+                        jitter: t.jitter,
+                    })
+                    .collect();
+                let irq: Vec<cluster::IrqSource> = facts
+                    .cluster
+                    .irq
+                    .iter()
+                    .flatten()
+                    .map(|s| cluster::IrqSource {
+                        name: s.name.clone(),
+                        cost: s.cost,
+                        period: s.period,
+                        jitter: s.jitter,
+                        response: s.r,
+                    })
+                    .collect();
+                cluster::global_fp_lag_irq(
+                    facts.cluster.cpus as u32,
+                    &tasks,
+                    observed.unwrap_or(stated).max(stated),
+                    &irq,
+                )
+            });
+            refuted.insert(
+                set.clone(),
+                (
+                    format!("is refuted on {window}: {}", why.join("; ")),
+                    figures,
+                ),
+            );
+        }
+        for b in self.paths.iter_mut().flat_map(|p| p.cluster.iter_mut()) {
+            let Some((why, figures)) = refuted.get(&b.set) else {
+                continue;
+            };
+            let figure = match figures.as_ref().and_then(|f| f.get(b.task)) {
+                Some(Some(r)) => format!(
+                    "; at that lag its claim would be {:.3} ms, a figure of this run, not a \
+                     bound",
+                    *r as f64 / MS
+                ),
+                Some(None) => "; at that lag it has no claim at all".into(),
+                None => String::new(),
+            };
+            b.refuted = Some(format!("{why}{figure}"));
         }
     }
 
@@ -9886,13 +10158,36 @@ topics:
         says(CONTRACT, &ordinary, "/lidar is not a real-time node");
     }
 
+    /// #653: which stated interrupt source a run's source is held to.
+    #[test]
+    fn a_stated_source_names_the_interrupt_it_is() {
+        for (name, kind, number, names) in [
+            ("irq 42", "hard", Some(42), true),
+            ("eth0 (irq 42)", "thread", Some(42), true),
+            ("irq/42-eth0", "hard", Some(42), true),
+            ("irq 420", "hard", Some(42), false),
+            ("eth0", "hard", Some(42), false),
+            ("NET_RX softirq", "soft", Some(3), true),
+            ("timer", "soft", Some(3), false),
+            ("ksoftirqd", "ksoftirqd", None, true),
+            ("interrupts", "hard", Some(42), false),
+        ] {
+            assert_eq!(
+                names_source(name, kind, number),
+                names,
+                "{name} {kind} {number:?}"
+            );
+        }
+    }
+
     /// #407, ros-contract format 12: lidar alone on the cluster [2, 3]. Its
     /// case is written only with a dispatch lag stated, the kernel's
     /// isolated CPUs known and none in the cluster, and real-time throttling
     /// off; each missing premise is named. Written, it states every
     /// interrupt source, and ros-contract's checker certifies it, the lag
-    /// printed as a measured assumption. No reported bound changes: the
-    /// lag's key is not read yet.
+    /// printed as a measured assumption. The path reports its task's claim
+    /// plus its own wake-up (#653), and `check --against` a dispatch-lag
+    /// measurement run judges the stated lag and interrupt sources.
     #[test]
     fn a_cluster_is_written_as_format_12_only_on_its_premises() {
         let plan = PLAN
@@ -9908,12 +10203,22 @@ topics:
                 ),
                 None => m,
             };
-            // The interrupts cost something: one source.
-            let terms = QUIET.replace(
-                "interrupts: { cost: 0us, period: 10ms,",
-                "interrupts: { cost: 50us, period: 10ms,",
+            // The interrupts cost something: one source. And a thread's
+            // wake-up does too, so the path's bound is checked as its claim
+            // plus a wake-up that is not 0.
+            let terms = QUIET
+                .replace(
+                    "interrupts: { cost: 0us, period: 10ms,",
+                    "interrupts: { cost: 50us, period: 10ms,",
+                )
+                .replace(
+                    "kernel_blocking: { longest: 0us,",
+                    "kernel_blocking: { longest: 7us,",
+                );
+            assert_eq!(
+                terms.matches("50us").count() + terms.matches("7us").count(),
+                2
             );
-            assert_ne!(terms, QUIET);
             vec![m, terms]
         };
         let with = |lag: Option<Ns>, h: Vec<String>| {
@@ -10021,6 +10326,7 @@ topics:
             };
             let (_, _, k) = r.cluster_callbacks[cb];
             assert_eq!(p.outcome, Outcome::Bounded(claim(k) + r.wake), "{cb}");
+            assert_eq!(r.wake, 7_000, "the wake-up is charged, not 0");
         }
         // The case's lag is the Δ the word names.
         let [(_, Ok((_, _, said)))] = &r.clusters[..] else {
@@ -10088,6 +10394,108 @@ topics:
                 w => panic!("{w:?}"),
             }
         }
+        // #653: `check --against` a dispatch-lag measurement run. The cluster
+        // states a lag of 0.02 ms and one source of 50 us every 10 ms.
+        let mut accepted = r.clone();
+        accepted.check_with_lean(&Checker::Found(stub_checker(dir.path(), "accept")));
+        let words = |r: &Responses| -> Vec<Word> {
+            let words: Vec<Word> = bounded_at(r).into_iter().map(|p| p.word()).collect();
+            assert!(!words.is_empty());
+            words
+        };
+        assert!(
+            words(&accepted)
+                .iter()
+                .all(|w| matches!(w, Word::Certified { .. })),
+            "{:?}",
+            words(&accepted)
+        );
+        let lag_premise = |set: &str, longest: Ns, complete: bool| {
+            format!(
+                r#"{{"premise":"dispatch_lag","status":"not_judged","detail":"d","complete":{complete},
+                "threads":[{{"cpus":{set},"longest_ns":{longest},"complete":true}}]}}"#
+            )
+        };
+        let irq_premise = |handler: Ns, pair: Ns| {
+            format!(
+                r#"{{"premise":"cluster_interrupts","status":"not_judged","detail":"d","complete":true,
+                "window":"binned","interrupts":{{"bin_ns":10000000,
+                "sources":[{{"kind":"hard","number":42,"longest_ns":{handler}}}],
+                "cpus":[{{"cpu":2,"busiest_pair_ns":{pair}}}]}}}}"#
+            )
+        };
+        let against = |premises: &[String]| -> Responses {
+            let run = tempfile::tempdir().unwrap();
+            std::fs::write(
+                run.path().join("premises.json"),
+                format!(
+                    r#"{{"format":1,"run":{{"start_unix_ms":1798000000000,"end_unix_ms":1798000600000}},
+                    "premises":[{}]}}"#,
+                    premises.join(",")
+                ),
+            )
+            .unwrap();
+            let mut b = accepted.clone();
+            b.against_run(run.path());
+            b
+        };
+        let analysed = |r: &Responses| -> Vec<String> {
+            words(r)
+                .into_iter()
+                .map(|w| match w {
+                    Word::Analysed(why) => why,
+                    w => panic!("{w:?}"),
+                })
+                .collect()
+        };
+        // Within everything stated, or a run that measured nothing: unchanged.
+        for kept in [
+            against(&[
+                lag_premise("[2, 3]", 15_000, true),
+                irq_premise(40_000, 40_000),
+            ]),
+            against(&[]),
+            // A lag on another set says nothing of this one.
+            against(&[lag_premise("[4, 5]", 9_000_000, true)]),
+        ] {
+            assert!(
+                words(&kept)
+                    .iter()
+                    .all(|w| matches!(w, Word::Certified { .. })),
+                "{:?}",
+                words(&kept)
+            );
+        }
+        // A lag past the stated one: refuted, with the claim at that lag.
+        for why in analysed(&against(&[lag_premise("[2, 3]", 30_000, true)])) {
+            assert!(
+                why.contains("waited 0.030 ms")
+                    && why.contains("past the stated dispatch lag of 0.020 ms")
+                    && why.contains("a figure of this run, not a bound"),
+                "{why}"
+            );
+        }
+        // An incomplete figure is unknown, and backs nothing.
+        for why in analysed(&against(&[lag_premise("[2, 3]", 15_000, false)])) {
+            assert!(
+                why.contains("dispatch_lag is incomplete, so unknown"),
+                "{why}"
+            );
+        }
+        // A handler longer than any stated source, and a busier window.
+        for why in analysed(&against(&[irq_premise(60_000, 40_000)])) {
+            assert!(
+                why.contains("hard 42 ran 0.060 ms at once, past the largest stated source's cost"),
+                "{why}"
+            );
+        }
+        for why in analysed(&against(&[irq_premise(40_000, 120_000)])) {
+            assert!(
+                why.contains("CPU 2 spent 0.120 ms in interrupts in its busiest two adjacent")
+                    && why.contains("never the reverse"),
+                "{why}"
+            );
+        }
         let Some(exe) = real_checker("a_cluster_is_written_as_format_12_only_on_its_premises")
         else {
             return;
@@ -10142,6 +10550,7 @@ topics:
             set: vec![6, 7],
             task: 0,
             state: ClusterState::Unchecked("not checked".into()),
+            refuted: None,
         });
         match split.word() {
             Word::Analysed(why) => assert!(
