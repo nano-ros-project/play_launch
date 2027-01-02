@@ -1,0 +1,1 @@
+- **Fixed:** `scripts/derivation_census.py` counts the rates contracts write again. It looked for `rate_hz` and `min_rate_hz`, which became `rate` and `min_rate`, so it reported that no contract wrote one. Each written rate now gets its own verdict, and the census stops when `check` judges a rate it did not find (#752).

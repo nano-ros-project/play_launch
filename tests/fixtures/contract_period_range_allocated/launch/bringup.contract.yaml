@@ -1,7 +1,7 @@
 # Phase 93 S5: the same contract with both rates chosen (`source:
 # allocated`): the watchdog's 10 Hz inside its range [26.67, 300], the
-# brake's 10 Hz (100 ms) outside its range [10, 66.67] (its own min_rate_hz
-# 15 promise). `period-range` refuses the second, not the first.
+# brake's 10 Hz (100 ms) DELIBERATELY outside its range [10, 66.67] (its own
+# min_rate 15 Hz promise). `period-range` refuses the second, not the first.
 # Otherwise contract_period_range, which states the arithmetic.
 use:
   iso26262: "^1"
