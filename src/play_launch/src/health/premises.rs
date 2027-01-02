@@ -1951,6 +1951,8 @@ pub fn conditions(premises: &[Premise]) -> Vec<Condition> {
                 && p.premise != SINGLE_LEVEL_LOCKS
                 && p.premise != DISPATCH_LAG
                 && p.premise != CLUSTER_INTERRUPTS
+                // One issue per pool instead (`sched::pool_conditions`).
+                && p.premise != POOL_CONFINED
         })
         .map(|p| {
             let (kind, severity, verb) = match p.status {

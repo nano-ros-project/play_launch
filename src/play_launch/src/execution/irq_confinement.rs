@@ -149,7 +149,19 @@ pub fn read(
             }
             continue;
         };
-        let name = rest.split_whitespace().last().unwrap_or("").to_string();
+        // After the per-CPU counts come the chip, the hardware number with
+        // its trigger, and the handlers' names, several on a shared line.
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let after = words
+            .iter()
+            .position(|w| w.parse::<u64>().is_err())
+            .unwrap_or(words.len());
+        let tail = &words[after..];
+        let name = if tail.len() > 2 {
+            tail[2..].join(" ")
+        } else {
+            tail.last().copied().unwrap_or("").to_string()
+        };
         let list = |f: &str| {
             let s = get(&format!("proc/irq/{irq}/{f}")).ok()?;
             super::cpuset::parse_cpu_list(s.trim()).filter(|c| !c.is_empty())
@@ -319,7 +331,9 @@ fn fold(seen: &mut PoolState, pool: &Pool, reading: &Reading, now_unix_ms: u64) 
     seen.pinned = reading
         .lines
         .iter()
-        .filter(|l| !spanning.contains(&l.irq) && l.allowed.is_some())
+        .filter(|l| {
+            !spanning.contains(&l.irq) && l.allowed.is_some() && !seen.unread.contains(&l.irq)
+        })
         .filter_map(|l| {
             let on = seen.seen_on.get(&l.irq)?;
             (on.len() == 1).then(|| (l.clone(), *on.iter().next().unwrap()))
@@ -482,7 +496,8 @@ mod tests {
          41:          0          0          0          0  IR-PCI-MSI 2097153-edge      nvme0q2\n\
         NMI:          0          0          0          0   Non-maskable interrupts\n\
         LOC:       1000       1000       1000       1000   Local timer interrupts\n\
-        RES:          1          2          3          4   Rescheduling interrupts\n";
+        RES:          1          2          3          4   Rescheduling interrupts\n\
+         16:          3          0          0          0  IR-IO-APIC   16-fasteoi   ahci[0000:00:17.0], snd_hda_intel:card0\n";
 
     /// A fake host: `files`, and debugfs as the files it holds or the error
     /// reading it gives.
@@ -527,6 +542,7 @@ mod tests {
             ("proc/irq/40/smp_affinity_list", "0-3\n"),
             ("proc/irq/41/effective_affinity_list", "\n"),
             ("proc/irq/41/smp_affinity_list", "1\n"),
+            ("proc/irq/16/smp_affinity_list", "0\n"),
         ]
     }
 
@@ -552,6 +568,13 @@ mod tests {
                 (9, "acpi", vec![0, 1, 2, 3], Some(vec![0, 1, 2, 3])),
                 (40, "nvme0q1", vec![2], Some(vec![0, 1, 2, 3])),
                 (41, "nvme0q2", vec![1], Some(vec![1])),
+                // A shared line names every handler.
+                (
+                    16,
+                    "ahci[0000:00:17.0], snd_hda_intel:card0",
+                    vec![0],
+                    Some(vec![0])
+                ),
             ]
         );
         assert_eq!(r.per_cpu, ["NMI", "LOC", "RES"]);
@@ -574,7 +597,7 @@ mod tests {
         assert_eq!(irqs(&r.spanning(&[1, 2])), [9, 40]);
         // The timer is allowed on 0 only: off {2, 3}, and listed for {0, 2}.
         assert!(!irqs(&r.spanning(&[2, 3])).contains(&0));
-        assert_eq!(irqs(&r.pinned_in(&[0, 3])), [0]);
+        assert_eq!(irqs(&r.pinned_in(&[0, 3])), [0, 16]);
     }
 
     #[test]
@@ -704,6 +727,7 @@ mod tests {
                     ("proc/irq/0/smp_affinity_list", "0\n"),
                     ("proc/irq/9/smp_affinity_list", "0-1\n"),
                     ("proc/irq/41/smp_affinity_list", "1\n"),
+                    ("proc/irq/16/smp_affinity_list", "0\n"),
                     ("proc/irq/40/effective_affinity_list", "0\n"),
                     ("proc/irq/40/smp_affinity_list", allowed),
                 ],

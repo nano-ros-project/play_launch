@@ -1255,6 +1255,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
             ));
             sched_conds.extend(sched::cpu_conditions(&cpu_watch::findings()));
             sched_conds.extend(partition::lost().map(sched::partition_condition));
+            sched_conds.extend(sched::pool_conditions(
+                &crate::execution::irq_confinement::states(),
+            ));
             sched_conds.extend(sched::callback_conditions(&jobs::latest()));
             sched_conds.extend(sched::monitor_conditions(&monitor::findings()));
         }

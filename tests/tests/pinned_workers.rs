@@ -221,6 +221,15 @@ fn a_real_time_multi_threaded_container_runs_one_pinned_worker_per_cpu() {
     );
     assert!(pool["readings"].as_u64().unwrap() >= 2, "{confined}");
     assert_ne!(confined["status"], "unknown", "{confined}");
+    // Where it failed (on a host whose lines are allowed on every CPU, as
+    // most are), the Health sweep opens the pool's issue, keyed by its set.
+    if confined["status"] == "failed" {
+        let journal = std::fs::read_to_string(run.join("health.jsonl")).unwrap_or_default();
+        assert!(
+            journal.contains("pool_irq:"),
+            "a failed pool_confined opened no pool_irq issue: {confined}"
+        );
+    }
     assert!(
         confined["detail"]
             .as_str()
