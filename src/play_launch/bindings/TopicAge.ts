@@ -24,6 +24,6 @@ source: string, source_share: number,
  * #721: the age through each input of the publishing node, each from
  * its latest completed write before the publish (ros-contract #251,
  * ruling e). Only `confirmed` samples are measured; the others are
- * estimates and never refute a bound.
+ * estimates and never refute a bound. Nor does a `candidate` entry.
  */
 by_source: Array<SourceAgeView>, };

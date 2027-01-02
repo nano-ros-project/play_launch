@@ -117,6 +117,9 @@ struct Origin {
     source: u64,
     /// A sampled hop, or an input whose publish was not seen, on the way.
     estimated: bool,
+    /// An input whose publish was not seen, on the way (#721): the part of
+    /// `estimated` that is not a sampled hop.
+    unseen: bool,
     /// The stamp of the oldest publish, if it had one: which message on
     /// `source` the data began as (#552).
     source_stamp: Option<u64>,
@@ -137,6 +140,7 @@ impl Origin {
             ns,
             source: topic,
             estimated,
+            unseen: estimated,
             source_stamp: stamp,
             path,
             path_ns,
@@ -182,8 +186,8 @@ struct Pending {
     from_confirmed: bool,
     /// #721: every input of the node, each from its latest completed write
     /// before the publish (ros-contract #251 ruling e): (input, its stamp,
-    /// take time, confirmed).
-    inputs: Vec<(u64, Option<u64>, u64, bool)>,
+    /// take time, confirmed, carried: the publish carries its stamp).
+    inputs: Vec<(u64, Option<u64>, u64, bool, bool)>,
 }
 
 /// Publishes held for their input's origin, at most; beyond, the take time
@@ -214,6 +218,11 @@ struct SourceAge {
     unconfirmed: u64,
     /// Samples through an input whose publish was not seen.
     unseen: u64,
+    /// Samples whose origin passed an unconfirmed sampled hop upstream.
+    estimated_upstream: u64,
+    /// Samples where the publish carried the input's stamp: evidence the
+    /// output depends on the input.
+    carried: u64,
 }
 
 #[derive(Debug, Default)]
@@ -402,7 +411,7 @@ impl ChainBook {
                     .or_default()
                     .observe(at_ns, at_ns - take_ns);
                 from = Some((input, stamp, take_ns, false));
-                inputs.push((input, stamp, take_ns, true));
+                inputs.push((input, stamp, take_ns, true, true));
             }
         } else {
             if tid != 0
@@ -427,7 +436,7 @@ impl ChainBook {
                         continue;
                     }
                     if let Some((take_ns, s, confirmed)) = self.write_read(node, input, at_ns) {
-                        inputs.push((input, s, take_ns, confirmed));
+                        inputs.push((input, s, take_ns, confirmed, false));
                     }
                 }
             }
@@ -461,7 +470,7 @@ impl ChainBook {
             None => true,
         };
         p.from.is_none_or(|(input, s, _, _)| known(input, s))
-            && p.inputs.iter().all(|&(input, s, _, _)| known(input, s))
+            && p.inputs.iter().all(|&(input, s, ..)| known(input, s))
     }
 
     /// Resolve publishes that waited for their input's publish; call after
@@ -526,7 +535,7 @@ impl ChainBook {
             o
         });
         // #721: the age through each input.
-        for &(input, s, take_ns, confirmed) in &p.inputs {
+        for &(input, s, take_ns, confirmed, carried) in &p.inputs {
             let o = if fallback {
                 Origin::born(input, take_ns, true, s)
             } else {
@@ -537,8 +546,11 @@ impl ChainBook {
             }
             let a = self.by_source.entry((p.topic, input)).or_default();
             a.latency.add(p.at_ns, p.at_ns - o.ns);
-            if o.estimated {
+            a.carried += carried as u64;
+            if o.unseen {
                 a.unseen += 1;
+            } else if o.estimated {
+                a.estimated_upstream += 1;
             } else if !confirmed {
                 a.unconfirmed += 1;
             } else {
@@ -759,8 +771,15 @@ impl ChainBook {
                         p99_ms: r.quantile_ms(0.99),
                         max_ms: r.max_ms(),
                         recent_p50_ms: b.latency.recent(now_ns).quantile_ms(0.5),
+                        dependence: if b.carried > 0 {
+                            "carried"
+                        } else {
+                            "candidate"
+                        },
+                        carried: b.carried,
                         confirmed: b.confirmed,
                         unconfirmed: b.unconfirmed,
+                        estimated_upstream: b.estimated_upstream,
                         unseen: b.unseen,
                     }
                 })
@@ -893,7 +912,7 @@ pub struct TopicAge {
     /// #721: the age through each input of the publishing node, each from
     /// its latest completed write before the publish (ros-contract #251,
     /// ruling e). Only `confirmed` samples are measured; the others are
-    /// estimates and never refute a bound.
+    /// estimates and never refute a bound. Nor does a `candidate` entry.
     pub by_source: Vec<SourceAgeView>,
 }
 
@@ -903,6 +922,14 @@ pub struct TopicAge {
 #[cfg_attr(all(test, feature = "bindings"), ts(export))]
 pub struct SourceAgeView {
     pub input: String,
+    /// `carried`: some publish carried a stamp the node took on the input,
+    /// so the output depends on it. `candidate`: the node reads the input
+    /// and publishes the topic, and nothing shows the one depends on the
+    /// other (two pipelines in one node each list the other's input). A
+    /// candidate refutes no bound.
+    pub dependence: &'static str,
+    /// Samples where the publish carried the input's stamp.
+    pub carried: u64,
     pub samples: u64,
     pub p50_ms: Option<f64>,
     pub p99_ms: Option<f64>,
@@ -916,6 +943,8 @@ pub struct SourceAgeView {
     /// reports no callback ends (`interception.jobs` covers real-time
     /// processes only).
     pub unconfirmed: u64,
+    /// Samples whose origin passed an unconfirmed sampled hop upstream.
+    pub estimated_upstream: u64,
     /// Samples through an input whose publish was not seen.
     pub unseen: u64,
 }
@@ -1484,6 +1513,7 @@ mod tests {
         let b = through(&s, "/b", "/a");
         assert_eq!(b.samples, 27);
         assert_eq!((b.confirmed, b.unconfirmed, b.unseen), (27, 0, 0));
+        assert_eq!((b.dependence, b.carried), ("candidate", 0));
         assert!(
             b.max_ms.unwrap() >= 900.0 && b.max_ms.unwrap() < 1000.0,
             "{b:?}"
@@ -1548,6 +1578,33 @@ mod tests {
         let s = b.snapshot(100_000 * MS, &names(), label);
         assert_eq!(through(&s, "/b", "/a").max_ms, Some(400.0));
         assert_eq!(through(&s, "/b", "/c").max_ms, Some(100.0));
+    }
+
+    /// A triggered hop is evidence: the entry through its input is
+    /// `carried`. An upstream unconfirmed sampled hop counts as
+    /// `estimated_upstream`, not `unseen`.
+    #[test]
+    fn carried_inputs_and_upstream_estimates_are_told_apart() {
+        let mut b = ChainBook::default();
+        for i in 1..=CHAIN_MIN_SAMPLES {
+            let t = i * 1000 * MS;
+            // /a from node 1; node 2 samples it on the same thread (no JobEnd)
+            // onto /b, stamped
+            // i; node 3 takes /b and republishes its stamp on /c.
+            b.publish((0, 1), 5, 1, Some(i), t);
+            b.take((1, 2), 1, 77, 1, Some(i), t + MS);
+            b.publish((1, 2), 1, 2, Some(1000 + i), t + 100 * MS);
+            b.take((2, 3), 3, 88, 2, Some(1000 + i), t + 101 * MS);
+            b.publish((2, 3), 3, 3, Some(1000 + i), t + 102 * MS);
+        }
+        b.settle(100_000 * MS);
+        let s = b.snapshot(100_000 * MS, &names(), label);
+        let c = through(&s, "/c", "/b");
+        assert_eq!((c.dependence, c.carried), ("carried", CHAIN_MIN_SAMPLES));
+        assert_eq!((c.estimated_upstream, c.unseen), (CHAIN_MIN_SAMPLES, 0));
+        let bb = through(&s, "/b", "/a");
+        assert_eq!(bb.dependence, "candidate");
+        assert_eq!((bb.unconfirmed, bb.unseen), (CHAIN_MIN_SAMPLES, 0));
     }
 
     fn age<'a>(s: &'a ChainSnapshot, topic: &str) -> &'a TopicAge {

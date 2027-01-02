@@ -3,7 +3,19 @@
 /**
  * A topic's age through one input (#721).
  */
-export type SourceAgeView = { input: string, samples: number, p50_ms: number | null, p99_ms: number | null, max_ms: number | null, recent_p50_ms: number | null, 
+export type SourceAgeView = { input: string, 
+/**
+ * `carried`: some publish carried a stamp the node took on the input,
+ * so the output depends on it. `candidate`: the node reads the input
+ * and publishes the topic, and nothing shows the one depends on the
+ * other (two pipelines in one node each list the other's input). A
+ * candidate refutes no bound.
+ */
+dependence: string, 
+/**
+ * Samples where the publish carried the input's stamp.
+ */
+carried: number, samples: number, p50_ms: number | null, p99_ms: number | null, max_ms: number | null, recent_p50_ms: number | null, 
 /**
  * Samples whose sampled hops' writes were confirmed complete (the
  * callback that stored the input was seen to end) and whose input
@@ -16,6 +28,10 @@ confirmed: number,
  * processes only).
  */
 unconfirmed: number, 
+/**
+ * Samples whose origin passed an unconfirmed sampled hop upstream.
+ */
+estimated_upstream: number, 
 /**
  * Samples through an input whose publish was not seen.
  */
