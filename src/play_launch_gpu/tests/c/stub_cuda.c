@@ -38,11 +38,23 @@ CUresult cuCtxSynchronize(void) { sleep_ms(); return 0; }
 CUresult cuDevicePrimaryCtxRetain(void **c, int d) { return retain(c, d); }
 CUresult cuCtxCreate_v2(void **c, unsigned f, int d) { *c = (void *)0x2; return 0; }
 
+static CUresult query(void *s) { return 0; }
+static CUresult record(void *e, void *s) { return 0; }
+static CUresult event_sync(void *e) { sleep_ms(); return 0; }
+static CUresult event_query(void *e) { return 0; }
+static CUresult destroy(void *s) { return 0; }
+CUresult cuStreamQuery(void *s) { return query(s); }
+
 CUresult cuGetProcAddress_v2(const char *sym, void **pfn, int version, cuuint64_t flags, int *status) {
     if (status) *status = 0;
     if (!strcmp(sym, "cuLaunchKernel")) *pfn = (void *)launch;
     else if (!strcmp(sym, "cuStreamSynchronize")) *pfn = (void *)sync_stream;
     else if (!strcmp(sym, "cuDevicePrimaryCtxRetain")) *pfn = (void *)retain;
+    else if (!strcmp(sym, "cuStreamQuery")) *pfn = (void *)query;
+    else if (!strcmp(sym, "cuEventRecord")) *pfn = (void *)record;
+    else if (!strcmp(sym, "cuEventSynchronize")) *pfn = (void *)event_sync;
+    else if (!strcmp(sym, "cuEventQuery")) *pfn = (void *)event_query;
+    else if (!strcmp(sym, "cuStreamDestroy")) *pfn = (void *)destroy;
     else if (!strcmp(sym, "cuGetProcAddress")) *pfn = (void *)cuGetProcAddress_v2;
     else { *pfn = NULL; if (status) *status = 1; return 500; }
     return 0;

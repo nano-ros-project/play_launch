@@ -10,7 +10,7 @@ CUresult cuLaunchKernel(void *, unsigned, unsigned, unsigned, unsigned, unsigned
 CUresult cuCtxSynchronize(void);
 CUresult cuCtxCreate_v2(void **, unsigned, int);
 
-struct reading { uint64_t segments, longest_ns, longest_tid, longest_ever_ns; uint32_t contexts, hooked; };
+struct reading { uint64_t segments, longest_ns, longest_tid, longest_ever_ns; uint32_t contexts, hooked; uint64_t unmeasured; };
 struct context { uint64_t mono_ns, tid; int32_t device; uint32_t kind; };
 
 int main(void) {

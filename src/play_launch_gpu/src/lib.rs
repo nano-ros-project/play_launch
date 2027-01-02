@@ -44,8 +44,9 @@ mod tests {
     const GPU: &str = "libplay_launch_gpu.so";
 
     /// The CUDA runtime's path: dlopen, dlsym of cuGetProcAddress_v2 on the
-    /// handle, every entry point through it. Each thread's enqueues up to its
-    /// synchronisation are one segment (2 threads x 3), the 2 ms stub sync is
+    /// handle, every entry point through it. Each thread's enqueues on its
+    /// per-thread default stream up to its synchronisation are one segment
+    /// (2 threads x 3), the 2 ms stub sync is
     /// in it, a second retain of one device's primary context is not a second
     /// context, an unsynchronised enqueue is no segment, and a reading starts
     /// the longest anew.
@@ -55,7 +56,15 @@ mod tests {
             let text = run("runtime", &[flags], &[GPU]);
             let mut lines = text.lines();
             let f = fields(lines.next().unwrap());
-            assert_eq!(f["segments"], "6", "flags {flags}: {text}");
+            // Per-thread default streams (flags 2) keep each thread's six
+            // segments apart; on the legacy stream both threads share one,
+            // so a sync by either ends what both enqueued.
+            let n: u64 = f["segments"].parse().unwrap();
+            if flags == "2" {
+                assert_eq!(n, 6, "flags {flags}: {text}");
+            } else {
+                assert!((3..=6).contains(&n), "flags {flags}: {text}");
+            }
             assert!(f["longest_ms"].parse::<u64>().unwrap() >= 2, "{text}");
             assert!(f["ever_ms"].parse::<u64>().unwrap() >= 2, "{text}");
             assert_eq!(f["contexts"], "1", "{text}");
@@ -66,6 +75,50 @@ mod tests {
             assert_eq!(f["hooked"], "6", "{text}");
             assert_eq!(lines.next().unwrap(), "again longest_ms=0");
         }
+    }
+
+    /// Segments are kept per stream. Enqueued on one thread and waited for
+    /// on another is one segment, and closes the stream, so 50 ms of idle
+    /// time is not charged to the next one (per thread, it was). A successful
+    /// query ends a segment; so does an event recorded on the stream, waited
+    /// for or polled; a sync of another stream ends nothing; a destroyed
+    /// stream's open segment is dropped, not ended, so a new stream with its
+    /// handle does not inherit 50 ms.
+    #[test]
+    fn segments_are_kept_per_stream_and_end_when_completion_is_seen() {
+        let text = run("streams", &[], &[GPU]);
+        let lines: HashMap<&str, HashMap<String, String>> = text
+            .lines()
+            .map(|l| (l.split_whitespace().next().unwrap(), fields(l)))
+            .collect();
+        let get = |k: &str, f: &str| -> u64 { lines[k][f].parse().unwrap() };
+        assert_eq!(get("cross_thread", "segments"), 1, "{text}");
+        assert_eq!(get("after_idle", "segments"), 1, "{text}");
+        assert!(
+            get("after_idle", "longest_ms") < 20,
+            "idle time charged: {text}"
+        );
+        assert_eq!(get("query", "segments"), 1, "{text}");
+        assert!(get("query", "longest_ms") >= 5, "{text}");
+        assert_eq!(get("event", "segments"), 2, "{text}");
+        assert_eq!(get("other_stream", "segments"), 0, "{text}");
+        assert_eq!(get("destroyed", "segments"), 1, "{text}");
+        assert!(
+            get("destroyed", "longest_ms") < 20,
+            "a destroyed segment was kept: {text}"
+        );
+    }
+
+    /// What the `dlsym` interposition is for: without it the runtime's path
+    /// is not seen at all (nothing wrapped, no segment, no context), since
+    /// its `dlsym` on the libcuda handle never reaches a preloaded library.
+    #[test]
+    fn without_the_dlsym_interposition_the_runtime_s_path_is_unread() {
+        let text = run("runtime", &["2"], &["libplay_launch_gpu_no_dlsym.so"]);
+        let f = fields(text.lines().next().unwrap());
+        assert_eq!(f["segments"], "0", "{text}");
+        assert_eq!(f["contexts"], "0", "{text}");
+        assert_eq!(f["hooked"], "0", "{text}");
     }
 
     /// The control: without the library the program reads nothing, so the

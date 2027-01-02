@@ -367,6 +367,7 @@ build-gpu:
     mkdir -p target/release
     cc -std=gnu11 -O2 -fPIC -shared -Wall -Werror -o target/release/libplay_launch_gpu.so \
         src/gpu.c -ldl
+    ./check_tail_call.sh target/release/libplay_launch_gpu.so
     echo "Built: src/play_launch_gpu/target/release/libplay_launch_gpu.so"
 
 # Build the helper that watches real-time CPUs, beside the colcon-built ones.

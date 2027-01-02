@@ -1,13 +1,17 @@
 // How long a process's GPU segments take, and when it creates a GPU context
 // (play_launch #714).
 //
-// A segment is what a thread hands the device between two of its
-// synchronisations: it begins at the thread's first enqueue after its last
-// synchronisation (a kernel launch, a graph launch, an asynchronous copy)
-// and ends when a synchronising call returns (a stream, context or event
-// synchronisation). Its length is wall time on the thread, so it includes
-// any time the device spent on other work: that is the quantity a blocking
-// analysis charges, and the one a run must show stays under its bound.
+// A segment is the work a stream carries between two points at which the
+// process sees it complete: it begins at the first enqueue on the stream
+// after the last such point (a kernel launch, a graph launch, an asynchronous
+// copy) and ends when the process next sees the stream's work complete: a
+// stream synchronisation returns, a stream query answers success, an event
+// recorded on the stream is waited for or queried complete, or a context
+// synchronisation returns (which ends every stream's). It is kept per stream,
+// not per thread, since one thread may enqueue and another wait. Its length
+// is wall time, so it includes any time the device spent on other work: that
+// is the quantity a blocking analysis charges, and the one a run must show
+// stays under its bound. A destroyed stream's open segment is dropped.
 //
 // A context's creation is kept with its time: a context created while other
 // work runs disturbed that work by about 100 ms on Orin (Bakita and
@@ -84,6 +88,7 @@ static _Atomic uint64_t segments;
 static _Atomic uint64_t longest_ns;
 static _Atomic uint64_t longest_tid;
 static _Atomic uint64_t longest_ever_ns;
+static _Atomic uint64_t unmeasured; // enqueues on a stream the table had no room for
 static _Atomic uint32_t hooked;
 
 struct pl_gpu_context {
@@ -96,7 +101,6 @@ static struct pl_gpu_context contexts[PL_CONTEXTS];
 static _Atomic uint32_t context_count;
 static _Atomic uint64_t primary_seen; // devices 0..63 whose primary context was retained
 
-static __thread uint64_t seg_start;
 static __thread uint64_t my_tid;
 
 static uint64_t now_ns(void) {
@@ -114,14 +118,73 @@ static void note_hook(uint32_t how) {
     atomic_fetch_or_explicit(&hooked, how, memory_order_relaxed);
 }
 
-static void seg_begin(void) {
-    if (!seg_start) seg_start = now_ns();
+// A segment belongs to a stream, not a thread: one thread may enqueue and
+// another wait. Streams are keyed by handle. The legacy default stream
+// (NULL, or CU_STREAM_LEGACY) is one key; a per-thread default stream (NULL
+// through a `_ptsz` entry point, or CU_STREAM_PER_THREAD) is one per thread.
+#define PL_STREAMS 512
+#define PL_EVENTS 1024
+#define PL_KEY_LEGACY 1ull
+#define PL_KEY_PER_THREAD (1ull << 63)
+#define PL_STREAM_LEGACY ((uintptr_t)0x1)
+#define PL_STREAM_PER_THREAD ((uintptr_t)0x2)
+
+struct pl_stream {
+    _Atomic uint64_t key; // 0: free
+    _Atomic uint64_t start; // 0: no segment open
+};
+static struct pl_stream streams[PL_STREAMS];
+
+struct pl_event {
+    _Atomic uint64_t event;
+    _Atomic uint64_t stream; // the stream key it was last recorded on
+};
+static struct pl_event events[PL_EVENTS];
+
+static uint64_t stream_key(CUstream s, int per_thread) {
+    uintptr_t h = (uintptr_t)s;
+    if (h == PL_STREAM_PER_THREAD || (h == 0 && per_thread)) return PL_KEY_PER_THREAD | tid();
+    if (h == 0 || h == PL_STREAM_LEGACY) return PL_KEY_LEGACY;
+    return (uint64_t)h;
 }
 
-static void seg_end(void) {
-    if (!seg_start) return;
-    uint64_t d = now_ns() - seg_start;
-    seg_start = 0;
+static uint64_t mix(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33;
+    return k;
+}
+
+// The stream's slot, taking a free one where `claim`; NULL where none.
+static struct pl_stream *stream_slot(uint64_t key, int claim) {
+    uint64_t h = mix(key);
+    for (unsigned i = 0; i < PL_STREAMS; i++) {
+        struct pl_stream *e = &streams[(h + i) % PL_STREAMS];
+        uint64_t k = atomic_load_explicit(&e->key, memory_order_acquire);
+        if (k == key) return e;
+        if (k == 0) {
+            if (!claim) return NULL;
+            uint64_t zero = 0;
+            if (atomic_compare_exchange_strong(&e->key, &zero, key) || zero == key) return e;
+        }
+    }
+    return NULL;
+}
+
+static void seg_begin(uint64_t key) {
+    struct pl_stream *e = stream_slot(key, 1);
+    if (!e) {
+        atomic_fetch_add_explicit(&unmeasured, 1, memory_order_relaxed);
+        return;
+    }
+    uint64_t zero = 0;
+    atomic_compare_exchange_strong(&e->start, &zero, now_ns());
+}
+
+static void seg_done(struct pl_stream *e) {
+    uint64_t start = atomic_exchange(&e->start, 0);
+    if (!start) return;
+    uint64_t d = now_ns() - start;
     atomic_fetch_add_explicit(&segments, 1, memory_order_relaxed);
     uint64_t cur = atomic_load_explicit(&longest_ns, memory_order_relaxed);
     while (d > cur) {
@@ -133,6 +196,54 @@ static void seg_end(void) {
     cur = atomic_load_explicit(&longest_ever_ns, memory_order_relaxed);
     while (d > cur && !atomic_compare_exchange_weak(&longest_ever_ns, &cur, d)) {
     }
+}
+
+// The stream's work is seen complete: its open segment ends.
+static void seg_end(uint64_t key) {
+    struct pl_stream *e = stream_slot(key, 0);
+    if (e) seg_done(e);
+}
+
+// The context's work is complete: every open segment ends.
+static void seg_end_all(void) {
+    for (unsigned i = 0; i < PL_STREAMS; i++)
+        if (atomic_load_explicit(&streams[i].key, memory_order_acquire)) seg_done(&streams[i]);
+}
+
+// A stream destroyed: its open segment is dropped, not ended, since nothing
+// showed its work complete, and the handle may be reused.
+static void stream_gone(uint64_t key) {
+    struct pl_stream *e = stream_slot(key, 0);
+    if (e) atomic_store(&e->start, 0);
+}
+
+static struct pl_event *event_slot(uint64_t ev, int claim) {
+    uint64_t h = mix(ev);
+    for (unsigned i = 0; i < PL_EVENTS; i++) {
+        struct pl_event *e = &events[(h + i) % PL_EVENTS];
+        uint64_t k = atomic_load_explicit(&e->event, memory_order_acquire);
+        if (k == ev) return e;
+        if (k == 0) {
+            if (!claim) return NULL;
+            uint64_t zero = 0;
+            if (atomic_compare_exchange_strong(&e->event, &zero, ev) || zero == ev) return e;
+        }
+    }
+    return NULL;
+}
+
+static void event_recorded(CUevent ev, uint64_t key) {
+    struct pl_event *e = event_slot((uint64_t)(uintptr_t)ev, 1);
+    if (e) atomic_store_explicit(&e->stream, key, memory_order_release);
+}
+
+// An event seen complete ends the segment of the stream it was recorded on.
+// An event never recorded here ends nothing.
+static void event_done(CUevent ev) {
+    struct pl_event *e = event_slot((uint64_t)(uintptr_t)ev, 0);
+    if (!e) return;
+    uint64_t key = atomic_load_explicit(&e->stream, memory_order_acquire);
+    if (key) seg_end(key);
 }
 
 static void note_context(int32_t device, uint32_t kind) {
@@ -150,31 +261,50 @@ static void note_context(int32_t device, uint32_t kind) {
 
 // ---- the wrapped entry points ----
 //
-// X(export, getproc, min_version, max_version, has_ptsz, kind, ret params, args)
+// X(export, getproc, min_version, max_version, has_ptsz, kind, a, b, params, args)
 // `export` is the exported symbol (slot 0) and `export_ptsz` its per-thread
 // twin (slot 1, where `has_ptsz`); slot 2 is the one `cuGetProcAddress`
 // gives for the default stream flag. `getproc` is the name the runtime asks
 // `cuGetProcAddress` for, wrapped for versions in [min, max) (max 0: no end).
-// kind: 1 enqueue, 2 synchronise.
+// kind, with `a` and `b` expressions over the parameters:
+//   ENQ    enqueue on stream a
+//   SYNC   wait for stream a             QUERY   poll stream a
+//   ESYNC  wait for event a              EQUERY  poll event a
+//   ALL    wait for the context          RECORD  event a on stream b
+//   GONE   stream a destroyed
+
+// CUlaunchConfig: six unsigned dimensions, the shared memory size, then the
+// stream, at offset 32 on every 64-bit ABI.
+static CUstream config_stream(const void *config) {
+    return config ? *(CUstream const *)((const char *)config + 32) : NULL;
+}
 
 #define PL_ENTRIES(X)                                                                          \
-    X(cuLaunchKernel, "cuLaunchKernel", 4000, 0, 1, 1,                                         \
+    X(cuLaunchKernel, "cuLaunchKernel", 4000, 0, 1, ENQ, s, 0,                                 \
       (CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,          \
        unsigned bz, unsigned sh, CUstream s, void **p, void **e),                              \
       (f, gx, gy, gz, bx, by, bz, sh, s, p, e))                                                \
-    X(cuLaunchKernelEx, "cuLaunchKernelEx", 11060, 0, 1, 1,                                    \
+    X(cuLaunchKernelEx, "cuLaunchKernelEx", 11060, 0, 1, ENQ, config_stream(config), 0,        \
       (const void *config, CUfunction f, void **p, void **e), (config, f, p, e))               \
-    X(cuGraphLaunch, "cuGraphLaunch", 10000, 0, 1, 1, (CUgraphExec g, CUstream s), (g, s))     \
-    X(cuMemcpyHtoDAsync_v2, "cuMemcpyHtoDAsync", 3020, 0, 1, 1,                                \
+    X(cuGraphLaunch, "cuGraphLaunch", 10000, 0, 1, ENQ, s, 0, (CUgraphExec g, CUstream s),     \
+      (g, s))                                                                                  \
+    X(cuMemcpyHtoDAsync_v2, "cuMemcpyHtoDAsync", 3020, 0, 1, ENQ, s, 0,                        \
       (CUdeviceptr dst, const void *src, size_t n, CUstream s), (dst, src, n, s))              \
-    X(cuMemcpyDtoHAsync_v2, "cuMemcpyDtoHAsync", 3020, 0, 1, 1,                                \
+    X(cuMemcpyDtoHAsync_v2, "cuMemcpyDtoHAsync", 3020, 0, 1, ENQ, s, 0,                        \
       (void *dst, CUdeviceptr src, size_t n, CUstream s), (dst, src, n, s))                    \
-    X(cuMemcpyDtoDAsync_v2, "cuMemcpyDtoDAsync", 3020, 0, 1, 1,                                \
+    X(cuMemcpyDtoDAsync_v2, "cuMemcpyDtoDAsync", 3020, 0, 1, ENQ, s, 0,                        \
       (CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream s), (dst, src, n, s))              \
-    X(cuStreamSynchronize, "cuStreamSynchronize", 2000, 0, 1, 2, (CUstream s), (s))            \
-    X(cuEventSynchronize, "cuEventSynchronize", 2000, 0, 0, 2, (CUevent e), (e))               \
+    X(cuStreamSynchronize, "cuStreamSynchronize", 2000, 0, 1, SYNC, s, 0, (CUstream s), (s))   \
+    X(cuStreamQuery, "cuStreamQuery", 2000, 0, 1, QUERY, s, 0, (CUstream s), (s))              \
+    X(cuStreamDestroy_v2, "cuStreamDestroy", 4000, 0, 0, GONE, s, 0, (CUstream s), (s))        \
+    X(cuEventRecord, "cuEventRecord", 2000, 0, 1, RECORD, ev, s, (CUevent ev, CUstream s),     \
+      (ev, s))                                                                                 \
+    X(cuEventRecordWithFlags, "cuEventRecordWithFlags", 11010, 0, 1, RECORD, ev, s,            \
+      (CUevent ev, CUstream s, unsigned fl), (ev, s, fl))                                      \
+    X(cuEventSynchronize, "cuEventSynchronize", 2000, 0, 0, ESYNC, ev, 0, (CUevent ev), (ev))  \
+    X(cuEventQuery, "cuEventQuery", 2000, 0, 0, EQUERY, ev, 0, (CUevent ev), (ev))             \
     /* cuCtxSynchronize_v2 (12.8) takes a context: wrapped only before it. */                  \
-    X(cuCtxSynchronize, "cuCtxSynchronize", 2000, 12080, 0, 2, (void), ())
+    X(cuCtxSynchronize, "cuCtxSynchronize", 2000, 12080, 0, ALL, 0, 0, (void), ())
 
 typedef struct {
     const char *exports[2];
@@ -198,31 +328,47 @@ static void *resolve(_Atomic(void *) *slot, const char *name) {
     return r;
 }
 
-#define PL_BEFORE_1 seg_begin();
-#define PL_BEFORE_2
-#define PL_AFTER_1
-#define PL_AFTER_2 seg_end();
+// Slot 1 is the per-thread entry point; slot 2 (the default flag) is taken
+// as legacy, the runtime's default.
+#define PL_PRE_ENQ(pt, a, b) seg_begin(stream_key((CUstream)(a), pt));
+#define PL_PRE_SYNC(pt, a, b)
+#define PL_PRE_QUERY(pt, a, b)
+#define PL_PRE_GONE(pt, a, b) stream_gone(stream_key((CUstream)(a), pt));
+#define PL_PRE_RECORD(pt, a, b)
+#define PL_PRE_ESYNC(pt, a, b)
+#define PL_PRE_EQUERY(pt, a, b)
+#define PL_PRE_ALL(pt, a, b)
+#define PL_POST_ENQ(pt, a, b)
+#define PL_POST_SYNC(pt, a, b) if (res == CUDA_SUCCESS) seg_end(stream_key((CUstream)(a), pt));
+#define PL_POST_QUERY(pt, a, b) PL_POST_SYNC(pt, a, b)
+#define PL_POST_GONE(pt, a, b)
+#define PL_POST_RECORD(pt, a, b)                                                               \
+    if (res == CUDA_SUCCESS) event_recorded((CUevent)(a), stream_key((CUstream)(b), pt));
+#define PL_POST_ESYNC(pt, a, b) if (res == CUDA_SUCCESS) event_done((CUevent)(a));
+#define PL_POST_EQUERY(pt, a, b) PL_POST_ESYNC(pt, a, b)
+#define PL_POST_ALL(pt, a, b) if (res == CUDA_SUCCESS) seg_end_all();
 
-#define PL_WRAPPER(name, fname, slot, lazy, kind, params, args)                              \
+#define PL_WRAPPER(name, fname, slot, lazy, kind, a, b, params, args)                        \
     CUresult fname params {                                                                    \
         typedef CUresult(*fn_t) params;                                                        \
         fn_t r = (fn_t)(lazy ? resolve(&real_##name[slot], lazy)                               \
                              : atomic_load_explicit(&real_##name[slot], memory_order_acquire)); \
         if (!r) return PL_NOT_FOUND;                                                           \
-        PL_BEFORE_##kind CUresult res = r args;                                                \
-        PL_AFTER_##kind return res;                                                            \
+        PL_PRE_##kind(slot == 1, a, b) CUresult res = r args;                                  \
+        PL_POST_##kind(slot == 1, a, b) return res;                                            \
     }
 
-#define PL_DEFINE(name, getproc, mn, mx, ptsz, kind, params, args)                             \
+#define PL_DEFINE(name, getproc, mn, mx, ptsz, kind, a, b, params, args)                       \
     static _Atomic(void *) real_##name[3];                                                     \
-    __attribute__((visibility("default"))) PL_WRAPPER(name, name, 0, #name, kind, params, args) \
     __attribute__((visibility("default")))                                                     \
-    PL_WRAPPER(name, name##_ptsz, 1, (ptsz ? #name "_ptsz" : NULL), kind, params, args)        \
-    static PL_WRAPPER(name, pl_default_##name, 2, (const char *)NULL, kind, params, args)
+    PL_WRAPPER(name, name, 0, #name, kind, a, b, params, args)                                 \
+    __attribute__((visibility("default")))                                                     \
+    PL_WRAPPER(name, name##_ptsz, 1, (ptsz ? #name "_ptsz" : NULL), kind, a, b, params, args)  \
+    static PL_WRAPPER(name, pl_default_##name, 2, (const char *)NULL, kind, a, b, params, args)
 
 PL_ENTRIES(PL_DEFINE)
 
-#define PL_ROW(name, getproc, mn, mx, ptsz, kind, params, args)                                \
+#define PL_ROW(name, getproc, mn, mx, ptsz, kind, a, b, params, args)                          \
     {{#name, ptsz ? #name "_ptsz" : NULL}, getproc, mn, mx, ptsz, real_##name,                 \
      {(void *)name, (void *)name##_ptsz, (void *)pl_default_##name}},
 
@@ -341,7 +487,7 @@ static void *getproc_wrapper_v2(void) { return (void *)cuGetProcAddress_v2; }
 // ---- dlsym ----
 
 // A `cu*` name looked up on a handle: the wrapper for a wrapped one.
-__attribute__((noinline)) static void *cu_dlsym(void *handle, const char *name) {
+__attribute__((noinline, unused)) static void *cu_dlsym(void *handle, const char *name) {
     dlsym_fn d = the_dlsym();
     if (!d) return NULL;
     void *p = d(handle, name);
@@ -378,8 +524,15 @@ __attribute__((noinline)) static void *cu_dlsym(void *handle, const char *name) 
     return p;
 }
 
-// Interposed for every process this library is preloaded into. Anything not
-// `cu*` must reach glibc as a tail call (see the header).
+// Interposed for every process this library is preloaded into. Without it
+// the runtime's path is not seen at all: it takes `cuGetProcAddress` with
+// `dlsym` on the handle it dlopened, and a lookup on a handle searches that
+// object and its dependencies, never a preloaded library, so the exported
+// `cuGetProcAddress` above is not what it gets. (The test builds the library
+// without this, `PL_NO_DLSYM`, and shows the runtime's path unread.)
+// Anything not `cu*` must reach glibc as a tail call (see the header);
+// `check_tail_call.sh` checks the built library.
+#ifndef PL_NO_DLSYM
 __attribute__((visibility("default"))) void *dlsym(void *handle, const char *name) {
     // glibc declares `name` non-null; a caller may still pass NULL, which
     // glibc itself answers. Hide the declaration from the check.
@@ -388,6 +541,7 @@ __attribute__((visibility("default"))) void *dlsym(void *handle, const char *nam
     if (n && n[0] == 'c' && n[1] == 'u') return cu_dlsym(handle, name);
     return the_dlsym()(handle, name);
 }
+#endif
 
 // ---- what play_launch reads ----
 
@@ -398,6 +552,7 @@ struct pl_gpu_reading {
     uint64_t longest_ever_ns;
     uint32_t contexts;
     uint32_t hooked;
+    uint64_t unmeasured; // enqueues on a stream there was no room to track
 };
 
 // The totals, and the longest segment since the last reading, which starts
@@ -410,6 +565,7 @@ __attribute__((visibility("default"))) void pl_gpu_read(struct pl_gpu_reading *o
     uint32_t n = atomic_load(&context_count);
     out->contexts = n < PL_CONTEXTS ? n : PL_CONTEXTS;
     out->hooked = atomic_load(&hooked);
+    out->unmeasured = atomic_load(&unmeasured);
 }
 
 // The i-th context created, once its record is complete: 1, else 0.

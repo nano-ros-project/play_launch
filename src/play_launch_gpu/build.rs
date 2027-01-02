@@ -30,6 +30,24 @@ fn main() {
     let gpu = o("libplay_launch_gpu.so");
     a.extend(["-shared", "-o", &gpu, "src/gpu.c", "-ldl"]);
     cc(&a);
+    let ok = Command::new("./check_tail_call.sh")
+        .arg(&gpu)
+        .status()
+        .expect("objdump");
+    assert!(ok.success(), "dlsym's fast path is not a tail call");
+    // The same without the `dlsym` interposition: the test shows what it is
+    // for.
+    let no_dlsym = o("libplay_launch_gpu_no_dlsym.so");
+    let mut a = warn.to_vec();
+    a.extend([
+        "-DPL_NO_DLSYM",
+        "-shared",
+        "-o",
+        &no_dlsym,
+        "src/gpu.c",
+        "-ldl",
+    ]);
+    cc(&a);
     let stub = o("libcuda.so.1");
     let mut a = warn.to_vec();
     a.extend([
@@ -46,6 +64,10 @@ fn main() {
     let runtime = o("runtime");
     let mut a = warn.to_vec();
     a.extend(["-o", &runtime, "tests/c/runtime.c", "-ldl", "-lpthread"]);
+    cc(&a);
+    let streams = o("streams");
+    let mut a = warn.to_vec();
+    a.extend(["-o", &streams, "tests/c/streams.c", "-ldl", "-lpthread"]);
     cc(&a);
     // A program linked against libcuda.
     let driver = o("driver");

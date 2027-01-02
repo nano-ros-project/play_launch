@@ -15,7 +15,7 @@ typedef CUresult (*launch_t)(void *, unsigned, unsigned, unsigned, unsigned, uns
 typedef CUresult (*sync_t)(void *);
 typedef CUresult (*retain_t)(void **, int);
 
-struct reading { uint64_t segments, longest_ns, longest_tid, longest_ever_ns; uint32_t contexts, hooked; };
+struct reading { uint64_t segments, longest_ns, longest_tid, longest_ever_ns; uint32_t contexts, hooked; uint64_t unmeasured; };
 struct context { uint64_t mono_ns, tid; int32_t device; uint32_t kind; };
 
 static launch_t launch;
