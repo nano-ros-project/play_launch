@@ -1752,6 +1752,138 @@ fn a_callback_is_judged_against_its_own_paths_execution_time() {
     assert!(!journal.contains("rt_budget_exceeded:/w"), "{journal}");
 }
 
+/// #718: how soon after a run's start a real-time callback publishes on a
+/// topic a real-time node reads, as `premises.json` records it by node for
+/// `check --against` to judge against each stream's best case. `end` works
+/// 20 ms of CPU time, then publishes; `early` publishes, then works 5 ms;
+/// `twice` publishes twice in a run, which `single_publish` reports. `sink`,
+/// real time, reads all three. The bounds hold on a loaded host: CPU time is
+/// never more than the wall time it took, and the least offset is the least
+/// over every run, so one preempted run of `early` does not move it.
+#[test]
+fn how_soon_a_real_time_callback_publishes_is_recorded() {
+    let env = fixtures::install_env();
+    let work = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        work.path().join("n.py"),
+        "import time, rclpy\nfrom std_msgs.msg import String\nrclpy.init()\n\
+         n = rclpy.create_node('n')\nname = n.get_name()\n\
+         def burn(s):\n    end = time.thread_time() + s\n    \
+         while time.thread_time() < end: pass\n\
+         if name == 'sink':\n    \
+         subs = [n.create_subscription(String, '~/input/' + x, lambda m: None, 9) for x in 'abc']\n\
+         else:\n    out = n.create_publisher(String, '~/output', 9)\n    \
+         def tick():\n        if name == 'end': burn(0.020)\n        \
+         out.publish(String())\n        if name == 'twice': out.publish(String())\n        \
+         if name != 'end': burn(0.005)\n    \
+         n.create_timer(0.1, tick)\n\
+         rclpy.spin(n)\n",
+    )
+    .unwrap();
+    let prefix = format!("python3 {}", work.path().join("n.py").display());
+    let node = |name: &str, remaps: &[(&str, &str)]| {
+        let remaps: String = remaps
+            .iter()
+            .map(|(from, to)| format!("<remap from=\"~/{from}\" to=\"{to}\"/>"))
+            .collect();
+        format!(
+            "<node pkg=\"demo_nodes_cpp\" exec=\"talker\" name=\"{name}\" \
+             launch-prefix=\"{prefix}\">{remaps}</node>"
+        )
+    };
+    let launch = work.path().join("offsets.launch.xml");
+    std::fs::write(
+        &launch,
+        format!(
+            "<launch>{}{}{}{}</launch>",
+            node("end", &[("output", "/e")]),
+            node("early", &[("output", "/f")]),
+            node("twice", &[("output", "/g")]),
+            node(
+                "sink",
+                &[("input/a", "/e"), ("input/b", "/f"), ("input/c", "/g")]
+            ),
+        ),
+    )
+    .unwrap();
+    let sched = work.path().join("offsets.system.posix.yaml");
+    let on = format!("sched_class: SCHED_FIFO, core: {}", first_cpu());
+    std::fs::write(
+        &sched,
+        format!(
+            "target: posix\npriority_assignment: manual\noverrides:\n  \
+             end: {{ {on}, priority: 20 }}\n  early: {{ {on}, priority: 21 }}\n  \
+             twice: {{ {on}, priority: 22 }}\n  sink: {{ {on}, priority: 23 }}\n"
+        ),
+    )
+    .unwrap();
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work.path())
+        .args(["launch", "--disable-web-ui", "--sched-apply", "warn"])
+        .args(["--interception", "on", "--sched"])
+        .env(
+            "PLAY_LAUNCH_INTERCEPTION_SO",
+            fixtures::repo_root()
+                .join("src/play_launch_interception/target/release/libplay_launch_interception.so"),
+        )
+        .arg(&sched)
+        .arg(&launch)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+    let log = work.path().join("play_log/latest");
+    let premise = |name: &str| -> Option<serde_json::Value> {
+        let p: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(log.join("premises.json")).ok()?).ok()?;
+        p["premises"]
+            .as_array()?
+            .iter()
+            .find(|q| q["premise"] == name)
+            .cloned()
+    };
+    let least = |node: &str| -> Option<f64> {
+        premise("publish_not_before_best")?["offsets"][node]["least_ns"].as_f64()
+    };
+    let start = std::time::Instant::now();
+    while ["/end", "/early", "/twice"]
+        .iter()
+        .any(|n| least(n).is_none())
+        || premise("single_publish").is_none_or(|q| q["status"] != "failed")
+    {
+        assert!(
+            start.elapsed().as_secs() < 40,
+            "not recorded: {:?} {:?}",
+            premise("publish_not_before_best"),
+            premise("single_publish")
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let offsets = premise("publish_not_before_best").unwrap();
+    assert_eq!(offsets["status"], "not_judged", "{offsets:#}");
+    // `end` published after 20 ms of CPU time, so 20 ms of wall time or
+    // more; the others at once, well under half of that in their best run.
+    let (end, early, twice) = (
+        least("/end").unwrap(),
+        least("/early").unwrap(),
+        least("/twice").unwrap(),
+    );
+    assert!(end >= 20e6, "{offsets:#}");
+    assert!(early < end / 2.0 && twice < end / 2.0, "{offsets:#}");
+    for n in ["/end", "/early", "/twice"] {
+        assert_eq!(offsets["offsets"][n]["outside"], 0, "{offsets:#}");
+    }
+    assert!(
+        premise("single_publish").unwrap()["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("/twice") && !d.contains("/early")),
+        "{:?}",
+        premise("single_publish")
+    );
+    // SAFETY: signals the play_launch this test started.
+    unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
+    let _ = proc.wait_with_timeout(Duration::from_secs(20));
+}
+
 /// #393: a real-time callback that publishes twice in a run on a topic another
 /// real-time node reads is reported by name. One that publishes once is not, nor
 /// one that publishes twice where nothing real-time reads.
