@@ -110,6 +110,32 @@ nano-ros write, so a frame of one message is the same from any of them. A
 receiver decodes the CDR with its own codec after checking the CRC over
 exactly the bytes it received.
 
+## Whether the frames kept coming
+
+A receiver that sees no valid frame for long enough takes the sender for
+dead and brings the vehicle to its safe state. That is right when the sender
+is dead, and a needless stop when its frames were only late. So `play_launch
+launch` and `play_launch up` record how steadily each protected topic's
+frames left, every 5 s and at the end of the run, in
+`play_log/<timestamp>/e2e_sending.json`:
+
+| field | meaning |
+|---|---|
+| `sends`, `failures` | frames sent, and messages that got none |
+| `longest_gap_ns` | the longest time between two frames, on the monotonic clock. The time since the last one counts, and so does the time a respawn took. |
+| `stated_gap_ns` | the longest gap the contract allows: the publishing timer's period, its jitter and its path's `max_latency` less its `min_latency` |
+| `status` | `held`, `failed` (a longer gap was seen) or `unknown` |
+
+It is `unknown` where the contract does not state the timer, its jitter or
+its path's `max_latency`, where no frame was sent, and where two publishers
+sent on one topic at once. A failed topic is also a Health warning,
+`e2e_sending_late`.
+
+The gap is measured as frames leave, so the transport's delay is not in it,
+and neither is the difference between this host's clock and the receiver's.
+A receiver's timeout needs room for both. How fast a receiver reacts to a
+real silence does not depend on any of this.
+
 ## Cost
 
 Measured on x86_64 with native `rmw_serialize` and a CRC over the result:
@@ -193,7 +219,7 @@ The release ships `lib/libplay_launch_e2e_fault.so` beside the library: the
 same library built with the `fault-injection` feature (`cargo build
 --release --features fault-injection` in `src/play_launch_e2e`), which
 corrupts chosen frames on purpose. Name it with `e2e.library` and set
-`PLAY_LAUNCH_E2E_FAULT=crc|data_id|counter|truncate|stale`: with
+`PLAY_LAUNCH_E2E_FAULT=crc|data_id|counter|truncate|stale|drop`: with
 `PLAY_LAUNCH_E2E_FAULT_EVERY=<n>` (default 10) it faults frame `k` of each
 companion when `(k + 1) % n == 0`. The default library refuses the variable
 with a warning. See

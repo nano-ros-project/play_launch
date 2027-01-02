@@ -18,6 +18,7 @@
 //! | `counter`  | the counter one ahead: a gap of one; later frames follow  |
 //! | `truncate` | the last payload byte dropped (length no longer matches)  |
 //! | `stale`    | the timestamp 10 s in the past, CRC recomputed (valid)    |
+//! | `drop`     | never sent, as if its publish had failed: a gap of one    |
 
 use crate::frame;
 
@@ -28,6 +29,7 @@ pub enum Fault {
     Counter,
     Truncate,
     Stale,
+    Drop,
 }
 
 /// How far back a `stale` frame's timestamp is set.
@@ -47,9 +49,10 @@ impl Plan {
             "counter" => Fault::Counter,
             "truncate" => Fault::Truncate,
             "stale" => Fault::Stale,
+            "drop" => Fault::Drop,
             other => {
                 return Err(format!(
-                    "unknown fault '{other}' (crc, data_id, counter, truncate, stale)"
+                    "unknown fault '{other}' (crc, data_id, counter, truncate, stale, drop)"
                 ));
             }
         };
@@ -80,7 +83,7 @@ pub fn before(fault: Fault, data_id: u16, counter: u8, timestamp_ns: u64) -> (u1
         Fault::DataId => (!data_id, counter, timestamp_ns),
         Fault::Counter => (data_id, counter.wrapping_add(1), timestamp_ns),
         Fault::Stale => (data_id, counter, timestamp_ns.saturating_sub(STALE_NS)),
-        Fault::Crc | Fault::Truncate => (data_id, counter, timestamp_ns),
+        Fault::Crc | Fault::Truncate | Fault::Drop => (data_id, counter, timestamp_ns),
     }
 }
 
@@ -93,7 +96,7 @@ pub fn after(fault: Fault, frame: &mut Vec<u8>) {
                 frame.pop();
             }
         }
-        Fault::DataId | Fault::Counter | Fault::Stale => {}
+        Fault::DataId | Fault::Counter | Fault::Stale | Fault::Drop => {}
     }
 }
 

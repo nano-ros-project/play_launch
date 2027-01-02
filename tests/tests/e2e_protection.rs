@@ -93,6 +93,14 @@ fn write_contract(dir: &Path, carrier: &str) -> (PathBuf, PathBuf) {
     (launch, platform)
 }
 
+/// A run's `e2e_sending.json` as last written; null before.
+fn sending(run: &Path) -> serde_json::Value {
+    std::fs::read_to_string(run.join("e2e_sending.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
 /// Where the protection comes from.
 enum Source {
     /// The `e2e:` section of `--config`, with the interceptor on or off.
@@ -243,6 +251,163 @@ fn the_contract_alone_protects_its_topics() {
     for (t, _, id) in TOPICS {
         let id = u16::from_str_radix(id.trim_start_matches("0x"), 16).unwrap();
         assert!(text.contains(&format!("{t}: {id}")), "{t} missing:\n{text}");
+    }
+}
+
+/// #711: a protected topic's frames that come later than its timer's stated
+/// gap are reported. The C++ talker is frozen for four seconds, past its
+/// 1 s + 0.9 s + 0.7 s; the Python one may be 20 s late and is not; nothing
+/// states the composable's, so its gap is given and judged by nothing.
+#[test]
+fn frames_later_than_the_contract_states_are_reported() {
+    let env = fixtures::install_env();
+    let work = fixtures::WorkDir::new("e2e_protection-sending");
+    let (launch, platform) = write_contract(work.path(), "companion");
+    let contract = work.path().join("e2e_protection.contract.yaml");
+    let node = |name: &str, topic: &str, max_latency: &str| {
+        format!(
+            "  {name}:\n    pub: {{ {topic}: {{}} }}\n    paths:\n      tick:\n        trigger: {{ timer: {{ rate: 1Hz, jitter: 900ms }} }}\n        output: [{topic}]\n        max_latency: {max_latency}\n"
+        )
+    };
+    let text = std::fs::read_to_string(&contract)
+        .unwrap()
+        .replace(
+            "  /chatter:\n",
+            "  /chatter:\n    pub: [e2e_talker/chatter]\n",
+        )
+        .replace(
+            "  /chatter_py:\n",
+            "  /chatter_py:\n    pub: [e2e_talker_py/chatter_py]\n",
+        );
+    std::fs::write(
+        &contract,
+        format!(
+            "nodes:\n{}{}{text}",
+            node("e2e_talker", "chatter", "700ms"),
+            node("e2e_talker_py", "chatter_py", "20s"),
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work.path());
+    cmd.args(["launch", "--disable-web-ui", "--disable-monitoring"]);
+    cmd.args(["--sched", platform.to_str().unwrap()]);
+    cmd.arg(launch.to_str().unwrap());
+    cmd.env("PLAY_LAUNCH_E2E_SO", e2e_so());
+    cmd.env("PLAY_LAUNCH_INTERCEPTION_SO", interception_so());
+    cmd.stdout(std::fs::File::create(work.path().join("play_launch.stdout")).unwrap());
+    cmd.stderr(std::fs::File::create(work.path().join("play_launch.stderr")).unwrap());
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+
+    let run = work.path().join("play_log/latest");
+    let read = || sending(&run);
+    let sends = |v: &serde_json::Value, t: &str| v["topics"][t]["sends"].as_u64().unwrap_or(0);
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(90);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < end,
+                "{what}; last read: {:#}",
+                read()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    until("not every companion sent", &|| {
+        let v = read();
+        TOPICS.iter().all(|(t, _, _)| sends(&v, t) >= 2)
+    });
+
+    let pid: i32 = std::fs::read_to_string(run.join("node/e2e_talker/pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let signal = |s: i32| assert_eq!(unsafe { libc::kill(pid, s) }, 0, "signal the talker");
+    signal(libc::SIGSTOP);
+    std::thread::sleep(Duration::from_secs(4));
+    signal(libc::SIGCONT);
+    let before = sends(&read(), "/chatter");
+    until("the talker sent nothing more", &|| {
+        sends(&read(), "/chatter") > before
+    });
+    let ended = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    proc.terminate(Duration::from_secs(30));
+
+    let v = read();
+    // Read once more when the run ended, not only every 5 s.
+    assert!(
+        v["run"]["end_unix_ms"].as_u64() >= Some(ended.as_millis() as u64),
+        "{v:#}"
+    );
+    let (late, held, unstated) = (
+        &v["topics"]["/chatter"],
+        &v["topics"]["/chatter_py"],
+        &v["topics"]["/chatter_c"],
+    );
+    assert_eq!(late["stated_gap_ns"], 2_600_000_000u64, "{v:#}");
+    assert_eq!(late["status"], "failed", "{v:#}");
+    assert!(
+        late["longest_gap_ns"].as_u64().unwrap() >= 4_000_000_000,
+        "{v:#}"
+    );
+    assert_eq!(held["status"], "held", "{v:#}");
+    assert_eq!(unstated["status"], "unknown", "{v:#}");
+    assert!(unstated["longest_gap_ns"].as_u64().is_some(), "{v:#}");
+    // Health says so, and no premise of a response time does.
+    let health = std::fs::read_to_string(run.join("health.jsonl")).unwrap();
+    assert!(health.contains("e2e_sending_late:/chatter\""), "{health}");
+    assert!(!health.contains("e2e_sending_late:/chatter_py"), "{health}");
+    let premises = std::fs::read_to_string(run.join("premises.json")).unwrap_or_default();
+    assert!(!premises.contains("e2e"), "{premises}");
+}
+
+/// #711: a message whose frame was not sent is counted and is silence. Every
+/// second frame of each 1 Hz talker is dropped, so two seconds pass between
+/// those that leave. Nothing states a timer here, so nothing is judged.
+#[test]
+fn a_frame_that_was_not_sent_is_a_gap() {
+    let env = fixtures::install_env();
+    let work = fixtures::WorkDir::new("e2e_protection-dropped");
+    let fault = fixtures::repo_root()
+        .join("src/play_launch_e2e/target/release/libplay_launch_e2e_fault.so");
+    let config = write_configs(work.path(), false, &fault);
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work.path());
+    cmd.args(["launch", "--disable-web-ui", "--disable-monitoring"]);
+    cmd.args(["--config", config.to_str().unwrap()]);
+    cmd.arg(fixtures::test_workspace_path("simple_test").join("launch/e2e_protection.launch.xml"));
+    cmd.env("PLAY_LAUNCH_E2E_FAULT", "drop");
+    cmd.env("PLAY_LAUNCH_E2E_FAULT_EVERY", "2");
+    cmd.stdout(std::fs::File::create(work.path().join("play_launch.stdout")).unwrap());
+    cmd.stderr(std::fs::File::create(work.path().join("play_launch.stderr")).unwrap());
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+    let run = work.path().join("play_log/latest");
+    let end = std::time::Instant::now() + Duration::from_secs(90);
+    let v = loop {
+        let v = sending(&run);
+        // Two frames sent, so the drop between them has been counted.
+        if TOPICS
+            .iter()
+            .all(|(t, _, _)| v["topics"][t]["sends"].as_u64() >= Some(2))
+        {
+            break v;
+        }
+        assert!(std::time::Instant::now() < end, "last read: {v:#}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    proc.terminate(Duration::from_secs(30));
+    for (topic, _, _) in TOPICS {
+        let t = &v["topics"][topic];
+        assert!(t["failures"].as_u64() >= Some(1), "{topic}: {v:#}");
+        assert!(
+            t["longest_gap_ns"].as_u64() >= Some(1_900_000_000),
+            "{topic}: {v:#}"
+        );
+        assert_eq!(t["status"], "unknown", "{topic}: {v:#}");
     }
 }
 

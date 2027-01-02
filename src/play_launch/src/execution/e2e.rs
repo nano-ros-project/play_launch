@@ -418,6 +418,15 @@ pub fn with_model(
     }))
 }
 
+/// The topics a run's table protects.
+pub fn protected_topics(e2e: &E2eInjection) -> Vec<String> {
+    std::fs::read_to_string(&e2e.config)
+        .ok()
+        .and_then(|t| serde_yaml_ng::from_str::<Table>(&t).ok())
+        .map(|t| t.topics.into_keys().collect())
+        .unwrap_or_default()
+}
+
 /// Add the library to one process's environment, after whatever
 /// `LD_PRELOAD` it already carries (the interceptor's).
 pub fn inject(env: &mut HashMap<String, String>, e2e: &E2eInjection) {
@@ -428,6 +437,9 @@ pub fn inject(env: &mut HashMap<String, String>, e2e: &E2eInjection) {
     };
     env.insert("LD_PRELOAD".to_string(), preload);
     env.insert(CONFIG_ENV.to_string(), e2e.config.display().to_string());
+    if let Some((name, table)) = super::e2e_sending::env() {
+        env.insert(name.to_string(), table);
+    }
 }
 
 #[cfg(test)]

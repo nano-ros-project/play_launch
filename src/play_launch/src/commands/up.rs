@@ -1349,6 +1349,11 @@ pub(crate) async fn play(
     let e2e =
         crate::execution::e2e::with_model(runtime_config.e2e.clone(), &system_model, &log_dir)?;
     if let Some(e2e) = &e2e {
+        // Before the injection, which names its table to every process (#711).
+        crate::execution::e2e_sending::start(
+            &system_model,
+            crate::execution::e2e::protected_topics(e2e),
+        );
         for ctx in &mut pure_node_contexts {
             crate::execution::e2e::inject(&mut ctx.cmdline.env, e2e);
         }
