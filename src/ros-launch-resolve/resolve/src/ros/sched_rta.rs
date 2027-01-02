@@ -313,11 +313,13 @@ pub(crate) const STATED_COSTS: &str = "the stated costs of its callbacks (`budge
 /// their senders publish (#718). ros-contract's stream in a run (`Link`)
 /// lets a callback publish before it ends, no sooner than the stream's
 /// `best` after its run's release, and once per run: a publish earlier, or a
-/// second one, gives the consumer releases the stream does not state. No run
-/// records either yet; the names are the premises a run will report.
+/// second one, gives the consumer releases the stream does not state. A run
+/// records the second as `single_publish` (#393); the first, no run records
+/// yet.
 pub(crate) const PUBLISH_PREMISE: &str = "each sender of a message that releases it publishes \
      once per run of its callback, no sooner than the stream's best case after that run's release \
-     (premises publish_not_before_best and one_publish_per_job, not yet recorded by a run, #718)";
+     (premises single_publish, which a run records, and publish_not_before_best, which no run \
+     records yet, #718)";
 
 /// One path of a real-time node.
 #[derive(Debug, Clone)]

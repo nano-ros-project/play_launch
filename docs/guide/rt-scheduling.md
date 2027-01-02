@@ -2468,8 +2468,8 @@ held a callback for 692 ms.
   lets the sender publish before its callback ends, but no sooner than the
   stream's best case after the run's release, and only once per run. A bound
   proved through a stream is Certified assuming both, named as the premises
-  `publish_not_before_best` and `one_publish_per_job` (#718), which no run
-  records yet. A stream does not hold where its sender has no accepted
+  `single_publish`, which a run records (#393), and `publish_not_before_best`,
+  which no run records yet (#718). A stream does not hold where its sender has no accepted
   bound, where its sender is less urgent than the callback on one CPU (the
   sender's bound would rest on the callback's releases), or where the
   delivery is longer than the jitter allows. Those callbacks still have a
