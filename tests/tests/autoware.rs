@@ -446,8 +446,8 @@ fn test_autoware_mrm_chain_fault_reaction_budget() {
         let needle = format!(
             "warning[fdti-unverified]: hazard '{hazard}': the detection of omission on \
              '/system/operation_mode/availability' by \
-             /system/mrm_handler/operation_mode_availability (measured.clock.drift, \
-             measured.clock.granularity) is not charged"
+             /system/mrm_handler/operation_mode_availability (measured.monitor.credit_lag, \
+             measured.clock.drift, measured.clock.granularity) is not charged"
         );
         assert!(plain.contains(&needle), "expected `{needle}`:\n{plain}");
     }

@@ -2564,6 +2564,29 @@ fn declared_detectors_not_counting(
             ms(d)
         ));
     }
+    // ros-contract v0.3.103 (K60): the deadline and lease start a reaction
+    // only under `qos`; under `diagnostics` or `application` the node reacts
+    // on its own check.
+    if max_outage_evaluated(props) {
+        if kind == F::Omission
+            && let Some(d) = qos.lease_duration
+        {
+            out.push(format!(
+                "`lease_duration: {}ms` is declared on '{sub_ref}' but counts only under a `qos` \
+                 fault-reaction mechanism; this node reacts on its own check",
+                ms(d)
+            ));
+        }
+        if matches!(kind, F::Omission | F::Late)
+            && let Some(d) = qos.deadline
+        {
+            out.push(format!(
+                "`deadline: {}ms` is declared on '{sub_ref}' but counts only under a `qos` \
+                 fault-reaction mechanism; this node reacts on its own check",
+                ms(d)
+            ));
+        }
+    }
     if let Some(d) = props.max_outage.duration() {
         match kind {
             F::Omission | F::Loss if max_outage_evaluated(props) => {}
@@ -11886,12 +11909,26 @@ mod tests {
     }
 
     /// rlm v0.3.69 (1d27bf4): a QoS deadline detects an omission as well as
-    /// lateness, under any mechanism, as the lease does; a deadline alone
-    /// guards `on: omission` with the deadline as its detection time.
+    /// lateness, as the lease does; a deadline alone guards `on: omission`
+    /// with the deadline as its detection time. Only under `qos`, the default
+    /// (ros-contract v0.3.103, K60): under `diagnostics` the node reacts on
+    /// its own check, so a deadline that passes first starts nothing, and is
+    /// declared in vain.
     #[test]
     fn a_qos_deadline_detects_an_omission() {
         use ros_launch_manifest_types::FaultKind as F;
-        for mechanism in ["", ", mechanism: qos", ", mechanism: diagnostics"] {
+        let props = fdti_sub(
+            "        qos: { deadline: 30ms }\n        \
+             fault_reaction: { on: [omission], reaction: r, mechanism: diagnostics }\n",
+        );
+        let at = |k| detector_interval_ms(&props, None, k);
+        assert_eq!(at(F::Omission), None);
+        assert_eq!(at(F::Late), None);
+        assert!(
+            !declared_detectors_not_counting("/n/s", &props, None, F::Omission).is_empty(),
+            "a deadline under diagnostics is declared in vain"
+        );
+        for mechanism in ["", ", mechanism: qos"] {
             let props = fdti_sub(&format!(
                 "        qos: {{ deadline: 30ms }}\n        \
                  fault_reaction: {{ on: [omission], reaction: r{mechanism} }}\n"

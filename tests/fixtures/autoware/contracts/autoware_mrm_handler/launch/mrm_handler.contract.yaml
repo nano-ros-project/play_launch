@@ -6,8 +6,11 @@ nodes:
       operation_mode_availability:
         # The callback stores the message; onTimer reads it.
         sampled: true
-        # timeout_operation_mode_availability: 0.5 — the detector.
-        qos: { liveliness: manual_by_topic, lease_duration: 500ms }
+        # timeout_operation_mode_availability: 0.5 — the detector: the
+        # handler's own check (`mechanism: application` in the platform
+        # file), so it is a `max_outage`. A QoS lease would start nothing
+        # under that mechanism (ros-contract v0.3.103, K60).
+        max_outage: 500ms
         fault_reaction:
           on: [omission]
           reaction: call_mrm
