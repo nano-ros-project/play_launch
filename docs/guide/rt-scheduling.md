@@ -1752,6 +1752,21 @@ terms:
           - { thread: "/safety/brake_box#dds", section: 384us }
 ```
 
+The threads can come from the target's platform file instead, as
+`measured.<target>.middleware_tasks`, which `play_launch measure` writes from a
+run with `--measure-middleware`. There they are stated once per RMW and role,
+not per process. Each real-time process gets `count` threads of each role, at
+its own CPU and priority, named `<process>#<role>`, so a lock's takers use
+that name. A `per_message` role runs a job for each message the process takes:
+every subscription of its nodes, sampled ones too, released by what
+`check` knows of that topic's arrivals (its publisher's stream, or an
+`arrival_curve`; a rate alone gives no bound). Add `extra` for the traffic no
+contract states (discovery, the builtin topics); without it that traffic has
+no bound and the response time says so. A process free on a set of CPUs, a
+process whose RMW is not known, and an RMW the file states no tasks for are
+named, never placed. A `--host` file's `threads:` list wins where both are
+given.
+
 `nested: true` says a thread can take one of these locks while it holds
 another, which Fast DDS does. On one priority nothing waits for either, so the
 bound is the same; each `section` has to include the sections taken inside it,
@@ -2143,6 +2158,18 @@ proof. So a run with a failed `pool_confined` runs, and its pool's bound is
 not backed by that run. Nothing here needs root; whether a line is one the
 kernel will not move at all (a per-queue interrupt) is only readable as root,
 and is reported as unknown otherwise.
+
+**In the certificate.** `check --explain` writes the pool case with
+`confined: true` as a stated assumption where no run is given, and says
+`confined: stated, no run`. With `--against <run>`, the run's reading of that
+pool's own CPUs decides, and the stated value is never used:
+- `false` where the run read a line on two or more of them, so the checker
+  does not certify the pool;
+- left out, "not known", where the run did not read that pool or could not
+  read a line's allowed CPUs;
+- `true` only where every reading held, said as `probed`.
+
+One pool's failure does not touch another pool's case.
 
 rclcpp's own `component_container_mt`, and any container play_launch does not
 pin, keeps the stock rule, and what follows applies to it.

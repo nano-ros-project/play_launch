@@ -469,9 +469,21 @@ pub fn run(inputs: CheckInputs) -> Result<i32> {
                 &inputs.composable_processes,
                 |k| std::env::var(k).ok(),
             ));
+            host.set_process_rmw(crate::ros::lock_reasons::rmw_per_process(
+                &model,
+                &inputs.composable_processes,
+                |k| std::env::var(k).ok(),
+            ));
         }
         for d in host.differences() {
             crate::say_raw!("warning[host-term-differs]: {d}\n");
+        }
+        if let Some(target) = host.middleware_tasks_ignored() {
+            crate::say_raw!(
+                "warning[host-term-differs]: `terms.middleware_threads.threads` lists the \
+                 middleware's threads, so the platform file's \
+                 `measured.{target}.middleware_tasks` is not read\n"
+            );
         }
         if inputs.explain {
             let sources = host.render_sources();
