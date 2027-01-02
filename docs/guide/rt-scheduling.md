@@ -1446,6 +1446,13 @@ no drift. State the oscillator's specification instead, for example
 `drift: { max: 50us, source: stated, run: "<board> datasheet" }` for 50 ppm.
 PTP (`ptp4l`) tracking is not read yet.
 
+The figure from chrony is the error of its frequency correction. It leaves out
+slewing: while chrony corrects an offset, `CLOCK_MONOTONIC` runs faster or
+slower by up to `maxslewrate`, 83333 ppm unless the configuration sets it
+([chrony.conf](https://chrony-project.org/doc/4.5/chrony.conf.html)). A
+response time charges no difference between the host's clocks, and
+`check --explain` lists that as an ASSUMED premise (#707).
+
 What stays at ordinary priority: writing the log and `runtime_violations.jsonl`,
 the statistics, the web UI and the Health page. A violation is *judged* on time;
 you can read about it later than that. `--enforce-rules strict` also ends the
