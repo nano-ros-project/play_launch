@@ -457,6 +457,9 @@ route crosses are judged; a start-up call or a parameter client is not:
   to fall to: supervise the minimal risk condition's effect, or guard its output
   (`reaction-unguarded`). A contract whose minimal risk condition really does fire and
   forget can record it as a deviation (`deviations:`, above).
+  Until its effect is supervised, such a level is never verified:
+  `fault-reaction-time` is at best a warning that names the call, whatever the
+  stated terms add up to.
 - `call-retry-not-idempotent` (error): a retry, and a server that does not
   declare `idempotent: true`: a retry after a lost response runs the
   operation twice.
