@@ -1,0 +1,1 @@
+- **Changed:** a stream's words say what ros-contract's stream states: its sender publishes once per run, no sooner than its best case after the run's release (#718). A bound proved through messages is Certified assuming that, as the premises `single_publish`, which a run records, and `publish_not_before_best`, which no run records yet.

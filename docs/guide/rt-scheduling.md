@@ -2477,7 +2477,12 @@ held a callback for 692 ms.
   bounds it held up, are then proved. What a stream that holds takes on trust,
   that a message is delivered within `max_transport`, is printed under the
   table as `ASSUMED: the messages of <sender> reach <callback> within 0 ms to
-  <max_transport>`. A stream does not hold where its sender has no accepted
+  <max_transport>, its sender publishing once per run`. ros-contract's stream
+  lets the sender publish before its callback ends, but no sooner than the
+  stream's best case after the run's release, and only once per run. A bound
+  proved through a stream is Certified assuming both, named as the premises
+  `single_publish`, which a run records (#393), and `publish_not_before_best`,
+  which no run records yet (#718). A stream does not hold where its sender has no accepted
   bound, where its sender is less urgent than the callback on one CPU (the
   sender's bound would rest on the callback's releases), or where the
   delivery is longer than the jitter allows. Those callbacks still have a
