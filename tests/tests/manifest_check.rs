@@ -277,6 +277,8 @@ fn check_format_json() {
         overlay_root.path().to_str().unwrap(),
         "--format",
         "json",
+        "--json-version",
+        "2",
         launch.to_str().unwrap(),
     ]) else {
         return;
@@ -3825,7 +3827,7 @@ fn publish_age_is_judged_on_the_resolved_tree() {
 
     let launch =
         fixtures::repo_root().join("tests/fixtures/contract_publish_age/launch/bringup.launch.xml");
-    let (code, json) = check_launch(&launch, &["--format", "json"]);
+    let (code, json) = check_launch(&launch, &["--format", "json", "--json-version", "2"]);
     assert_eq!(code, 0, "{json}");
     for needle in [
         "\"rule\": \"publish-age-exceeds\"",
@@ -4387,10 +4389,13 @@ fn explain_prints_the_times_an_assessor_asks_for() {
     ] {
         assert!(out.contains(needle), "expected `{needle}`:\n{out}");
     }
-    let (_, json) = ext_fixture(dir, &["--explain", "--format", "json"]);
+    let (_, json) = ext_fixture(
+        dir,
+        &["--explain", "--format", "json", "--json-version", "2"],
+    );
     assert!(json.contains("\"file\": \"<times>\""), "{json}");
     assert!(!json.contains("-- Times by"), "{json}");
-    for args in [&[][..], &["--format", "json"]] {
+    for args in [&[][..], &["--format", "json", "--json-version", "2"]] {
         let (_, out) = ext_fixture(dir, args);
         assert!(!out.contains("Times by the standards"), "{out}");
         assert!(!out.contains("<times>"), "{out}");

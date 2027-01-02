@@ -23,6 +23,7 @@ pub fn handle_check(args: &CheckArgs) -> Result<()> {
         sched: args.sched.clone(),
         target: args.target.clone(),
         format: args.format.clone(),
+        json_version: args.json_version,
         allow_unsupported_actions: args.allow_unsupported_actions,
         strict: args.strict,
         deny: args.deny.clone(),

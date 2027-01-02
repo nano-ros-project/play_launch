@@ -68,19 +68,32 @@ printed, `--expect` states the whole verdict.
 
 ## The JSON report: `--format json`
 
-With `--format json`, diagnostics go to **stdout** as JSON (logs and the
-summary stay on stderr). Stdout holds zero or more pretty-printed JSON
-arrays, one per group, in this order:
+With `--format json --json-version 2`, **stdout** holds exactly one JSON object
+(logs and the summary stay on stderr):
 
-1. contracts that failed to load (`"file": "<load>"`), when any did;
-2. one array per checked contract scope that has a diagnostic
-   (`"file"` is the scope label: `<pkg>/<file> (scope N) [<channel>: <path>]`);
-3. cross-scope diagnostics (`"file": "<cross-scope>"`), when any;
-4. deviated findings (`"file": "<deviations>"`), when any (see
-   [Recording a deviation](#recording-a-deviation)). Their number is the
-   count the summary prints as `N deviated`.
+| key | type | meaning |
+|---|---|---|
+| `version` | number | `2`. A later release may add keys without changing it. |
+| `checker` | string | the play_launch and ros-contract versions |
+| `launch_file`, `target` | string | what was checked, and for which target |
+| `exit_code` | number | the exit status |
+| `summary` | object | `contracts`, `clean`, `with_errors`, `refused`, `errors`, `warnings`, `deviated`: the numbers the terminal's summary prints, after `--rule` |
+| `dropped_actions` | array | launch actions play_launch does not support: `{ "action", "file", "detail", "severity" }`. One of severity `error` makes the exit status 1. |
+| `expect` | object or null | with `--expect`: `{ "ok", "message" }` |
+| `diagnostics` | array | the findings: contracts that failed to load, then each contract scope's, then the cross-scope ones |
+| `deviations` | array | findings recorded as deviations (see [Recording a deviation](#recording-a-deviation)) |
+| `times` | array or null | with `--explain`: each hazard's times (see [the safety function guide](safety-function.md)) |
 
-Each element:
+```
+play_launch check my_bringup system.launch.xml --format json --json-version 2 \
+  | jq -r '.diagnostics[] | select(.severity == "error") | "\(.rule) at \(.path)"'
+```
+
+Stdout is empty when there is nothing to report on: the launch file could not
+be read, or an option was wrong. The error is on stderr and the exit status is
+not 0.
+
+Each element of `diagnostics` and `deviations`:
 
 | field | type | meaning |
 |---|---|---|
@@ -98,10 +111,19 @@ Each element:
 | `scope` | number or string | `<deviations>` only: the scope id the finding belongs to, or `"<cross-scope>"` |
 
 A refused file is an element with `"rule": "manifest-parse"` under
-`"file": "<load>"`, and the exit status is 3. A reader that wants one value
-should parse the stream as a sequence of arrays and concatenate them; the
-verdict itself is the exit status. (There is no separate verdict object; this
-documents the format as it is.)
+`"file": "<load>"`, and the exit status is 3.
+
+### Version 1, deprecated
+
+Without `--json-version`, `--format json` prints the older shape and a note on
+stderr. Stdout then holds zero or more JSON arrays one after another, one per
+group: `<load>`, each contract scope that has a finding, `<cross-scope>`,
+`<deviations>` and, with `--explain`, `<times>`. The elements are the same, but
+the output as a whole is not a JSON document, and it has no totals and no
+dropped actions.
+
+The next release prints version 2 by default and refuses version 1. A script
+that passes `--json-version 2` works before and after.
 
 ## Recording a deviation
 
