@@ -499,7 +499,17 @@ pub struct LevelBudget {
     /// The stated budgets the row's numbers contain (phase 10 B7): each a
     /// contract key, so `--explain` can say where each comes from.
     pub terms: Vec<TermKey>,
+    /// Detection + dwells + route + settle. `None` unless every term is
+    /// known: a missing one is in `unstated`, never counted as 0
+    /// (play_launch #731).
     pub total_ms: Option<f64>,
+    /// What the stated terms alone add up to. It is no bound, but past a
+    /// deadline it is already a miss.
+    pub least_ms: Option<f64>,
+    /// The facts the total lacks.
+    pub unstated: Vec<String>,
+    /// ROUTE itself lacks one of them, so `route_ms` is its stated part only.
+    pub route_unstated: bool,
     pub ftti_ms: Option<f64>,
     pub note: String,
     /// How ROUTE divides into the guard edge's link and the path hops, when
@@ -2864,6 +2874,106 @@ fn note_gaps(
     }));
 }
 
+/// The facts a level's total lacks: its own and its hazard's detection. What
+/// the language itself defines as no time (`assumed`) is not one.
+fn unstated(gaps: &[LevelGap], h: &ResolvedHazard, rung: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for g in gaps {
+        if !g.assumed
+            && g.scope_id == h.scope_id
+            && g.hazard == h.name
+            && g.rung.as_ref().is_none_or(|r| r == rung)
+            && !out.contains(&g.why)
+        {
+            out.push(g.why.clone());
+        }
+    }
+    out
+}
+
+/// What a level lacks, each with where on its route the time would be spent,
+/// for an overrun that ends the route partway ([`super::supervision`]): at 0
+/// what comes before the route or cannot be placed on it, at `2 * i + 1` the
+/// hop `i` itself, at `2 * i + 2` a call it makes. The settle is not listed:
+/// it follows the whole route.
+fn overrun_gaps(
+    gaps: &[LevelGap],
+    (h, rung): (&ResolvedHazard, &str),
+    waited: &[(bool, String)],
+    walk: Option<&ReactionWalk>,
+    calls: &[((String, String), String)],
+) -> Vec<(usize, String)> {
+    let hops = walk.map_or(&[][..], |w| &w.hops);
+    let place = |why: &String| {
+        if waited.iter().any(|(_, w)| w == why) {
+            return 0;
+        }
+        if let Some(i) = hops.iter().position(|hop| hop.missing.contains(why)) {
+            return 2 * i + 1;
+        }
+        calls
+            .iter()
+            .filter(|(_, w)| w == why)
+            .map(|((node, path), _)| {
+                hops.iter()
+                    .position(|hop| &hop.node == node && &hop.path == path)
+                    .map_or(0, |i| 2 * i + 2)
+            })
+            .min()
+            .unwrap_or(0)
+    };
+    let own: Vec<LevelGap> = gaps
+        .iter()
+        .filter(|g| g.part != GapPart::Settle)
+        .cloned()
+        .collect();
+    unstated(&own, h, rung)
+        .into_iter()
+        .map(|why| (place(&why), why))
+        .collect()
+}
+
+/// A level whose time rests on a fact nothing states is not verified, and
+/// never a pass (play_launch #731). `stated` is the sum of the stated terms,
+/// written out, where there is one.
+fn not_verified(
+    rule_id: &str,
+    site: &str,
+    (h, level): (&ResolvedHazard, &str),
+    deadline: &str,
+    stated: Option<String>,
+    unstated: &[String],
+    path: String,
+) -> Diagnostic {
+    Diagnostic {
+        rule_id: rule_id.to_string(),
+        severity: Severity::Warning,
+        message: format!(
+            "{site}: hazard '{}': level '{level}' is not verified against {deadline}: its time is \
+             not bounded ({}){}",
+            h.name,
+            unstated.join("; "),
+            stated.map_or(String::new(), |sum| format!(
+                ". The stated terms alone: {sum}"
+            )),
+        ),
+        path,
+        span: None,
+    }
+}
+
+/// What a total past its deadline leaves out: a miss all the same.
+fn leaves_out(unstated: &[String]) -> String {
+    if unstated.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". That total leaves out what nothing states ({})",
+            unstated.join("; ")
+        )
+    }
+}
+
 fn route_nodes(walk: Option<&ReactionWalk>) -> Vec<String> {
     walk.map(|w| w.hops.iter().map(|hop| hop.node.clone()).collect())
         .unwrap_or_default()
@@ -3092,6 +3202,8 @@ pub(crate) struct ReactionHop {
     /// It waits for a release whose jitter no one states, so the wait is
     /// charged as if the release were never late.
     pub(crate) jitter_unstated: bool,
+    /// What `ms` lacks because no one states it.
+    pub(crate) missing: BTreeSet<String>,
 }
 
 impl std::fmt::Display for ReactionHop {
@@ -3407,6 +3519,7 @@ fn walk_with(
             ms: hop_ms,
             jitter_unstated: sampling_ms.is_some()
                 && cx.graph.read_wait_without_jitter(node_fqn, &path.path_name),
+            missing: missing.clone(),
         };
         // Does this path command the safe state on a sink — or, failing a
         // declared safe_state, simply publish onto one?
@@ -3988,8 +4101,9 @@ pub(crate) struct CallVerdict {
     /// (`<node FQN>/<endpoint>`, ms), for [`ManifestIndex::call_reaction_routes`].
     pub(crate) reaction_routes: Vec<(String, f64)>,
     /// Why the route has no bound because of a call: one the client may wait
-    /// on forever, or whose failure branch has an unknown length.
-    pub(crate) unbounded: Vec<String>,
+    /// on forever, or whose failure branch has an unknown length. Each with
+    /// the (node, path) that calls.
+    pub(crate) unbounded: Vec<((String, String), String)>,
 }
 
 /// The rung a call's route is judged on, for [`judge_calls`].
@@ -4033,7 +4147,10 @@ fn fallback_route(
         Some(w) => Some((
             w.charged(after_deadline).0,
             walk_keys(index, &w, after_deadline),
-            w.missing,
+            uncounted_calls(index, graph, &w)
+                .into_iter()
+                .chain(w.missing)
+                .collect(),
         )),
         None => sp.path.max_latency.ms().map(|ms| {
             (
@@ -4043,6 +4160,50 @@ fn fallback_route(
             )
         }),
     }
+}
+
+fn no_timeout(no_timeout: bool, no_on_timeout: bool) -> &'static str {
+    match (no_timeout, no_on_timeout) {
+        (true, true) => "no `timeout:` and no `on_timeout:`",
+        (true, false) => "no `timeout:`",
+        _ => "no `on_timeout:`",
+    }
+}
+
+fn waits_forever(c: &CallCross, missing: &str) -> String {
+    format!(
+        "the call {} -> {} has {missing}, so the client may wait forever",
+        c.client_ref(),
+        c.service
+    )
+}
+
+/// What a route [`judge_calls`] does not judge (an overrun's reaction, the one
+/// a timeout falls to) lacks because of its calls. Only the success branch is
+/// in such a route's time.
+pub(crate) fn uncounted_calls(
+    index: &ManifestIndex,
+    graph: &super::manifest_graph::GlobalDataflowGraph,
+    w: &ReactionWalk,
+) -> Vec<String> {
+    w.calls
+        .iter()
+        .filter(|c| supervised_effect(index, w, c).is_none())
+        .map(|c| {
+            let props = graph.nodes.get(&c.node).and_then(|n| n.clients.get(&c.ep));
+            let timeout = props.is_some_and(|p| p.timeout.is_some());
+            let on_timeout = props.is_some_and(|p| p.on_timeout.is_some());
+            if timeout && on_timeout {
+                format!(
+                    "what a timeout of the call {} -> {} costs on this route is not counted",
+                    c.client_ref(),
+                    c.service
+                )
+            } else {
+                waits_forever(c, no_timeout(!timeout, !on_timeout))
+            }
+        })
+        .collect()
 }
 
 /// The supervised budget on `w` that bounds the effect of `call` (phase
@@ -4121,6 +4282,7 @@ pub(crate) fn judge_calls(
     let mut notes: Vec<String> = Vec::new();
     let mut worst_failure: Option<(f64, Vec<TermKey>, String)> = None;
     for c in &calls {
+        let caller = || (c.node.clone(), c.path.clone());
         if c.on_route && c.transport_from == "cli" {
             charged.insert(format!("cli:{}", c.client_ref()));
         }
@@ -4291,11 +4453,7 @@ pub(crate) fn judge_calls(
             );
         }
         let (Some(t), Some(ot)) = (timeout, on_timeout) else {
-            let missing = match (timeout.is_none(), on_timeout.is_none()) {
-                (true, true) => "no `timeout:` and no `on_timeout:`",
-                (true, false) => "no `timeout:`",
-                _ => "no `on_timeout:`",
-            };
+            let missing = no_timeout(timeout.is_none(), on_timeout.is_none());
             // Phase 95 decision 5: an error where a stated wait can bound
             // the call, because the rung has a lower rung for `on_timeout:`
             // to fall to. On the floor nothing lower exists, so no timeout
@@ -4330,11 +4488,9 @@ pub(crate) fn judge_calls(
                     ),
                 );
             }
-            verdict.unbounded.push(format!(
-                "the call {} -> {} has {missing}, so the client may wait forever",
-                c.client_ref(),
-                c.service
-            ));
+            verdict
+                .unbounded
+                .push((caller(), waits_forever(c, missing)));
             notes.push(format!(
                 "call {} -> {}: UNBOUNDED ({missing}, not supervised)",
                 c.client_ref(),
@@ -4343,10 +4499,13 @@ pub(crate) fn judge_calls(
             continue;
         };
         let Some(timeout_ms) = t.ms() else {
-            verdict.unbounded.push(format!(
-                "the timeout of the call {} -> {} has no value",
-                c.client_ref(),
-                c.service
+            verdict.unbounded.push((
+                caller(),
+                format!(
+                    "the timeout of the call {} -> {} has no value",
+                    c.client_ref(),
+                    c.service
+                ),
             ));
             notes.push(format!(
                 "call {} -> {}: failure branch unknown (`timeout: {}` has no value)",
@@ -4359,10 +4518,13 @@ pub(crate) fn judge_calls(
         let (Some(attempts), Some(target), true) =
             (ot.attempts(), ot.reaction.as_deref(), retry_bounded)
         else {
-            verdict.unbounded.push(format!(
-                "the client of the call {} -> {} may retry forever",
-                c.client_ref(),
-                c.service
+            verdict.unbounded.push((
+                caller(),
+                format!(
+                    "the client of the call {} -> {} may retry forever",
+                    c.client_ref(),
+                    c.service
+                ),
             ));
             notes.push(format!(
                 "call {} -> {}: failure branch unbounded (the retry has no bound)",
@@ -4380,10 +4542,13 @@ pub(crate) fn judge_calls(
         let Some((fallback_ms, fallback_terms, fallback_missing)) =
             fallback_route(index, graph, h, target, r.after_deadline)
         else {
-            verdict.unbounded.push(format!(
-                "a timeout of the call {} -> {} falls to '{target}', which has no route",
-                c.client_ref(),
-                c.service
+            verdict.unbounded.push((
+                caller(),
+                format!(
+                    "a timeout of the call {} -> {} falls to '{target}', which has no route",
+                    c.client_ref(),
+                    c.service
+                ),
             ));
             push(
                 "reaction-unreachable",
@@ -4396,10 +4561,15 @@ pub(crate) fn judge_calls(
             );
             continue;
         };
-        verdict.unbounded.extend(fallback_missing);
+        // A route that lacks a fact is not one a run can be judged by.
+        if fallback_missing.is_empty() {
+            verdict
+                .reaction_routes
+                .push((format!("{}/{}", c.node, c.ep), fallback_ms));
+        }
         verdict
-            .reaction_routes
-            .push((format!("{}/{}", c.node, c.ep), fallback_ms));
+            .unbounded
+            .extend(fallback_missing.into_iter().map(|m| (caller(), m)));
         let failure = wait + fallback_ms;
         let retries = if attempts > 1 {
             format!(
@@ -4445,12 +4615,24 @@ pub(crate) fn judge_calls(
 fn level_within(
     diags: &mut Vec<Diagnostic>,
     site: &str,
-    hazard: &str,
-    level: &str,
+    (h, level): (&ResolvedHazard, &str),
     total: f64,
+    unstated: &[String],
     within: f64,
     path: &str,
 ) {
+    let hazard = &h.name;
+    if total <= within && !unstated.is_empty() {
+        diags.push(not_verified(
+            "level-within",
+            site,
+            (h, level),
+            &format!("its own deadline `within: {within:.2}ms`"),
+            Some(format!("{total:.2}ms")),
+            unstated,
+            path.to_string(),
+        ));
+    }
     if total > within {
         diags.push(Diagnostic {
             rule_id: "level-within".to_string(),
@@ -5774,6 +5956,7 @@ fn check_fault_reaction(
             // Phase 95: the calls the route crosses, and the failure branch
             // when it is the longer.
             let mut governing: Option<String> = None;
+            let mut call_gaps = Vec::new();
             let (route_ms, route_note) = match (&walk, route_ms) {
                 (Some(w), Some(ms)) => {
                     let v = judge_calls(
@@ -5795,7 +5978,8 @@ fn check_fault_reaction(
                     if v.governing.is_some() {
                         route_terms = v.terms.clone();
                     }
-                    lacks.extend(v.unbounded.iter().map(|u| (false, u.clone())));
+                    lacks.extend(v.unbounded.iter().map(|(_, u)| (false, u.clone())));
+                    call_gaps = v.unbounded.clone();
                     governing = v.governing;
                     let note = match (route_note.is_empty(), v.note.is_empty()) {
                         (_, true) => route_note,
@@ -5866,6 +6050,8 @@ fn check_fault_reaction(
                         [format!("noticing the end of the dwell of '{}'", above.rung)],
                     );
                 }
+                let dwell_unstated = unstated(&gaps, h, rung_name);
+                let route_unstated = lacks.iter().any(|(assumed, _)| !assumed);
                 waited_gaps.append(&mut lacks);
                 let dwell_total =
                     fdti_ms.map(|f| f + windows_ms(&windows) + r + dwell_settle.ms.unwrap_or(0.0));
@@ -5905,7 +6091,10 @@ fn check_fault_reaction(
                     settle_ms: dwell_settle.ms,
                     settle_how: dwell_settle.how,
                     settle_response_ms: dwell_settle.response_ms,
-                    total_ms: dwell_total,
+                    total_ms: dwell_total.filter(|_| dwell_unstated.is_empty()),
+                    least_ms: dwell_total,
+                    unstated: dwell_unstated.clone(),
+                    route_unstated,
                     within_ms,
                     note: if (d - least).abs() > 1e-9 {
                         format!(
@@ -5929,9 +6118,9 @@ fn check_fault_reaction(
                     level_within(
                         &mut diags,
                         &rung_site(rung_name),
-                        &h.name,
-                        rung_name,
+                        (h, rung_name),
                         t,
+                        &dwell_unstated,
                         w,
                         &format!("{at}.{rk}"),
                     );
@@ -5951,6 +6140,7 @@ fn check_fault_reaction(
                 });
                 continue;
             }
+            let mut route_unstated = lacks.iter().any(|(assumed, _)| !assumed);
             let uncharged = check_window_expiry(
                 &mut windows,
                 walk.as_ref(),
@@ -5964,6 +6154,7 @@ fn check_fault_reaction(
                 &mut budgets,
                 &mut diags,
             );
+            route_unstated |= !uncharged.is_empty();
             note_gaps(
                 &mut gaps,
                 (h, rung_name),
@@ -5994,7 +6185,7 @@ fn check_fault_reaction(
                     message: format!(
                         "{}: hazard '{}': fallback level '{rung_name}' reaches {} but no path \
                          there declares a `safe_state` with a settle time -- the plant's share \
-                         of the level is unknown, so its budget runs on INCOMPLETE EVIDENCE",
+                         of the level is unknown, so its time is not bounded",
                         rung_site(rung_name),
                         h.name,
                         rp.output_topics.join(", ")
@@ -6004,7 +6195,67 @@ fn check_fault_reaction(
                 });
             }
             let within_ms = mode.and_then(|m| m.decl.within.ms());
+            let unstated = unstated(&gaps, h, rung_name);
             let (Some(route_ms), Some(fdti)) = (route_ms, fdti_ms) else {
+                // No sum at all: the row says so, and the model still lists
+                // the level, or a run would judge the hazard without it.
+                budgets.push(LevelBudget {
+                    route_from: walk
+                        .as_ref()
+                        .and_then(|w| w.hops.first())
+                        .map(|hop| hop.node.clone()),
+                    route_nodes: route_nodes(walk.as_ref()),
+                    route_output: rp.output_topics.clone(),
+                    reaction: Some((rp.scope_id, rp.path_name.clone())),
+                    scope_id: h.scope_id,
+                    hazard: h.name.clone(),
+                    rung: rung_name.clone(),
+                    role: LevelRole::Level,
+                    fdti_ms,
+                    windows_ms: windows_ms(&windows),
+                    route_ms,
+                    settle_ms: settle.ms,
+                    settle_how: settle.how,
+                    settle_response_ms: settle.response_ms,
+                    settle_at: walk
+                        .as_ref()
+                        .and_then(|w| w.settle.as_ref())
+                        .map(|s| (s.node.clone(), s.path.clone())),
+                    settle_derivation: settle.derivation.clone(),
+                    unstated: unstated.clone(),
+                    route_unstated,
+                    ftti_ms,
+                    within_ms,
+                    route_note,
+                    terms: [fdti_keys.clone(), waited_terms.clone(), route_terms.clone()].concat(),
+                    fdti_why: fdti_why.clone(),
+                    fdti_terms: fdti_keys.len(),
+                    route_waits: waits.clone(),
+                    ..Default::default()
+                });
+                for (rule, deadline) in [
+                    (
+                        "degradation-level-time",
+                        ftti_ms.map(|f| format!("the fault-tolerant time interval {f:.2}ms")),
+                    ),
+                    (
+                        "level-within",
+                        within_ms.map(|w| format!("its own deadline `within: {w:.2}ms`")),
+                    ),
+                ] {
+                    // No detection is a finding of its own, already made.
+                    if let Some(deadline) = deadline.filter(|_| fdti_ms.is_some()) {
+                        diags.push(not_verified(
+                            rule,
+                            &rung_site(rung_name),
+                            (h, rung_name),
+                            &deadline,
+                            None,
+                            &unstated,
+                            format!("{at}.{rk}"),
+                        ));
+                    }
+                }
                 continue;
             };
             if ftti_ms.is_none() && within_ms.is_none() {
@@ -6028,9 +6279,9 @@ fn check_fault_reaction(
                 level_within(
                     &mut diags,
                     &rung_site(rung_name),
-                    &h.name,
-                    rung_name,
+                    (h, rung_name),
                     total,
+                    &unstated,
                     w,
                     &format!("{at}.{rk}"),
                 );
@@ -6054,7 +6305,10 @@ fn check_fault_reaction(
                     settle_ms: settle.ms,
                     settle_how: settle.how,
                     settle_response_ms: settle.response_ms,
-                    total_ms: Some(total),
+                    total_ms: unstated.is_empty().then_some(total),
+                    least_ms: Some(total),
+                    unstated: unstated.clone(),
+                    route_unstated,
                     within_ms,
                     route_note,
                     terms: [fdti_keys.clone(), waited_terms.clone(), route_terms.clone()].concat(),
@@ -6088,7 +6342,10 @@ fn check_fault_reaction(
                     .and_then(|w| w.settle.as_ref())
                     .map(|s| (s.node.clone(), s.path.clone())),
                 settle_derivation: settle.derivation.clone(),
-                total_ms: Some(total),
+                total_ms: unstated.is_empty().then_some(total),
+                least_ms: Some(total),
+                unstated: unstated.clone(),
+                route_unstated,
                 ftti_ms: Some(ftti),
                 within_ms,
                 route_note,
@@ -6106,6 +6363,13 @@ fn check_fault_reaction(
                     ftti_ms: Some(ftti),
                     fdti_ms: Some(fdti),
                     waited_ms: waited,
+                    gaps: overrun_gaps(
+                        &gaps,
+                        (h, rung_name),
+                        &waited_gaps,
+                        walk.as_ref(),
+                        &call_gaps,
+                    ),
                     walk: walk.as_ref(),
                     after_deadline,
                     prior_terms: [fdti_keys.clone(), waited_terms.clone()].concat(),
@@ -6117,26 +6381,40 @@ fn check_fault_reaction(
                 &mut budgets,
                 &mut diags,
             );
+            let sum = format!(
+                "detection {fdti:.2}ms{} + reaction {route_ms:.2}ms{} + settle {settle_ms:.2}ms = \
+                 {total:.2}ms",
+                windows_note(&windows),
+                governing.as_ref().map_or(String::new(), |g| format!(
+                    " (the call's failure branch: {g})"
+                )),
+            );
             if total > ftti {
                 diags.push(Diagnostic {
                     rule_id: "degradation-level-time".to_string(),
                     severity: Severity::Error,
                     message: format!(
                         "{}: hazard '{}': fallback level '{rung_name}' cannot make the \
-                         fault-tolerant time interval — detection {fdti:.2}ms{} + reaction \
-                         {route_ms:.2}ms{} + settle {settle_ms:.2}ms = {total:.2}ms against \
-                         {ftti:.2}ms. A graded reaction is a promise in its own right, not only \
-                         a step on the way to the minimal risk condition",
+                         fault-tolerant time interval — {sum} against {ftti:.2}ms. A graded \
+                         reaction is a promise in its own right, not only a step on the way to \
+                         the minimal risk condition{}",
                         rung_site(rung_name),
                         h.name,
-                        windows_note(&windows),
-                        governing.as_ref().map_or(String::new(), |g| format!(
-                            " (the call's failure branch: {g})"
-                        )),
+                        leaves_out(&unstated),
                     ),
                     path: format!("{at}.{rk}"),
                     span: None,
                 });
+            } else if !unstated.is_empty() {
+                diags.push(not_verified(
+                    "degradation-level-time",
+                    &rung_site(rung_name),
+                    (h, rung_name),
+                    &format!("the fault-tolerant time interval {ftti:.2}ms"),
+                    Some(sum),
+                    &unstated,
+                    format!("{at}.{rk}"),
+                ));
             }
         }
 
@@ -6150,7 +6428,7 @@ fn check_fault_reaction(
         );
         let floor_name = rungs.last().map(|(n, _)| n.clone()).unwrap_or_default();
         hazard_levels.push((h.scope_id, h.name.clone(), floor_name.clone()));
-        for (assumed, why) in std::mem::take(&mut waited_gaps) {
+        for (assumed, why) in waited_gaps.clone() {
             note_gaps(
                 &mut gaps,
                 (h, &floor_name),
@@ -6224,6 +6502,8 @@ fn check_fault_reaction(
             &mut budgets,
             &mut diags,
         );
+        let mut route_unstated =
+            !uncharged.is_empty() || walk.as_ref().is_none_or(|w| !w.missing.is_empty());
         note_gaps(
             &mut gaps,
             (h, &floor_name),
@@ -6365,8 +6645,8 @@ fn check_fault_reaction(
                     severity: Severity::Warning,
                     message: format!(
                         "hazard '{}' reaction '{reaction_name}' has neither a reaction route nor a \
-                         declared max_latency — its reaction time is unknown, so the FTTI check \
-                         runs on INCOMPLETE EVIDENCE",
+                         declared max_latency — its reaction time is unknown, so it is not \
+                         verified against the FTTI",
                         h.name
                     ),
                     path: format!("{at}.{rk}"),
@@ -6414,7 +6694,7 @@ fn check_fault_reaction(
                 message: format!(
                     "hazard '{}': the reaction reaches {} but no path there declares a \
                      `safe_state` with a settle time — the plant's share of the reaction is \
-                     unknown, so the FTTI check runs on INCOMPLETE EVIDENCE",
+                     unknown, so it is not verified against the FTTI",
                     h.name,
                     reaction.output_topics.join(", ")
                 ),
@@ -6424,6 +6704,7 @@ fn check_fault_reaction(
         }
         // Phase 95: the calls the floor's route crosses.
         let mut floor_call_terms: Option<Vec<TermKey>> = None;
+        let mut call_gaps = Vec::new();
         let (frti_route, route_note, floor_split) = match &walk {
             Some(w) => {
                 let v = judge_calls(
@@ -6450,8 +6731,10 @@ fn check_fault_reaction(
                     (h, &floor_name),
                     GapPart::Reaction,
                     false,
-                    v.unbounded.iter().cloned(),
+                    v.unbounded.iter().map(|(_, u)| u.clone()),
                 );
+                route_unstated |= !v.unbounded.is_empty();
+                call_gaps = v.unbounded.clone();
                 let route_note = match &v.governing {
                     Some(g) => format!("{route_note}; the call's failure branch governs: {g}"),
                     None => route_note,
@@ -6507,15 +6790,16 @@ fn check_fault_reaction(
         }
 
         let waited = windows_ms(&windows);
+        let unstated = unstated(&gaps, h, &floor_name);
         // rlm v0.3.18 (#6): the minimal risk condition's own deadline.
         let floor_within = mode_of(&floor_name).and_then(|m| m.decl.within.ms());
         if let (Some(w), Some(f)) = (floor_within, fdti_ms) {
             level_within(
                 &mut diags,
                 &rung_site(&floor_name),
-                &h.name,
-                &floor_name,
+                (h, &floor_name),
                 f + waited + frti,
+                &unstated,
                 w,
                 &format!("{at}.{rk}"),
             );
@@ -6562,7 +6846,12 @@ fn check_fault_reaction(
                 .and_then(|w| w.settle.as_ref())
                 .map(|s| (s.node.clone(), s.path.clone())),
             settle_derivation: settle.derivation.clone(),
-            total_ms: fdti_ms.map(|f| f + waited + frti),
+            total_ms: fdti_ms
+                .filter(|_| unstated.is_empty())
+                .map(|f| f + waited + frti),
+            least_ms: fdti_ms.map(|f| f + waited + frti),
+            unstated: unstated.clone(),
+            route_unstated,
             ftti_ms,
             within_ms: floor_within,
             route_note: floor_split,
@@ -6584,6 +6873,13 @@ fn check_fault_reaction(
                 ftti_ms,
                 fdti_ms,
                 waited_ms: waited,
+                gaps: overrun_gaps(
+                    &gaps,
+                    (h, &floor_name),
+                    &waited_gaps,
+                    walk.as_ref(),
+                    &call_gaps,
+                ),
                 walk: walk.as_ref(),
                 after_deadline: floor_after_deadline,
                 prior_terms: [
@@ -6605,6 +6901,7 @@ fn check_fault_reaction(
         let Some(ftti) = ftti_ms else {
             continue;
         };
+        // No detection is a finding of its own, already made.
         let Some((fdti, fdti_why, _)) = fdti_worst else {
             continue;
         };
@@ -6612,28 +6909,41 @@ fn check_fault_reaction(
         let total = fdti + waited + frti;
         let where_ = super::value_rules::site(index, h.scope_id, &format!("{at}.ftti"));
         let waits = windows_note(&windows);
+        let sum = format!(
+            "detection {fdti:.2}ms ({fdti_why}){waits} + reaction {frti:.2}ms \
+             ({route_note}{settle_note}) = {total:.2}ms"
+        );
         if total > ftti {
             diags.push(Diagnostic {
                 rule_id: "fault-reaction-time".to_string(),
                 severity: Severity::Error,
                 message: format!(
-                    "{where_}: hazard '{}': detection {fdti:.2}ms ({fdti_why}){waits} + reaction \
-                     {frti:.2}ms ({route_note}{settle_note}) = {total:.2}ms exceeds the \
-                     fault-tolerant time interval {ftti:.2}ms. Tighten the slowest detector, \
-                     shorten the reaction route, or the hazard is not covered in time",
+                    "{where_}: hazard '{}': {sum} exceeds the fault-tolerant time interval \
+                     {ftti:.2}ms. Tighten the slowest detector, shorten the reaction route, or \
+                     the hazard is not covered in time{}",
                     h.name,
+                    leaves_out(&unstated),
                 ),
                 path: format!("{at}.ftti"),
                 span: None,
             });
+        } else if !unstated.is_empty() {
+            diags.push(not_verified(
+                "fault-reaction-time",
+                &where_,
+                (h, &floor_name),
+                &format!("the fault-tolerant time interval {ftti:.2}ms"),
+                Some(sum),
+                &unstated,
+                format!("{at}.ftti"),
+            ));
         } else {
             diags.push(Diagnostic {
                 rule_id: "fault-reaction-time".to_string(),
                 severity: Severity::Info,
                 message: format!(
-                    "{where_}: hazard '{}': detection {fdti:.2}ms ({fdti_why}){waits} + reaction \
-                     {frti:.2}ms ({route_note}{settle_note}) = {total:.2}ms fits the \
-                     fault-tolerant time interval {ftti:.2}ms with {:.2}ms of slack",
+                    "{where_}: hazard '{}': {sum} fits the fault-tolerant time interval \
+                     {ftti:.2}ms with {:.2}ms of slack",
                     h.name,
                     ftti - total
                 ),

@@ -6438,8 +6438,10 @@ impl RuleEngine {
                         "safe-state-unjudged".into(),
                         m.key.clone(),
                         format!(
-                            "level '{}' commands '{topic}', but no hazard's reaction route reaches \
-                             it, so when its commands must hold is unknown -- NOT judged",
+                            "level '{}' commands '{topic}', but the time a hazard's reaction takes \
+                             to reach it is not bounded (no route, or one that lacks a fact: see \
+                             `check --explain`), so when its commands must hold is unknown -- NOT \
+                             judged",
                             m.key
                         ),
                     ));

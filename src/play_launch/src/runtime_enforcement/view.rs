@@ -440,8 +440,8 @@ pub struct ModeWatch {
     pub commands: BTreeMap<String, Vec<model::PredicateContract>>,
     /// When the invariant starts after the level is entered: the largest
     /// route the checker derived for this level over the hazards that reach
-    /// it (`LevelRoute.route_ms`). `None` when no hazard's walk reached it,
-    /// and then the invariant is not judged.
+    /// it (`LevelRoute.route_ms`). `None` when no hazard's walk reached it or
+    /// one of the routes lacks a fact, and then the invariant is not judged.
     pub bound_ms: Option<f64>,
     /// ros-contract v0.3.78 (K57): how fast this level is re-entered from
     /// below (`recovery.within`, ms), whether it is ever left (`latched`),
@@ -613,6 +613,23 @@ pub fn run_levels(
                 .map(|p| (level.clone(), p))
         })
         .collect()
+}
+
+/// The level's derived route, over every hazard of its scope that reaches it.
+/// A mode key is `<scope>/<name>`; a level route names the bare level. Unknown
+/// when one of them is (#731): the others' maximum would call that hazard's
+/// reaction late too soon.
+fn level_bound(contracts: &model::Contracts, key: &str) -> Option<f64> {
+    let (scope, name) = key.rsplit_once('/').unwrap_or(("", key));
+    contracts
+        .hazards
+        .iter()
+        .filter(|(hk, _)| hk.rsplit_once('/').map(|(s, _)| s) == Some(scope))
+        .flat_map(|(_, h)| h.degradation_levels.iter())
+        .filter(|l| l.level == name)
+        .map(|l| l.route_ms)
+        .reduce(|a, b| Some(a?.max(b?)))
+        .flatten()
 }
 
 /// The levels a hazard runs that state their own deadline (rlm v0.3.18,
@@ -1686,21 +1703,7 @@ impl ContractView {
                         .unwrap_or_else(|| RequiredFn::topics(vec![r.clone()]))
                 })
                 .collect();
-            // The level's derived route, over every hazard of its scope that
-            // reaches it. A mode key is `<scope>/<name>`; a level route names
-            // the bare level.
-            let (scope, name) = key.rsplit_once('/').unwrap_or(("", key.as_str()));
-            let bound_ms = m
-                .contracts
-                .hazards
-                .iter()
-                .filter(|(hk, _)| hk.rsplit_once('/').map(|(s, _)| s) == Some(scope))
-                .flat_map(|(_, h)| h.degradation_levels.iter())
-                .filter(|l| l.level == name)
-                .filter_map(|l| l.route_ms)
-                .fold(None, |acc: Option<f64>, v| {
-                    Some(acc.map_or(v, |a| a.max(v)))
-                });
+            let bound_ms = level_bound(&m.contracts, key);
             for topic in mc.commands.keys() {
                 if let Some(after) = m
                     .contracts
@@ -1844,6 +1847,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// #731: a level two hazards reach has the longer route as its bound, and
+    /// none while one of the two is unknown.
+    #[test]
+    fn a_level_with_an_unknown_route_has_no_bound() {
+        let bound = |other: Option<f64>| {
+            let mut c = model::Contracts::default();
+            for (hazard, route_ms) in [("a", Some(10.0)), ("b", other)] {
+                c.hazards.insert(
+                    format!("s/{hazard}"),
+                    model::HazardContract {
+                        degradation_levels: vec![model::LevelRoute {
+                            level: "stopped".into(),
+                            route_ms,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+            }
+            level_bound(&c, "s/stopped")
+        };
+        assert_eq!(bound(Some(40.0)), Some(40.0));
+        assert_eq!(bound(None), None);
+        assert_eq!(level_bound(&model::Contracts::default(), "s/stopped"), None);
+    }
 
     /// #187: a client's `on_timeout` names its chain as the contract wrote
     /// it, while the model keys event chains by scope. The one chain of that

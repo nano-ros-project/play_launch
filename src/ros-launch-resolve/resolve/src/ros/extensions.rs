@@ -2327,11 +2327,16 @@ pub struct DistanceCheck {
 pub fn run_checks(index: &mut ManifestIndex) {
     let mut diags = Vec::new();
     let mut distances: Vec<DistanceCheck> = Vec::new();
-    let floor: BTreeMap<&str, f64> = index
+    // The stated terms' sum, and what it lacks: a check that fails on that
+    // much fails; one that holds on it is not verified (play_launch #731).
+    let floor: BTreeMap<&str, (f64, &[String])> = index
         .budgets
         .iter()
         .filter(|r| r.role == LevelRole::Mrc)
-        .filter_map(|r| r.total_ms.map(|t| (r.hazard.as_str(), t)))
+        .filter_map(|r| {
+            r.least_ms
+                .map(|t| (r.hazard.as_str(), (t, r.unstated.as_slice())))
+        })
         .collect();
     // The safe state the hazard's floor ends at: a check may read its keys
     // (rail's stopping distance reads the brake build-up and the
@@ -2374,8 +2379,22 @@ pub fn run_checks(index: &mut ManifestIndex) {
                     continue;
                 }
                 let at = format!("hazards.{}", h.name);
-                let rt = floor.get(h.name.as_str()).copied();
-                if rt.is_none() && needs.iter().any(|n| n.path == "reaction_total") {
+                let reads_total = needs.iter().any(|n| n.path == "reaction_total");
+                let (rt, lacks) = match floor.get(h.name.as_str()) {
+                    Some((t, lacks)) => (Some(*t), if reads_total { *lacks } else { &[] }),
+                    None => (None, &[][..]),
+                };
+                let without = if lacks.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; its reaction time is not bounded ({}), and {:.2}ms is its stated \
+                         terms alone",
+                        lacks.join("; "),
+                        rt.unwrap_or_default()
+                    )
+                };
+                if rt.is_none() && reads_total {
                     diags.push(diag(
                         "extension-eval",
                         if named {
@@ -2418,15 +2437,18 @@ pub fn run_checks(index: &mut ManifestIndex) {
                                     op: c.op.ascii(),
                                     rhs_m: c.rhs,
                                     pass: out.pass,
-                                    reaction_ms: rt.filter(|_| {
-                                        needs.iter().any(|n| n.path == "reaction_total")
-                                    }),
+                                    reaction_ms: rt.filter(|_| reads_total),
                                 });
                             }
                             let wc = worst_case(ext, &checked, &item, &inputs);
                             wc.report(&at, &mut diags);
-                            let verdict = if out.pass { "PASS" } else { "FAIL" };
+                            let verdict = match (out.pass, lacks.is_empty()) {
+                                (true, true) => "PASS",
+                                (true, false) => "NOT VERIFIED",
+                                (false, _) => "FAIL",
+                            };
                             let severity = match (out.pass, named) {
+                                (true, _) if !lacks.is_empty() => Severity::Warning,
                                 (true, _) => Severity::Info,
                                 (false, true) => Severity::Error,
                                 (false, false) => Severity::Warning,
@@ -2436,7 +2458,7 @@ pub fn run_checks(index: &mut ManifestIndex) {
                                 severity,
                                 at,
                                 format!(
-                                    "hazard '{}': {}/{name} {verdict} ({}{})\n{}{}",
+                                    "hazard '{}': {}/{name} {verdict} ({}{}{without})\n{}{}",
                                     h.name,
                                     ext.name,
                                     ext.label(),
@@ -2473,7 +2495,7 @@ pub fn run_checks(index: &mut ManifestIndex) {
                             Severity::Info,
                             at,
                             format!(
-                                "hazard '{}': {}/{name} = {} (report, no verdict)\n{}",
+                                "hazard '{}': {}/{name} = {} (report, no verdict{without})\n{}",
                                 h.name,
                                 ext.name,
                                 ev.display,

@@ -25,7 +25,7 @@
 use super::{
     manifest_loader::{
         LevelBudget, LevelRole, ManifestIndex, ReactionWalk, ResolvedHazard, TermKey, WalkStart,
-        resolve_node_fqn, walk_reaction_at, walk_terms,
+        resolve_node_fqn, uncounted_calls, walk_reaction_at, walk_terms,
     },
     value_rules::{Settle, settle_for, site},
 };
@@ -529,6 +529,10 @@ pub(crate) struct RowCtx<'a> {
     pub ftti_ms: Option<f64>,
     pub fdti_ms: Option<f64>,
     pub waited_ms: f64,
+    /// What the level's time lacks up to its settle, each with its place on
+    /// the route (`manifest_loader::overrun_gaps`). An overrun lacks what comes
+    /// before it, and not what the level would have done after it.
+    pub gaps: Vec<(usize, String)>,
     pub walk: Option<&'a ReactionWalk>,
     pub after_deadline: bool,
     /// The stated budgets before the route: detection, windows waited.
@@ -556,6 +560,8 @@ struct Charged<'a> {
     terms: Vec<TermKey>,
     /// A settle's response check (rlm v0.3.1): its own, earlier due.
     early: bool,
+    /// The last place on the route it waits for, as [`RowCtx::gaps`] counts.
+    place: usize,
 }
 
 /// The `LevelRole::Overrun` rows of one rung or floor row (phase 93), and
@@ -593,7 +599,7 @@ pub(crate) fn overrun_rows(
     };
     let mut charged: Vec<Charged<'_>> = Vec::new();
     let mut elapsed = start + link;
-    for hop in &walk.hops {
+    for (i, hop) in walk.hops.iter().enumerate() {
         let at_hop = elapsed + hop.sampling_ms.unwrap_or(0.0);
         if let Some(s) = all.iter().find(|s| {
             s.node.as_deref() == Some(hop.node.as_str())
@@ -607,6 +613,7 @@ pub(crate) fn overrun_rows(
                 deadline_how: format!("budget {:.2}ms", s.budget_ms),
                 terms: upto(&s.term),
                 early: false,
+                place: 2 * i + 1,
             });
         }
         elapsed += hop.ms;
@@ -670,6 +677,7 @@ pub(crate) fn overrun_rows(
                         ),
                         terms: terms.clone(),
                         early: true,
+                        place: usize::MAX,
                     });
                 }
                 charged.push(Charged {
@@ -679,6 +687,7 @@ pub(crate) fn overrun_rows(
                     deadline_how: format!("{settle_how} + {obs_how}"),
                     terms,
                     early: false,
+                    place: usize::MAX,
                 });
             }
             None => {
@@ -864,10 +873,28 @@ pub(crate) fn overrun_rows(
             String::new()
         };
         let settle_note = if settle.ms.is_none() {
-            " (the reaction's settle is unknown, charged 0)".to_string()
+            " (the reaction's settle is unknown)".to_string()
         } else {
             String::new()
         };
+        let mut unstated: Vec<String> = ctx
+            .gaps
+            .iter()
+            .filter(|(place, _)| *place <= c.place)
+            .map(|(_, why)| why.clone())
+            .collect();
+        if let Some(w) = &rwalk {
+            unstated.extend(w.missing.iter().cloned());
+            unstated.extend(uncounted_calls(index, ctx.graph, w));
+        }
+        if settle.ms.is_none() {
+            unstated.push(format!("the settle after {target} is not stated"));
+        }
+        if let Some(Err(why)) = s.observe.as_ref().filter(|_| s.settle) {
+            unstated.push(format!("the observation delay is unknown ({why})"));
+        }
+        unstated.sort();
+        unstated.dedup();
         let arith = format!(
             "before it {:.2}ms + {} + detection {det:.2}ms ({det_why}) + reaction {target} \
              {route_ms:.2}ms{gap_how} + settle {settle_ms:.2}ms{settle_note} = {total:.2}ms",
@@ -883,7 +910,9 @@ pub(crate) fn overrun_rows(
             settle_ms: settle.ms,
             settle_how: settle.how,
             settle_response_ms: settle.response_ms,
-            total_ms: Some(total),
+            total_ms: unstated.is_empty().then_some(total),
+            least_ms: Some(total),
+            unstated: unstated.clone(),
             ftti_ms: ctx.ftti_ms,
             note: if c.early {
                 format!("response check of {key}: {arith}{hang_note}")
@@ -914,6 +943,15 @@ pub(crate) fn overrun_rows(
             (
                 Severity::Error,
                 format!("exceeds the fault-tolerant time interval {ftti:.2}ms"),
+            )
+        } else if !unstated.is_empty() {
+            (
+                Severity::Warning,
+                format!(
+                    "is not verified against the fault-tolerant time interval {ftti:.2}ms: that \
+                     sum leaves out what nothing states ({})",
+                    unstated.join("; ")
+                ),
             )
         } else {
             (

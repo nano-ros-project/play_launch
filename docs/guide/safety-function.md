@@ -240,9 +240,9 @@ never certified in total. With `--lean` a certified route from the last
 message to the command is a line of its own: it covers detection and reaction
 together, and is not split into the two.
 
-The fault-reaction table above the block reads some missing facts as no time,
-for instance a path on the route with no `max_latency`. The block prints "not
-bounded" there. A delivery with no `max_transport`, or a timer with no
+Where a fact is missing, for instance the `max_latency` of a path on the
+route, both the block and the fault-reaction table above it print "not
+bounded" and name it. A delivery with no `max_transport`, or a timer with no
 `jitter`, is no time by the contract language's own rule; the block keeps the
 number and lists each under "taken as no time".
 

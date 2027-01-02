@@ -2416,7 +2416,8 @@ pub fn build_system_model(
                         Some(model::LevelRoute {
                             level: b.rung.clone(),
                             role,
-                            route_ms: b.route_ms,
+                            // Unknown where it lacks a fact, not its stated part.
+                            route_ms: b.route_ms.filter(|_| !b.route_unstated),
                             starts_at: b.route_from.clone(),
                             output: b.route_output.clone(),
                         })

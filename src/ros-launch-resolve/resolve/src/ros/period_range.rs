@@ -372,9 +372,11 @@ fn row_id(r: &LevelBudget) -> (String, String, LevelRole) {
     (r.hazard.clone(), r.rung.clone(), r.role)
 }
 
+/// A level whose total lacks a fact still limits a period: its stated terms
+/// alone may not pass the interval.
 fn checked(r: &LevelBudget) -> bool {
     matches!(r.role, LevelRole::Level | LevelRole::Mrc)
-        && r.total_ms.is_some()
+        && r.least_ms.is_some()
         && r.ftti_ms.is_some()
 }
 
@@ -392,7 +394,7 @@ fn row_uses(index: &ManifestIndex, t: &Timer) -> (Vec<RowUse>, Vec<String>) {
         };
         let slope =
             |a: Option<f64>, b: Option<f64>| (b.unwrap_or(0.0) - a.unwrap_or(0.0)) / STEP_MS;
-        let count = slope(r.total_ms, p.total_ms);
+        let count = slope(r.least_ms, p.least_ms);
         if count.abs() < 1e-9 {
             continue;
         }
@@ -420,7 +422,7 @@ fn row_uses(index: &ManifestIndex, t: &Timer) -> (Vec<RowUse>, Vec<String>) {
             count,
             parts,
             tick_terms,
-            slack_ms: r.ftti_ms.unwrap_or(0.0) - r.total_ms.unwrap_or(0.0),
+            slack_ms: r.ftti_ms.unwrap_or(0.0) - r.least_ms.unwrap_or(0.0),
         });
     }
     (out, moved)
