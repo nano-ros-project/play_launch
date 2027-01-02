@@ -402,13 +402,16 @@ mod tests {
 
         // Holds with no free (lock, thread) slot are counted, never dropped:
         // more (lock, thread) pairs than the table has room for, on fewer
-        // locks than the lock table has.
+        // locks than the lock table has. Few locks and many threads: every
+        // lock here keeps a slot of the lock table for good, and 12,000 of
+        // its 16,384 left runs of 64 full slots that a later lock hashing
+        // into one could not enter, so its holds went unrecorded (#751).
         unsafe { pl_locks_enable(1 | 2) };
-        let many: Vec<usize> = (0..12_000)
+        let many: Vec<usize> = (0..4_000)
             .map(|_| Box::into_raw(Box::new(libc::PTHREAD_MUTEX_INITIALIZER)) as usize)
             .collect();
         let many = std::sync::Arc::new(many);
-        let workers: Vec<_> = (0..12)
+        let workers: Vec<_> = (0..36)
             .map(|_| {
                 let many = many.clone();
                 std::thread::spawn(move || {
@@ -517,6 +520,7 @@ mod tests {
         // is held is counted on that lock, and a wait on the only lock held
         // is not.
         unsafe { pl_locks_enable(1 | 2) };
+        let lost_before_nest = lost();
         let nest = |at: u64| {
             let (mut i, mut row) = (0, NestRow::default());
             while unsafe { pl_locks_nest_take(i, &mut row) } != 0 {
@@ -565,6 +569,12 @@ mod tests {
             nest(addr(&inner)),
             nest(addr(&alone)),
             nest(addr(&waited)),
+        );
+        // Each lock here found a slot: nothing was counted as lost.
+        assert_eq!(
+            lost(),
+            lost_before_nest,
+            "a lock found no slot in the table"
         );
         assert_eq!((i.nested, i.outer), (1, addr(&outer)), "{i:?}");
         assert_eq!(a.nested, 0, "{a:?}");

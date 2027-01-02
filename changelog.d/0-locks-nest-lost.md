@@ -1,0 +1,1 @@
+- **Fixed:** `interception.locks` counted a nested lock or a condition wait as lost when its lock found no room in the lock table. Before, such a lock was dropped silently (#751). The test behind #751 had filled that table to 73%, so on a run where the stack's addresses hashed badly its nested locks went unrecorded.
