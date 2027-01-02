@@ -205,7 +205,7 @@ pass the deadline. A delivery with no `max_transport`, or a timer with no
 `jitter`, is no time by the contract language's own rule.
 
 The per-hop breakdown of a ROUTE is in the matching `fault-reaction-time`
-info above the table.
+finding above the table.
 
 Which route a level is charged: the walk starts at the detecting
 subscriber's `fault_reaction` and follows the paths the reaction triggers to

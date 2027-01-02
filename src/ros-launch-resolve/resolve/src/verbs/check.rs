@@ -1149,7 +1149,7 @@ pub fn render_budgets(index: &manifest_loader::ManifestIndex) -> String {
                 ))
             ));
         }
-        if !unsupervised.is_empty() && r.total_ms.is_some() {
+        if !unsupervised.is_empty() && r.least_ms.is_some() {
             // In the order charged, each once (a window's route and the
             // rung's own can charge the same path).
             let mut seen = std::collections::BTreeSet::new();
@@ -1159,10 +1159,15 @@ pub fn render_budgets(index: &manifest_loader::ManifestIndex) -> String {
                 .filter(|k| seen.insert(*k))
                 .collect();
             notes.push(format!(
-                "  {}/{}: TOTAL {} is unsupervised: it contains {}",
+                "  {}/{}: {} {} is unsupervised: it contains {}",
                 r.hazard,
                 r.rung,
-                ms(r.total_ms),
+                if r.total_ms.is_some() {
+                    "TOTAL"
+                } else {
+                    "the stated"
+                },
+                ms(r.least_ms),
                 keys.join(", ")
             ));
         }

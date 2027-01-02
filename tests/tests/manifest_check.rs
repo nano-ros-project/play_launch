@@ -2359,15 +2359,19 @@ fn ladder_keys_select_charge_and_bind() {
     let (code, out) = check_takeover("contract_ladder", &["--explain"]);
     assert_eq!(code, 0, "{out}");
     for needle in [
-        "hpc_loss  hold         dwell    500.00      0.00  110.00   dwell >=2000.00    610.00         -  700.00     90.00",
-        "hpc_loss  estop        mrc      500.00   2110.00  143.33   2033.33 derived   4786.67   6000.00       -   1213.33",
-        "odd_exit  comfortable  level    120.00  15110.00  410.00   9996.67 derived  25636.67  30000.00       -   4363.33",
+        "hpc_loss  hold         dwell    500.00      0.00    110.00   dwell >=2000.00       610.00         -  700.00  90.00",
+        // #731: the operators' callbacks state no `max_latency`, so no total;
+        // what is stated is charged as before.
+        "hpc_loss  estop        mrc      500.00   2110.00  >=143.33   2033.33 derived  not bounded   6000.00       -      -",
+        "the client may wait forever); the stated terms alone take 4786.67",
+        "odd_exit  comfortable  level    120.00  15110.00  >=410.00   9996.67 derived  not bounded  30000.00       -      -",
+        "odd_exit/comfortable: TOTAL not bounded (/comfort_op/operate states no max_latency; \
+         /estop_op/on_timer states no max_latency); the stated terms alone take 25636.67",
         "odd_exit/hold: available only after the loss of one of hpc_alive, which this fault does not remove",
         "odd_exit/takeover: lasts at least 8000.00ms and at most 15000.00ms once on, and ends within 15110.00ms",
         "-- Binding rows (--explain, ms; the judged row with the largest share of its deadline) --",
         "hpc_loss  'hold' (dwell)  610.00 against within 700.00: 87%, slack 90.00",
-        "levels: 'hold' 610.00/within 700.00, 'estop' 4786.67/ftti 6000.00",
-        "odd_exit  'comfortable' (level)  25636.67 against ftti 30000.00: 85%, slack 4363.33",
+        "levels: 'hold' 610.00/within 700.00\n    not bounded, so not compared: estop",
         // rlm#7: a predicate's value read from the launch tree.
         "modes.comfortable.commands./planner_cmd[0].ge = -2.5  <- $(param estop_op target_acceleration)",
     ] {
@@ -2406,13 +2410,14 @@ fn ladder_keys_misused_are_refused() {
     }
 }
 
-/// Phase 83: the four takeover keys on a ladder that fits. The value fault
+/// Phase 83: the four takeover keys on a ladder whose stated terms fit, and
+/// which is not verified, since its operators' callbacks state no time (#731). The value fault
 /// waits the 10 s window out and lands on the comfortable stop; the silence
 /// fault skips both rungs that need the HPC (F1) and is not charged the
 /// window; the walk crosses the comfortable operator's service callback,
 /// which publishes (F3); every settle is derived and printed.
 #[test]
-fn takeover_ladder_fits_and_explains_itself() {
+fn takeover_ladder_explains_itself_and_what_it_lacks() {
     let (code, out) = check_takeover("contract_takeover", &["--explain"]);
     assert_eq!(code, 0, "{out}");
     for needle in [
@@ -2422,12 +2427,16 @@ fn takeover_ladder_fits_and_explains_itself() {
         "hazard 'hpc_loss', degradation level 'estop': settle = 2033.33ms derived by vehicle.braking 1.1.0",
         "if v0 > v_r: 3 m/s > 2.0833 m/s, true: take `then`",
         // F1: charged, the comfortable rung would have failed a 3 s interval.
-        "hazard 'hpc_loss': detection 500.00ms",
-        "= 2676.67ms fits the fault-tolerant time interval 3000.00ms",
+        "The stated terms alone: detection 500.00ms",
+        "warning[fault-reaction-time]",
+        "hazard 'hpc_loss': level 'estop' is not verified against the fault-tolerant time \
+         interval 3000.00ms: its time is not bounded (/estop_op/on_timer states no max_latency; ",
+        "= 2676.67ms",
         "requires hpc_alive, which this fault removes",
         // The window, charged to the rung below it; F3's route is 110 + 300.
         "+ 'takeover' reaction 110.00ms + dwell 10000.00ms",
-        "odd_exit  comfortable  level    120.00  10110.00  410.00   9996.67 derived  20636.67  30000.00   9363.33",
+        "odd_exit  comfortable  level    120.00  10110.00  >=410.00   9996.67 derived  not bounded  30000.00      -",
+        "/estop_op/on_timer states no max_latency); the stated terms alone take 20636.67",
         // Phase 84: the window is a least time, charged to its deadline; the
         // handler's late notice of it is the first hop of the route below.
         "dwell >=10000.00",
@@ -2446,7 +2455,6 @@ fn takeover_ladder_fits_and_explains_itself() {
         "dwell-unbound",
         "transition-target",
         "transition-unwired",
-        "degradation-level-time",
         "settle-entry-missing",
         "settle-param-unresolved",
         "settle-conflict",
@@ -2473,8 +2481,10 @@ fn a_named_link_is_charged_as_the_inline_value_and_named() {
     let (code, out) = check_takeover("contract_takeover_named_link", &["--explain"]);
     assert_eq!(code, 0, "{out}");
     for needle in [
-        "hpc_loss  estop        mrc      500.00      0.00  239.33   4165.33 derived   4904.67  10000.00   5095.33",
-        "odd_exit  estop        mrc      100.00  10206.00  182.33   4165.33 derived  14653.67  30000.00  15346.33",
+        "hpc_loss  estop        mrc      500.00      0.00  >=239.33   4165.33 derived  not bounded  10000.00      -",
+        "; the stated terms alone take 4904.67",
+        "odd_exit  estop        mrc      100.00  10206.00  >=182.33   4165.33 derived  not bounded  30000.00      -",
+        "; the stated terms alone take 14653.67",
         "hpc_loss/estop: route = link 57.00ms (max_transport into '/handler/availability', \
          sub-level; link 'host_serial'; measured) + path 182.33ms",
     ] {
@@ -2595,12 +2605,17 @@ fn takeover_link_is_charged_on_the_guard_edge() {
     let (code, out) = check_takeover("contract_takeover_link", &["--explain"]);
     assert_eq!(code, 0, "{out}");
     for needle in [
-        "hpc_loss  estop        mrc      500.00      0.00  239.33   4165.33 derived   4904.67  10000.00   5095.33",
+        "hpc_loss  estop        mrc      500.00      0.00  >=239.33   4165.33 derived  not bounded  10000.00      -",
+        "; the stated terms alone take 4904.67",
         // rlm v0.3.18: a dwelling level's row has a total, and is judged
         // against its own `within` only (none here), not the FTTI.
-        "odd_exit  takeover     dwell    100.00      0.00  206.00  dwell >=10000.00    306.00         -         -",
-        "odd_exit  comfortable  level    100.00  10206.00  192.33   9996.67 derived  20495.00  30000.00   9505.00",
-        "odd_exit  estop        mrc      100.00  10206.00  182.33   4165.33 derived  14653.67  30000.00  15346.33",
+        "odd_exit  takeover     dwell    100.00      0.00    206.00  dwell >=10000.00  not bounded         -      -",
+        "odd_exit/takeover: TOTAL not bounded (no path of /gate publishes availability); the \
+         stated terms alone take 306.00",
+        "odd_exit  comfortable  level    100.00  10206.00  >=192.33   9996.67 derived  not bounded  30000.00      -",
+        "; the stated terms alone take 20495.00",
+        "odd_exit  estop        mrc      100.00  10206.00  >=182.33   4165.33 derived  not bounded  30000.00      -",
+        "; the stated terms alone take 14653.67",
         "hpc_loss/estop: route = link 57.00ms (max_transport into '/handler/availability', \
          sub-level; link 'handler_availability') + path 182.33ms",
         "odd_exit/takeover: route = link 57.00ms (max_transport into '/handler/availability', \
@@ -2677,8 +2692,10 @@ fn a_timers_release_jitter_is_charged_where_a_tick_is_waited_for() {
     let (code, out) = check_takeover("contract_takeover_jitter", &["--explain"]);
     assert_eq!(code, 0, "{out}");
     for needle in [
-        "hpc_loss  estop        mrc      500.00      0.00  244.33   4165.33 derived   4909.67  10000.00   5090.33",
-        "odd_exit  estop        mrc      100.00  10206.00  187.33   4165.33 derived  14658.67  30000.00  15341.33",
+        "hpc_loss  estop        mrc      500.00      0.00  >=244.33   4165.33 derived  not bounded  10000.00      -",
+        "; the stated terms alone take 4909.67",
+        "odd_exit  estop        mrc      100.00  10206.00  >=187.33   4165.33 derived  not bounded  30000.00      -",
+        "; the stated terms alone take 14658.67",
         "/handler/call_mrm -> /estop_op/on_timer (+33.33ms sampling + 5.00ms jitter) = 187.33ms",
         "odd_exit/takeover: lasts at least 10000.00ms once on, and ends within 10149.00ms: \
          /handler reads the deadline on its 100.00ms timer ('on_timer') released up to 18.00ms \
@@ -2769,10 +2786,10 @@ fn window_expiry_names_a_notice_the_route_does_not_hold() {
         assert!(out.contains(&needle), "expected `{needle}`:\n{out}");
     }
     assert_eq!(out.matches("error[dwell-expiry]").count(), 2, "{out}");
-    // Same numbers as contract_takeover: the rule does not move the budget.
+    // Same stated terms as contract_takeover: the rule does not move them.
     assert!(
         out.contains(
-            "odd_exit  comfortable  level    120.00  10110.00  410.00   9996.67 derived  20636.67  30000.00   9363.33"
+            "odd_exit  comfortable  level    120.00  10110.00  >=410.00   9996.67 derived  not bounded  30000.00      -"
         ),
         "{out}"
     );
@@ -2814,8 +2831,10 @@ fn window_expiry_charges_the_owners_tick_when_another_node_detects() {
         "odd_exit/takeover: lasts at least 10000.00ms once on, and ends within 10105.00ms: \
          /planner reads the deadline on its timer path 'on_tick', charged 105.00ms as the first \
          hop of the route below (/planner/on_tick (+100.00ms sampling))",
-        "odd_exit  comfortable  level    120.00  10110.00  405.00   9996.67 derived  20631.67  30000.00   9368.33",
-        "odd_exit  estop        mrc      120.00  10110.00  138.33   4165.33 derived  14533.67  30000.00  15466.33",
+        "odd_exit  comfortable  level    120.00  10110.00  >=405.00   9996.67 derived  not bounded  30000.00      -",
+        "; the stated terms alone take 20631.67",
+        "odd_exit  estop        mrc      120.00  10110.00  >=138.33   4165.33 derived  not bounded  30000.00      -",
+        "; the stated terms alone take 14533.67",
         "reaction route /planner/on_tick (+100.00ms sampling) -> /estop_op/on_timer (+33.33ms \
          sampling) = 138.33ms",
     ] {
@@ -2839,7 +2858,8 @@ fn window_expiry_keeps_the_error_where_no_owner_tick_reaches_the_level() {
          noticing the deadline",
         "warning[dwell-expiry]",
         "no timer path of /planner reaches 'estop' (/estop_cmd) either",
-        "odd_exit  comfortable  level    120.00  10110.00  405.00   9996.67 derived  20631.67  30000.00   9368.33",
+        "odd_exit  comfortable  level    120.00  10110.00  >=405.00   9996.67 derived  not bounded  30000.00      -",
+        "; the stated terms alone take 20631.67",
     ] {
         assert!(out.contains(needle), "expected `{needle}`:\n{out}");
     }
@@ -3022,8 +3042,9 @@ fn a_settles_written_response_is_added_to_the_profile() {
         "hazard 'hpc_loss', degradation level 'estop': settle = 2333.33ms derived by vehicle.braking 1.1.0",
         "response = 300 ms   (300ms)",
         "settle = 10496.67ms derived by vehicle.braking 1.1.0",
-        "= 2976.67ms fits the fault-tolerant time interval 3000.00ms with 23.33ms of slack",
-        "odd_exit  comfortable  level    120.00  10110.00  410.00  10496.67 derived  21136.67",
+        "= 2976.67ms",
+        "odd_exit  comfortable  level    120.00  10110.00  >=410.00  10496.67 derived  not bounded",
+        "; the stated terms alone take 21136.67",
         "hpc_loss/estop: settle = profile 2033.33ms + response 300.00ms",
         "odd_exit/comfortable: settle = profile 9996.67ms + response 500.00ms",
     ] {
@@ -3042,13 +3063,13 @@ fn explain_prints_each_budgets_source() {
     assert!(!out.contains("budget-rule"), "{out}");
     for needle in [
         "SLACK  SOURCES",
-        "hpc_loss  estop        mrc      500.00      0.00  143.33   2033.33 derived   2676.67   \
-         3000.00    323.33  measured",
-        "9363.33  analysed+measured+requirement",
+        "hpc_loss  estop        mrc      500.00      0.00  >=143.33   2033.33 derived  not bounded   \
+         3000.00      -  measured",
+        "30000.00      -  analysed+measured+requirement",
         // Phase 93: the row's LEVEL, and the unsupervised terms named.
-        "hpc_loss/estop: TOTAL 2676.67 is unsupervised: it contains \
+        "hpc_loss/estop: the stated 2676.67 is unsupervised: it contains \
          nodes.handler.paths.call_mrm.max_latency",
-        "odd_exit/comfortable: TOTAL 20636.67 is unsupervised: it contains \
+        "odd_exit/comfortable: the stated 20636.67 is unsupervised: it contains \
          nodes.handler.paths.call_mrm.max_latency, nodes.planner.paths.follow.max_latency",
         "warning[measured-unsupervised]",
         "-- Stated budgets (--explain, ms) --",
@@ -3087,8 +3108,9 @@ fn a_measured_budget_its_observations_do_not_give_is_budget_rule() {
         // contract-side observations are `deprecated-spelling` (register
         // K12: they belong in the target's platform file). ros-contract
         // v0.3.78 (K57): the three degradation levels below `engaged` state
-        // no way back up (`recovery-unstated`).
-        "(2 errors, 11 warnings)",
+        // no way back up (`recovery-unstated`). #731: three levels are not
+        // verified, two callbacks on their routes stating no `max_latency`.
+        "(2 errors, 14 warnings)",
         "warning[recovery-unstated]: mode 'takeover' is a degradation level below 'engaged'",
         "warning[deprecated-spelling]",
         "warning[call-unbounded-mrc]",
@@ -5800,7 +5822,7 @@ fn contract_values_island_reads_the_launch_tree_and_keeps_its_verdicts() {
         "hazard 'hpc_loss', degradation level 'estop': settle = 2033.33ms derived by vehicle.braking 1.1.0",
         "hazard 'odd_exit', degradation level 'comfortable': settle = 9996.67ms derived by vehicle.braking 1.1.0",
         "hazard 'odd_exit', degradation level 'estop': settle = 4165.33ms derived by vehicle.braking 1.1.0",
-        "= 2676.67ms fits the fault-tolerant time interval 3000.00ms with 323.33ms of slack",
+        "= 2676.67ms",
     ] {
         assert!(out.contains(needle), "expected `{needle}`:\n{out}");
         assert!(

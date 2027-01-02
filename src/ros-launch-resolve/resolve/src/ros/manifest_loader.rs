@@ -2892,14 +2892,14 @@ fn unstated(gaps: &[LevelGap], h: &ResolvedHazard, rung: &str) -> Vec<String> {
 }
 
 /// A level whose time rests on a fact nothing states is not verified, and
-/// never a pass (play_launch #731). `least` is what the stated terms add up
-/// to, where there is one.
+/// never a pass (play_launch #731). `stated` is the sum of the stated terms,
+/// written out, where there is one.
 fn not_verified(
     rule_id: &str,
     site: &str,
     (h, level): (&ResolvedHazard, &str),
     deadline: &str,
-    least: Option<f64>,
+    stated: Option<String>,
     unstated: &[String],
     path: String,
 ) -> Diagnostic {
@@ -2911,12 +2911,24 @@ fn not_verified(
              not bounded ({}){}",
             h.name,
             unstated.join("; "),
-            least.map_or(String::new(), |ms| format!(
-                ". The stated terms alone take {ms:.2}ms"
+            stated.map_or(String::new(), |sum| format!(
+                ". The stated terms alone: {sum}"
             )),
         ),
         path,
         span: None,
+    }
+}
+
+/// What a total past its deadline leaves out: a miss all the same.
+fn leaves_out(unstated: &[String]) -> String {
+    if unstated.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ". That total leaves out what nothing states ({})",
+            unstated.join("; ")
+        )
     }
 }
 
@@ -4517,7 +4529,7 @@ fn level_within(
             site,
             (h, level),
             &format!("its own deadline `within: {within:.2}ms`"),
-            Some(total),
+            Some(format!("{total:.2}ms")),
             unstated,
             path.to_string(),
         ));
@@ -6262,22 +6274,26 @@ fn check_fault_reaction(
                 &mut budgets,
                 &mut diags,
             );
+            let sum = format!(
+                "detection {fdti:.2}ms{} + reaction {route_ms:.2}ms{} + settle {settle_ms:.2}ms = \
+                 {total:.2}ms",
+                windows_note(&windows),
+                governing.as_ref().map_or(String::new(), |g| format!(
+                    " (the call's failure branch: {g})"
+                )),
+            );
             if total > ftti {
                 diags.push(Diagnostic {
                     rule_id: "degradation-level-time".to_string(),
                     severity: Severity::Error,
                     message: format!(
                         "{}: hazard '{}': fallback level '{rung_name}' cannot make the \
-                         fault-tolerant time interval — detection {fdti:.2}ms{} + reaction \
-                         {route_ms:.2}ms{} + settle {settle_ms:.2}ms = {total:.2}ms against \
-                         {ftti:.2}ms. A graded reaction is a promise in its own right, not only \
-                         a step on the way to the minimal risk condition",
+                         fault-tolerant time interval — {sum} against {ftti:.2}ms. A graded \
+                         reaction is a promise in its own right, not only a step on the way to \
+                         the minimal risk condition{}",
                         rung_site(rung_name),
                         h.name,
-                        windows_note(&windows),
-                        governing.as_ref().map_or(String::new(), |g| format!(
-                            " (the call's failure branch: {g})"
-                        )),
+                        leaves_out(&unstated),
                     ),
                     path: format!("{at}.{rk}"),
                     span: None,
@@ -6288,7 +6304,7 @@ fn check_fault_reaction(
                     &rung_site(rung_name),
                     (h, rung_name),
                     &format!("the fault-tolerant time interval {ftti:.2}ms"),
-                    Some(total),
+                    Some(sum),
                     &unstated,
                     format!("{at}.{rk}"),
                 ));
@@ -6778,16 +6794,20 @@ fn check_fault_reaction(
         let total = fdti + waited + frti;
         let where_ = super::value_rules::site(index, h.scope_id, &format!("{at}.ftti"));
         let waits = windows_note(&windows);
+        let sum = format!(
+            "detection {fdti:.2}ms ({fdti_why}){waits} + reaction {frti:.2}ms \
+             ({route_note}{settle_note}) = {total:.2}ms"
+        );
         if total > ftti {
             diags.push(Diagnostic {
                 rule_id: "fault-reaction-time".to_string(),
                 severity: Severity::Error,
                 message: format!(
-                    "{where_}: hazard '{}': detection {fdti:.2}ms ({fdti_why}){waits} + reaction \
-                     {frti:.2}ms ({route_note}{settle_note}) = {total:.2}ms exceeds the \
-                     fault-tolerant time interval {ftti:.2}ms. Tighten the slowest detector, \
-                     shorten the reaction route, or the hazard is not covered in time",
+                    "{where_}: hazard '{}': {sum} exceeds the fault-tolerant time interval \
+                     {ftti:.2}ms. Tighten the slowest detector, shorten the reaction route, or \
+                     the hazard is not covered in time{}",
                     h.name,
+                    leaves_out(&unstated),
                 ),
                 path: format!("{at}.ftti"),
                 span: None,
@@ -6798,7 +6818,7 @@ fn check_fault_reaction(
                 &where_,
                 (h, &floor_name),
                 &format!("the fault-tolerant time interval {ftti:.2}ms"),
-                Some(total),
+                Some(sum),
                 &unstated,
                 format!("{at}.ftti"),
             ));
@@ -6807,9 +6827,8 @@ fn check_fault_reaction(
                 rule_id: "fault-reaction-time".to_string(),
                 severity: Severity::Info,
                 message: format!(
-                    "{where_}: hazard '{}': detection {fdti:.2}ms ({fdti_why}){waits} + reaction \
-                     {frti:.2}ms ({route_note}{settle_note}) = {total:.2}ms fits the \
-                     fault-tolerant time interval {ftti:.2}ms with {:.2}ms of slack",
+                    "{where_}: hazard '{}': {sum} fits the fault-tolerant time interval \
+                     {ftti:.2}ms with {:.2}ms of slack",
                     h.name,
                     ftti - total
                 ),
