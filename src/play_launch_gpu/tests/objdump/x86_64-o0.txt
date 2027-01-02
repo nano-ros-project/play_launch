@@ -1,0 +1,36 @@
+0000000000005680 <dlsym>:
+    5680:      	pushq	%rbp
+    5681:      	movq	%rsp, %rbp
+    5684:      	subq	$32, %rsp
+    5688:      	movq	%rdi, -16(%rbp)
+    568c:      	movq	%rsi, -24(%rbp)
+    5690:      	movq	-24(%rbp), %rax
+    5694:      	movq	%rax, -32(%rbp)
+    5698:      	movq	-32(%rbp), %rax
+    569c:      	movq	%rax, -32(%rbp)
+    56a0:      	cmpq	$0, -32(%rbp)
+    56a5:      	je	0x56e2 <dlsym+0x62>
+    56ab:      	movq	-32(%rbp), %rax
+    56af:      	movsbl	(%rax), %eax
+    56b2:      	cmpl	$99, %eax
+    56b5:      	jne	0x56e2 <dlsym+0x62>
+    56bb:      	movq	-32(%rbp), %rax
+    56bf:      	movsbl	1(%rax), %eax
+    56c3:      	cmpl	$117, %eax
+    56c6:      	jne	0x56e2 <dlsym+0x62>
+    56cc:      	movq	-16(%rbp), %rdi
+    56d0:      	movq	-24(%rbp), %rsi
+    56d4:      	callq	0x5700 <cu_dlsym>
+    56d9:      	movq	%rax, -8(%rbp)
+    56dd:      	jmp	0x56f5 <dlsym+0x75>
+    56e2:      	callq	0x5910 <the_dlsym>
+    56e7:      	movq	-16(%rbp), %rdi
+    56eb:      	movq	-24(%rbp), %rsi
+    56ef:      	callq	*%rax
+    56f1:      	movq	%rax, -8(%rbp)
+    56f5:      	movq	-8(%rbp), %rax
+    56f9:      	addq	$32, %rsp
+    56fd:      	popq	%rbp
+    56fe:      	retq
+    56ff:      	nop
+

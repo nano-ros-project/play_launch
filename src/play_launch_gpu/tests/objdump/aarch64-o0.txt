@@ -1,0 +1,33 @@
+0000000000004c28 <dlsym>:
+    4c28:	stp	x29, x30, [sp, #-48]!
+    4c2c:	mov	x29, sp
+    4c30:	str	x0, [sp, #24]
+    4c34:	str	x1, [sp, #16]
+    4c38:	ldr	x0, [sp, #16]
+    4c3c:	str	x0, [sp, #40]
+    4c40:	ldr	x0, [sp, #40]
+    4c44:	str	x0, [sp, #40]
+    4c48:	ldr	x0, [sp, #40]
+    4c4c:	cmp	x0, #0x0
+    4c50:	b.eq	4c88 <dlsym+0x60>  // b.none
+    4c54:	ldr	x0, [sp, #40]
+    4c58:	ldrb	w0, [x0]
+    4c5c:	cmp	w0, #0x63
+    4c60:	b.ne	4c88 <dlsym+0x60>  // b.any
+    4c64:	ldr	x0, [sp, #40]
+    4c68:	add	x0, x0, #0x1
+    4c6c:	ldrb	w0, [x0]
+    4c70:	cmp	w0, #0x75
+    4c74:	b.ne	4c88 <dlsym+0x60>  // b.any
+    4c78:	ldr	x1, [sp, #16]
+    4c7c:	ldr	x0, [sp, #24]
+    4c80:	bl	49bc <cu_dlsym>
+    4c84:	b	4c9c <dlsym+0x74>
+    4c88:	bl	1b24 <the_dlsym>
+    4c8c:	mov	x2, x0
+    4c90:	ldr	x1, [sp, #16]
+    4c94:	ldr	x0, [sp, #24]
+    4c98:	blr	x2
+    4c9c:	ldp	x29, x30, [sp], #48
+    4ca0:	ret
+

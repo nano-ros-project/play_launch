@@ -1,0 +1,31 @@
+0000000000004e80 <dlsym>:
+    4e80:	stp	x29, x30, [sp, #-32]!
+    4e84:	mov	x2, x1
+    4e88:	mov	x29, sp
+    4e8c:	stp	x19, x20, [sp, #16]
+    4e90:	mov	x19, x1
+    4e94:	mov	x20, x0
+    4e98:	cbz	x2, 4ea8 <dlsym+0x28>
+    4e9c:	ldrb	w3, [x2]
+    4ea0:	cmp	w3, #0x63
+    4ea4:	b.eq	4edc <dlsym+0x5c>  // b.none
+    4ea8:	adrp	x2, 17000 <__cxa_finalize@GLIBC_2.17>
+    4eac:	add	x2, x2, #0xf0
+    4eb0:	add	x2, x2, #0x610
+    4eb4:	ldar	x2, [x2]
+    4eb8:	cbnz	x2, 4ec4 <dlsym+0x44>
+    4ebc:	bl	1ec4 <the_dlsym.part.0>
+    4ec0:	mov	x2, x0
+    4ec4:	mov	x1, x19
+    4ec8:	mov	x0, x20
+    4ecc:	ldp	x19, x20, [sp, #16]
+    4ed0:	mov	x16, x2
+    4ed4:	ldp	x29, x30, [sp], #32
+    4ed8:	br	x16
+    4edc:	ldrb	w2, [x2, #1]
+    4ee0:	cmp	w2, #0x75
+    4ee4:	b.ne	4ea8 <dlsym+0x28>  // b.any
+    4ee8:	ldp	x19, x20, [sp, #16]
+    4eec:	ldp	x29, x30, [sp], #32
+    4ef0:	b	1f50 <cu_dlsym>
+

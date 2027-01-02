@@ -1,0 +1,51 @@
+0000000000006e60 <dlsym>:
+    6e60:      	pushq	%r15
+    6e62:      	pushq	%r14
+    6e64:      	pushq	%r13
+    6e66:      	pushq	%r12
+    6e68:      	pushq	%rbx
+    6e69:      	movq	%rsi, %r15
+    6e6c:      	movq	%rdi, %r14
+    6e6f:      	movq	%rsi, %rax
+    6e72:      	testq	%rax, %rax
+    6e75:      	je	0x6e93 <dlsym+0x33>
+    6e77:      	cmpb	$99, (%rax)
+    6e7a:      	jne	0x6e93 <dlsym+0x33>
+    6e7c:      	cmpb	$117, 1(%rax)
+    6e80:      	jne	0x6e93 <dlsym+0x33>
+    6e82:      	movq	%r14, %rdi
+    6e85:      	movq	%r15, %rsi
+    6e88:      	popq	%rbx
+    6e89:      	popq	%r12
+    6e8b:      	popq	%r13
+    6e8d:      	popq	%r14
+    6e8f:      	popq	%r15
+    6e91:      	jmp	0x6ef0 <cu_dlsym>
+    6e93:      	movq	40294(%rip), %rax       # 0x10c00 <real_dlsym>
+    6e9a:      	testq	%rax, %rax
+    6e9d:      	jne	0x6edd <dlsym+0x7d>
+    6e9f:      	leaq	9162(%rip), %r13        # 0x9270 <the_dlsym.versions>
+    6ea6:      	xorl	%ebx, %ebx
+    6ea8:      	leaq	-22577(%rip), %r12      # 0x167e <syscall+0x167e>
+    6eaf:      	nop
+    6eb0:      	movq	(%r13), %rdx
+    6eb4:      	movq	$-1, %rdi
+    6ebb:      	movq	%r12, %rsi
+    6ebe:      	callq	0x7dc0 <dlvsym@plt>
+    6ec3:      	cmpq	$1, %rbx
+    6ec7:      	ja	0x6ed6 <dlsym+0x76>
+    6ec9:      	addq	$1, %rbx
+    6ecd:      	addq	$8, %r13
+    6ed1:      	testq	%rax, %rax
+    6ed4:      	je	0x6eb0 <dlsym+0x50>
+    6ed6:      	movq	%rax, 40227(%rip)       # 0x10c00 <real_dlsym>
+    6edd:      	movq	%r14, %rdi
+    6ee0:      	movq	%r15, %rsi
+    6ee3:      	popq	%rbx
+    6ee4:      	popq	%r12
+    6ee6:      	popq	%r13
+    6ee8:      	popq	%r14
+    6eea:      	popq	%r15
+    6eec:      	jmpq	*%rax
+    6eee:      	nop
+

@@ -342,7 +342,12 @@ build-memlock:
         | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
     so=libplay_launch_memlock.so
     mkdir -p target/release
-    [ "$dir/release/$so" -ef "target/release/$so" ] || cp -f "$dir/release/$so" target/release/
+    # Copied beside it, then renamed into place: a reader (a test, another
+    # build of this checkout) never sees half a library (#747).
+    if ! [ "$dir/release/$so" -ef "target/release/$so" ]; then
+        cp -f "$dir/release/$so" "target/release/.$so.$$"
+        mv -f "target/release/.$so.$$" "target/release/$so"
+    fi
     echo "Built: src/play_launch_memlock/target/release/$so"
 
 # The library that measures lock holds (#124), preloaded only where
@@ -353,8 +358,10 @@ build-locks:
     set -e
     cd src/play_launch_locks
     mkdir -p target/release
-    cc -std=gnu11 -O2 -fPIC -shared -Wall -Werror -o target/release/libplay_launch_locks.so \
-        src/locks.c -ldl
+    # Built beside it, then renamed into place (#747).
+    tmp="target/release/.libplay_launch_locks.so.$$"
+    cc -std=gnu11 -O2 -fPIC -shared -Wall -Werror -o "$tmp" src/locks.c -ldl
+    mv -f "$tmp" target/release/libplay_launch_locks.so
     echo "Built: src/play_launch_locks/target/release/libplay_launch_locks.so"
 
 # The library that times GPU segments and notes GPU contexts (#714). Plain C
@@ -365,9 +372,12 @@ build-gpu:
     set -e
     cd src/play_launch_gpu
     mkdir -p target/release
-    cc -std=gnu11 -O2 -fPIC -shared -Wall -Werror -o target/release/libplay_launch_gpu.so \
-        src/gpu.c -ldl
-    ./check_tail_call.sh target/release/libplay_launch_gpu.so
+    # Built and checked beside it, then renamed into place: two builds of one
+    # checkout once raced here, and objdump read half a library (#747).
+    tmp="target/release/.libplay_launch_gpu.so.$$"
+    cc -std=gnu11 -O2 -fPIC -shared -Wall -Werror -o "$tmp" src/gpu.c -ldl
+    ./check_tail_call.sh "$tmp" || { rm -f "$tmp"; exit 1; }
+    mv -f "$tmp" target/release/libplay_launch_gpu.so
     echo "Built: src/play_launch_gpu/target/release/libplay_launch_gpu.so"
 
 # Build the helper that watches real-time CPUs, beside the colcon-built ones.
@@ -1680,6 +1690,7 @@ check:
     step "guarantees ledgers: ros-contract's pointers here, and the Linux ledger and page" just check-guarantees
     step "rule trace: each analysis rule and monitor traced to its code, tests and Lean theorem" just check-rule-trace
     step "changelog: entries go in changelog.d/, not CHANGELOG.md" just check-changelog
+    step "gpu: check_tail_call.sh on both architectures' objdump samples (#747)" ./src/play_launch_gpu/test_check_tail_call.sh
     step_tool "Claude Code hooks: each in both directions, and registered" jq ./scripts/hooks/test.sh
 
     echo ""
