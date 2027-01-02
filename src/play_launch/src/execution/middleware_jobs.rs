@@ -920,6 +920,18 @@ fn render_text(snap: &Snapshot, premises: Option<&BTreeMap<String, Vec<PremisePa
                             role.boundary
                         );
                     }
+                    // A task can be woken too, in a smaller futex wait that
+                    // does not end its jobs: named, so a cycle through it
+                    // never names a thread whose wakers are not printed.
+                    if let Some(line) = wakers_line(p, t) {
+                        let _ = writeln!(
+                            o,
+                            "#     task {:?} (tid {}, {}): {line}",
+                            t.comm,
+                            t.tid,
+                            waker_role(p, t.tid)
+                        );
+                    }
                 }
                 Class::Unclassified { why } => {
                     let _ = writeln!(o, "#     not a task: {:?} (tid {}): {why}", t.comm, t.tid);
@@ -1410,7 +1422,15 @@ mod classify_tests {
                 pid: 1,
                 member: "/a".into(),
                 threads: vec![
-                    thread(vec![cut("recvmsg", 900)]),
+                    // A receive task woken in a smaller futex wait, by dq.
+                    Thread {
+                        wakers: vec![w(3, 1, "dq", 4)],
+                        ..thread(vec![cut("recvmsg", 900), {
+                            let mut f = cut("futex_wait", 50);
+                            f.returned_zero = 4;
+                            f
+                        }])
+                    },
                     woken(3, "dq", vec![w(2, 1, "recvUC", 7), w(99, 5, "other", 1)], 2),
                     woken(4, "gc", vec![w(5, 1, "du", 3)], 0),
                     woken(5, "du", vec![w(4, 1, "gc", 2), w(77, 1, "", 1)], 0),
@@ -1436,7 +1456,16 @@ mod classify_tests {
             "{text}"
         );
         assert!(text.contains("signal cycle: du -> gc -> du:"), "{text}");
-        assert_eq!(text.matches("signal cycle").count(), 1, "{text}");
+        // The task's wakers are printed, and its cycle with dq is named.
+        assert!(
+            text.contains(
+                "task \"recvUC\" (tid 2, receive_recvUC): woken 4 time(s) by: \"dq\" (tid 3, not \
+                 a task) 4"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("signal cycle: dq -> recvUC -> dq:"), "{text}");
+        assert_eq!(text.matches("signal cycle").count(), 2, "{text}");
         // The source that misses some says so.
         let mut fallback = snap.clone();
         fallback.waker_source = "sched_waking".into();
