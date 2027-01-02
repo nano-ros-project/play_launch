@@ -3663,3 +3663,112 @@ fn a_ranked_executor_is_seen_to_yield_before_each_look() {
     assert!(detail.contains("box"), "{detail}");
     assert!(health.contains("rt_tie_unyielded"), "{health}");
 }
+
+/// #700: a real-time subscription whose depth-1 queue a 100 Hz publisher
+/// fills while its callback sleeps 50 ms misses samples with the queue at
+/// depth: `queues.json` counts them, Health raises `queue_overwrite`, and
+/// `queue_holds` fails for it. A depth-10 subscription that keeps up misses
+/// nothing and holds. The granted depth is read back beside the requested.
+#[test]
+fn a_full_queue_that_overwrites_is_reported() {
+    let env = fixtures::install_env();
+    let work = tempfile::TempDir::new().unwrap();
+    let launch =
+        fixtures::repo_root().join("tests/fixtures/simple_test/launch/queue_probe.launch.xml");
+    let sched = work.path().join("queue.system.posix.yaml");
+    let on = format!("sched_class: SCHED_FIFO, core: {}", first_cpu());
+    std::fs::write(
+        &sched,
+        format!(
+            "target: posix\npriority_assignment: manual\noverrides:\n  \
+             queue_slow: {{ {on}, priority: 20 }}\n  queue_fast: {{ {on}, priority: 21 }}\n"
+        ),
+    )
+    .unwrap();
+    let mut cmd = fixtures::play_launch_cmd(&env);
+    cmd.current_dir(work.path())
+        .args(["launch", "--disable-web-ui", "--sched-apply", "warn"])
+        .args(["--interception", "on", "--sched"])
+        .env(
+            "PLAY_LAUNCH_INTERCEPTION_SO",
+            fixtures::repo_root()
+                .join("src/play_launch_interception/target/release/libplay_launch_interception.so"),
+        )
+        .arg(&sched)
+        .arg(&launch)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut proc = ManagedProcess::spawn(&mut cmd).expect("spawn play_launch");
+    let log = work.path().join("play_log/latest");
+    let journal = || std::fs::read_to_string(log.join("health.jsonl")).unwrap_or_default();
+    let start = std::time::Instant::now();
+    let premises = || std::fs::read_to_string(log.join("premises.json")).unwrap_or_default();
+    let failed = |text: &str| {
+        serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|p| {
+                p["premises"]
+                    .as_array()?
+                    .iter()
+                    .find(|x| x["premise"] == "queue_holds")
+                    .map(|q| q["status"] == "failed")
+            })
+            .unwrap_or(false)
+    };
+    while !(journal().contains("queue_overwrite:/queue_slow") && failed(&premises())) {
+        assert!(
+            start.elapsed().as_secs() < 40,
+            "never reported: {}",
+            journal()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        !journal().contains("queue_overwrite:/queue_fast"),
+        "{}",
+        journal()
+    );
+    let premises = std::fs::read_to_string(log.join("premises.json")).unwrap_or_default();
+    // SAFETY: signals the play_launch this test started.
+    unsafe { libc::kill(proc.id() as i32, libc::SIGINT) };
+    let table = log.join("interception/queues.json");
+    while !table.exists() {
+        assert!(start.elapsed().as_secs() < 60, "queues.json never written");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = proc.try_wait();
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&table).unwrap()).unwrap();
+    let row = |member: &str| {
+        doc["queues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["member"] == member)
+            .unwrap_or_else(|| panic!("no row for {member}: {doc:#}"))
+            .clone()
+    };
+    let slow = row("/queue_slow");
+    assert!(slow["at_depth"].as_u64().unwrap() > 0, "{slow:#}");
+    assert_eq!(slow["granted_depth"], 1, "{slow:#}");
+    assert_eq!(slow["requested_depth"], 1, "{slow:#}");
+    let fast = row("/queue_fast");
+    assert_eq!(fast["at_depth"], 0, "{fast:#}");
+    assert_eq!(fast["unidentified"], 0, "{fast:#}");
+    assert_eq!(fast["granted_depth"], 10, "{fast:#}");
+    // The premise, as the run last wrote it while running.
+    let p: serde_json::Value = serde_json::from_str(&premises).unwrap_or_default();
+    if let Some(q) = p["premises"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["premise"] == "queue_holds"))
+    {
+        assert_eq!(q["status"], "failed", "{q:#}");
+        assert_eq!(
+            q["nodes"]["/queue_slow /queue_probe"]["status"], "failed",
+            "{q:#}"
+        );
+    } else {
+        panic!("no queue_holds premise: {premises}");
+    }
+}

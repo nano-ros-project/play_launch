@@ -111,7 +111,9 @@ pub enum EventKind {
     ///   `topic_hash` = topic FQN hash, `handle` = rcl endpoint id,
     ///   `stamp_sec` = depth (saturating), `stamp_nanosec` = liveliness kind,
     ///   `monotonic_ns` = deadline, `cpu_ns` = liveliness lease duration —
-    ///   both in ns, 0 = unspecified (none), `u64::MAX` = infinite.
+    ///   both in ns, 0 = unspecified (none), `u64::MAX` = infinite,
+    ///   `payload_bytes` = a subscription's requested depth plus one (#700;
+    ///   0 unknown, and for a publisher).
     EndpointQos = 19,
     /// One TF edge as one publisher sends it, at most once a second per
     /// (publisher, frame pair) — the `.so` reads `tf2_msgs/TFMessage` on
@@ -367,6 +369,7 @@ impl InterceptionEvent {
         handle: u64,
         topic_hash: u64,
         qos: &rcl_interception_sys::qos::RmwQosProfile,
+        requested_depth: Option<usize>,
     ) -> Self {
         fn ns(t: rcl_interception_sys::qos::RmwTime) -> u64 {
             // RMW_DURATION_INFINITE is {9223372036, 854775807}: i64::MAX ns.
@@ -390,7 +393,9 @@ impl InterceptionEvent {
             monotonic_ns: ns(qos.deadline),
             cpu_ns: ns(qos.liveliness_lease_duration),
             tid: 0,
-            payload_bytes: 0,
+            // #700: the depth a subscription requested, plus one; 0 unknown.
+            payload_bytes: requested_depth
+                .map_or(0, |d| u32::try_from(d).unwrap_or(u32::MAX - 1) + 1),
             recv_ns: 0,
         }
     }

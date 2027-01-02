@@ -222,6 +222,10 @@ pub(crate) struct EndpointTracker {
     pub(super) live: HashMap<(usize, u64), Endpoint>,
     /// Endpoints whose handle was later reused by a new endpoint.
     pub(super) retired: Vec<Endpoint>,
+    /// The queues of the real-time nodes' subscriptions (#700).
+    pub(crate) queues: super::queues::QueueBook,
+    /// Subscriptions already decided on for `queues`.
+    queue_decided: std::collections::HashSet<(usize, u64)>,
     pub(crate) node_names: HashMap<u64, String>,
     pub(super) node_chunks: HashMap<u64, TopicNameAssembly>,
     /// `(child index, handle) -> QoS`, from `EndpointQos`, which also
@@ -447,6 +451,13 @@ impl EndpointTracker {
                 if let Some(ep) = self.live.get_mut(&key)
                     && ep.topic_hash == event.topic_hash
                 {
+                    if self.queues.tracks(&key) {
+                        self.queues.depths(
+                            key,
+                            qos.requested_depth(),
+                            qos.keep_last_depth().map(|d| d as u32),
+                        );
+                    }
                     ep.qos = Some(qos);
                 } else {
                     self.pending_qos.insert(key, qos);
@@ -514,6 +525,29 @@ impl EndpointTracker {
                 }
                 let stamp = stamp_key(event.stamp_sec, event.stamp_nanosec);
                 let node = (child, owner.unwrap_or(0));
+                // #700: the queues of the real-time nodes' subscriptions.
+                match direction {
+                    Direction::Pub => {
+                        self.queues
+                            .publish(key, event.topic_hash, stamp, event.monotonic_ns)
+                    }
+                    Direction::Sub => {
+                        if self.queue_decided.insert(key)
+                            && let Some(name) = owner.and_then(|h| self.node_names.get(&h))
+                            && super::jobs::expected_figures()
+                                .is_some_and(|nodes| nodes.contains_key(name))
+                        {
+                            self.queues.track(key, name, event.topic_hash);
+                            let qos = ep.qos.as_ref();
+                            self.queues.depths(
+                                key,
+                                qos.and_then(|q| q.requested_depth()),
+                                qos.and_then(|q| q.keep_last_depth()).map(|d| d as u32),
+                            );
+                        }
+                        self.queues.take(key, stamp, event.monotonic_ns);
+                    }
+                }
                 match direction {
                     Direction::Pub => self.chains.publish(
                         node,
@@ -565,6 +599,7 @@ impl EndpointTracker {
     /// Match takes read before their publish; call after each drain pass.
     pub(crate) fn settle(&mut self, now_ns: u64) {
         self.chains.settle(now_ns);
+        self.queues.settle(now_ns);
         for (key, take_ns, latency_ns) in self.matcher.settle(now_ns) {
             if let Some(lat) = self
                 .live

@@ -111,8 +111,10 @@ impl InterceptionPlugin for TopicNamesPlugin {
         handle: usize,
         topic_hash: u64,
         qos: &rcl_interception_sys::qos::RmwQosProfile,
+        requested_depth: Option<usize>,
     ) {
-        let event = InterceptionEvent::endpoint_qos(handle as u64, topic_hash, qos);
+        let event =
+            InterceptionEvent::endpoint_qos(handle as u64, topic_hash, qos, requested_depth);
         crate::drop_counter::push_or_count(&mut self.producer.lock(), &event);
     }
 

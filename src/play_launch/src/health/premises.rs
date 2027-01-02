@@ -1193,6 +1193,7 @@ const FROM_EVENTS: &[&str] = &[
     "middleware_locks",
     CALLBACK_COSTS,
     SINGLE_LEVEL_LOCKS,
+    QUEUE_HOLDS,
 ];
 
 /// Events lost from the interceptor (P22): each ring's count by its node's
@@ -1243,7 +1244,8 @@ pub fn after_loss(premises: &mut [Premise], losses: &Losses) {
             p.detail.push_str(&why(lost));
         }
         for (node, n) in p.nodes.iter_mut().flat_map(|n| n.iter_mut()) {
-            let mine = losses.of(node);
+            // `queue_holds` keys a subscription `<member> <topic>`.
+            let mine = losses.of(node.split(' ').next().unwrap_or(node));
             if n.status == Status::Held && mine > 0 {
                 n.status = Status::Unknown;
                 n.detail.push_str(&why(mine));
@@ -1415,6 +1417,10 @@ impl Windows {
 
 /// The premise a run records for the stated execution times (#437).
 pub const CALLBACK_COSTS: &str = "callback_costs";
+
+/// #700: no sample a real-time subscription took from was missed with its
+/// queue at depth (`interception::queues`), judged per subscription.
+pub const QUEUE_HOLDS: &str = "queue_holds";
 
 /// No callback of a real-time node ran longer than the execution time the
 /// response-time analysis charges it (#437). Judged node by node, on the
@@ -1955,6 +1961,8 @@ pub fn conditions(premises: &[Premise]) -> Vec<Condition> {
         .filter(|p| {
             p.status != Status::Held
                 && p.premise != SINGLE_LEVEL_LOCKS
+                // Its own issues instead (`health::queues::conditions`).
+                && p.premise != QUEUE_HOLDS
                 && p.premise != DISPATCH_LAG
                 && p.premise != CLUSTER_INTERRUPTS
                 // One issue per pool instead (`sched::pool_conditions`).

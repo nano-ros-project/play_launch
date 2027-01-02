@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<!-- Queue overwrite (#700): a 100 Hz publisher, a depth-1 subscriber that
+     sleeps 50 ms per message, and a depth-10 one that keeps up; see the
+     script. -->
+<launch>
+  <executable cmd="python3 $(dirname)/../scripts/queue_probe.py pub" name="queue_pub"/>
+  <executable cmd="python3 $(dirname)/../scripts/queue_probe.py slow" name="queue_slow"/>
+  <executable cmd="python3 $(dirname)/../scripts/queue_probe.py fast" name="queue_fast"/>
+</launch>

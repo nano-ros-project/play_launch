@@ -2596,6 +2596,20 @@ held a callback for 692 ms.
   the route's assumption stays.
   A stated depth too small for a subscription that releases a path is
   `warning[queue-depth]`, on a chain or not, with or without the checker.
+  A run with interception on checks the same thing for each real-time
+  node's subscriptions. A sample is *missed* when the subscription later
+  takes a newer one from the same publisher and never took it. It was
+  missed with the queue *at depth* when at least as many newer samples, from
+  every publisher of the topic, were published before that take as the
+  queue keeps. Otherwise the queue was never full, and the sample was lost
+  on the way. `interception/queues.json` counts both per subscription, with
+  the depth the node requested and the depth the middleware granted. A miss
+  at depth is a `queue_overwrite` Health issue, and a granted depth below the
+  requested one is `queue_depth_clamped` (rmw_zenoh, for one, caps a request
+  at its ring). `premises.json` records `queue_holds` for each subscription.
+  It is not shown where the granted depth was not read, where a sample
+  carries no `header.stamp`, or where two publishers sent the same stamp, so
+  that one take matches no single publish.
 - A chain that passes through a node with no real-time schedule (a node
   `check` gives no response time) is written as a chain of routes
   (ros-contract's format 10): the run of hops before it, an *external leg*
