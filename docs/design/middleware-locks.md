@@ -695,6 +695,91 @@ Cyclone DDS (run `2027-01-01_20-54-03`) and Fast DDS with
 - `no_suspension` failed once, in one Fast DDS container (8 holds the holder
   blocked in), and held in every other container.
 
+**Who wakes a futex wait (#684).** ros-contract #239 proposes `unit: wait`
+with `signaled_by`, which needs the signalers observed rather than
+assumed. A measurement run now also names, for each futex wait of a planned
+thread that returned 0, the thread that woke it (`middleware_jobs.json`:
+each thread's `wakers`, `wakers_elsewhere`, `woken_unseen`, and the
+snapshot's `waker_source`).
+
+- **How.** A kprobe on `futex_wake_mark` (`mark_wake_futex` before 5.16,
+  where not inlined) runs in the waker's context, under the futex's lock,
+  when it takes a waiter off its queue. That covers `FUTEX_WAKE`,
+  `FUTEX_WAKE_BITSET`, `FUTEX_WAKE_OP` and the wake part of a requeue. The
+  waiter's slot records the current thread. The return is charged only
+  where it is 0; a timeout, `EAGAIN` or `EINTR` had no waker and is counted
+  with the returns as before (#692).
+- **No address pairing.** The waiter is found through the queue entry's
+  task, not the futex's address. So a `FUTEX_WAKE` of n releases n waiters,
+  each charged to the waker, and a waiter requeued to another address is
+  charged to whoever wakes it there, never to the thread that requeued it.
+  Two processes sharing a virtual address cannot be confused.
+- **Why not the wakeup tracepoint.** A first version read the waker at
+  `sched_wakeup`. The kernel traces that on the woken thread's CPU when it
+  was asleep on another one (`ttwu_queue_wakelist`), where the current
+  thread is not the waker. `sched_waking` runs in the waker's context, but a
+  waker takes the waiter off its futex before it wakes it, so a waiter that
+  notices before it sleeps returns 0 with no wakeup of its own. On
+  rt_av_demo under Cyclone, that left 11044 of 19259 returns of the
+  containers' executor threads unseen, and named threads of other users'
+  processes, which happened to run where the wakeup was traced. The probe has neither
+  gap. The helper falls back to `sched_waking`, and says so in
+  `waker_source`, where the kernel refuses to load the probe (its type
+  information lacks `struct futex_q`, or lays it out otherwise) and where
+  neither function attaches (absent, or inlined). Only a failure of the
+  system-call programs themselves stops a measurement. Under the fallback,
+  the returns it cannot see count as `woken_unseen`, never guessed.
+
+Kernel probe (`execution::futex_waker_probe`, ignored by default), host 118:
+one waker and one waiter, 100 wakes: all 100 charged to the waker. One
+`FUTEX_WAKE` of 2, 100 rounds: both waiters charged to it, 100 each. A
+waiter requeued by one thread and woken by another, 20 rounds: all 20 to
+the second. 20 timeouts and 20 `EAGAIN` returns: no waker. Negative
+control: charging every futex return, not only 0, fails the timeout case.
+
+**Cost.** Same host and method as above, CPU 47, 15 alternating rounds,
+paired medians against main's helper (`scripts/bpf_switch_cost/futex.c`,
+`futex_cost.py`). A hand-off (a `FUTEX_WAKE` that unqueues the other thread,
+its switch, and the waits around it) takes about 1.86 us with no program.
+The probe adds 141 ns (IQR 64) where the bench is not planned, which every
+process on the host pays, and 116 ns (IQR 54) where it is. It runs only
+where a futex wake unqueues a waiter, and only on a measurement run. The
+`sched_waking` fallback adds about 40 ns to every wakeup of the host
+instead (`drive.py`, IQR 23 to 39).
+
+**Results, rt_av_demo composed** (as above; runs `2027-01-02_08-21-43`,
+Cyclone DDS, and `2027-01-02_08-22-49`, Fast DDS over UDPv4; every return
+of 0 named, none unseen, no waker outside its process), summed over the
+three containers:
+
+| thread | woken | by |
+|---|---|---|
+| Cyclone `tev` | 211 | `recv` 190, `recvUC` 9, `gc` 6, `recvMC` 4, `dq.builtins` 2 |
+| Cyclone `dq.builtins` | 424 | `recv` 424 |
+| Cyclone `dq.user` | 17 | `gc` 17 |
+| Cyclone `gc` | 50 | `dq.builtins` 32, `dq.user` 18 |
+| Cyclone `rmw_create_n` | 59 | `dq.builtins` 47, `recvMC` 12 |
+| Cyclone executor threads | 19260 | `timer_alarm` 13751, `recvUC` 5505, `gc` 4 |
+| Fast DDS `ResourceEven` | 5795 | `UDPChannelRe-3` 3029, the executor 2755, `UDPChannelRe-2` 11 |
+| Fast DDS `rmw_fastrtps` | 24 | `UDPChannelRe-3` 24 |
+| Fast DDS executor threads | 19250 | `timer_alarm` 13745, `UDPChannelRe-3` 5505 |
+
+- The signalers are the receive threads (tasks already), the middleware's
+  own waiting threads (`dq.builtins`, `dq.user`, `gc`), and, for Fast DDS's
+  event thread, the container's executor thread (which of its calls signals
+  is not seen). The graph has
+  cycles (`gc` and `dq.user` wake each other), which ros-contract #239's
+  rule refuses, so those roles stay unstated unless the cycle is broken by a
+  timeout arm.
+- **Not covered.**
+  - Coalescing: a condition variable signaled while its waiter is busy
+    makes no system call, so the number of signals one wake served is not
+    seen, and neither is a per-signal cost.
+  - A wake that races the probe's attach, before the run starts.
+  - The PI futex operations (`FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`, the
+    requeue-PI pair): their waits are not candidate waits.
+  - `EINTR` is not in the probe, but takes the same branch as `EAGAIN`.
+
 ## 5. Prototype plan
 
 On host118 (no PREEMPT_RT), in this order, each its own PR:

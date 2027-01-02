@@ -50,6 +50,12 @@ pub struct Snapshot {
     /// Events of threads that found no free place and were not measured:
     /// above 0, not every thread is listed.
     pub clashes: u64,
+    /// Where each thread's futex wakers come from (#684): the kernel
+    /// function that takes a waiter off its futex (`futex_wake_mark`,
+    /// `mark_wake_futex`), or `sched_waking`, which misses a waiter that
+    /// noticed its wake before it slept (counted as `woken_unseen`).
+    #[serde(default)]
+    pub waker_source: String,
     pub processes: Vec<Process>,
 }
 
@@ -100,7 +106,27 @@ pub struct Thread {
     pub received: Vec<Received>,
     /// Messages on sockets past the four the programs keep.
     pub received_elsewhere: u64,
+    /// Who woke its futex waits that returned 0 (#684), most first; a wait
+    /// that timed out or failed had no waker and is not counted here.
+    #[serde(default)]
+    pub wakers: Vec<WakerOf>,
+    /// Wakes by wakers past the eight the programs keep.
+    #[serde(default)]
+    pub wakers_elsewhere: u64,
+    /// Returns of 0 no wakeup was seen for.
+    #[serde(default)]
+    pub woken_unseen: u64,
     pub cuts: Vec<Cut>,
+}
+
+/// One thread that woke a thread's futex waits (#684), named as the kernel
+/// names it at the reading (empty where it has exited).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakerOf {
+    pub tid: u32,
+    pub process: u32,
+    pub comm: String,
+    pub wakes: u64,
 }
 
 /// Messages received on one descriptor, and what its port is by the RTPS
@@ -234,6 +260,22 @@ pub fn assemble(
                             })
                             .collect(),
                         received_elsewhere: t.received_elsewhere,
+                        wakers: {
+                            let mut w: Vec<WakerOf> = t
+                                .wakers
+                                .iter()
+                                .map(|w| WakerOf {
+                                    tid: w.tid,
+                                    process: w.process,
+                                    comm: sys.comm(w.process, w.tid),
+                                    wakes: w.wakes,
+                                })
+                                .collect();
+                            w.sort_by_key(|w| (std::cmp::Reverse(w.wakes), w.tid));
+                            w
+                        },
+                        wakers_elsewhere: t.wakers_elsewhere,
+                        woken_unseen: t.woken_unseen,
                         cuts: t.cuts.clone(),
                     })
                     .collect(),
@@ -418,6 +460,7 @@ mod tests {
                 },
             ],
             clashes: 0,
+            ..Default::default()
         };
         let planned = [Planned {
             pid: 10,
@@ -450,6 +493,50 @@ mod tests {
                 SocketKind::Unknown
             ]
         );
+    }
+
+    /// #684: a thread's futex wakers reach `middleware_jobs.json`, named and
+    /// most first, with what no place was left for and what was not seen.
+    #[test]
+    fn a_threads_wakers_are_named_most_first() {
+        use crate::execution::cpu_watch::protocol::Waker;
+        let jobs = Jobs {
+            threads: vec![ThreadJobs {
+                tid: 11,
+                process: 10,
+                wakers: vec![
+                    Waker {
+                        tid: 12,
+                        process: 10,
+                        wakes: 3,
+                    },
+                    Waker {
+                        tid: 40,
+                        process: 20,
+                        wakes: 9,
+                    },
+                ],
+                wakers_elsewhere: 2,
+                woken_unseen: 1,
+                ..Default::default()
+            }],
+            clashes: 0,
+            ..Default::default()
+        };
+        let planned = [Planned {
+            pid: 10,
+            member: "/a".into(),
+            tids: [11].into(),
+        }];
+        let out = assemble(&jobs, &planned, &[], &Fake);
+        let t = &out[0].threads[0];
+        let named: Vec<_> = t
+            .wakers
+            .iter()
+            .map(|w| (w.tid, w.process, w.comm.as_str(), w.wakes))
+            .collect();
+        assert_eq!(named, [(40, 20, "t40", 9), (12, 10, "t12", 3)]);
+        assert_eq!((t.wakers_elsewhere, t.woken_unseen), (2, 1));
     }
 }
 

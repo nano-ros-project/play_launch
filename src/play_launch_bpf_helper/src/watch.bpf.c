@@ -359,6 +359,8 @@ struct cut {
 	u64 ret_error;
 };
 
+#define WAKERS 8
+
 struct call {
 	u32 tid;
 	u32 tgid;
@@ -375,6 +377,19 @@ struct call {
 	u64 fd_received[FDS];
 	u64 fd_overflow;  /* messages on a descriptor no place was left for */
 	struct cut cut[CANDIDATES];
+	/* Who woke its futex waits (#684). `jobs_wakeup` names the thread that
+	 * woke it while it was in a futex wait; a return of 0, the only one a
+	 * wake gives, is charged to that thread. The kernel wakes from the
+	 * waker's own context (futex_wake's wake_q, a requeue's later wake, an
+	 * unlock_pi), so the waker is whoever runs then, whichever address it
+	 * acted on, and each waiter one FUTEX_WAKE releases is charged to it. */
+	u32 woken_by;     /* the thread that woke the wait in progress, 0 none */
+	u32 woken_by_tgid;
+	u32 waker_tid[WAKERS];
+	u32 waker_tgid[WAKERS];
+	u64 waker_count[WAKERS];
+	u64 waker_overflow;   /* wakes by a waker no place was left for */
+	u64 waker_unknown;    /* returns of 0 no wakeup was seen for */
 };
 
 struct {
@@ -575,6 +590,7 @@ int jobs_enter(u64 *ctx)
 	c->calls++;
 	c->nr = nr;
 	c->cand = cand;
+	c->woken_by = 0;
 	c->enter = now;
 	c->fd = cand >= 1 && cand <= 3 ? (s32)ARG0(regs) : -1;
 	if (!cand) {
@@ -599,6 +615,48 @@ int jobs_enter(u64 *ctx)
 			u->calls_max = n;
 	}
 	return 0;
+}
+
+/* The thread's slot if it has one; never takes a free one. */
+static __attribute__((always_inline)) struct call *call_find(u32 tid, u32 tgid)
+{
+	u32 i;
+	struct call *c, *found = 0;
+
+#pragma unroll
+	for (i = 0; i < CALL_PROBES; i++) {
+		u32 k = (tid + i) & (CALL_SLOTS - 1);
+
+		if (found)
+			continue;
+		c = bpf_map_lookup_elem(&calls, &k);
+		if (c && c->tid == tid && c->tgid == tgid)
+			found = c;
+	}
+	return found;
+}
+
+static __attribute__((always_inline)) void charge_waker(struct call *c)
+{
+	u32 i, at = WAKERS, tid = c->woken_by, tgid = c->woken_by_tgid;
+
+	if (!tid) {
+		c->waker_unknown++;
+		return;
+	}
+#pragma unroll
+	for (i = 0; i < WAKERS; i++)
+		if (at == WAKERS && ((c->waker_tid[i] == tid && c->waker_tgid[i] == tgid) ||
+				     !c->waker_tid[i]))
+			at = i;
+	if (at < WAKERS) {
+		c->waker_tid[at] = tid;
+		c->waker_tgid[at] = tgid;
+		c->waker_count[at]++;
+	} else {
+		c->waker_overflow++;
+	}
+	c->woken_by = 0;
 }
 
 SEC("tp_btf/sys_exit")
@@ -640,6 +698,11 @@ int jobs_exit(u64 *ctx)
 			u->ret_timed_out++;
 		else
 			u->ret_error++;
+		/* A futex wait that returned 0 was woken by another thread's wake;
+		 * a timeout, EAGAIN or EINTR had no waker, and is counted above
+		 * only. */
+		if (k == 11 && ret == 0)
+			charge_waker(c);
 		/* recvmsg, recvfrom: one message a return; recvmmsg: its count. */
 		if (ret > 0 && k < 3) {
 			u64 n = k == 2 ? (u64)ret : 1;
@@ -663,6 +726,72 @@ int jobs_exit(u64 *ctx)
 	}
 out:
 	c->enter = 0;
+	return 0;
+}
+
+/* include/linux/futex.h's private struct futex_q: the queued waiter. */
+struct futex_q {
+	struct task_struct *task;
+} __attribute__((preserve_access_index));
+
+static long (*bpf_probe_read_kernel)(void *dst, u32 size, const void *src) = (void *)113;
+
+static __attribute__((always_inline)) void name_waker(u32 tid, u32 tgid)
+{
+	struct call *c;
+	u64 id;
+
+	if (!is_planned(tgid))
+		return;
+	c = call_find(tid, tgid);
+	if (!c || !c->enter || c->cand != 12)
+		return;
+	id = bpf_get_current_pid_tgid();
+	c->woken_by_tgid = id >> 32;
+	c->woken_by = (u32)id;
+}
+
+/* Who wakes a planned thread in a futex wait (#684), where the kernel lets
+ * a probe on the step that wakes it: futex_wake_mark (from 5.16;
+ * mark_wake_futex before) takes a waiter off its futex, in the waker's
+ * context and under the futex's lock, for FUTEX_WAKE, WAKE_BITSET, WAKE_OP
+ * and the wake part of a requeue. It runs before the waiter can see itself
+ * woken, so a waiter that notices before it sleeps, and returns 0 with no
+ * wakeup of its own, is still charged. */
+SEC("kprobe/futex_wake_mark")
+int jobs_wake_mark(struct pt_regs *regs)
+{
+	struct futex_q *q = (struct futex_q *)ARG1(regs);
+	struct task_struct *p = 0;
+	int tid = 0, tgid = 0;
+
+	if (bpf_probe_read_kernel(&p, sizeof(p), &q->task) || !p)
+		return 0;
+	if (bpf_probe_read_kernel(&tid, sizeof(tid), &p->pid) ||
+	    bpf_probe_read_kernel(&tgid, sizeof(tgid), &p->tgid))
+		return 0;
+	name_waker(tid, tgid);
+	return 0;
+}
+
+/* Where that probe cannot attach: who wakes a planned thread in a futex
+ * wait (#684), from its wakeup. sched_waking runs at
+ * the start of try_to_wake_up, in the waker's context, so the current thread
+ * is the waker. sched_wakeup would not do: for a thread asleep on another
+ * CPU the kernel queues the wakeup there (ttwu_queue_wakelist) and traces
+ * sched_wakeup from that CPU, where the current thread is whatever ran
+ * there, often the idle task. A wakeup from interrupt context (a wait's
+ * timeout) names whatever ran; its wait returns -ETIMEDOUT, which is not
+ * charged. The last wakeup before the return wins, so a spurious one is
+ * replaced by the wake that unqueued the wait. A waker takes the waiter off
+ * its futex before it wakes it, so a waiter that notices before it sleeps
+ * returns 0 with no wakeup seen: counted as `waker_unknown`, never guessed. */
+SEC("tp_btf/sched_waking")
+int jobs_wakeup(u64 *ctx)
+{
+	struct task_struct *p = (struct task_struct *)ctx[0];
+
+	name_waker(p->pid, p->tgid);
 	return 0;
 }
 

@@ -54,6 +54,12 @@ pub struct Jobs {
     /// Events (system calls, switches) of threads that found no free
     /// place and were not measured: above 0, the list is not every thread.
     pub clashes: u64,
+    /// Where `ThreadJobs::wakers` come from (#684): the kernel function that
+    /// takes a waiter off its futex (`futex_wake_mark`, `mark_wake_futex`),
+    /// or `sched_waking`, which misses a waiter that noticed its wake before
+    /// it slept (those count as `woken_unseen`).
+    #[serde(default)]
+    pub waker_source: String,
 }
 
 /// One thread of a planned process.
@@ -72,8 +78,30 @@ pub struct ThreadJobs {
     pub received_on: Vec<(u32, u64)>,
     #[serde(default)]
     pub received_elsewhere: u64,
+    /// Who woke its futex waits that returned 0 (#684): each waker thread
+    /// and how many of its waits it woke, at most eight (the rest in
+    /// `wakers_elsewhere`). A wait that timed out, or failed, had no waker
+    /// and is not here.
+    #[serde(default)]
+    pub wakers: Vec<Waker>,
+    #[serde(default)]
+    pub wakers_elsewhere: u64,
+    /// Returns of 0 for which no wakeup was seen (the wake came before the
+    /// measurement attached, or none was traced).
+    #[serde(default)]
+    pub woken_unseen: u64,
     /// For each candidate call it made: the jobs that call would cut.
     pub cuts: Vec<Cut>,
+}
+
+/// One thread that woke another's futex waits (#684).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waker {
+    pub tid: u32,
+    /// Its process: another process can wake a shared futex.
+    pub process: u32,
+    /// The waits of the woken thread it ended.
+    pub wakes: u64,
 }
 
 /// The jobs one candidate call cuts a thread's time into: each from a return
