@@ -1432,6 +1432,9 @@ struct Builder<'a> {
     ceiling_lock: std::cell::Cell<bool>,
     /// The locks the terms list, on each CPU where a wait for one has a bound.
     stated_locks: std::cell::RefCell<BTreeMap<u32, StatedLocks>>,
+    /// Each CPU whose case leaves out a less urgent pool (#35), with what it
+    /// left out.
+    beside_pools: std::cell::RefCell<Vec<(Option<u32>, Vec<String>)>>,
     /// The premises of the cases that state a lock.
     lock_premises: std::cell::RefCell<BTreeSet<&'static str>>,
     /// As [`Responses::pool_cases`] and [`Responses::pool_unwritten`].
@@ -2020,6 +2023,7 @@ impl<'a> Builder<'a> {
             set_late: Default::default(),
             ceiling_lock: Default::default(),
             stated_locks: Default::default(),
+            beside_pools: Default::default(),
             lock_premises: Default::default(),
             pool_cases: Default::default(),
             pool_unwritten: Default::default(),
@@ -2166,13 +2170,18 @@ impl<'a> Builder<'a> {
         // released periodically, of a known cost. A thread of several
         // callbacks in rclcpp's order waits a pass, and a priority with two
         // threads of several is stated at one rank (ros-contract #232).
+        // A pool below every other task is left out of the case (#35); one
+        // that is not keeps the CPU from it, named so.
+        let pool_why = beside_pool(core).err();
         let unfit = core.threads.iter().find_map(|t| {
             if t.dispatch == Dispatch::Pooled {
-                return Some(format!(
-                    "{} is a multi-threaded executor, which is analysed by standard \
-                     analysis and not proved",
-                    t.name
-                ));
+                return Some(pool_why.clone().unwrap_or_else(|| {
+                    format!(
+                        "{} is a multi-threaded executor, which is analysed by standard \
+                         analysis and not proved",
+                        t.name
+                    )
+                }));
             }
             // What keeps a callback from the certificate, named as it is
             // (#486).
@@ -4472,6 +4481,45 @@ impl<'a> Builder<'a> {
         // releases with what sends it and how long the message takes.
         let mut parts: Vec<Part> = Vec::new();
         for (c, core) in cores.iter().enumerate() {
+            // The threads more urgent than a pool on this CPU are stated
+            // without it (#35, nros 241's ruling); the pool's own work is
+            // never stated here.
+            let beside;
+            let mut beside_refused = None;
+            let core = match beside_pool(core) {
+                Ok(None) => core,
+                Ok(Some((rest, pooled))) => {
+                    let mut rows = self.rows.borrow_mut();
+                    let mut messages = self.messages.borrow_mut();
+                    for t in core
+                        .threads
+                        .iter()
+                        .filter(|t| t.dispatch == Dispatch::Pooled)
+                    {
+                        for cb in &t.callbacks {
+                            messages.remove(&cb.name);
+                            if let Some((_, why)) = rows.get_mut(&cb.name)
+                                && why.is_none()
+                            {
+                                *why = Some(format!(
+                                    "{} is a multi-threaded executor, which is analysed by \
+                                     standard analysis and not proved",
+                                    t.name
+                                ));
+                            }
+                        }
+                    }
+                    drop((rows, messages));
+                    self.beside_pools.borrow_mut().push((cpus[c], pooled));
+                    beside = rest;
+                    &beside
+                }
+                // Refused once its rows are noted, below.
+                Err(why) => {
+                    beside_refused = Some(why);
+                    core
+                }
+            };
             let stated = found.stated(core);
             // Each late-set timer the case can state (#220): its section and
             // the jitter it has besides, while its lateness stays below its
@@ -4558,6 +4606,23 @@ impl<'a> Builder<'a> {
                     *m = Message::Unstated;
                 }
             }
+            // A pool that is not below every task keeps the CPU from a case,
+            // charged there by standard analysis, which is not proved (#35).
+            if let Some(why) = beside_refused {
+                let mut rows = self.rows.borrow_mut();
+                let mut messages = self.messages.borrow_mut();
+                for cb in core.threads.iter().flat_map(|t| &t.callbacks) {
+                    // Its message's releases are then not all that keeps it
+                    // from a proof, and no case is written to claim it.
+                    messages.remove(&cb.name);
+                    if let Some((_, w)) = rows.get_mut(&cb.name)
+                        && w.is_none()
+                    {
+                        *w = Some(why.clone());
+                    }
+                }
+                continue;
+            }
             let core = &stated;
             // The bounded verdicts as a case ros-contract's Lean checker reads: the
             // premises are the run's to keep, so stated false here.
@@ -4571,27 +4636,6 @@ impl<'a> Builder<'a> {
             };
             if late.is_some() {
                 // Its releases are calculated, and no proof covers that yet.
-                continue;
-            }
-            // A pool's work on this CPU is charged by standard analysis (#35),
-            // so nothing on it is proved.
-            if let Some(pool) = core.loads.iter().find(|l| l.name.contains(pool::WORK)) {
-                let mut rows = self.rows.borrow_mut();
-                let mut messages = self.messages.borrow_mut();
-                for cb in core.threads.iter().flat_map(|t| &t.callbacks) {
-                    // Its message's releases are then not all that keeps it
-                    // from a proof, and no case is written to claim it.
-                    messages.remove(&cb.name);
-                    if let Some((_, why)) = rows.get_mut(&cb.name)
-                        && why.is_none()
-                    {
-                        *why = Some(format!(
-                            "{} is charged on this CPU by standard analysis, which is not \
-                             proved",
-                            pool.name
-                        ));
-                    }
-                }
                 continue;
             }
             // The callbacks a stream tree bounds (#663): their claims are the
@@ -5265,6 +5309,68 @@ fn withhold_pool_bounds(builder: &Builder<'_>, out: &mut Responses) {
         p.kind = Kind::NotBounded;
         p.message = None;
     }
+}
+
+/// A CPU's core without the less urgent pools on it, for its case (#35),
+/// with the names of what was left out: `Ok(None)` where no pool is on it.
+///
+/// nros 241's ruling on play_launch #35 (2027-01-02): a format 1 case may
+/// leave out a less urgent pool, pinned or not, as it leaves out any less
+/// urgent thread, where
+/// 1. every worker is strictly less urgent than every task of the case, so
+///    nothing raises a worker above them. A lock a worker shares with a task
+///    is charged by its protocol, as for any thread: the core's lock
+///    blocking was judged with the pool among the CPU's takers
+///    (`Host::locks_on`), and a lock a pool free on several CPUs takes here
+///    names it as a taker on no CPU, which leaves the blocking missing;
+/// 2. the pool's ready-set lock and wake-up handshake, userspace sections
+///    preemptible under `SCHED_FIFO`, are not charged: the core's blocking
+///    is the host's and the lock protocol's, never a pool section (which
+///    only the pool's own serialised core charges, `pool::serialized`);
+/// 3. the reschedule interrupts its wake-ups send here are per-CPU
+///    interrupt sources, the interrupts rule's, not folded into blocking.
+///
+/// `Err` names what keeps the CPU from a case: a task at or below a pool.
+pub(crate) fn beside_pool(core: &Core) -> Result<Option<(Core, Vec<String>)>, String> {
+    let pooled = |t: &Thread| t.dispatch == Dispatch::Pooled;
+    let work = |l: &Load| l.name.contains(pool::WORK);
+    // Each pool item with its priority.
+    let pools: Vec<(&str, i32)> = core
+        .threads
+        .iter()
+        .filter(|t| pooled(t))
+        .map(|t| (t.name.as_str(), t.priority))
+        .chain(
+            core.loads
+                .iter()
+                .filter(|l| work(l))
+                .map(|l| (l.name.as_str(), l.above.unwrap_or(i32::MAX))),
+        )
+        .collect();
+    let Some(&(top, urgent)) = pools.iter().max_by_key(|(_, p)| *p) else {
+        return Ok(None);
+    };
+    let rest: Vec<&Thread> = core.threads.iter().filter(|t| !pooled(t)).collect();
+    if rest.is_empty() {
+        return Err(format!(
+            "{top} is a multi-threaded executor, which is analysed by standard analysis and \
+             not proved, and nothing on this CPU is more urgent than it"
+        ));
+    }
+    if let Some(t) = rest.iter().find(|t| t.priority <= urgent) {
+        return Err(format!(
+            "{top} is charged on this CPU by standard analysis, which is not proved: it runs at \
+             priority {urgent}, and {} at priority {} is not more urgent than it",
+            t.name, t.priority
+        ));
+    }
+    let mut out = core.clone();
+    out.threads.retain(|t| !pooled(t));
+    out.loads.retain(|l| !work(l));
+    Ok(Some((
+        out,
+        pools.iter().map(|(n, _)| n.to_string()).collect(),
+    )))
 }
 
 /// What a pool's bound assumes where no callback of it can starve (#572).
@@ -13185,6 +13291,29 @@ overrides:
         );
     }
 
+    /// #35: the CPU's case claims only callbacks of `above`, and no task of
+    /// it is a callback of `pool`.
+    fn above_a_pool(r: &Responses, above: &[&str], pool: &[&str]) {
+        let of = |n: &str, nodes: &[&str]| nodes.iter().any(|p| n.starts_with(&format!("{p}/")));
+        assert!(!r.cases.is_empty(), "no case");
+        for (case, names) in &r.cases {
+            assert!(
+                !names.iter().any(|n| of(n, pool)),
+                "a pool's callback is stated: {names:?}"
+            );
+            for c in &case.claims {
+                let n = &names[c.task as usize];
+                assert!(of(n, above), "{n} is claimed: {names:?}");
+            }
+        }
+        assert!(
+            r.cases
+                .iter()
+                .any(|(c, n)| c.claims.iter().any(|c| of(&n[c.task as usize], above))),
+            "nothing above the pool is claimed"
+        );
+    }
+
     fn kind(r: &Responses, node: &str) -> Kind {
         r.paths
             .iter()
@@ -17978,10 +18107,163 @@ overrides:
         assert_eq!(ms(&r, "/brake"), Some(19.07));
     }
 
+    /// #35, nros 241's ruling: a CPU's case leaves out a less urgent pool
+    /// and claims what is above it, which the real checker proves. Controls
+    /// for each condition: a thread at the pool's priority, or below it,
+    /// keeps the CPU from a case, naming the pool; a lock without a protocol
+    /// is still charged (withheld), pool or not; and no pool section is
+    /// charged as blocking on the case.
+    #[test]
+    fn a_case_leaves_out_a_pool_only_below_every_task() {
+        let contract = CONTRACT.replace(
+            "  detect:\n",
+            "  detect:\n    concurrency: { exclusive: [] }\n",
+        );
+        let q = quiet();
+        let mut host: Vec<&str> = q.iter().map(String::as_str).collect();
+        host.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let r = run(LAUNCH, &contract, PLAN, &host, false);
+        above_a_pool(&r, &["/lidar"], &["/detect"]);
+        // Condition 2: the case's blocking is the host's and the lock
+        // protocol's, never the pool's hand-off or a worker's wake-up.
+        for (case, _) in &r.cases {
+            let json = serde_json::to_value(case).unwrap();
+            for claim in json["claims"].as_array().unwrap() {
+                assert_eq!(claim["found"]["blocking"], 0, "{json}");
+            }
+        }
+        // Condition 1: detect at brake's priority (25) is not below every
+        // task, and neither is brake below it: no case, the pool named.
+        for (plan, why) in [
+            (
+                PLAN.replace("priority: 20,", "priority: 25,"),
+                "at priority 25 is not more urgent",
+            ),
+            (
+                PLAN.replace("priority: 20,", "priority: 27,"),
+                "at priority 25 is not more urgent",
+            ),
+        ] {
+            let x = run(LAUNCH, &contract, &plan, &host, false);
+            assert!(x.cases.is_empty(), "{why}: {}", x.certificates().unwrap());
+            assert!(
+                matches!(kind(&x, "/lidar"), Kind::Bounded { why: w, .. } if w.contains(why) && w.contains("/detect")),
+                "{:?}",
+                kind(&x, "/lidar")
+            );
+        }
+        // A lock without a protocol: nothing on the CPU has a bound to state.
+        let none: Vec<String> = q
+            .iter()
+            .map(|t| t.replace("protocol: ceiling", "protocol: none"))
+            .collect();
+        assert_ne!(none, q);
+        let mut without: Vec<&str> = none.iter().map(String::as_str).collect();
+        without.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let x = run(LAUNCH, &contract, PLAN, &without, false);
+        assert!(x.cases.is_empty(), "{}", x.certificates().unwrap());
+        assert_eq!(figure(&x, "/lidar"), None, "{}", x.render());
+        // A ceiling lock stated as one (`longest`): every thread, the pool's
+        // workers among them, is taken to hold it at most that long, so the
+        // case charges it, pool or not.
+        let ceiling: Vec<String> = q
+            .iter()
+            .map(|t| {
+                t.replace(
+                    "middleware_locks: { longest: 0us",
+                    "middleware_locks: { longest: 40us",
+                )
+                .replace("protocol: ceiling }", "protocol: ceiling, nested: false }")
+            })
+            .collect();
+        assert_ne!(ceiling, q);
+        let mut with: Vec<&str> = ceiling.iter().map(String::as_str).collect();
+        with.push("terms:\n  executor_handoff: { longest: 100us, source: test }\n");
+        let l = run(LAUNCH, &contract, PLAN, &with, false);
+        above_a_pool(&l, &["/lidar"], &["/detect"]);
+        let blocking: Vec<u64> = l
+            .cases
+            .iter()
+            .flat_map(|(c, _)| {
+                serde_json::to_value(c).unwrap()["claims"]
+                    .as_array()
+                    .unwrap()
+                    .clone()
+            })
+            .map(|c| c["found"]["blocking"].as_u64().unwrap())
+            .collect();
+        assert!(
+            !blocking.is_empty() && blocking.iter().all(|&b| b == 40_000),
+            "the lock's hold: {blocking:?}"
+        );
+        // Locks stated one by one, each process's taken by its executor and
+        // its middleware thread (which runs at its process's priority). The
+        // pool's own middleware thread is then a task at the pool's priority,
+        // so on one CPU the case is refused by condition 1, naming the pool.
+        let listed = |plan: &str| {
+            let terms = listed_terms("ceiling", ", nested: false", [30, 20, 25]).replacen(
+                "terms:\n",
+                "terms:\n  executor_handoff: { longest: 100us, source: test }\n",
+                1,
+            );
+            let host = [hosts::model("6.8.0-rt", true, -1), terms];
+            let host: Vec<&str> = host.iter().map(String::as_str).collect();
+            run(LAUNCH, &contract, plan, &host, false)
+        };
+        let one = listed(PLAN);
+        assert!(one.cases.is_empty(), "{}", one.certificates().unwrap());
+        assert!(
+            matches!(kind(&one, "/lidar"), Kind::Bounded { why, .. }
+                if why.contains("/detect#rx at priority 20 is not more urgent")),
+            "{:?}",
+            kind(&one, "/lidar")
+        );
+        // A pool free on CPUs 2 and 3 is a thread of no one CPU, so a lock it
+        // takes with a thread on CPU 2 has no bound there: the CPU's
+        // blocking is missing and it has no case, never one with that lock
+        // at 0.
+        let spread = PLAN.replace("priority: 20, core: 2,", "priority: 20, cpus: [2, 3],");
+        assert_ne!(spread, PLAN);
+        let x = listed(&spread);
+        assert!(x.cases.is_empty(), "{}", x.certificates().unwrap());
+        assert!(
+            x.render()
+                .contains("/detect takes it, and is not a real-time thread"),
+            "{}",
+            x.render()
+        );
+        let Some(exe) = real_checker("a_case_leaves_out_a_pool_only_below_every_task") else {
+            return;
+        };
+        // The checker accepts the charged hold, and lidar is proved with it.
+        let mut checked_locks = l.clone();
+        checked_locks.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(
+            matches!(kind(&checked_locks, "/lidar"), Kind::Proved { .. }),
+            "{:?} {:?}",
+            kind(&checked_locks, "/lidar"),
+            checked_locks.lean
+        );
+        let mut checked = r.clone();
+        checked.check_with_lean(&Checker::Found(exe));
+        assert!(
+            matches!(kind(&checked, "/lidar"), Kind::Proved { .. }),
+            "{:?} {:?}",
+            kind(&checked, "/lidar"),
+            checked.lean
+        );
+        assert!(
+            !matches!(kind(&checked, "/detect"), Kind::Proved { .. }),
+            "{:?}",
+            kind(&checked, "/detect")
+        );
+    }
+
     /// #35: a node that states `concurrency:` can only run on an executor with
     /// several threads, so on its CPU it is a pool: bounded with the workers'
     /// hand-off stated, NOT BOUNDED naming the term without it, and never in
-    /// a certificate. It used to be refused outright.
+    /// a certificate, which states only what is above it. It used to be
+    /// refused outright.
     #[test]
     fn a_node_that_states_concurrency_is_a_pool() {
         let contract = CONTRACT.replace(
@@ -18010,8 +18292,8 @@ overrides:
             pooled > single && pooled <= single + 0.5,
             "a hand-off on each run in the window: {pooled} against {single}"
         );
-        // Nothing else on CPU 2 is certified either: the pool's work delays it.
-        assert!(r.cases.is_empty(), "{}", r.certificates().unwrap());
+        // On CPU 2 only what is above the pool is claimed, without it (#35).
+        above_a_pool(&r, &["/lidar"], &["/detect"]);
         assert!(
             !plain.cases.is_empty(),
             "the same plan without a pool is stated"
@@ -18340,8 +18622,16 @@ overrides:
         // detect's window was 16.1 and the jitter passed a period). With
         // detect's window at 16.1 again (#594), so is brake's: 8.0 ms.
         assert_eq!(figure(&r, "/brake"), Some(8.0));
-        // Nothing on CPU 2, which carries the pool's work, is certified.
-        assert!(r.cases.is_empty(), "{}", r.certificates().unwrap());
+        // On CPU 2, which carries the pool's work, the case leaves the pool
+        // out (#35). brake, released by the pool's message, is claimed only in
+        // the copy with its releases as given, whose arithmetic is all the
+        // checker judges, so it is not proved.
+        above_a_pool(&r, &["/lidar", "/brake"], &["/detect"]);
+        assert!(
+            !matches!(kind(&r, "/brake"), Kind::Proved { .. }),
+            "{:?}",
+            kind(&r, "/brake")
+        );
         // brake on a CPU outside the pool's set: its release comes from the
         // pool's bound, which nothing proves, so brake is not proved either,
         // though the core states it a period and a jitter (#527).
@@ -19070,11 +19360,8 @@ overrides:
             Some(15.2),
             "15 ms, and 100 us for each of two runs"
         );
-        assert!(
-            r.cases.is_empty(),
-            "no certificate states a pool: {}",
-            r.certificates().unwrap()
-        );
+        // No certificate states the pool; lidar, above it, is (#35).
+        above_a_pool(&r, &["/lidar"], &["/detect", "/brake"]);
         // In a process of its own, `component_node` runs a pool too.
         let r = of("component_container_mt", true, false);
         assert!(missing(&r, "/brake")[0].contains("terms.executor_handoff"));

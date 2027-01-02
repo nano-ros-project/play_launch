@@ -1867,9 +1867,11 @@ mod tests {
     }
 
     /// #35: a thread of several workers is standard analysis, not proved, so
-    /// no certificate states it, nor anything else on its CPU, which its work
-    /// delays. One callback on one thread is what a certificate states best,
-    /// so it is refused even then.
+    /// no certificate states it. One callback on one thread is what a
+    /// certificate states best, so it is refused even then. (The resolver
+    /// leaves a pool below every other task out of its CPU's core before it
+    /// asks for a case, `sched_rta::beside_pool`; this refusal is the engine's
+    /// guard that a pool never reaches a case.)
     #[test]
     fn a_certificate_never_carries_a_pooled_thread() {
         let mut pooled = thread("pool", 5, 1, 4, 0);
