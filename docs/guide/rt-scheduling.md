@@ -2144,6 +2144,18 @@ not backed by that run. Nothing here needs root; whether a line is one the
 kernel will not move at all (a per-queue interrupt) is only readable as root,
 and is reported as unknown otherwise.
 
+**In the certificate.** `check --explain` writes the pool case with
+`confined: true` as a stated assumption where no run is given, and says
+`confined: stated, no run`. With `--against <run>`, the run's reading of that
+pool's own CPUs decides, and the stated value is never used:
+- `false` where the run read a line on two or more of them, so the checker
+  does not certify the pool;
+- left out, "not known", where the run did not read that pool or could not
+  read a line's allowed CPUs;
+- `true` only where every reading held, said as `probed`.
+
+One pool's failure does not touch another pool's case.
+
 rclcpp's own `component_container_mt`, and any container play_launch does not
 pin, keeps the stock rule, and what follows applies to it.
 

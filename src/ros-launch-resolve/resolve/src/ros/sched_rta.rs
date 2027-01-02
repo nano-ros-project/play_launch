@@ -918,6 +918,10 @@ pub struct Responses {
     pub pool_unwritten: Vec<(String, String)>,
     /// What the checker said of each pool case, by its thread.
     pub pool_verdicts: Vec<(String, PoolVerdict)>,
+    /// Where each pool case's `confined` came from, by its thread (#694):
+    /// probed by a run given with `--against`, and what it read. Absent
+    /// for a case written with no run, whose `true` is stated.
+    pub pool_confined: BTreeMap<String, String>,
     /// Each core below a pool case's pool, on one CPU of its set, as a
     /// below-pool case (format 14), with the callback of each task.
     pub below_cases: Vec<(BelowCase, Vec<String>)>,
@@ -993,6 +997,28 @@ const CLUSTER_INTERRUPTS_PREMISE: &str = "cluster_interrupts";
 /// One that no proof needs: the figures that count a callback's runs one by one,
 /// in the order their messages were sent (`Analysis::shorter`, #359).
 const RUN_ORDER: &str = "message_order";
+/// A CPU set as the kernel writes one: `0-1,4`.
+fn cpu_list(cpus: &BTreeSet<u32>) -> String {
+    let c: Vec<u32> = cpus.iter().copied().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < c.len() {
+        let mut j = i;
+        while j + 1 < c.len() && c[j + 1] == c[j] + 1 {
+            j += 1;
+        }
+        out.push(if j == i {
+            c[i].to_string()
+        } else {
+            format!("{}-{}", c[i], c[j])
+        });
+        i = j + 1;
+    }
+    out.join(",")
+}
+
+/// A pinned pool's format 11 `confined`, read at run time (#694).
+const POOL_CONFINED_PREMISE: &str = "pool_confined";
 /// A bound rests on it where the terms list the middleware's plain locks
 /// (`Responses::plain_lock`); evidence only elsewhere (play_launch #124 B).
 const SINGLE_LEVEL_PREMISE: &str = "single_level_locks";
@@ -1045,6 +1071,29 @@ struct RunPremise {
     /// `cluster_interrupts` only.
     #[serde(default)]
     interrupts: Option<RunInterrupts>,
+    /// `pool_confined` only (#694): each pinned pool's readings.
+    #[serde(default)]
+    pools: Option<Vec<RunPool>>,
+}
+
+/// One pinned pool's `pool_confined` readings (#694).
+#[derive(Debug, serde::Deserialize)]
+struct RunPool {
+    cpus: Vec<u32>,
+    #[serde(default)]
+    readings: u64,
+    /// Lines that could run on two or more CPUs of the set, each with them.
+    #[serde(default)]
+    spanning: Vec<(RunIrqLine, Vec<u32>)>,
+    /// Lines whose allowed CPUs could not be read.
+    #[serde(default)]
+    unread: Vec<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct RunIrqLine {
+    irq: u32,
+    name: String,
 }
 
 /// One thread a dispatch-lag measurement run timed (#653).
@@ -5560,8 +5609,10 @@ pub enum PoolVerdict {
 
 /// What a certified pool case takes on trust (format 11's `assumed`).
 pub(crate) const POOL_CASE_ASSUMES: &str = "ASSUMED: its dispatch as play_launch_container's \
-     test_fair_dispatch pins it, the plan's SCHED_FIFO, fixed and confined set and no \
-     throttling, which the run's schedule audit reads back, and the releases its messages state";
+     test_fair_dispatch pins it, the plan's SCHED_FIFO, fixed set and no throttling, which the \
+     run's schedule audit reads back, its set confined (no device interrupt can run on two or \
+     more of its CPUs), stated where no run was given with --against and probed where one was \
+     (play_launch's pool_confined), and the releases its messages state";
 
 /// What a pinned pool's bound rests on (#572): its executor's dispatch,
 /// pinned as work-conserving by a test, which is no proof of the bound.
@@ -6942,6 +6993,7 @@ impl Responses {
                             && q.premise != TIES_PREMISE
                             && q.premise != DISPATCH_LAG_PREMISE
                             && q.premise != CLUSTER_INTERRUPTS_PREMISE
+                            && q.premise != POOL_CONFINED_PREMISE
                     })
                     .map(|q| format!("{} {} ({})", q.premise, q.status, q.detail))
                     .collect();
@@ -7098,6 +7150,9 @@ impl Responses {
         if let Ok(p) = &read {
             self.judge_clusters(p, run);
         }
+        // #694: each pool case's `confined`, from the run's reading of its
+        // own set; never the stated `true` over a run.
+        self.judge_pools(read.as_ref().ok(), run);
         let Some(why) = why else {
             // Each bound needs the costs of the nodes it rests on.
             let Some((window, nodes)) = read.as_ref().ok().and_then(|p| {
@@ -7165,6 +7220,69 @@ impl Responses {
                 }
                 p.kind = Kind::Bounded { row, why: said };
             }
+        }
+    }
+
+    /// Set each pool case's `confined` from the run (#694; ros-contract #172,
+    /// nros 241's ruling): `false` where the run's reading of the pool's own
+    /// set failed, absent where it was not known or the run did not read that
+    /// pool, `true` only where every reading held. A run always wins over
+    /// the stated `true`; one pool's failure touches no other's case.
+    fn judge_pools(&mut self, p: Option<&RunPremises>, run: &std::path::Path) {
+        if self.pool_cases.is_empty() {
+            return;
+        }
+        let premise = p.and_then(|p| {
+            p.premises
+                .iter()
+                .find(|q| q.premise == POOL_CONFINED_PREMISE)
+        });
+        let pools: &[RunPool] = premise.and_then(|q| q.pools.as_deref()).unwrap_or(&[]);
+        let at = format!("the run at {}", run.display());
+        for (case, _) in &mut self.pool_cases {
+            let set: BTreeSet<u32> = case.facts.pool.set.iter().map(|&c| c as u32).collect();
+            let thread = case.facts.pool.thread.clone();
+            let found = pools
+                .iter()
+                .find(|r| r.cpus.iter().copied().collect::<BTreeSet<_>>() == set);
+            let (confined, note) = match found {
+                None => (
+                    None,
+                    format!(
+                        "confined: not known, {at} did not read CPUs {}",
+                        cpu_list(&set)
+                    ),
+                ),
+                Some(r) if !r.spanning.is_empty() => (
+                    Some(false),
+                    format!(
+                        "confined: false, probed by {at}: {}",
+                        r.spanning
+                            .iter()
+                            .map(|(l, c)| format!(
+                                "irq {} {} may run on CPUs {}",
+                                l.irq,
+                                l.name,
+                                cpu_list(&c.iter().copied().collect())
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ),
+                Some(r) if r.readings == 0 || !r.unread.is_empty() => (
+                    None,
+                    format!("confined: not known, {at} could not read every line's allowed CPUs"),
+                ),
+                Some(r) => (
+                    Some(true),
+                    format!(
+                        "confined: probed by {at}, held over {} readings",
+                        r.readings
+                    ),
+                ),
+            };
+            case.facts.pool.confined = confined;
+            self.pool_confined.insert(thread, note);
         }
     }
 
@@ -7811,6 +7929,23 @@ impl Responses {
             self.pool_verdicts
                 .push((case.facts.pool.thread.clone(), verdict));
         }
+        // #694: where each pool's `confined` came from, on its paths.
+        for (case, names) in &self.pool_cases {
+            let note = self
+                .pool_confined
+                .get(&case.facts.pool.thread)
+                .cloned()
+                .unwrap_or_else(|| "confined: stated, no run".to_string());
+            for p in &mut self.paths {
+                if !p.callbacks.is_empty()
+                    && p.callbacks.iter().all(|c| names.contains(c))
+                    && let Kind::Bounded { why, .. } = &mut p.kind
+                    && why.contains("(format 11)")
+                {
+                    why.push_str(&format!(" ({note})"));
+                }
+            }
+        }
         // Each core below a pool (format 14): its claims hold jointly, each
         // answered only where its pool is bounded.
         let mut below = (0, 0);
@@ -7970,6 +8105,12 @@ impl Responses {
                 self.pool_cases.len() + self.pool_unwritten.len()
             );
             for (thread, v) in &self.pool_verdicts {
+                let source = self
+                    .pool_confined
+                    .get(thread)
+                    .cloned()
+                    .unwrap_or_else(|| "confined: stated, no run".to_string());
+                note += &format!("; {thread}'s {source}");
                 match v {
                     PoolVerdict::Certified { .. } => {}
                     PoolVerdict::NotShown => {
@@ -18971,10 +19112,101 @@ overrides:
         assert!(note.contains("1 of 1 pools"), "{note}");
         let mut short = r.clone();
         short.pool_cases[0].0.claim.r /= 2;
-        short.check_with_lean(&Checker::Found(exe));
+        short.check_with_lean(&Checker::Found(exe.clone()));
         assert_eq!(
             short.pool_verdicts,
             vec![("/box".to_string(), PoolVerdict::NotShown)]
+        );
+        // #694: with no run, `confined` is stated, and says so.
+        assert!(note.contains("/box's confined: stated, no run"), "{note}");
+        assert!(
+            matches!(kind(&checked, "/a"), Kind::Bounded { why, .. }
+                if why.contains("(confined: stated, no run)")),
+            "{:?}",
+            kind(&checked, "/a")
+        );
+        // With a run, the run's reading of the pool's own set decides, and
+        // another pool's failure does not.
+        let pool = |cpus: &str, spanning: &str, unread: &str, readings: u32| {
+            format!(
+                r#"{{"cpus":{cpus},"readings":{readings},"spanning":{spanning},"unread":{unread}}}"#
+            )
+        };
+        let against = |pools: &[String]| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("premises.json"),
+                format!(
+                    r#"{{"format":1,"run":{{"start_unix_ms":0,"end_unix_ms":1000}},"premises":[{{"premise":"pool_confined","status":"failed","detail":"d","pools":[{}]}}]}}"#,
+                    pools.join(",")
+                ),
+            )
+            .unwrap();
+            let mut x = r.clone();
+            x.against_run(dir.path());
+            (
+                x.pool_cases[0].0.facts.pool.confined,
+                x.pool_confined["/box"].clone(),
+                x,
+            )
+        };
+        let acpi = r#"[[{"irq":9,"name":"acpi","cpus":[0]},[2,3]]]"#;
+        let (c, why, failed) = against(&[pool("[2,3]", acpi, "[]", 3)]);
+        assert_eq!(c, Some(false), "{why}");
+        assert!(
+            why.starts_with("confined: false, probed by the run at"),
+            "{why}"
+        );
+        assert!(why.contains("irq 9 acpi may run on CPUs 2-3"), "{why}");
+        let (c, why, held) = against(&[pool("[2,3]", "[]", "[]", 3), pool("[4,5]", acpi, "[]", 3)]);
+        assert_eq!(c, Some(true), "another pool's failure: {why}");
+        assert!(
+            why.contains("probed by the run at") && why.contains("held over 3 readings"),
+            "{why}"
+        );
+        let (c, why, unread) = against(&[pool("[2,3]", "[]", "[41]", 3)]);
+        assert_eq!(c, None, "a mask not read: {why}");
+        let (c, why, elsewhere) = against(&[pool("[4,5]", "[]", "[]", 3)]);
+        assert_eq!(c, None, "the run did not read the set: {why}");
+        assert!(why.contains("did not read CPUs 2-3"), "{why}");
+        // No premises.json: not known, never the stated true.
+        let mut none = r.clone();
+        none.against_run(tempfile::tempdir().unwrap().path());
+        assert_eq!(none.pool_cases[0].0.facts.pool.confined, None);
+        // The checker: a probe that failed is no certified pool; one that
+        // held is, and says it was probed.
+        let mut failed = failed;
+        failed.check_with_lean(&Checker::Found(exe.clone()));
+        assert!(
+            !matches!(failed.pool_verdicts[0].1, PoolVerdict::Certified { .. }),
+            "{:?}",
+            failed.pool_verdicts
+        );
+        // Not known is never read as held: the checker does not certify it.
+        for (what, mut x) in [
+            ("a mask not read", unread),
+            ("a set not read", elsewhere),
+            ("no premises.json", none),
+        ] {
+            x.check_with_lean(&Checker::Found(exe.clone()));
+            assert!(
+                !matches!(x.pool_verdicts[0].1, PoolVerdict::Certified { .. }),
+                "{what}: {:?}",
+                x.pool_verdicts
+            );
+        }
+        let mut held = held;
+        held.check_with_lean(&Checker::Found(exe));
+        assert!(
+            matches!(held.pool_verdicts[0].1, PoolVerdict::Certified { .. }),
+            "{:?} {:?}",
+            held.pool_verdicts,
+            held.lean
+        );
+        let note = held.lean.clone().unwrap_or_default();
+        assert!(
+            note.contains("/box's confined: probed by the run at"),
+            "{note}"
         );
     }
 
