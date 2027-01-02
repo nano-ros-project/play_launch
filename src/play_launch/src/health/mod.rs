@@ -41,6 +41,7 @@ pub mod intra_process;
 pub mod logs;
 pub mod params;
 pub mod premises;
+pub mod queues;
 pub mod sched;
 pub mod startup;
 pub mod starvation;
@@ -955,6 +956,8 @@ pub const CONDITION_KINDS: &[&str] = &[
     "participants_over_limit",
     "pool_irq",
     "qos_incompatible",
+    "queue_depth_clamped",
+    "queue_overwrite",
     "rt_host",
     "rt_host_changed",
     "rt_partition_lost",
@@ -1270,6 +1273,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
                 sched_conds.extend(premises::tie_conditions(&tie_inputs));
                 let mut read = read;
                 read.push(premises::callback_costs(&rows, jobs::expected_figures()));
+                if let Some(q) = crate::interception::queues::snapshot() {
+                    read.push(queues::premise(&q.rows));
+                }
                 read.extend(premises::dispatch(&premises::DispatchInputs::of_run()));
                 {
                     use crate::execution::irq_confinement as irq;
@@ -1532,6 +1538,9 @@ pub async fn run_health_task(inputs: HealthInputs) {
         // Read back without interception too.
         if let Some(stated) = transport::stated() {
             conditions.extend(transport::shm_conditions(&stated, &transports));
+        }
+        if let Some(q) = crate::interception::queues::snapshot() {
+            conditions.extend(queues::conditions(&q));
         }
         let mut tf_view = None;
         if let Some(rx) = entities.as_ref() {

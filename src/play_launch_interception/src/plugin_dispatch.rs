@@ -70,9 +70,10 @@ pub(crate) fn dispatch_endpoint_qos(
     handle: usize,
     topic_hash: u64,
     qos: &rcl_interception_sys::qos::RmwQosProfile,
+    requested_depth: Option<usize>,
 ) {
     for p in plugins {
-        p.on_endpoint_qos(handle, topic_hash, qos);
+        p.on_endpoint_qos(handle, topic_hash, qos, requested_depth);
     }
 }
 

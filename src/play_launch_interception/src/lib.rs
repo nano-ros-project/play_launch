@@ -114,6 +114,8 @@ struct Originals {
     /// The QoS each endpoint actually got, for the live QoS check.
     publisher_get_actual_qos: Option<ffi_ext::FnRclPublisherGetActualQos>,
     subscription_get_actual_qos: Option<ffi_ext::FnRclSubscriptionGetActualQos>,
+    /// The QoS a subscription asked for, beside what it got (#700).
+    subscription_get_options: Option<ffi_ext::FnRclSubscriptionGetOptions>,
     /// Services (phase 95). Each optional on its own: a missing one fails
     /// that call alone, never the interceptor.
     client_init: Option<ffi_ext::FnRclCallEndpointInit>,
@@ -325,6 +327,9 @@ unsafe fn resolve_from(source: *mut c_void) -> Option<Originals> {
     let subscription_get_actual_qos = sym(c"rcl_subscription_get_actual_qos").map(|p| unsafe {
         std::mem::transmute::<*mut c_void, ffi_ext::FnRclSubscriptionGetActualQos>(p)
     });
+    let subscription_get_options = sym(c"rcl_subscription_get_options").map(|p| unsafe {
+        std::mem::transmute::<*mut c_void, ffi_ext::FnRclSubscriptionGetOptions>(p)
+    });
 
     macro_rules! opt {
         ($name:literal, $ty:ty) => {
@@ -408,6 +413,7 @@ unsafe fn resolve_from(source: *mut c_void) -> Option<Originals> {
         sample_allocator,
         publisher_get_actual_qos,
         subscription_get_actual_qos,
+        subscription_get_options,
         rmw: None, // resolved separately in try_resolve_originals
     })
 }
@@ -1354,6 +1360,7 @@ pub unsafe extern "C" fn rcl_publisher_init(
                     rcl_id(publisher),
                     topic_hash,
                     unsafe { &*qos },
+                    None,
                 );
             }
         }
@@ -1477,12 +1484,19 @@ pub unsafe extern "C" fn rcl_subscription_init(
         if let Some(get) = rt.originals.subscription_get_actual_qos {
             // SAFETY: `subscription` was just initialized successfully.
             let qos = unsafe { get(subscription) };
+            // The depth it asked for (#700): an RMW may grant less.
+            let requested = rt.originals.subscription_get_options.and_then(|opts| {
+                // SAFETY: `subscription` was just initialized successfully.
+                let o = unsafe { opts(subscription) };
+                (!o.is_null()).then(|| unsafe { (*o).depth })
+            });
             if !qos.is_null() {
                 plugin_dispatch::dispatch_endpoint_qos(
                     &rt.plugins,
                     rcl_id(subscription),
                     topic_hash,
                     unsafe { &*qos },
+                    requested,
                 );
             }
         }

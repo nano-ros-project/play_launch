@@ -78,6 +78,14 @@ pub type FnRclSubscriptionGetActualQos =
         *const rcl_subscription_t,
     ) -> *const rcl_interception_sys::qos::RmwQosProfile;
 
+/// `rcl_subscription_get_options(subscription) -> const rcl_subscription_options_t *`.
+/// The options' first member is the QoS the node requested
+/// (`rmw_qos_profile_t qos`), so only that prefix is read (#700).
+pub type FnRclSubscriptionGetOptions =
+    unsafe extern "C" fn(
+        *const rcl_subscription_t,
+    ) -> *const rcl_interception_sys::qos::RmwQosProfile;
+
 /// `rcutils_uint8_array_init(array, capacity, allocator) -> rcutils_ret_t`
 pub type FnRcutilsUint8ArrayInit =
     unsafe extern "C" fn(*mut rcutils_uint8_array_t, usize, *const rcutils_allocator_t) -> i32;

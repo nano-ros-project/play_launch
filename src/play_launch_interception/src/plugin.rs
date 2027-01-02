@@ -101,12 +101,14 @@ pub(crate) trait InterceptionPlugin: Send + Sync {
     fn on_endpoint_owner(&self, _handle: usize, _node_fqn: &str, _node_hash: u64) {}
 
     /// Called once per publisher/subscription init (cold path) with the QoS
-    /// the middleware actually applied.
+    /// the middleware actually applied, and for a subscription the depth it
+    /// requested (#700).
     fn on_endpoint_qos(
         &self,
         _handle: usize,
         _topic_hash: u64,
         _qos: &rcl_interception_sys::qos::RmwQosProfile,
+        _requested_depth: Option<usize>,
     ) {
     }
 

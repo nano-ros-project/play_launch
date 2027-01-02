@@ -93,6 +93,8 @@ pub(crate) struct Qos {
     liveliness: u32,
     deadline_ns: u64,
     lease_ns: u64,
+    /// The depth a subscription requested (#700); 0 unknown.
+    requested_depth: u32,
 }
 
 const RELIABILITY_RELIABLE: u8 = 1;
@@ -140,7 +142,13 @@ impl Qos {
             liveliness: e.stamp_nanosec,
             deadline_ns: e.monotonic_ns,
             lease_ns: e.cpu_ns,
+            requested_depth: e.payload_bytes.saturating_sub(1),
         }
+    }
+
+    /// The depth a subscription requested, where the interceptor read it.
+    pub(crate) fn requested_depth(&self) -> Option<u32> {
+        (self.requested_depth > 0).then_some(self.requested_depth)
     }
 
     /// A duration bound, or `None` for "no bound" (unspecified or infinite).

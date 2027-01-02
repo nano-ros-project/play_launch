@@ -25,6 +25,7 @@ mod lock_users;
 pub mod locks;
 pub mod monitor;
 mod order;
+pub(crate) mod queues;
 pub mod run_phase;
 pub mod sample;
 mod tf;
@@ -1005,6 +1006,10 @@ pub async fn run_interception_task(
                 if crate::runtime_enforcement::monotonic_now_ns() >= next_jobs_ns {
                     next_jobs_ns = crate::runtime_enforcement::monotonic_now_ns() + 1_000_000_000;
                     endpoints.publish_jobs(&members, &names.names);
+                    endpoints.queues.publish_snapshot(
+                        crate::runtime_enforcement::monotonic_now_ns(),
+                        &names.names,
+                    );
                     if locks::is_measuring() {
                         let member_of = |ring: usize| members.get(ring).cloned().unwrap_or_default();
                         endpoints.locks.publish(&member_of);
@@ -1225,6 +1230,9 @@ pub async fn run_interception_task(
             .and_then(|()| endpoint_stats::write(&interception_dir, &rows))
         {
             warn!("Interception: endpoint_stats.json not written: {e:#}");
+        }
+        if let Err(e) = endpoints.queues.write(&interception_dir, &names.names) {
+            warn!("Interception: queues.json not written: {e:#}");
         }
         // Discovery bounds (#264), for `check --against`.
         let found = discovery::bounds(&endpoints, &names.names);
